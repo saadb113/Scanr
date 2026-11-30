@@ -131,33 +131,24 @@ function resolveCountry(ip) {
   return task;
 }
 
-async function updateViewCountry(id, country) {
-  if (!country) return;
-  const operation = async () => {
-    const events = await readDataFile(ANALYTICS, []);
-    const event = events.find((item) => item.id === id);
-    if (!event || event.country) return;
-    event.country = country;
-    await fs.writeFile(ANALYTICS, `${JSON.stringify(events, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  };
-  const current = writeQueue.then(operation, operation);
-  writeQueue = current.catch(() => {});
-  return current;
-}
-
 async function trackView(req, res) {
   if (!allowRequest(req, res)) return;
   let body;
   try { body = await readJson(req); } catch { res.writeHead(204); return res.end(); }
   const page = typeof body.page === 'string' ? body.page : '';
   if (!['/', '/features', '/about', '/privacy'].includes(page)) { res.writeHead(204); return res.end(); }
-  const country = getCountry(req) || (isPrivateIp(getClientIp(req)) ? 'Development' : '');
+
+  const ip = getClientIp(req);
+  let country = getCountry(req);
+  if (!country) {
+    country = isPrivateIp(ip) ? 'Development' : await resolveCountry(ip);
+  }
+
   const event = { id: crypto.randomUUID(), page, country, viewedAt: new Date().toISOString() };
   try {
     await appendView(event);
   } catch (error) { console.error('Could not store page view:', error.message); res.writeHead(204); return res.end(); }
   res.writeHead(204); res.end();
-  if (!country) resolveCountry(getClientIp(req)).then((result) => updateViewCountry(event.id, result)).catch(() => {});
 }
 
 function parseCookies(req) {
@@ -237,26 +228,6 @@ async function subscribe(req, res) {
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (body.consent !== true) { json(res, 400, { error: 'Please confirm you want to receive launch updates.' }); return; }
   if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { json(res, 400, { error: 'Enter a valid email address.' }); return; }
-
-  const webhook = process.env.SUBSCRIBE_WEBHOOK_URL;
-  if (webhook) {
-    try {
-      const result = await fetch(webhook, {
-        method: 'POST', headers: { 'content-type': 'application/json', ...(process.env.SUBSCRIBE_WEBHOOK_TOKEN ? { authorization: `Bearer ${process.env.SUBSCRIBE_WEBHOOK_TOKEN}` } : {}) },
-        body: JSON.stringify({ email, consent: true, source: 'scanr-launch-site', subscribedAt: new Date().toISOString() }),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!result.ok) throw new Error(`Subscription provider returned ${result.status}`);
-      const saved = await addSubscriber(email);
-      json(res, 200, { ok: true, ...saved });
-    } catch (error) { console.error('Newsletter webhook failed:', error.message); json(res, 502, { error: 'We couldn’t save your email right now. Please try again shortly.' }); }
-    return;
-  }
-
-  if (process.env.REQUIRE_SUBSCRIBE_WEBHOOK === 'true') {
-    json(res, 503, { error: 'The launch list is not connected yet. Please check back soon.' });
-    return;
-  }
 
   try { json(res, 200, { ok: true, ...(await addSubscriber(email)) }); }
   catch (error) { console.error('Could not store launch signup:', error); json(res, 500, { error: 'We couldn’t save your email right now. Please try again shortly.' }); }

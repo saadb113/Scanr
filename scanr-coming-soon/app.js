@@ -6,23 +6,9 @@
   document.querySelectorAll('[data-year]').forEach((node) => { node.textContent = new Date().getFullYear(); });
 
   const pagePath = ({ '/': '/', '/features': '/features', '/features.html': '/features', '/about': '/about', '/about.html': '/about', '/privacy': '/privacy', '/privacy.html': '/privacy' })[location.pathname];
-  const analyticsChoiceKey = 'scanr-analytics-choice';
-  const recordPageView = () => {
-    if (!pagePath) return;
+  if (pagePath) {
     fetch('/api/view', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ page: pagePath }), keepalive: true }).catch(() => {});
-  };
-  try {
-    if (localStorage.getItem(analyticsChoiceKey) === 'accepted') recordPageView();
-    else if (!localStorage.getItem(analyticsChoiceKey)) {
-      const banner = document.createElement('aside');
-      banner.className = 'analytics-consent';
-      banner.setAttribute('aria-label', 'Analytics choices');
-      banner.innerHTML = '<div><b>Help improve Scanr</b><p>Allow anonymous page-view counts and approximate country totals? Your full IP address is not saved in Scanr.</p></div><div><button type="button" class="analytics-reject">No thanks</button><button type="button" class="analytics-accept">Allow analytics</button></div>';
-      document.body.append(banner);
-      banner.querySelector('.analytics-accept').addEventListener('click', () => { localStorage.setItem(analyticsChoiceKey, 'accepted'); banner.remove(); recordPageView(); });
-      banner.querySelector('.analytics-reject').addEventListener('click', () => { localStorage.setItem(analyticsChoiceKey, 'rejected'); banner.remove(); });
-    }
-  } catch {}
+  }
 
   const configuredSocials = Object.entries(config.socialLinks || {}).filter(([, url]) => {
     try { const parsed = new URL(url); return ['http:', 'https:'].includes(parsed.protocol); } catch { return false; }

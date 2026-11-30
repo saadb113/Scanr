@@ -25,7 +25,7 @@ $env:ADMIN_PASSWORD = "use-a-long-random-password"
 npm start
 ```
 
-Open `http://localhost:3000`. Without a newsletter provider configured, local submissions are saved to `data/subscribers.json` for prototype use only. Open `http://localhost:3000/admin` to view signups and page-view counts. Page analytics start after a visitor opts in at the site prompt. Country is read from a trusted hosting header when available; otherwise the server uses ipapi.co to estimate it and stores only the resulting country code, not the visitor IP.
+Open `http://localhost:3000`. Newsletter submissions are saved to `data/subscribers.json`. Open `http://localhost:3000/admin` to view signups and page-view counts. Page views are recorded automatically on each public page. Country is read from a trusted hosting header when available; otherwise the server uses ipapi.co to estimate it and stores only the resulting country code, not the visitor IP.
 
 ## Creator profiles
 
@@ -35,12 +35,12 @@ The Overview and About pages link to the supplied X, TikTok, Instagram, and YouT
 
 The root `render.yaml` now declares a separate free web service for this site, rooted at `scanr-coming-soon`, with automatic deployment on commits and `/api/health` as its health check. If this repository is already connected through a Render Blueprint, syncing the updated Blueprint adds the service. Otherwise create a Render Blueprint from this repository.
 
-Set `ADMIN_PASSWORD` as a secret environment variable to unlock `/admin`. Set `SUBSCRIBE_WEBHOOK_URL` and, if needed, `SUBSCRIBE_WEBHOOK_TOKEN` to connect your mailing-list provider. `REQUIRE_SUBSCRIBE_WEBHOOK=true` is enabled for the Render service, so the form clearly reports that signups are not connected until that webhook is configured. The server sends `email`, `consent`, `source`, and `subscribedAt`; confirm the provider's expected payload before enabling the form.
+Set `ADMIN_PASSWORD` as a secret environment variable to unlock `/admin`. Newsletter submissions are saved to `data/subscribers.json` and shown in the admin dashboard; no webhook or newsletter provider is required.
 
-Render's free web services have ephemeral storage. The JSON backup used for the admin subscriber list and analytics can be lost on restarts or deploys. The connected newsletter provider should be the durable source for emails; keeping the site's admin copy and view history across deploys requires a persistent disk on an eligible paid service or a database integration.
+Render's free web services have ephemeral storage. The JSON files used for the admin subscriber list and analytics can be lost on restarts or deploys. Keeping signups and view history across deploys requires a persistent disk on an eligible paid service or a database integration.
 
 Render supports custom domains for free web services on its free plan. You must already own or register the domain separately, then configure the DNS records shown for your Render service. The Hobby workspace currently includes two custom domain entries. See [Render custom-domain documentation](https://render.com/docs/custom-domains) and [free-service limitations](https://render.com/docs/free).
 
 ## Safety and scope
 
-The page is informational only; charts and prices are decorative sample UI, not market data. This website does not connect to exchange credentials, trade, or provide financial advice. The email endpoint validates consent, rate-limits basic abuse, rejects oversized requests, uses a honeypot, and does not expose the subscriber file through a public route. Analytics are opt-in and do not retain full IP addresses. When the host does not supply visitor country, ipapi.co estimates it from the request IP; the Privacy page describes this. A connected newsletter provider should handle unsubscribe links and delivery compliance before launch.
+The page is informational only; charts and prices are decorative sample UI, not market data. This website does not connect to exchange credentials, trade, or provide financial advice. The email endpoint validates consent, rate-limits basic abuse, rejects oversized requests, uses a honeypot, and does not expose the subscriber file through a public route. Page views are recorded automatically and store only an approximate country code, not the visitor IP. When the host does not supply visitor country, ipapi.co estimates it from the request IP; the Privacy page describes this. Unsubscribe links and delivery compliance are the site's responsibility before launch.
