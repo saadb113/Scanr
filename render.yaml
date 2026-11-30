@@ -22,7 +22,7 @@ services:
       - key: FRONTEND_URL
         sync: false
   - type: web
-    name: scanr-coming-soon
+    name: scanrhq
     runtime: node
     rootDir: scanr-coming-soon
     plan: free

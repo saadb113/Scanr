@@ -235,7 +235,7 @@ async function subscribe(req, res) {
 
 async function serve(req, res) {
   const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
-  if (req.method === 'GET' && pathname === '/api/health') return json(res, 200, { ok: true, name: 'scanr-coming-soon' });
+  if (req.method === 'GET' && pathname === '/api/health') return json(res, 200, { ok: true, name: 'scanrhq' });
   if (req.method === 'POST' && pathname === '/api/view') return trackView(req, res);
   if (req.method === 'POST' && pathname === '/api/admin/login') return adminLogin(req, res);
   if (req.method === 'GET' && pathname === '/api/admin/data') return adminData(req, res);
