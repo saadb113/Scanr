@@ -1,6 +1,7 @@
 data/subscribers.json
 data/analytics.json
 .env
+.env.local
 dist/
 .vercel/
 npm-debug.log*
