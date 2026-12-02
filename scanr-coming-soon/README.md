@@ -41,7 +41,7 @@ This site is set up for Vercel with Neon Postgres.
 
 ### 1. Create the database
 
-Create a Neon Postgres database from the Vercel Marketplace (Storage → Neon) or directly at Neon. Copy the connection string.
+Create a Neon Postgres database from the Vercel Marketplace (Storage → Neon) or directly at Neon. In the Vercel Neon integration, click **Connect to Project** and select this project — that injects `DATABASE_URL` (and `DATABASE_URL_UNPOOLED`) into the Vercel environment. This app uses `DATABASE_URL`.
 
 ### 2. Create the tables
 
