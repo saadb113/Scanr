@@ -8,39 +8,91 @@ Standalone responsive Scanr marketing and launch-update site. Its palette and vi
 - `/features` — product direction and feature concepts. Each visual with sample prices or chart values is explicitly illustrative.
 - `/about` — Scanr overview, builder profile, and creator social links.
 - `/admin` — password-protected launch subscriber list and page-view dashboard.
-- `/privacy` — explains newsletter signup handling.
+- `/privacy` — explains newsletter signup and anonymous page-view handling.
 
 ## Run locally
 
-Requires Node.js 18 or newer. No application dependencies are needed.
+Requires Node.js 20 or newer.
 
 ```sh
-npm start
+npm install
 ```
 
-Set a local admin password in PowerShell before starting the server:
+The legacy local server still saves to JSON files and needs no database:
 
 ```powershell
 $env:ADMIN_PASSWORD = "use-a-long-random-password"
 npm start
 ```
 
-Open `http://localhost:3000`. Newsletter submissions are saved to `data/subscribers.json`. Open `http://localhost:3000/admin` to view signups and page-view counts. Page views are recorded automatically on each public page. Country is read from a trusted hosting header when available; otherwise the server uses ipapi.co to estimate it and stores only the resulting country code, not the visitor IP.
+Open `http://localhost:3000`. Newsletter submissions are saved to `data/subscribers.json`, and page views to `data/analytics.json`.
 
-## Creator profiles
+To run the Vercel Functions locally instead, use the Vercel CLI:
 
-The Overview and About pages link to the supplied X, TikTok, Instagram, and YouTube handles. The profile portrait is a local copy of the public image from [@saadbuilds on YouTube](https://www.youtube.com/@saadbuilds). Update `site-config.js` if any social URL changes.
+```sh
+npx vercel dev
+```
 
-## Render deployment
+That mode requires `DATABASE_URL` and uses Neon.
 
-The root `render.yaml` now declares a separate free web service for this site, rooted at `scanr-coming-soon`, with automatic deployment on commits and `/api/health` as its health check. If this repository is already connected through a Render Blueprint, syncing the updated Blueprint adds the service. Otherwise create a Render Blueprint from this repository.
+## Vercel + Neon deployment
 
-Set `ADMIN_PASSWORD` as a secret environment variable to unlock `/admin`. Newsletter submissions are saved to `data/subscribers.json` and shown in the admin dashboard; no webhook or newsletter provider is required.
+This site is set up for Vercel with Neon Postgres.
 
-Render's free web services have ephemeral storage. The JSON files used for the admin subscriber list and analytics can be lost on restarts or deploys. Keeping signups and view history across deploys requires a persistent disk on an eligible paid service or a database integration.
+### 1. Create the database
 
-Render supports custom domains for free web services on its free plan. You must already own or register the domain separately, then configure the DNS records shown for your Render service. The Hobby workspace currently includes two custom domain entries. See [Render custom-domain documentation](https://render.com/docs/custom-domains) and [free-service limitations](https://render.com/docs/free).
+Create a Neon Postgres database from the Vercel Marketplace (Storage → Neon) or directly at Neon. Copy the connection string.
+
+### 2. Create the tables
+
+Add `DATABASE_URL` to `scanr-coming-soon/.env` and run:
+
+```sh
+npm run db:init
+```
+
+Or paste `db/schema.sql` into the Neon SQL editor.
+
+### 3. Create the Vercel project
+
+- Import the repository.
+- Set **Root Directory** to `scanr-coming-soon`.
+- Framework preset: **Other**.
+- Build command and output directory come from `vercel.json` (`npm run build` → `dist`).
+
+### 4. Environment variables
+
+```env
+DATABASE_URL=postgresql://...
+ADMIN_PASSWORD=use-a-long-random-password
+SESSION_SECRET=use-another-long-random-secret
+```
+
+`SESSION_SECRET` signs the admin cookie. If omitted, `ADMIN_PASSWORD` is used as the signing secret, but a separate secret is recommended.
+
+### 5. Deploy
+
+The static pages are served from `dist/`, and these serverless routes store data in Neon:
+
+| Route | Purpose |
+|---|---|
+| `/api/subscribe` | Saves an email to `subscribers` |
+| `/api/view` | Saves a page view and country to `page_views` |
+| `/api/admin/login` | Sets a signed admin cookie |
+| `/api/admin/data` | Returns subscribers and aggregated view stats |
+| `/api/admin/logout` | Clears the admin cookie |
+| `/api/health` | Health check |
+
+The admin session is a signed HttpOnly cookie, so it works across serverless instances. Rate limits are stored in the `request_limits` table.
+
+### Vercel plan note
+
+Vercel’s Hobby plan is limited to personal, non-commercial use. Scanr is a commercial product, so use Vercel Pro for production.
+
+## Legacy Render deployment
+
+The root `render.yaml` still defines a Render service, and `server.js` still works with local JSON files. Render’s free filesystem is ephemeral, so subscribers and analytics can be lost on restarts or deploys. The Vercel + Neon setup above is the durable option.
 
 ## Safety and scope
 
-The page is informational only; charts and prices are decorative sample UI, not market data. This website does not connect to exchange credentials, trade, or provide financial advice. The email endpoint validates consent, rate-limits basic abuse, rejects oversized requests, uses a honeypot, and does not expose the subscriber file through a public route. Page views are recorded automatically and store only an approximate country code, not the visitor IP. When the host does not supply visitor country, ipapi.co estimates it from the request IP; the Privacy page describes this. Unsubscribe links and delivery compliance are the site's responsibility before launch.
+The page is informational only; charts and prices are decorative sample UI, not market data. This website does not connect to exchange credentials, trade, or provide financial advice. The email endpoint validates consent, rate-limits basic abuse, rejects oversized requests, uses a honeypot, and stores data in Neon on Vercel. Page views are recorded automatically and store only an approximate country code, not the visitor IP. On Vercel, the country comes from the `x-vercel-ip-country` request header; the legacy Node server falls back to ipapi.co. Unsubscribe links and delivery compliance are the site's responsibility before launch.
