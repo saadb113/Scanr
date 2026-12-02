@@ -283,6 +283,16 @@ const BLOCK_DEFS = {
     params: [{ key: 'days', label: 'Days (comma sep)', type: 'text', placeholder: 'Mon,Tue,Wed,Thu,Fri' }],
     summary: (p) => `Days: ${p.days}`,
   },
+  TRADINGVIEW_SIGNAL: {
+    label: 'TradingView Signal', icon: '📡', category: 'SIGNALS', zones: ['filters', 'conditions'],
+    defaults: { signal: '', direction: 'buy', maxAge: 10 },
+    params: [
+      { key: 'signal', label: 'Alert name (blank = any)', type: 'text', placeholder: 'e.g. squeeze' },
+      { key: 'direction', label: 'Signal', type: 'select', options: ['buy', 'sell', 'close', 'any'] },
+      { key: 'maxAge', label: 'Max age (minutes)', type: 'number', min: 1, max: 60 },
+    ],
+    summary: (p) => `TradingView${p.signal ? ` "${p.signal}"` : ''} ${(p.direction || 'any').toUpperCase()} signal`,
+  },
   ENTER_LONG: {
     label: 'Enter Long', icon: '🟢', category: 'ACTIONS', zones: ['actions'],
     defaults: {}, params: [], summary: () => 'Enter LONG',
@@ -303,19 +313,19 @@ const BLOCK_DEFS = {
     label: 'Stop Loss', icon: '🛑', category: 'RISK', zones: ['actions'],
     defaults: { type: 'points', value: 0.5 },
     params: [
-      { key: 'type', label: 'Type', type: 'select', options: ['points', 'rr'] },
+      { key: 'type', label: 'Type', type: 'select', options: ['points', 'rr', 'signal'] },
       { key: 'value', label: 'Value', type: 'number', min: 0.0001, max: 100000 },
     ],
-    summary: (p) => `SL: ${p.value}${p.type === 'rr' ? '× RR (TP÷RR)' : ' pts offset'}`,
+    summary: (p) => p.type === 'signal' ? 'SL: from TradingView alert' : `SL: ${p.value}${p.type === 'rr' ? '× RR (TP÷RR)' : ' pts offset'}`,
   },
   TAKE_PROFIT: {
     label: 'Take Profit', icon: '🎯', category: 'RISK', zones: ['actions'],
     defaults: { type: 'rr', value: 2 },
     params: [
-      { key: 'type', label: 'Type', type: 'select', options: ['rr', 'points'] },
+      { key: 'type', label: 'Type', type: 'select', options: ['rr', 'points', 'signal'] },
       { key: 'value', label: 'Value', type: 'number', min: 0.0001, max: 100000 },
     ],
-    summary: (p) => `TP: ${p.value}${p.type === 'rr' ? '× RR (SL×RR)' : ' pts offset'}`,
+    summary: (p) => p.type === 'signal' ? 'TP: from TradingView alert' : `TP: ${p.value}${p.type === 'rr' ? '× RR (SL×RR)' : ' pts offset'}`,
   },
   POSITION_SIZE: {
     label: 'Position Size', icon: '💰', category: 'RISK', zones: ['actions'],
@@ -328,7 +338,7 @@ const BLOCK_DEFS = {
   },
 };
 
-const LIB_CATEGORIES = ['INDICATORS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'RISK'];
+const LIB_CATEGORIES = ['INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'RISK'];
 
 // Coin autocomplete suggestions — ported from the inline <script> at the
 // bottom of public/strategy.html.
@@ -550,6 +560,7 @@ function blockToPine(block) {
       if ((p.alignment || 'full') === 'partial') return `(${vA}Close > ${vA}Ema50 or ${vB}Close > ${vB}Ema50)`;
       return `((${vA}Close > ${vA}Ema50 and ${vB}Close > ${vB}Ema50) or (${vA}Close < ${vA}Ema50 and ${vB}Close < ${vB}Ema50))`;
     }
+    case 'TRADINGVIEW_SIGNAL': return `true // TradingView webhook signal${p.signal ? `: ${p.signal}` : ''}`;
     default: return `true // ${BLOCK_DEFS[block.type]?.summary(p) || block.type}`;
   }
 }
@@ -746,13 +757,13 @@ function generatePineScript(name, canvas) {
       const alertOnly = ifBlock.actions.some((b) => b.type === 'ALERT_ONLY');
       const exit = ifBlock.actions.some((b) => b.type === 'EXIT_POSITION');
 
-      if (slBlk) {
+      if (slBlk && slBlk.params.type !== 'signal') {
         const dist = slBlk.params.type === 'points' ? `${slBlk.params.value}`
           : (slBlk.params.type === 'rr' && tpBlk) ? `tpDist${idx} / ${slBlk.params.value}`
           : `${slBlk.params.value}`;
         L.push(`        slDist${idx} = ${dist}`);
       }
-      if (tpBlk) {
+      if (tpBlk && tpBlk.params.type !== 'signal') {
         const dist = tpBlk.params.type === 'points' ? `${tpBlk.params.value}`
           : (tpBlk.params.type === 'rr' && slBlk) ? `slDist${idx} * ${tpBlk.params.value}`
           : `${tpBlk.params.value}`;
@@ -767,8 +778,8 @@ function generatePineScript(name, canvas) {
         const entryName = isShort ? `"Short${idx + 1}"` : `"Long${idx + 1}"`;
         const stratDir = isShort ? 'strategy.short' : 'strategy.long';
         const entryArgs = [entryName, stratDir];
-        if (slBlk) entryArgs.push(isShort ? `stop=close + slDist${idx}` : `stop=close - slDist${idx}`);
-        if (tpBlk) entryArgs.push(isShort ? `limit=close - tpDist${idx}` : `limit=close + tpDist${idx}`);
+        if (slBlk && slBlk.params.type !== 'signal') entryArgs.push(isShort ? `stop=close + slDist${idx}` : `stop=close - slDist${idx}`);
+        if (tpBlk && tpBlk.params.type !== 'signal') entryArgs.push(isShort ? `limit=close - tpDist${idx}` : `limit=close + tpDist${idx}`);
         L.push(`        strategy.entry(${entryArgs.join(', ')})`);
       }
     });
@@ -1818,26 +1829,32 @@ function StrategyContent() {
               <button type="button" className="strat-modal-close" onClick={() => setEditingBlock(null)}>✕</button>
               <h3>Edit — {def.label}</h3>
               <div>
-                {def.params.map((p) => (
-                  <div className="strat-field" key={p.key}>
-                    <label>{p.label}</label>
-                    {p.type === 'select' ? (
-                      <select value={editValues[p.key] ?? ''} onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}>
-                        {p.options.map((opt) => <option key={opt} value={opt}>{opt}</option>)}
-                      </select>
-                    ) : (
-                      <input
-                        type={p.type || 'text'}
-                        min={p.min}
-                        max={p.max}
-                        step={p.step}
-                        placeholder={p.placeholder}
-                        value={editValues[p.key] ?? ''}
-                        onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}
-                      />
-                    )}
-                  </div>
-                ))}
+                {def.params.map((p) => {
+                  const isSignalLevel = p.key === 'value'
+                    && (editingBlock.type === 'STOP_LOSS' || editingBlock.type === 'TAKE_PROFIT')
+                    && editValues.type === 'signal';
+                  if (isSignalLevel) return null;
+                  return (
+                    <div className="strat-field" key={p.key}>
+                      <label>{p.label}</label>
+                      {p.type === 'select' ? (
+                        <select value={editValues[p.key] ?? ''} onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}>
+                          {p.options.map((opt) => <option key={opt} value={opt}>{opt}</option>)}
+                        </select>
+                      ) : (
+                        <input
+                          type={p.type || 'text'}
+                          min={p.min}
+                          max={p.max}
+                          step={p.step}
+                          placeholder={p.placeholder}
+                          value={editValues[p.key] ?? ''}
+                          onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
                 {bothRR && (
                   <div style={{ background: '#7c3b00', color: '#fbd38d', padding: '8px 10px', borderRadius: '6px', marginTop: '10px', fontSize: '12px', lineHeight: 1.4 }}>
                     ⚠️ Both SL and TP are set to RR — they reference each other and neither can be calculated. Set either SL or TP as Price Offset first, then use RR on the other. Recommended: SL = Price Offset, TP = RR.

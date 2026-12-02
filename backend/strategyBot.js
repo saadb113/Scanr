@@ -2,7 +2,7 @@
 
 const https    = require('https');
 const crypto   = require('crypto');
-const { Strategy, BotTrade, BybitStore } = require('./models');
+const { Strategy, BotTrade, BybitStore, ExternalSignal } = require('./models');
 const { Settings, BotLog }               = require('./models');
 const { sendStrategyBotAlert }            = require('./discordNotifier');
 const { sendStrategyBotAlert: sendTelegramStrategyBotAlert } = require('./telegramNotifier');
@@ -249,6 +249,45 @@ function compareValue(val, op, threshold) {
     }
 }
 
+// ── External (TradingView) signal matching ───────────────────
+// Signals are stored by the webhook and evaluated synchronously here. A
+// strategy only consumes a signal after it actually acts on it, so a signal
+// cannot be lost by a filter/condition that fails later in the same scan.
+function findExternalSignal(block, ind, now = Date.now()) {
+    const signals = Array.isArray(ind.externalSignals) ? ind.externalSignals : [];
+    if (!signals.length) return null;
+
+    const p = block.params || {};
+    const wantedName = String(p.signal || '').trim().toLowerCase();
+    let wantedDir = String(p.direction || 'any').trim().toLowerCase();
+    if (wantedDir === 'long') wantedDir = 'buy';
+    if (wantedDir === 'short') wantedDir = 'sell';
+
+    const maxAge = Number(p.maxAge);
+    const cutoff = Number.isFinite(maxAge) && maxAge > 0 ? now - maxAge * 60000 : null;
+
+    return signals.find((signal) => {
+        if (!signal || signal.consumedAt) return false;
+        if (signal.expiresAt && new Date(signal.expiresAt).getTime() <= now) return false;
+        const received = signal.receivedAt || signal.createdAt;
+        if (cutoff != null && received && new Date(received).getTime() < cutoff) return false;
+        const name = String(signal.signal || 'default').trim().toLowerCase();
+        if (wantedName && name !== wantedName) return false;
+        if (wantedDir !== 'any' && String(signal.action || '').toLowerCase() !== wantedDir) return false;
+        return true;
+    }) || null;
+}
+
+async function consumeExternalSignal(signal, strategyId) {
+    if (!signal?._id) return;
+    const consumedAt = new Date();
+    await ExternalSignal.updateOne(
+        { _id: signal._id, consumedAt: null },
+        { $set: { consumedAt, consumedBy: String(strategyId || '') } }
+    ).catch(() => {});
+    signal.consumedAt = consumedAt;
+}
+
 // ── Human-readable block summary ─────────────────────────────
 function blockSummary(block) {
     const p = block.params || {};
@@ -285,6 +324,11 @@ function blockSummary(block) {
         case 'TREND_ALIGN':   return `Trend Alignment: ${p.tfA || '1h'} + ${p.tfB || '4h'}`;
         case 'TRADING_HOURS': return `Trading Hours(PKT): ${p.startHour ?? 8}:00–${p.endHour ?? 18}:00`;
         case 'DAY_OF_WEEK':   return `Day of Week: ${Array.isArray(p.days) ? p.days.join('/') : (p.days || 'Mon-Fri')}`;
+        case 'TRADINGVIEW_SIGNAL': {
+            const name = p.signal ? `"${p.signal}" ` : '';
+            const dir = String(p.direction || 'any').toUpperCase();
+            return `TradingView ${name}${dir} signal${p.maxAge ? ` (≤${p.maxAge}m old)` : ''}`;
+        }
         case 'ENTER_LONG':    return `→ ENTER LONG`;
         case 'ENTER_SHORT':   return `→ ENTER SHORT`;
         case 'EXIT_POSITION': return `→ EXIT POSITION`;
@@ -613,6 +657,13 @@ function evaluateBlock(block, ind) {
             ind._logMsgs?.push(`Day ${pkt.getUTCDay()} ${result ? '✓' : '✗'}`);
             return result;
         }
+        case 'TRADINGVIEW_SIGNAL': {
+            const signal = findExternalSignal(block, ind);
+            if (signal) ind._pendingSignal = signal;
+            const label = block.params.signal ? `"${block.params.signal}"` : 'any signal';
+            ind._logMsgs?.push(`TradingView ${label} ${block.params.direction || 'any'} ${signal ? '✓' : '✗'}`);
+            return Boolean(signal);
+        }
         default:
             // Unknown/unsupported condition blocks must never pass silently.
             return false;
@@ -810,14 +861,28 @@ async function getBybitPositions(store) {
     return (res?.result?.list || []).filter(p => +p.size > 0);
 }
 
-// ── Order placement ──────────────────────────────────────────
-async function placeOrder(userId, symbol, side, price, atr, actions, store) {
-    const slBlock   = getSLBlock(actions);
-    const tpBlock   = getTPBlock(actions);
-    const sizeBlock = getSizeBlock(actions);
+// Resolve SL/TP to absolute prices. Kept pure so it can be tested without
+// touching Bybit. "signal" blocks use levels supplied by the TradingView alert.
+function resolveProtection(side, price, atr, actions, signal = null) {
+    const slBlock = getSLBlock(actions);
+    const tpBlock = getTPBlock(actions);
 
     // Two-pass SL/TP calculation to handle RR dependencies
     let slDist = null, tpDist = null;
+
+    // Explicit levels from the TradingView alert ("signal" SL/TP type).
+    // Only accept levels on the correct side of the entry.
+    const signalSl = Number.isFinite(Number(signal?.sl)) ? Number(signal.sl) : null;
+    const signalTp = Number.isFinite(Number(signal?.tp)) ? Number(signal.tp) : null;
+    let slFromSignal = null, tpFromSignal = null;
+    if (slBlock?.params.type === 'signal' && signalSl != null && (side === 'Buy' ? signalSl < price : signalSl > price)) {
+        slFromSignal = signalSl;
+        slDist = Math.abs(price - signalSl);
+    }
+    if (tpBlock?.params.type === 'signal' && signalTp != null && (side === 'Buy' ? signalTp > price : signalTp < price)) {
+        tpFromSignal = signalTp;
+        tpDist = Math.abs(price - signalTp);
+    }
 
     // First pass: point-offset values
     if (slBlock && slBlock.params.type === 'points') slDist = +(slBlock.params.value ?? 0.5);
@@ -832,8 +897,21 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store) {
     if (tpBlock && tpDist == null && slDist != null && tpBlock.params.type === 'rr') tpDist = slDist * +(tpBlock.params.value ?? 2);
     if (slBlock && slDist == null && tpDist != null && slBlock.params.type === 'rr') slDist = tpDist / +(slBlock.params.value ?? 2);
 
-    const sl = slDist != null ? (side === 'Buy' ? price - slDist : price + slDist) : null;
-    const tp = tpDist != null ? (side === 'Buy' ? price + tpDist : price - tpDist) : null;
+    // Only use the alert's levels when the matching block asked for them.
+    const sl = slBlock?.params.type === 'signal' && slFromSignal != null
+        ? slFromSignal
+        : (slDist != null ? (side === 'Buy' ? price - slDist : price + slDist) : null);
+    const tp = tpBlock?.params.type === 'signal' && tpFromSignal != null
+        ? tpFromSignal
+        : (tpDist != null ? (side === 'Buy' ? price + tpDist : price - tpDist) : null);
+
+    return { sl, tp };
+}
+
+// ── Order placement ──────────────────────────────────────────
+async function placeOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+    const sizeBlock = getSizeBlock(actions);
+    const { sl, tp } = resolveProtection(side, price, atr, actions, signal);
 
     // Calculate quantity (use 1% of capital default)
     let qty = 0.01;
@@ -1206,6 +1284,23 @@ async function runScanCycle(userId) {
 
         let foundSignals = 0;
 
+        // Fresh, unconsumed external signals for this strategy. Expired or
+        // already-used signals are ignored so a stale alert can never open a
+        // trade after the fact.
+        const externalSignals = await ExternalSignal.find({
+            userId,
+            consumedAt: null,
+            expiresAt: { $gt: new Date() },
+            $or: [
+                { strategyId: '' },
+                { strategyId: String(bot.strategyId) },
+                { strategyId: { $exists: false } },
+            ],
+        }).sort({ receivedAt: -1 }).limit(100).lean().catch(() => []);
+        if (externalSignals.length) {
+            addLog(userId, 'info', `${externalSignals.length} external signal(s) available this scan`);
+        }
+
         for (let i = 0; i < coins.length; i++) {
             const sym = coins[i];
             emit(userId, 'strategy:scan_progress', { scanned: i + 1, total: coins.length, symbol: sym });
@@ -1220,14 +1315,20 @@ async function runScanCycle(userId) {
                 }
                 // ── Check open position for exit conditions first ──
                 // Exit rules must still work when entry filters no longer pass.
+                ind.externalSignals = externalSignals.filter(
+                    (signal) => String(signal.symbol).toUpperCase() === sym
+                );
                 const openPos = await BotTrade.findOne({ userId, strategyId: bot.strategyId, symbol: sym, status: 'open' });
                 if (openPos && exitConditions.length > 0) {
                     ind.tradeDir = openPos.side === 'SHORT' ? 'bearish' : 'bullish';
+                    ind._pendingSignal = null;
                     const exitMet = evaluateConditionBlocks(exitConditions, ind);
                     if (exitMet) {
                         addLog(userId, 'signal', `${sym} — exit condition met, closing position`);
                         emit(userId, 'strategy:conditions_met', { symbol: sym, side: 'EXIT', conditions: 'exit' });
-                        if (!alertOnly) {
+                        if (alertOnly) {
+                            await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
+                        } else {
                             try {
                                 // Close the actual Bybit position size, not a default 0.01 order.
                                 const result = await closeExternalPosition(userId, sym);
@@ -1238,6 +1339,7 @@ async function runScanCycle(userId) {
                                     { _id: openPos._id },
                                     { status: 'closed', closedAt: new Date(), exitPrice, pnl }
                                 );
+                                await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
                                 addLog(userId, 'trade', `${sym} exit filled @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT`);
                                 foundSignals++;
                             } catch (e) {
@@ -1264,6 +1366,8 @@ async function runScanCycle(userId) {
                     const ifActions  = ifBlock.actions || [];
                     const ifDirBlock = ifActions.find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
                     ind.tradeDir = ifDirBlock?.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
+                    // A signal is only consumed after this branch acts on it.
+                    ind._pendingSignal = null;
 
                     // Filters gate entries, never exits. Evaluate per branch so
                     // direction-aware filters work for both long and short IFs.
@@ -1312,6 +1416,7 @@ async function runScanCycle(userId) {
                         try {
                             await sendStrategyAlert(userId, `🔔 STRATEGY ALERT — ${sym}\nStrategy: ${strategy.name}\nSignal: ${dir}\nBlock: ${ifBlock.type}\nPrice: ${ind.price}\n${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`);
                         } catch (_) {}
+                        await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
                         matched = true;
                         break;
                     }
@@ -1331,7 +1436,10 @@ async function runScanCycle(userId) {
 
                     // Place order
                     try {
-                        const { orderId, sl, tp, qty } = await placeOrder(userId, sym, side, ind.price, ind.atr, actions, store);
+                        const { orderId, sl, tp, qty } = await placeOrder(
+                            userId, sym, side, ind.price, ind.atr, actions, store, ind._pendingSignal
+                        );
+                        await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
                         await BotTrade.create({
                             userId, strategyId: bot.strategyId, symbol: sym, side: dir,
                             entryPrice: ind.price, sl, tp, quantity: qty, status: 'open',
@@ -1405,12 +1513,36 @@ async function pollCandle(userId) {
         if (!candles.length) return;
 
         const latestTs = candles[candles.length - 1].time;
+        let scanned = false;
         if (!bot.lastCandleTs || latestTs > bot.lastCandleTs) {
             bot.lastCandleTs = latestTs;
             addLog(userId, 'info', `New ${tf} candle detected — scanning`);
             // Wait 500ms for Binance to finalize the closed candle before scanning
             await new Promise(r => setTimeout(r, 500));
             await runScanCycle(userId);
+            scanned = true;
+        }
+
+        // External signals should not have to wait for the next candle close
+        // (which can be hours on high timeframes). Trigger a scan shortly
+        // after a signal arrives, throttled so a signal that never matches
+        // cannot cause a scan every 30 seconds.
+        if (!scanned && Date.now() - (bot.lastSignalScan || 0) >= 60000) {
+            const pending = await ExternalSignal.exists({
+                userId,
+                consumedAt: null,
+                expiresAt: { $gt: new Date() },
+                $or: [
+                    { strategyId: '' },
+                    { strategyId: String(bot.strategyId) },
+                    { strategyId: { $exists: false } },
+                ],
+            });
+            if (pending) {
+                bot.lastSignalScan = Date.now();
+                addLog(userId, 'info', 'External TradingView signal waiting — scanning now');
+                await runScanCycle(userId);
+            }
         }
     } catch (e) {
         addLog(userId, 'error', `Candle poll error: ${e.message}`);
@@ -1430,7 +1562,7 @@ async function startBot(userId, strategyId) {
 
         const bot = {
             strategyId, status: 'idle', lastScan: null, lastCandleTs: null,
-            timerId: setBotTimer(userId),
+            lastSignalScan: 0, timerId: setBotTimer(userId),
         };
         bots.set(userId, bot);
         addLog(userId, 'info', `Bot started — strategy: "${strategy?.name}" | coins: ${(strategy?.coins || []).join(', ') || 'default'} | if-blocks: ${(strategy?.blocks?.ifBlocks || []).length}`);
@@ -1582,6 +1714,9 @@ async function closeTradeManually(userId, tradeId) {
 module.exports = {
     setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually,
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
-    __test: { evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks, blockSummary, getNeededPeriods, calcIndicators },
+    __test: {
+        evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
+        blockSummary, getNeededPeriods, calcIndicators, findExternalSignal, resolveProtection,
+    },
 };
 

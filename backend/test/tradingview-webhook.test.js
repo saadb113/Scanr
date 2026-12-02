@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { __test } = require('../tradingViewWebhook');
-const { parseAlertBody, normalizeAction, normalizeSymbol } = __test;
+const { parseAlertBody, normalizeAction, normalizeSymbol, normalizeSignalName, SIGNAL_TTL_MS } = __test;
 
 test('TradingView webhook parses JSON, key/value and plain text alerts', () => {
     const json = parseAlertBody('{"action":"sell","symbol":"ETHUSDT","qty":"0.02"}');
@@ -25,4 +25,10 @@ test('TradingView webhook parses JSON, key/value and plain text alerts', () => {
     assert.equal(normalizeAction('exit'), 'close');
     assert.equal(normalizeAction('hold'), '');
     assert.equal(normalizeSymbol('bad symbol'), 'BADSYMBOL');
+
+    const named = parseAlertBody('action=buy\nsymbol=ETHUSDT\nsignal=My Breakout');
+    assert.equal(normalizeSignalName(named.signal), 'mybreakout');
+    assert.equal(normalizeSignalName(''), 'default');
+    assert.equal(normalizeSignalName('Squeeze!'), 'squeeze');
+    assert.equal(SIGNAL_TTL_MS, 10 * 60 * 1000);
 });

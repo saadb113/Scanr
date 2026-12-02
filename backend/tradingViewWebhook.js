@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const {
     TradingViewWebhook,
+    ExternalSignal,
     Settings,
     BotTrade,
     BotLog,
@@ -19,6 +20,18 @@ const { sendDiscordAlert } = require('./discordNotifier');
 const { sendTelegramMessage } = require('./telegramNotifier');
 
 const alertWindows = new Map();
+
+// Signals older than this are ignored by the strategy engine. TradingView
+// alerts arrive on bar close, so ten minutes is plenty for the next scan.
+const SIGNAL_TTL_MS = 10 * 60 * 1000;
+
+function normalizeSignalName(value) {
+    return String(value || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '')
+        .slice(0, 60) || 'default';
+}
 
 function newToken() {
     return crypto.randomBytes(24).toString('base64url');
@@ -118,6 +131,7 @@ function publicConfig(req, doc, hasBybit) {
         lastAlertAt: doc.lastAlertAt,
         lastAction: doc.lastAction,
         lastSymbol: doc.lastSymbol,
+        lastSignalName: doc.lastSignalName || '',
         lastError: doc.lastError,
         alertCount: doc.alertCount,
         hasBybit,
@@ -142,7 +156,7 @@ async function saveConfig(req, res) {
         const body = req.body || {};
 
         if (typeof body.enabled === 'boolean') doc.enabled = body.enabled;
-        if (body.mode === 'alert' || body.mode === 'trade') doc.mode = body.mode;
+        if (['alert', 'trade', 'strategy'].includes(body.mode)) doc.mode = body.mode;
 
         if (body.defaultSymbol !== undefined) {
             doc.defaultSymbol = normalizeSymbol(body.defaultSymbol);
@@ -208,9 +222,10 @@ async function notifyUser(userId, text) {
 }
 
 function formatSignal(signal) {
+    const name = signal.name && signal.name !== 'default' ? ` "${signal.name}"` : '';
     const qty = signal.qty ? ` qty ${signal.qty}` : '';
     const price = signal.price ? ` @ ${signal.price}` : '';
-    return `TradingView ${signal.action.toUpperCase()} ${signal.symbol}${qty}${price}`;
+    return `TradingView${name} ${signal.action.toUpperCase()} ${signal.symbol}${qty}${price}`;
 }
 
 async function executeSignal(doc, signal) {
@@ -333,11 +348,14 @@ async function handleAlert(req, res) {
         if (!action) return res.status(400).json({ ok: false, error: 'Missing or invalid action. Use buy, sell, or close.' });
         if (!symbol) return res.status(400).json({ ok: false, error: 'Missing or invalid symbol. Use a Bybit symbol such as BTCUSDT.' });
 
+        // Only direct execution needs a quantity. Alert and strategy signals
+        // use the strategy's own position-size block.
+        const needsQty = doc.mode === 'trade' && action !== 'close';
         const qty = body.qty !== undefined ? Number(body.qty) : Number(doc.defaultQty);
-        if (action !== 'close' && (!Number.isFinite(qty) || qty <= 0)) {
+        if (needsQty && (!Number.isFinite(qty) || qty <= 0)) {
             return res.status(400).json({ ok: false, error: 'Quantity is required. Add qty to the alert or set a default quantity in Scanr.' });
         }
-        if (action !== 'close' && doc.maxQty > 0 && qty > doc.maxQty) {
+        if (needsQty && doc.maxQty > 0 && qty > doc.maxQty) {
             return res.status(400).json({ ok: false, error: `Quantity ${qty} exceeds the configured maximum of ${doc.maxQty}.` });
         }
 
@@ -351,23 +369,54 @@ async function handleAlert(req, res) {
         const price = numeric(body.price, true);
         const sl = numeric(body.sl, true);
         const tp = numeric(body.tp, true);
+        const signalName = normalizeSignalName(body.signal || body.name || body.indicator);
+        const usableQty = Number.isFinite(qty) && qty > 0 && action !== 'close' ? qty : null;
         const signal = {
+            name: signalName,
             action,
             symbol,
-            qty: action === 'close' ? null : qty,
+            qty: usableQty,
             price,
             sl,
             tp,
             message: String(body.message || body.note || '').slice(0, 300),
         };
 
+        const receivedAt = new Date();
+        let storedSignal = null;
+        try {
+            storedSignal = await ExternalSignal.create({
+                userId: doc.userId,
+                source: 'tradingview',
+                signal: signalName,
+                symbol,
+                action,
+                price,
+                sl,
+                tp,
+                message: signal.message,
+                receivedAt,
+                expiresAt: new Date(receivedAt.getTime() + SIGNAL_TTL_MS),
+                // Only "Use in strategy" queues an actionable signal. Alert-only
+                // and direct-trade alerts are stored for audit but consumed
+                // immediately, so a strategy can never double-trade them.
+                consumedAt: doc.mode === 'strategy' ? null : receivedAt,
+                consumedBy: doc.mode === 'strategy' ? '' : (doc.mode === 'trade' ? 'tradingview-webhook' : 'alert-only'),
+            });
+        } catch (error) {
+            if (doc.mode === 'strategy') {
+                return res.status(500).json({ ok: false, error: 'Could not queue the signal for strategy.' });
+            }
+        }
+
         await TradingViewWebhook.updateOne(
             { _id: doc._id },
             {
                 $set: {
-                    lastAlertAt: new Date(),
+                    lastAlertAt: receivedAt,
                     lastAction: action,
                     lastSymbol: symbol,
+                    lastSignalName: signalName,
                     lastError: '',
                 },
                 $inc: { alertCount: 1 },
@@ -378,7 +427,21 @@ async function handleAlert(req, res) {
             const text = `📡 ${formatSignal(signal)} (alert only)`;
             await logSignal(doc.userId, 'signal', text);
             await notifyUser(doc.userId, text);
-            return res.json({ ok: true, mode: 'alert', action, symbol });
+            return res.json({ ok: true, mode: 'alert', action, symbol, signal: signalName });
+        }
+
+        if (doc.mode === 'strategy') {
+            const text = `📡 ${formatSignal(signal)} queued for strategy`;
+            await logSignal(doc.userId, 'signal', text);
+            return res.json({
+                ok: true,
+                mode: 'strategy',
+                queued: true,
+                signal: signalName,
+                action,
+                symbol,
+                expiresAt: storedSignal?.expiresAt || null,
+            });
         }
 
         // TradingView expects a fast response. Queue the Bybit call so a slow
@@ -395,5 +458,5 @@ module.exports = {
     saveConfig,
     rotateToken,
     handleAlert,
-    __test: { parseAlertBody, normalizeAction, normalizeSymbol },
+    __test: { parseAlertBody, normalizeAction, normalizeSymbol, normalizeSignalName, SIGNAL_TTL_MS },
 };

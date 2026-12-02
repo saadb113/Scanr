@@ -4,12 +4,13 @@ import { api } from '../../../api/client';
 const EXAMPLE_BUY = `{
   "action": "buy",
   "symbol": "{{ticker}}",
-  "qty": 0.01
+  "signal": "squeeze"
 }`;
 
 const EXAMPLE_CLOSE = `{
   "action": "close",
-  "symbol": "{{ticker}}"
+  "symbol": "{{ticker}}",
+  "signal": "squeeze-exit"
 }`;
 
 export default function TradingViewWebhookCard() {
@@ -103,7 +104,9 @@ export default function TradingViewWebhookCard() {
 
       <p style={{ fontSize: 12, color: '#6b7897', lineHeight: 1.65, margin: '0.35rem 0 0.9rem' }}>
         Use any TradingView indicator that Scanr doesn&apos;t have a block for. Create a TradingView alert,
-        paste the webhook URL below, and send a JSON message such as <code>{'{"action":"buy","symbol":"BTCUSDT","qty":0.01}'}</code>.
+        paste the webhook URL below, and send a JSON message such as <code>{'{"action":"buy","symbol":"BTCUSDT","signal":"squeeze"}'}</code>.
+        In <strong>Use in strategy</strong> mode the alert is stored for the matching
+        <strong> TradingView Signal</strong> block in your strategy; the strategy&apos;s own filters, sizing, SL and TP apply.
         Leave the mode on <strong>Alert only</strong> until you have tested the signal.
       </p>
 
@@ -125,6 +128,7 @@ export default function TradingViewWebhookCard() {
             onChange={(e) => update('mode', e.target.value)}
           >
             <option value="alert">Alert only</option>
+            <option value="strategy">Use in strategy</option>
             <option value="trade">Execute trades</option>
           </select>
         </label>
@@ -194,9 +198,18 @@ export default function TradingViewWebhookCard() {
         </div>
       )}
 
+      {config.mode === 'strategy' && (
+        <div style={{ fontSize: 12, color: '#9aa3b5', marginBottom: 10, lineHeight: 1.6 }}>
+          Add a <strong>TradingView Signal</strong> block in the Strategy Builder and use the same alert
+          name. A signal expires after 10 minutes and is used once. Set the alert name to
+          <code> squeeze</code> here and in the block, or leave the block name blank to accept any signal.
+        </div>
+      )}
+
       {config.lastAlertAt && (
         <div style={{ fontSize: 11, color: '#6b7897', marginBottom: 8 }}>
-          Last alert: {new Date(config.lastAlertAt).toLocaleString()} · {config.lastAction} {config.lastSymbol} · total {config.alertCount || 0}
+          Last alert: {new Date(config.lastAlertAt).toLocaleString()} · {config.lastAction} {config.lastSymbol}
+          {config.lastSignalName ? ` · "${config.lastSignalName}"` : ''} · total {config.alertCount || 0}
           {config.lastError ? <span style={{ color: '#f87171' }}> · {config.lastError}</span> : null}
         </div>
       )}
@@ -213,7 +226,8 @@ export default function TradingViewWebhookCard() {
       </div>
 
       <div style={{ fontSize: 11, color: '#6b7897', lineHeight: 1.6, marginTop: 8 }}>
-        Optional fields: <code>price</code>, <code>sl</code>, <code>tp</code>, <code>message</code>.
+        Optional fields: <code>signal</code> (alert name), <code>price</code>, <code>sl</code>, <code>tp</code>, <code>message</code>.
+        Set the stop-loss / take-profit block type to <strong>signal</strong> to use the alert&apos;s <code>sl</code>/<code>tp</code> levels.
         Use <code>{'{{ticker}}'}</code> in TradingView and it will be normalized to the Bybit symbol.
       </div>
 

@@ -49,14 +49,15 @@ FILTER / CONDITION blocks (zone: filters and/or conditions)
   TREND_ALIGN         { tfA, tfB, alignment "full"|"partial" }
   TRADING_HOURS       { startHour 0-23, endHour 0-23 }                                   // filters only
   DAY_OF_WEEK         { days "Mon,Tue,Wed,Thu,Fri" }                                     // filters only
+  TRADINGVIEW_SIGNAL  { signal "alert-name", direction "buy"|"sell"|"close"|"any", maxAge 1-60 } // fed by the TradingView webhook
 
 ACTION / RISK blocks (zone: actions only)
   ENTER_LONG          { }
   ENTER_SHORT         { }
   EXIT_POSITION       { }
   ALERT_ONLY          { }
-  STOP_LOSS           { type "points"|"rr", value }
-  TAKE_PROFIT         { type "rr"|"points", value }
+  STOP_LOSS           { type "points"|"rr"|"signal", value }
+  TAKE_PROFIT         { type "rr"|"points"|"signal", value }
   POSITION_SIZE       { type "pct_capital"|"fixed_usdt", value }
 `;
 
@@ -71,6 +72,7 @@ RULES
 - Risk: default to 1% of capital per trade via POSITION_SIZE {type:"pct_capital",value:1} unless the user gives another number. Respect the user's risk limit if they said it.
 - pairs are Binance-style symbols: BTCUSDT, ETHUSDT, SOLUSDT. If the user names a coin, use that pair. If they name none, pick BTCUSDT and mention it.
 - timeframe is one of 15m, 1h, 4h, 1d.
+- Only use TRADINGVIEW_SIGNAL when the user explicitly asks to trade a TradingView alert or an indicator Scanr does not have. Its alert name must match the webhook payload.
 - Never invent backtest results, win rates, or profits. No performance claims, no guarantees.
 - If a request is vague, ask at most one or two sharp questions and still offer a reasonable first draft.
 - Keep replies short (2–5 sentences) and in plain language. No markdown headings.
@@ -148,6 +150,7 @@ const BLOCK_PARAMS = {
   TREND_ALIGN: { tfA: 'string', tfB: 'string', alignment: 'string' },
   TRADING_HOURS: { startHour: 'number', endHour: 'number' },
   DAY_OF_WEEK: { days: 'string' },
+  TRADINGVIEW_SIGNAL: { signal: 'string', direction: 'string', maxAge: 'number' },
   ENTER_LONG: {},
   ENTER_SHORT: {},
   EXIT_POSITION: {},

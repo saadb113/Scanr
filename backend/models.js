@@ -423,18 +423,45 @@ const TradingViewWebhookSchema = new mongoose.Schema({
     userId:       { type: String, required: true },
     token:        { type: String, required: true },
     enabled:      { type: Boolean, default: true },
-    mode:         { type: String, enum: ['alert', 'trade'], default: 'alert' },
+    // 'alert' = notify only, 'trade' = execute directly against Bybit,
+    // 'strategy' = queue the signal for a strategy's TradingView Signal block.
+    mode:         { type: String, enum: ['alert', 'trade', 'strategy'], default: 'alert' },
     defaultSymbol:{ type: String, default: '' },
     defaultQty:   { type: Number, default: 0 },
     maxQty:       { type: Number, default: 0 },
     lastAlertAt:  { type: Date, default: null },
     lastAction:   { type: String, default: '' },
     lastSymbol:   { type: String, default: '' },
+    lastSignalName: { type: String, default: '' },
     lastError:    { type: String, default: '' },
     alertCount:   { type: Number, default: 0 },
 }, { timestamps: true });
 TradingViewWebhookSchema.index({ userId: 1 }, { unique: true });
 TradingViewWebhookSchema.index({ token: 1 }, { unique: true });
+
+// Inbound external signals, consumed once by the strategy engine.
+// `signal` is the alert name (e.g. "my-squeeze"), so one webhook can feed
+// several strategy rules while each alert stays distinguishable.
+const ExternalSignalSchema = new mongoose.Schema({
+    userId:      { type: String, required: true },
+    source:      { type: String, default: 'tradingview' },
+    signal:      { type: String, default: 'default' },
+    symbol:      { type: String, required: true },
+    action:      { type: String, enum: ['buy', 'sell', 'close'], required: true },
+    price:       { type: Number, default: null },
+    sl:          { type: Number, default: null },
+    tp:          { type: Number, default: null },
+    message:     { type: String, default: '' },
+    strategyId:  { type: String, default: '' },
+    receivedAt:  { type: Date, default: Date.now },
+    expiresAt:   { type: Date, required: true },
+    consumedAt:  { type: Date, default: null },
+    consumedBy:  { type: String, default: '' },
+}, { timestamps: true });
+ExternalSignalSchema.index({ userId: 1, symbol: 1, consumedAt: 1, expiresAt: 1 });
+ExternalSignalSchema.index({ receivedAt: -1 });
+// Housekeeping: old signals do not need to stay around forever.
+ExternalSignalSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 86400 });
 
 module.exports = {
     Settings:       mongoose.model('Settings',       SettingsSchema),
@@ -470,4 +497,5 @@ module.exports = {
     PriceAlert:       mongoose.model('PriceAlert',       PriceAlertSchema),
     BacktestSession:  mongoose.model('BacktestSession',  BacktestSessionSchema),
     TradingViewWebhook: mongoose.model('TradingViewWebhook', TradingViewWebhookSchema),
+    ExternalSignal:   mongoose.model('ExternalSignal',   ExternalSignalSchema),
 };

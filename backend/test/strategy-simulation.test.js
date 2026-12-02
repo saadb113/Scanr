@@ -90,13 +90,23 @@ function slTp(entry, side, actions, atr) {
     };
 }
 
-function simulate(strategy, candles, startIndex = 140) {
+function simulate(strategy, candles, startIndex = 140, signalAt = null) {
     let position = null;
     const trades = [];
 
     for (let i = startIndex; i < candles.length; i++) {
         const history = candles.slice(0, i + 1);
         const indicators = makeIndicators(history, strategy.bias || 'bullish');
+        if (signalAt === i) {
+            indicators.externalSignals = [{
+                _id: 'sim-signal',
+                action: 'buy',
+                signal: 'squeeze',
+                receivedAt: new Date(),
+                expiresAt: new Date(Date.now() + 10 * 60000),
+                consumedAt: null,
+            }];
+        }
         const candle = candles[i];
 
         if (position) {
@@ -273,4 +283,35 @@ test('different strategies take trades only when their rules are true', () => {
         }
         if (name === 'shortTrend') assert.equal(first.side, 'SHORT', 'shortTrend side');
     }
+});
+
+test('a TradingView signal drives a strategy entry exactly once', () => {
+    const candles = makeCandles();
+    const strategy = {
+        bias: 'bullish',
+        filters: [],
+        ifBlocks: [{
+            type: 'if',
+            conditions: [{
+                type: 'TRADINGVIEW_SIGNAL',
+                params: { signal: 'squeeze', direction: 'buy', maxAge: 10 },
+            }],
+            actions: [
+                { type: 'ENTER_LONG', params: {} },
+                { type: 'STOP_LOSS', params: { type: 'points', value: 1.5 } },
+                { type: 'TAKE_PROFIT', params: { type: 'points', value: 3 } },
+                { type: 'POSITION_SIZE', params: { type: 'pct_capital', value: 1 } },
+            ],
+        }],
+        exitConditions: [],
+    };
+
+    const withSignal = simulate(strategy, candles, 160, 220);
+    const taken = withSignal.trades[0] || withSignal.openPosition;
+    assert.ok(taken, 'signal must open a position');
+    assert.equal(taken.entryIndex, 220, 'entry must happen on the signal bar');
+    assert.equal(taken.side, 'LONG');
+
+    const withoutSignal = simulate(strategy, candles, 160, null);
+    assert.equal(withoutSignal.trades.length + (withoutSignal.openPosition ? 1 : 0), 0, 'no signal means no trade');
 });

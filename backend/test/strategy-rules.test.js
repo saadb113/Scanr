@@ -3,7 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { __test } = require('../strategyBot');
-const { evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks, blockSummary, getNeededPeriods } = __test;
+const {
+    evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
+    blockSummary, getNeededPeriods, resolveProtection,
+} = __test;
 
 function candlesFor(count, highFn, lowFn, closeFn = (i) => 100) {
     return Array.from({ length: count }, (_, i) => ({
@@ -176,6 +179,32 @@ test('every strategy condition evaluates true and false correctly', () => {
     const otherDay = dayNames[(pkt.getUTCDay() + 1) % 7];
     check('DAY_OF_WEEK false', { type: 'DAY_OF_WEEK', params: { days: otherDay } }, ind, false);
 
+    // TradingView webhook signals must match name, direction, age and expiry.
+    const now = Date.now();
+    const tvSignal = (over = {}) => ({
+        _id: 'sig1',
+        action: 'buy',
+        signal: 'squeeze',
+        receivedAt: new Date(now - 60000),
+        expiresAt: new Date(now + 5 * 60000),
+        consumedAt: null,
+        ...over,
+    });
+    const tvBlock = { type: 'TRADINGVIEW_SIGNAL', params: { signal: 'squeeze', direction: 'buy', maxAge: 10 } };
+    const tvInd = (over = {}) => ({ ...ind, externalSignals: [tvSignal(over)] });
+    check('TRADINGVIEW_SIGNAL buy', tvBlock, tvInd(), true);
+    check('TRADINGVIEW_SIGNAL wrong direction', { ...tvBlock, params: { ...tvBlock.params, direction: 'sell' } }, tvInd(), false);
+    check('TRADINGVIEW_SIGNAL name mismatch', { ...tvBlock, params: { ...tvBlock.params, signal: 'other' } }, tvInd(), false);
+    check('TRADINGVIEW_SIGNAL any direction', { ...tvBlock, params: { ...tvBlock.params, direction: 'any' } }, tvInd(), true);
+    check('TRADINGVIEW_SIGNAL expired', tvBlock, tvInd({ expiresAt: new Date(now - 1000) }), false);
+    check('TRADINGVIEW_SIGNAL too old', { ...tvBlock, params: { ...tvBlock.params, maxAge: 1 } }, tvInd({ receivedAt: new Date(now - 2 * 60000) }), false);
+    check('TRADINGVIEW_SIGNAL consumed', tvBlock, tvInd({ consumedAt: new Date(now - 1000) }), false);
+    check('TRADINGVIEW_SIGNAL no signals', tvBlock, ind, false);
+
+    const pendingInd = { ...ind, externalSignals: [tvSignal()], _logMsgs: [] };
+    assert.equal(evaluateBlock(tvBlock, pendingInd), true);
+    assert.equal(pendingInd._pendingSignal?._id, 'sig1', 'matching signal must be offered for consumption');
+
     // Unknown conditions must fail closed, never pass as true.
     check('unknown block fails closed', { type: 'NOT_A_REAL_BLOCK', params: {} }, ind, false);
 
@@ -199,4 +228,38 @@ test('every strategy condition evaluates true and false correctly', () => {
     assert.equal(evaluateConditionBlocks([trueBlock, { ...falseBlock, operator: 'OR' }], ind), true, 'OR with true');
     assert.equal(evaluateFilterBlocks([trueBlock, trueBlock], ind), true, 'all filters pass');
     assert.equal(evaluateFilterBlocks([trueBlock, falseBlock], ind), false, 'one filter fails');
+});
+
+test('SL/TP resolution uses TradingView levels only when requested', () => {
+    const actions = (slType, slValue, tpType, tpValue) => [
+        { type: 'STOP_LOSS', params: { type: slType, value: slValue } },
+        { type: 'TAKE_PROFIT', params: { type: tpType, value: tpValue } },
+    ];
+
+    let r = resolveProtection('Buy', 100, 2, actions('points', 5, 'points', 10));
+    assert.equal(r.sl, 95);
+    assert.equal(r.tp, 110);
+
+    r = resolveProtection('Buy', 100, 2, actions('signal', 1, 'signal', 1), { sl: 97, tp: 108 });
+    assert.equal(r.sl, 97);
+    assert.equal(r.tp, 108);
+
+    r = resolveProtection('Sell', 100, 2, actions('signal', 1, 'signal', 1), { sl: 103, tp: 92 });
+    assert.equal(r.sl, 103);
+    assert.equal(r.tp, 92);
+
+    // Alert levels on the wrong side are ignored; ATR keeps the stop protected
+    // and the invalid signal TP is not used.
+    r = resolveProtection('Buy', 100, 2, actions('signal', 1, 'signal', 1), { sl: 103, tp: 95 });
+    assert.equal(r.sl, 98);
+    assert.equal(r.tp, null);
+
+    // A signal level can anchor an RR block.
+    r = resolveProtection('Buy', 100, 2, actions('signal', 1, 'rr', 2), { sl: 97 });
+    assert.equal(r.sl, 97);
+    assert.equal(r.tp, 106);
+
+    r = resolveProtection('Buy', 100, 2, actions('rr', 2, 'signal', 1), { tp: 110 });
+    assert.equal(r.sl, 95);
+    assert.equal(r.tp, 110);
 });
