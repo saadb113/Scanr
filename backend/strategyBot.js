@@ -1054,8 +1054,17 @@ async function checkClosedTrades(userId, store, strategyId) {
     if (!store) return;
     const openTrades = await BotTrade.find({ userId, strategyId, status: 'open' }).lean().catch(() => []);
     if (!openTrades.length) return;
-    const bybitPositions = await getBybitPositions(store).catch(() => []);
-    const openSymbols    = new Set(bybitPositions.map(p => p.symbol));
+
+    // If the position API is unavailable, do NOT assume every trade closed.
+    // That would fabricate exits and corrupt PnL/drawdown accounting.
+    let bybitPositions;
+    try {
+        bybitPositions = await getBybitPositions(store);
+    } catch (error) {
+        addLog(userId, 'warn', `Could not reconcile open trades — keeping them: ${error.message}`);
+        return;
+    }
+    const openSymbols = new Set(bybitPositions.map(p => p.symbol));
 
     const webhook     = await getStrategyBotWebhook(userId);
     const tgSettings  = await getTelegramBotSettings(userId);
@@ -1209,19 +1218,8 @@ async function runScanCycle(userId) {
                     _debugFirstScan.add(userId);
                     addLog(userId, 'info', `DEBUG ${sym} indicators — RSI: ${ind.rsi?.toFixed(1)} | MACD hist: ${ind.macd?.hist?.toFixed(4)} | ATR: ${ind.atr?.toFixed(4)} | Vol×: ${ind.volumeRatio?.toFixed(2)} | Price: ${ind.price}`);
                 }
-                ind._logMsgs = [];
-
-                // Filters run before the IF blocks, so direction-aware filters
-                // (TREND_ALIGN) need the strategy's primary bias up front.
-                const primaryDirBlock = ifBlocks.flatMap(b => b.actions || []).find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
-                ind.tradeDir = primaryDirBlock?.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
-
-                // ── Filters ──
-                const passFilters = evaluateFilterBlocks(filters, ind);
-                ind._logMsgs = [];
-                if (!passFilters) continue;
-
-                // ── Check open position for exit conditions ──
+                // ── Check open position for exit conditions first ──
+                // Exit rules must still work when entry filters no longer pass.
                 const openPos = await BotTrade.findOne({ userId, strategyId: bot.strategyId, symbol: sym, status: 'open' });
                 if (openPos && exitConditions.length > 0) {
                     ind.tradeDir = openPos.side === 'SHORT' ? 'bearish' : 'bullish';
@@ -1262,10 +1260,19 @@ async function runScanCycle(userId) {
                 // ── IF / ELSE IF / ELSE evaluation ──
                 let matched = false;
                 for (const ifBlock of ifBlocks) {
-                    // Expose trade direction to TREND_ALIGN block evaluation
+                    // Expose trade direction to TREND_ALIGN evaluation.
                     const ifActions  = ifBlock.actions || [];
                     const ifDirBlock = ifActions.find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
                     ind.tradeDir = ifDirBlock?.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
+
+                    // Filters gate entries, never exits. Evaluate per branch so
+                    // direction-aware filters work for both long and short IFs.
+                    ind._logMsgs = [];
+                    if (!evaluateFilterBlocks(filters, ind)) {
+                        ind._logMsgs = [];
+                        continue;
+                    }
+                    ind._logMsgs = [];
 
                     let condMet = false;
                     let blockEvalStr = '';

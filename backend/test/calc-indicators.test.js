@@ -50,8 +50,18 @@ test('calcIndicators applies custom strategy periods', async () => {
     assert.ok(Math.abs(ind.bb.upper - expectedBb.upper) < 1e-9, 'BB period was not applied');
     assert.ok(Math.abs(ind.atr - expectedAtr) < 1e-9, 'ATR period was not applied');
     assert.ok(Math.abs(ind.stoch.k - expectedStoch.k) < 1e-9, 'Stochastic periods were not applied');
-    assert.ok(Number.isFinite(ind.ema12 ?? ind.emas[12]), 'EMA 12 missing');
+    assert.ok(Number.isFinite(ind.emas[12]), 'EMA 12 missing');
     assert.ok(Number.isFinite(ind.smas[50]), 'SMA 50 missing');
+    assert.ok(Number.isFinite(ind.adx.adx), 'ADX missing');
+    assert.ok(Number.isFinite(ind.supertrend.value), 'Supertrend missing');
+    assert.ok(Number.isFinite(ind.vwap.value), 'VWAP missing');
+    assert.ok(Number.isFinite(ind.stochRsi.k), 'Stoch RSI missing');
+    assert.ok(Number.isFinite(ind.cci.value), 'CCI missing');
+    assert.ok(Number.isFinite(ind.williamsR.value), 'Williams %R missing');
+    assert.ok(Number.isFinite(ind.mfi.value), 'MFI missing');
+    assert.ok(Number.isFinite(ind.obv.obv), 'OBV missing');
+    assert.ok(Number.isFinite(ind.psar.sar), 'PSAR missing');
+    assert.ok(Number.isFinite(ind.ichimoku.cloudA), 'Ichimoku cloud missing');
 
     utils.fetchCandles = originalFetch;
     delete require.cache[require.resolve('../strategyBot')];
