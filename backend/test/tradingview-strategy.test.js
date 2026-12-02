@@ -19,11 +19,13 @@ test('strategy mode stores a fresh signal for the strategy engine', async () => 
         findOne: models.TradingViewWebhook.findOne,
         updateOne: models.TradingViewWebhook.updateOne,
         createSignal: models.ExternalSignal.create,
+        updateSignals: models.ExternalSignal.updateMany,
         findUser: models.User.findById,
         createLog: models.BotLog.create,
     };
 
     let stored = null;
+    let superseded = 0;
     const webhook = {
         _id: 'wh1',
         userId: 'user1',
@@ -37,6 +39,7 @@ test('strategy mode stores a fresh signal for the strategy engine', async () => 
     };
     models.TradingViewWebhook.findOne = async () => webhook;
     models.TradingViewWebhook.updateOne = async () => ({ acknowledged: true });
+    models.ExternalSignal.updateMany = async () => { superseded += 1; return { modifiedCount: 0 }; };
     models.ExternalSignal.create = async (doc) => {
         stored = { ...doc, _id: 'signal1' };
         return stored;
@@ -69,10 +72,12 @@ test('strategy mode stores a fresh signal for the strategy engine', async () => 
         assert.equal(stored.tp, 106);
         assert.equal(stored.consumedAt, null, 'strategy signal must be available');
         assert.ok(stored.expiresAt.getTime() > Date.now(), 'signal must not be expired');
+        assert.equal(superseded, 1, 'older duplicate signals must be superseded');
     } finally {
         models.TradingViewWebhook.findOne = originals.findOne;
         models.TradingViewWebhook.updateOne = originals.updateOne;
         models.ExternalSignal.create = originals.createSignal;
+        models.ExternalSignal.updateMany = originals.updateSignals;
         models.User.findById = originals.findUser;
         models.BotLog.create = originals.createLog;
     }

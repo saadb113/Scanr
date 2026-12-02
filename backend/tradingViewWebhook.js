@@ -385,6 +385,15 @@ async function handleAlert(req, res) {
         const receivedAt = new Date();
         let storedSignal = null;
         try {
+            // A newer alert replaces an older, still-unused signal with the
+            // same name/symbol/action. This also makes TradingView retries
+            // idempotent instead of queuing a second trade.
+            if (doc.mode === 'strategy') {
+                await ExternalSignal.updateMany(
+                    { userId: doc.userId, signal: signalName, symbol, action, consumedAt: null },
+                    { $set: { consumedAt: receivedAt, consumedBy: 'superseded' } }
+                );
+            }
             storedSignal = await ExternalSignal.create({
                 userId: doc.userId,
                 source: 'tradingview',
