@@ -161,6 +161,365 @@ function calcVolumeRatio(candles, period = 20) {
     return avg > 0 ? vols[vols.length - 1] / avg : 0;
 }
 
+// ── RSI series (for Stoch RSI) ───────────────────────────────
+
+function calcRSISeries(closes, period = 14) {
+    const out = new Array(closes.length).fill(null);
+    if (closes.length < period + 1) return out;
+
+    let gains = 0, losses = 0;
+    for (let i = 1; i <= period; i++) {
+        const d = closes[i] - closes[i - 1];
+        if (d > 0) gains += d; else losses -= d;
+    }
+
+    let avgG = gains / period, avgL = losses / period;
+    out[period] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+
+    for (let i = period + 1; i < closes.length; i++) {
+        const d = closes[i] - closes[i - 1];
+        avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
+        avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
+        out[i] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+    }
+
+    return out;
+}
+
+// ── ADX / DMI ────────────────────────────────────────────────
+
+/**
+ * ADX and +DI/-DI using Wilder smoothing.
+ * Returns the latest values only; all callers compare the current bar.
+ */
+function calcADX(candles, period = 14) {
+    if (candles.length < period + 1) {
+        return { adx: 0, plusDI: 0, minusDI: 0 };
+    }
+
+    const trs = [], plusDM = [], minusDM = [];
+    for (let i = 1; i < candles.length; i++) {
+        const up   = candles[i].high - candles[i - 1].high;
+        const down = candles[i - 1].low - candles[i].low;
+        plusDM.push(up > down && up > 0 ? up : 0);
+        minusDM.push(down > up && down > 0 ? down : 0);
+
+        const h  = candles[i].high;
+        const l  = candles[i].low;
+        const pc = candles[i - 1].close;
+        trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+    }
+
+    let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
+    let pdi = plusDM.slice(0, period).reduce((a, b) => a + b, 0) / period;
+    let mdi = minusDM.slice(0, period).reduce((a, b) => a + b, 0) / period;
+
+    const dx = () => {
+        const sum = pdi + mdi;
+        return sum === 0 ? 0 : (Math.abs(pdi - mdi) / sum) * 100;
+    };
+
+    const dxs = [dx()];
+    for (let i = period; i < trs.length; i++) {
+        atr = (atr * (period - 1) + trs[i]) / period;
+        pdi = (pdi * (period - 1) + plusDM[i]) / period;
+        mdi = (mdi * (period - 1) + minusDM[i]) / period;
+        dxs.push(dx());
+    }
+
+    let adx = dxs.slice(0, period).reduce((a, b) => a + b, 0) / Math.min(period, dxs.length);
+    for (let i = period; i < dxs.length; i++) {
+        adx = (adx * (period - 1) + dxs[i]) / period;
+    }
+
+    return {
+        adx,
+        plusDI:  atr > 0 ? (pdi / atr) * 100 : 0,
+        minusDI: atr > 0 ? (mdi / atr) * 100 : 0,
+    };
+}
+
+// ── Supertrend ───────────────────────────────────────────────
+
+function calcSupertrend(candles, period = 10, multiplier = 3) {
+    if (candles.length < period + 2) {
+        return { direction: 'neutral', prevDirection: 'neutral', value: null };
+    }
+
+    const trs = [];
+    for (let i = 1; i < candles.length; i++) {
+        const h  = candles[i].high;
+        const l  = candles[i].low;
+        const pc = candles[i - 1].close;
+        trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+    }
+
+    let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
+    let finalUpper = null, finalLower = null;
+    let trendUp = true, prevTrendUp = true;
+    let value = null;
+
+    for (let i = period; i < candles.length; i++) {
+        if (i > period) atr = (atr * (period - 1) + trs[i - 1]) / period;
+
+        const hl2        = (candles[i].high + candles[i].low) / 2;
+        const basicUpper = hl2 + multiplier * atr;
+        const basicLower = hl2 - multiplier * atr;
+        const prevClose  = candles[i - 1].close;
+
+        finalUpper = finalUpper == null
+            ? basicUpper
+            : (basicUpper < finalUpper || prevClose > finalUpper ? basicUpper : finalUpper);
+        finalLower = finalLower == null
+            ? basicLower
+            : (basicLower > finalLower || prevClose < finalLower ? basicLower : finalLower);
+
+        prevTrendUp = trendUp;
+        if (candles[i].close > finalUpper) trendUp = true;
+        else if (candles[i].close < finalLower) trendUp = false;
+
+        value = trendUp ? finalLower : finalUpper;
+    }
+
+    return {
+        direction:     trendUp ? 'bullish' : 'bearish',
+        prevDirection: prevTrendUp ? 'bullish' : 'bearish',
+        value,
+    };
+}
+
+// ── Ichimoku ─────────────────────────────────────────────────
+
+function midpoint(candles, period, endIndex) {
+    if (endIndex + 1 < period) return null;
+    const start = endIndex - period + 1;
+    let high = -Infinity, low = Infinity;
+    for (let i = start; i <= endIndex; i++) {
+        high = Math.max(high, candles[i].high);
+        low  = Math.min(low, candles[i].low);
+    }
+    return (high + low) / 2;
+}
+
+function calcIchimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod = 52) {
+    const n = candles.length;
+    if (n < tenkanPeriod + kijunPeriod + 1) {
+        return {
+            tenkan: null, kijun: null, prevTenkan: null, prevKijun: null,
+            senkouA: null, senkouB: null,
+        };
+    }
+
+    const i = n - 1;
+    const tenkan   = midpoint(candles, tenkanPeriod, i);
+    const kijun    = midpoint(candles, kijunPeriod, i);
+    const prevTenkan = midpoint(candles, tenkanPeriod, i - 1);
+    const prevKijun  = midpoint(candles, kijunPeriod, i - 1);
+
+    // The cloud plotted at the current candle was calculated `kijunPeriod`
+    // bars ago, so compare price with those shifted spans.
+    const shifted = i - kijunPeriod;
+    const senkouA = shifted >= 0
+        ? (midpoint(candles, tenkanPeriod, shifted) + midpoint(candles, kijunPeriod, shifted)) / 2
+        : null;
+    const senkouB = shifted >= 0 ? midpoint(candles, senkouBPeriod, shifted) : null;
+
+    return { tenkan, kijun, prevTenkan, prevKijun, senkouA, senkouB };
+}
+
+// ── VWAP (rolling) ───────────────────────────────────────────
+
+function calcVWAP(candles, period = 20) {
+    if (!candles.length) return { value: null, prev: null };
+
+    const calcAt = (end) => {
+        const start = Math.max(0, end - period + 1);
+        let pv = 0, volume = 0;
+        for (let i = start; i <= end; i++) {
+            const c  = candles[i];
+            const tp = (c.high + c.low + c.close) / 3;
+            pv     += tp * c.volume;
+            volume += c.volume;
+        }
+        return volume > 0 ? pv / volume : null;
+    };
+
+    const n = candles.length;
+    return { value: calcAt(n - 1), prev: n >= 2 ? calcAt(n - 2) : null };
+}
+
+// ── Stochastic RSI ───────────────────────────────────────────
+
+function smaNullable(values, period) {
+    const out = new Array(values.length).fill(null);
+    for (let i = period - 1; i < values.length; i++) {
+        const slice = values.slice(i - period + 1, i + 1);
+        if (slice.some((v) => v == null)) continue;
+        out[i] = slice.reduce((a, b) => a + b, 0) / period;
+    }
+    return out;
+}
+
+function calcStochRSI(candles, rsiPeriod = 14, stochPeriod = 14, kPeriod = 3, dPeriod = 3) {
+    const closes = candles.map((c) => c.close);
+    const rsi     = calcRSISeries(closes, rsiPeriod);
+    const raw     = new Array(closes.length).fill(null);
+
+    for (let i = rsiPeriod + stochPeriod - 1; i < closes.length; i++) {
+        const slice = rsi.slice(i - stochPeriod + 1, i + 1);
+        if (slice.some((v) => v == null)) continue;
+        const min = Math.min(...slice);
+        const max = Math.max(...slice);
+        raw[i] = max === min ? 50 : ((rsi[i] - min) / (max - min)) * 100;
+    }
+
+    const kSeries = smaNullable(raw, kPeriod);
+    const dSeries = smaNullable(kSeries, dPeriod);
+
+    for (let i = closes.length - 1; i >= 0; i--) {
+        if (kSeries[i] == null || dSeries[i] == null) continue;
+        let prev = i - 1;
+        while (prev >= 0 && (kSeries[prev] == null || dSeries[prev] == null)) prev--;
+        return {
+            k: kSeries[i],
+            d: dSeries[i],
+            prevK: prev >= 0 ? kSeries[prev] : kSeries[i],
+            prevD: prev >= 0 ? dSeries[prev] : dSeries[i],
+        };
+    }
+
+    return { k: 50, d: 50, prevK: 50, prevD: 50 };
+}
+
+// ── CCI ──────────────────────────────────────────────────────
+
+function calcCCI(candles, period = 20) {
+    if (candles.length < period) return { value: 0, prev: 0 };
+
+    const typical = candles.map((c) => (c.high + c.low + c.close) / 3);
+    const calcAt = (end) => {
+        const slice = typical.slice(end - period + 1, end + 1);
+        const sma   = slice.reduce((a, b) => a + b, 0) / period;
+        const dev   = slice.reduce((sum, v) => sum + Math.abs(v - sma), 0) / period;
+        return dev === 0 ? 0 : (typical[end] - sma) / (0.015 * dev);
+    };
+
+    const n = candles.length;
+    return { value: calcAt(n - 1), prev: n - 1 >= period ? calcAt(n - 2) : calcAt(n - 1) };
+}
+
+// ── Williams %R ──────────────────────────────────────────────
+
+function calcWilliamsR(candles, period = 14) {
+    if (candles.length < period) return { value: -50, prev: -50 };
+
+    const calcAt = (end) => {
+        const slice   = candles.slice(end - period + 1, end + 1);
+        const highest = Math.max(...slice.map((c) => c.high));
+        const lowest  = Math.min(...slice.map((c) => c.low));
+        return highest === lowest ? -50 : ((highest - candles[end].close) / (highest - lowest)) * -100;
+    };
+
+    const n = candles.length;
+    return { value: calcAt(n - 1), prev: n - 1 >= period ? calcAt(n - 2) : calcAt(n - 1) };
+}
+
+// ── Money Flow Index ─────────────────────────────────────────
+
+function calcMFI(candles, period = 14) {
+    if (candles.length < period + 1) return { value: 50, prev: 50 };
+
+    const typical = candles.map((c) => (c.high + c.low + c.close) / 3);
+    const calcAt = (end) => {
+        let positive = 0, negative = 0;
+        for (let i = end - period + 1; i <= end; i++) {
+            const flow = typical[i] * candles[i].volume;
+            if (typical[i] > typical[i - 1]) positive += flow;
+            else if (typical[i] < typical[i - 1]) negative += flow;
+        }
+        if (negative === 0) return positive === 0 ? 50 : 100;
+        return 100 - 100 / (1 + positive / negative);
+    };
+
+    const n = candles.length;
+    return { value: calcAt(n - 1), prev: n - 2 >= period ? calcAt(n - 2) : calcAt(n - 1) };
+}
+
+// ── On-Balance Volume ────────────────────────────────────────
+
+function calcOBV(candles, emaPeriod = 20) {
+    if (!candles.length) return { obv: 0, prevObv: 0, ema: 0, prevEma: 0 };
+
+    const series = [0];
+    for (let i = 1; i < candles.length; i++) {
+        const prev = series[i - 1];
+        if (candles[i].close > candles[i - 1].close) series.push(prev + candles[i].volume);
+        else if (candles[i].close < candles[i - 1].close) series.push(prev - candles[i].volume);
+        else series.push(prev);
+    }
+
+    const ema = calcEMASeries(series, emaPeriod);
+    const n   = series.length;
+    return {
+        obv: series[n - 1],
+        prevObv: n >= 2 ? series[n - 2] : series[n - 1],
+        ema: ema[n - 1],
+        prevEma: n >= 2 ? ema[n - 2] : ema[n - 1],
+    };
+}
+
+// ── Parabolic SAR ────────────────────────────────────────────
+
+function calcPSAR(candles, step = 0.02, max = 0.2) {
+    if (candles.length < 3) {
+        return { sar: null, prevSar: null, trendUp: true, prevTrendUp: true };
+    }
+
+    let trendUp  = true;
+    let af       = step;
+    let extreme  = candles[0].high;
+    let sar      = candles[0].low;
+    let prevSar  = sar;
+    let prevTrendUp = trendUp;
+
+    for (let i = 1; i < candles.length; i++) {
+        prevSar     = sar;
+        prevTrendUp = trendUp;
+
+        sar = sar + af * (extreme - sar);
+
+        if (trendUp) {
+            if (candles[i].low < sar) {
+                trendUp = false;
+                sar     = extreme;
+                extreme = candles[i].low;
+                af      = step;
+            } else {
+                if (candles[i].high > extreme) {
+                    extreme = candles[i].high;
+                    af      = Math.min(max, af + step);
+                }
+                sar = Math.min(sar, candles[i - 1].low, candles[i].low);
+            }
+        } else {
+            if (candles[i].high > sar) {
+                trendUp = true;
+                sar     = extreme;
+                extreme = candles[i].high;
+                af      = step;
+            } else {
+                if (candles[i].low < extreme) {
+                    extreme = candles[i].low;
+                    af      = Math.min(max, af + step);
+                }
+                sar = Math.max(sar, candles[i - 1].high, candles[i].high);
+            }
+        }
+    }
+
+    return { sar, prevSar, trendUp, prevTrendUp };
+}
+
 // ── Binance Futures candle fetch ─────────────────────────────
 
 /**
@@ -179,11 +538,22 @@ async function fetchCandles(sym, interval, limit) {
 module.exports = {
     calcEMASeries,
     calcSMASeries,
+    calcRSISeries,
     calcRSI,
     calcMACD,
     calcATR,
     calcBollingerBands,
     calcStochastic,
     calcVolumeRatio,
+    calcADX,
+    calcSupertrend,
+    calcIchimoku,
+    calcVWAP,
+    calcStochRSI,
+    calcCCI,
+    calcWilliamsR,
+    calcMFI,
+    calcOBV,
+    calcPSAR,
     fetchCandles,
 };

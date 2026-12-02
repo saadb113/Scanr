@@ -48,6 +48,7 @@ const GROUPS = [
       { icon: '🔀', title: 'IF / ELSE IF Logic', body: 'Build strategies that handle both longs and shorts in one place. IF RSI oversold AND 4H bullish → Enter Long. ELSE IF RSI overbought AND 4H bearish → Enter Short.' },
       { icon: '📜', title: 'Pine Script Export', body: 'Export any strategy as Pine Script with one click. Paste directly into TradingView Strategy Tester to backtest on historical data.' },
       { icon: '🤖', title: 'Live Strategy Bot', body: 'Save your strategy and activate it as a live bot. Monitors all your coins 24/7, places trades on Bybit automatically when conditions are met. One position at a time, fully controlled.' },
+      { icon: '📡', title: 'TradingView Webhooks', body: 'Use any indicator from TradingView — even one Scanr does not have — by sending its alerts to a private Scanr webhook. Choose alert-only or automatic Bybit execution.' },
     ],
   },
   {

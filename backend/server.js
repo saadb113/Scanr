@@ -16,15 +16,22 @@ const {
     Drawings, KimiSettings, KimiCache, BybitStore,
     AgentSettings, AgentSession, AgentTrade, AgentState,
     FundedChallenge, ChallengeTrade, Contact,
-    Strategy, BotTrade, PriceAlert,
+    Strategy, BotTrade, PriceAlert, AiProvider,
 } = require('./models');
 const autopilot      = require('./autopilot');
 const dayAgent       = require('./dayAgent');
 const strategyRoutes = require('./strategy_routes');
+const backtestRoutes = require('./backtest_routes');
 const strategyBot    = require('./strategyBot');
+const tradingViewWebhook = require('./tradingViewWebhook');
 const { sendDiscordAlert, orderSummaryEmbed, priceAlertEmbed } = require('./discordNotifier');
 const { sendTelegramMessage, orderSummaryText, priceAlertText } = require('./telegramNotifier');
 const { analyzeWithAI, testAIProvider }                        = require('./aiAnalysis');
+const {
+    chatCompletion:  chatWithProvider,
+    listModels:      listProviderModels,
+    testProvider:    testProviderConnection,
+} = require('./aiProviders');
 
 const app        = express();
 const httpServer = http.createServer(app);
@@ -61,6 +68,8 @@ strategyBot.setIO(io);
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: '4mb' }));
+// TradingView alerts may arrive as JSON or plain text.
+app.use(express.text({ type: 'text/plain', limit: '8kb' }));
 const sessionMW = session({
     secret:            process.env.SESSION_SECRET || 'monty-fallback-secret',
     resave:            false,
@@ -271,6 +280,9 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
             if (settings.displayName)    user.displayName    = settings.displayName;
             if (settings.profilePicture) user.profilePicture = settings.profilePicture;
         }
+        // Admins always have full platform access, regardless of what is stored
+        // in the accountTier field (older admin docs predate that field).
+        user.accountTier = user.role === 'admin' ? 'premium' : (user.accountTier || 'free');
         res.json(user);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -447,6 +459,22 @@ app.post('/api/admin/users/reactivate/:id', requireAdmin, async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Change a user's account tier (free | premium). Admin accounts are always
+// premium and cannot be downgraded through this endpoint.
+app.post('/api/admin/users/:id/tier', requireAdmin, async (req, res) => {
+    try {
+        const { accountTier } = req.body;
+        if (!['free', 'premium'].includes(accountTier))
+            return res.status(400).json({ error: 'accountTier must be "free" or "premium"' });
+        const user = await User.findById(req.params.id).select('role').lean();
+        if (!user) return res.status(404).json({ error: 'Not found' });
+        if (user.role === 'admin' && accountTier !== 'premium')
+            return res.status(400).json({ error: 'Admin accounts always keep premium access' });
+        await User.findByIdAndUpdate(req.params.id, { accountTier });
+        res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.post('/api/admin/users/flag-suspicious/:id', requireAdmin, async (req, res) => {
     try {
         await User.findByIdAndUpdate(req.params.id, { suspiciousActivity: true });
@@ -587,15 +615,25 @@ app.delete('/api/admin/contacts/:id', requireAdmin, async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Public TradingView alert endpoint. The random token in the URL is the
+// credential; TradingView cannot send a session cookie.
+app.post('/api/webhook/tradingview/:token', tradingViewWebhook.handleAlert);
+
 // ═══════════════════════════════════════════════════════════════
 //  ALL OTHER /api/* ROUTES REQUIRE ACTIVE AUTH
 // ═══════════════════════════════════════════════════════════════
 app.use('/api/', requireActiveAuth);
 app.use('/api/strategy', strategyRoutes);
+app.use('/api/backtest', backtestRoutes);
 
 // ─────────────────────────────────────────────────────────────
 //  API ROUTES  (all protected by requireActiveAuth above)
 // ─────────────────────────────────────────────────────────────
+
+// ── TradingView webhook settings ──────────────────────────────
+app.get('/api/tradingview/webhook', tradingViewWebhook.getConfig);
+app.post('/api/tradingview/webhook', tradingViewWebhook.saveConfig);
+app.post('/api/tradingview/webhook/rotate', tradingViewWebhook.rotateToken);
 
 // ── Scanner settings ──────────────────────────────────────────
 app.get('/api/settings', async (req, res) => {
@@ -1443,6 +1481,217 @@ app.post('/api/ai/analyze', requireActiveAuth, async (req, res) => {
 });
 
 // ═══════════════════════════════════════════════════════════════
+//  AI PROVIDER CONNECTIONS
+//  A user can connect any OpenAI-compatible or Anthropic-compatible
+//  endpoint. The default connection powers Build with AI (strategy
+//  copilot) and the automatic AI analysis used by the scanner.
+// ═══════════════════════════════════════════════════════════════
+
+function maskKey(key) {
+    const k = String(key || '').trim();
+    if (!k) return '';
+    return k.length > 8 ? `${k.slice(0, 4)}••••${k.slice(-4)}` : '••••';
+}
+
+// Never send a raw key back to the browser.
+function publicProvider(doc) {
+    return {
+        _id: doc._id,
+        label: doc.label,
+        baseUrl: doc.baseUrl,
+        model: doc.model,
+        apiStyle: doc.apiStyle,
+        temperature: doc.temperature,
+        maxTokens: doc.maxTokens,
+        isDefault: !!doc.isDefault,
+        hasKey: !!String(doc.apiKey || '').trim(),
+        apiKeyMasked: maskKey(doc.apiKey),
+        lastTestOk: doc.lastTestOk,
+        lastTestMessage: doc.lastTestMessage,
+        lastTestedAt: doc.lastTestedAt,
+        updatedAt: doc.updatedAt,
+    };
+}
+
+function validateProviderInput(body) {
+    const label = String(body.label || '').trim();
+    const baseUrl = String(body.baseUrl || '').trim();
+    const model = String(body.model || '').trim();
+    const apiStyle = body.apiStyle === 'anthropic' ? 'anthropic' : 'openai';
+    if (!label) return 'Give this connection a name.';
+    if (!/^https?:\/\/.+/i.test(baseUrl)) return 'Base URL must start with http:// or https://';
+    if (!model) return 'Pick or type a model name.';
+    return '';
+}
+
+app.get('/api/ai/providers', requireActiveAuth, async (req, res) => {
+    try {
+        const docs = await AiProvider.find({ userId: req.appUserId }).sort({ isDefault: -1, updatedAt: -1 }).lean();
+        res.json({ ok: true, providers: docs.map(publicProvider) });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/ai/providers', requireActiveAuth, async (req, res) => {
+    try {
+        const problem = validateProviderInput(req.body);
+        if (problem) return res.status(400).json({ ok: false, error: problem });
+
+        const { _id, label, baseUrl, model, apiStyle, temperature, maxTokens } = req.body;
+        const makeDefault = !!req.body.isDefault;
+        const payload = {
+            label: String(label).trim().slice(0, 60),
+            baseUrl: String(baseUrl).trim().replace(/\/+$/, ''),
+            model: String(model).trim().slice(0, 120),
+            apiStyle: apiStyle === 'anthropic' ? 'anthropic' : 'openai',
+            temperature: Number.isFinite(Number(temperature)) ? Math.min(2, Math.max(0, Number(temperature))) : 0.4,
+            maxTokens: Number.isFinite(Number(maxTokens)) ? Math.min(32000, Math.max(16, Number(maxTokens))) : 1024,
+        };
+        // An empty apiKey on an update means "keep the stored key".
+        const incomingKey = req.body.apiKey;
+        if (typeof incomingKey === 'string' && incomingKey.trim()) payload.apiKey = incomingKey.trim();
+
+        let doc;
+        if (_id) {
+            doc = await AiProvider.findOne({ _id, userId: req.appUserId });
+            if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
+            const wasDefault = doc.isDefault;
+            Object.assign(doc, payload);
+            await doc.save();
+            // Unticking "Use as default" hands the role to another connection.
+            if (wasDefault && req.body.isDefault === false) {
+                const other = await AiProvider.findOne({ userId: req.appUserId, _id: { $ne: doc._id } }).sort({ updatedAt: -1 });
+                if (other) {
+                    doc.isDefault = false;
+                    await doc.save();
+                    other.isDefault = true;
+                    await other.save();
+                }
+            }
+        } else {
+            const count = await AiProvider.countDocuments({ userId: req.appUserId });
+            doc = await AiProvider.create({
+                ...payload,
+                userId: req.appUserId,
+                isDefault: makeDefault || count === 0,
+            });
+        }
+
+        if (makeDefault) {
+            await AiProvider.updateMany({ userId: req.appUserId, _id: { $ne: doc._id } }, { $set: { isDefault: false } });
+            doc.isDefault = true;
+            await doc.save();
+        }
+        res.json({ ok: true, provider: publicProvider(doc) });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+app.delete('/api/ai/providers/:id', requireActiveAuth, async (req, res) => {
+    try {
+        const doc = await AiProvider.findOneAndDelete({ _id: req.params.id, userId: req.appUserId });
+        if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
+        // Promote another connection so there is always a usable default.
+        if (doc.isDefault) {
+            const next = await AiProvider.findOne({ userId: req.appUserId }).sort({ updatedAt: -1 });
+            if (next) { next.isDefault = true; await next.save(); }
+        }
+        res.json({ ok: true });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/ai/providers/:id/default', requireActiveAuth, async (req, res) => {
+    try {
+        const doc = await AiProvider.findOne({ _id: req.params.id, userId: req.appUserId });
+        if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
+        await AiProvider.updateMany({ userId: req.appUserId }, { $set: { isDefault: false } });
+        doc.isDefault = true;
+        await doc.save();
+        res.json({ ok: true, provider: publicProvider(doc) });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+// Test either a saved connection (by id) or the values currently in the form.
+app.post('/api/ai/providers/test', requireActiveAuth, async (req, res) => {
+    try {
+        const { _id, providerId, baseUrl, apiKey, model, apiStyle } = req.body;
+        let cfg = null;
+        const id = _id || providerId;
+        if (id) {
+            const doc = await AiProvider.findOne({ _id: id, userId: req.appUserId }).lean();
+            if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
+            cfg = {
+                ...doc,
+                ...(baseUrl ? { baseUrl } : {}),
+                ...(model ? { model } : {}),
+                ...(apiStyle ? { apiStyle } : {}),
+                ...(apiKey ? { apiKey } : {}),
+            };
+        } else {
+            cfg = { baseUrl, apiKey, model, apiStyle };
+        }
+        // A failed test is a normal outcome — record it instead of letting the
+        // throw skip the update (that used to leave a stale "Verified" badge).
+        let result;
+        try {
+            result = await testProviderConnection(cfg);
+        } catch (e) {
+            result = { ok: false, error: e.message };
+        }
+        if (id) {
+            await AiProvider.updateOne(
+                { _id: id, userId: req.appUserId },
+                { $set: { lastTestOk: !!result.ok, lastTestMessage: result.ok ? result.message : (result.error || ''), lastTestedAt: new Date() } }
+            );
+        }
+        res.json(result);
+    } catch (e) { res.json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/ai/providers/models', requireActiveAuth, async (req, res) => {
+    try {
+        const { providerId, baseUrl, apiKey, apiStyle } = req.body;
+        let cfg = { baseUrl, apiKey, apiStyle };
+        if (providerId) {
+            const doc = await AiProvider.findOne({ _id: providerId, userId: req.appUserId }).lean();
+            if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
+            cfg = {
+                baseUrl: baseUrl || doc.baseUrl,
+                apiKey: apiKey || doc.apiKey,
+                apiStyle: apiStyle || doc.apiStyle,
+            };
+        }
+        const models = await listProviderModels(cfg);
+        res.json({ ok: true, models });
+    } catch (e) { res.json({ ok: false, error: e.message }); }
+});
+
+// Chat used by the Build with AI page. Falls back to the default connection.
+app.post('/api/ai/chat', requireActiveAuth, async (req, res) => {
+    try {
+        const { messages, providerId, system, temperature } = req.body;
+        if (!Array.isArray(messages) || !messages.length) {
+            return res.status(400).json({ ok: false, error: 'No messages to send.' });
+        }
+        let provider;
+        if (providerId) {
+            provider = await AiProvider.findOne({ _id: providerId, userId: req.appUserId }).lean();
+        } else {
+            provider = await AiProvider.findOne({ userId: req.appUserId, isDefault: true }).lean()
+                || await AiProvider.findOne({ userId: req.appUserId }).sort({ createdAt: 1 }).lean();
+        }
+        if (!provider) {
+            return res.status(400).json({ ok: false, error: 'No AI provider connected. Add one in Settings → Integrations.' });
+        }
+        const out = await chatWithProvider(provider, messages, { system, temperature });
+        if (!String(out.text || '').trim()) {
+            throw new Error('The model answered with internal reasoning only. Raise "Max tokens" for this provider in Settings → Integrations (try 4096).');
+        }
+        res.json({ ok: true, reply: out.text, usage: out.usage, model: out.model, provider: { label: provider.label, model: provider.model } });
+    } catch (e) {
+        res.status(502).json({ ok: false, error: e.message });
+    }
+});
+
+// ═══════════════════════════════════════════════════════════════
 //  SPA PAGE ROUTES
 //  The frontend (frontend/) is normally deployed separately (e.g. Vercel)
 //  against this backend's API, so public-react/ won't exist here in that
@@ -1475,7 +1724,7 @@ async function createAdminIfNeeded() {
         return;
     }
     const hash = await bcrypt.hash(password, 10);
-    await User.create({ firstName: 'Admin', lastName: '', email: email.toLowerCase(), password: hash, role: 'admin', licenseStatus: 'active' });
+    await User.create({ firstName: 'Admin', lastName: '', email: email.toLowerCase(), password: hash, role: 'admin', accountTier: 'premium', licenseStatus: 'active' });
     console.log(`Admin account created: ${email}`);
 }
 
@@ -1523,6 +1772,12 @@ connectDB()
         // Drop stale singleton_1 index from AppSettings (leftover from old schema)
         try { await AppSettings.collection.dropIndex('singleton_1'); } catch (_) {}
         await createAdminIfNeeded();
+        // Promote pre-existing admin accounts (created before accountTier
+        // existed) so the admin UI and every premium check see them as premium.
+        await User.updateMany(
+            { role: 'admin', accountTier: { $ne: 'premium' } },
+            { $set: { accountTier: 'premium' } }
+        );
         tgBot.startTelegramPolling();
         httpServer.listen(PORT, () => {
             console.log(`RSI + MACD Scanner running at http://localhost:${PORT}`);

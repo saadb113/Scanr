@@ -1,0 +1,227 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from '../../../api/client';
+
+const EXAMPLE_BUY = `{
+  "action": "buy",
+  "symbol": "{{ticker}}",
+  "qty": 0.01
+}`;
+
+const EXAMPLE_CLOSE = `{
+  "action": "close",
+  "symbol": "{{ticker}}"
+}`;
+
+export default function TradingViewWebhookCard() {
+  const [config, setConfig] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const [copied, setCopied] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await api.get('/api/tradingview/webhook');
+      setConfig(data.webhook || null);
+    } catch (error) {
+      setMsg({ ok: false, text: error.message });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  function update(key, value) {
+    setConfig((current) => (current ? { ...current, [key]: value } : current));
+  }
+
+  async function save() {
+    if (!config) return;
+    setSaving(true);
+    setMsg(null);
+    try {
+      const data = await api.post('/api/tradingview/webhook', {
+        enabled: config.enabled,
+        mode: config.mode,
+        defaultSymbol: config.defaultSymbol,
+        defaultQty: config.defaultQty,
+        maxQty: config.maxQty,
+      });
+      setConfig(data.webhook || config);
+      setMsg({ ok: true, text: 'Webhook settings saved.' });
+    } catch (error) {
+      setMsg({ ok: false, text: error.message });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function rotate() {
+    if (!window.confirm('Rotate the webhook token? Every TradingView alert using the old URL will stop working.')) return;
+    setSaving(true);
+    setMsg(null);
+    try {
+      const data = await api.post('/api/tradingview/webhook/rotate');
+      setConfig(data.webhook || config);
+      setMsg({ ok: true, text: 'New webhook URL generated. Update your TradingView alerts.' });
+    } catch (error) {
+      setMsg({ ok: false, text: error.message });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function copyUrl() {
+    if (!config?.url) return;
+    try {
+      await navigator.clipboard.writeText(config.url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setMsg({ ok: false, text: 'Could not copy. Select the URL manually.' });
+    }
+  }
+
+  if (loading) {
+    return <div className="sp-card" style={{ marginTop: '1.2rem' }}><div className="sp-card-title">📡 TradingView Webhook</div><div style={{ fontSize: 12, color: '#6b7897', padding: '0.5rem 0' }}>Loading…</div></div>;
+  }
+
+  if (!config) {
+    return <div className="sp-card" style={{ marginTop: '1.2rem' }}><div className="sp-card-title">📡 TradingView Webhook</div><div style={{ fontSize: 12, color: '#f87171' }}>{msg?.text || 'Could not load webhook settings.'}</div></div>;
+  }
+
+  return (
+    <div className="sp-card" id="tradingview-webhook-card" style={{ marginTop: '1.2rem', scrollMarginTop: '1rem' }}>
+      <div className="sp-card-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <span>📡 TradingView Webhook</span>
+        <span className={`int-status ${config.enabled ? 'connected' : 'not-set'}`} style={{ fontSize: 11 }}>
+          {config.enabled ? 'Enabled' : 'Disabled'}
+        </span>
+      </div>
+
+      <p style={{ fontSize: 12, color: '#6b7897', lineHeight: 1.65, margin: '0.35rem 0 0.9rem' }}>
+        Use any TradingView indicator that Scanr doesn&apos;t have a block for. Create a TradingView alert,
+        paste the webhook URL below, and send a JSON message such as <code>{'{"action":"buy","symbol":"BTCUSDT","qty":0.01}'}</code>.
+        Leave the mode on <strong>Alert only</strong> until you have tested the signal.
+      </p>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 14 }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
+          <input
+            type="checkbox"
+            checked={Boolean(config.enabled)}
+            onChange={(e) => update('enabled', e.target.checked)}
+          />
+          Enabled
+        </label>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
+          Mode
+          <select
+            className="s-input-full"
+            style={{ width: 150 }}
+            value={config.mode}
+            onChange={(e) => update('mode', e.target.value)}
+          >
+            <option value="alert">Alert only</option>
+            <option value="trade">Execute trades</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="s-row" style={{ marginBottom: 10 }}>
+        <label>Webhook URL</label>
+        <div style={{ display: 'flex', gap: 8, flex: 1, minWidth: 260 }}>
+          <input
+            className="s-input-full"
+            readOnly
+            value={config.url}
+            onFocus={(e) => e.target.select()}
+            style={{ fontFamily: 'monospace', fontSize: 11 }}
+          />
+          <button type="button" className="aip-btn" onClick={copyUrl}>{copied ? 'Copied ✓' : 'Copy'}</button>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, marginBottom: 12 }}>
+        <label style={{ fontSize: 12, color: '#9aa3b5' }}>
+          Default symbol
+          <input
+            className="s-input-full"
+            value={config.defaultSymbol || ''}
+            onChange={(e) => update('defaultSymbol', e.target.value.toUpperCase())}
+            placeholder="BTCUSDT"
+            style={{ marginTop: 4 }}
+          />
+        </label>
+        <label style={{ fontSize: 12, color: '#9aa3b5' }}>
+          Default quantity (base)
+          <input
+            className="s-input-full"
+            type="number"
+            min="0"
+            step="0.0001"
+            value={config.defaultQty ?? 0}
+            onChange={(e) => update('defaultQty', e.target.value)}
+            style={{ marginTop: 4 }}
+          />
+        </label>
+        <label style={{ fontSize: 12, color: '#9aa3b5' }}>
+          Max quantity (0 = no cap)
+          <input
+            className="s-input-full"
+            type="number"
+            min="0"
+            step="0.0001"
+            value={config.maxQty ?? 0}
+            onChange={(e) => update('maxQty', e.target.value)}
+            style={{ marginTop: 4 }}
+          />
+        </label>
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+        <button type="button" className="aip-btn" onClick={save} disabled={saving}>
+          {saving ? 'Saving…' : 'Save settings'}
+        </button>
+        <button type="button" className="aip-btn danger" onClick={rotate} disabled={saving}>Rotate token</button>
+      </div>
+
+      {config.mode === 'trade' && !config.hasBybit && (
+        <div style={{ fontSize: 12, color: '#f59e0b', marginBottom: 10 }}>
+          Bybit is not connected. Add Bybit API keys in Integrations before enabling trade execution.
+        </div>
+      )}
+
+      {config.lastAlertAt && (
+        <div style={{ fontSize: 11, color: '#6b7897', marginBottom: 8 }}>
+          Last alert: {new Date(config.lastAlertAt).toLocaleString()} · {config.lastAction} {config.lastSymbol} · total {config.alertCount || 0}
+          {config.lastError ? <span style={{ color: '#f87171' }}> · {config.lastError}</span> : null}
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+        <div>
+          <div style={{ fontSize: 11, color: '#6b7897', marginBottom: 4 }}>Entry alert message</div>
+          <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: '#0b0e14', border: '1px solid #1e2636', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_BUY}</pre>
+        </div>
+        <div>
+          <div style={{ fontSize: 11, color: '#6b7897', marginBottom: 4 }}>Exit alert message</div>
+          <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: '#0b0e14', border: '1px solid #1e2636', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_CLOSE}</pre>
+        </div>
+      </div>
+
+      <div style={{ fontSize: 11, color: '#6b7897', lineHeight: 1.6, marginTop: 8 }}>
+        Optional fields: <code>price</code>, <code>sl</code>, <code>tp</code>, <code>message</code>.
+        Use <code>{'{{ticker}}'}</code> in TradingView and it will be normalized to the Bybit symbol.
+      </div>
+
+      {msg && (
+        <div style={{ fontSize: 12, color: msg.ok ? '#48bb78' : '#f87171', fontWeight: 600, marginTop: 8 }}>
+          {msg.text}
+        </div>
+      )}
+    </div>
+  );
+}

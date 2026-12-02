@@ -15,6 +15,16 @@ const {
     calcATR,
     calcStochastic,
     calcVolumeRatio,
+    calcADX,
+    calcSupertrend,
+    calcIchimoku,
+    calcVWAP,
+    calcStochRSI,
+    calcCCI,
+    calcWilliamsR,
+    calcMFI,
+    calcOBV,
+    calcPSAR,
     fetchCandles,
 } = require('./utils/indicators');
 
@@ -253,6 +263,17 @@ function blockSummary(block) {
         case 'PRICE_MA':      return `Price ${p.direction === 'below' ? 'below' : 'above'} ${p.maType || 'EMA'}(${p.period ?? 200})`;
         case 'ATR_FILTER':    return `ATR(${p.period || 14}) ${p.condition || '>'} ${p.value ?? 0}`;
         case 'VOLUME':        return `Volume(${p.period || 20}) ${p.condition || '>'} ${p.multiplier ?? 1}×avg`;
+        case 'ADX':           return `ADX(${p.period ?? 14}) ${p.condition || '>'} ${p.value ?? 25}`;
+        case 'DMI':           return `${p.direction === 'bearish' ? '−DI > +DI' : '+DI > −DI'} (${p.period ?? 14})`;
+        case 'SUPERTREND':    return `Supertrend(${p.period ?? 10}, ${p.multiplier ?? 3}) ${(p.condition || 'bullish').replace(/_/g, ' ')}`;
+        case 'ICHIMOKU':      return `Ichimoku ${(p.condition || 'above_cloud').replace(/_/g, ' ')}`;
+        case 'VWAP':          return `Price ${(p.condition || 'above').replace(/_/g, ' ')} VWAP(${p.period ?? 20})`;
+        case 'STOCH_RSI':     return `Stoch RSI ${(p.condition || 'k_below').replace(/_/g, ' ')} ${p.value ?? 20}`;
+        case 'CCI':           return `CCI(${p.period ?? 20}) ${p.condition || 'above'} ${p.value ?? 100}`;
+        case 'WILLIAMS_R':    return `Williams %R(${p.period ?? 14}) ${p.condition || 'below'} ${p.value ?? -80}`;
+        case 'MFI':           return `MFI(${p.period ?? 14}) ${p.condition || 'above'} ${p.value ?? 80}`;
+        case 'OBV':           return `OBV ${(p.condition || 'above_ema').replace(/_/g, ' ')}${p.condition?.includes('ema') ? ` EMA(${p.emaPeriod ?? 20})` : ''}`;
+        case 'PSAR':          return `Parabolic SAR ${(p.condition || 'bullish').replace(/_/g, ' ')}`;
         case 'CANDLE_PATTERN':return `Candle Pattern: ${p.pattern || 'any'}`;
         case 'NEAR_SUPPORT':  return `Price near Support (tol: ${p.tolerance ?? 1}%)`;
         case 'NEAR_RESISTANCE':return `Price near Resistance (tol: ${p.tolerance ?? 1}%)`;
@@ -342,6 +363,131 @@ function evaluateBlock(block, ind) {
                 default:                result = false;
             }
             ind._logMsgs?.push(`Stoch K${k?.toFixed(1)} ${cond}(${val}) ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'ADX': {
+            const op     = block.params.condition || '>';
+            const thr    = +(block.params.value ?? 25);
+            const value  = ind.adx?.adx ?? 0;
+            const result = compareValue(value, op, thr);
+            ind._logMsgs?.push(`ADX ${value.toFixed(1)} ${op} ${thr} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'DMI': {
+            const dir   = block.params.direction || 'bullish';
+            const plus  = ind.adx?.plusDI ?? 0;
+            const minus = ind.adx?.minusDI ?? 0;
+            const result = dir === 'bearish' ? minus > plus : plus > minus;
+            ind._logMsgs?.push(`DMI +${plus.toFixed(1)} / -${minus.toFixed(1)} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'SUPERTREND': {
+            const cond = block.params.condition || 'bullish';
+            const dir  = ind.supertrend?.direction;
+            const prev = ind.supertrend?.prevDirection;
+            let result = false;
+            if (cond === 'bullish') result = dir === 'bullish';
+            else if (cond === 'bearish') result = dir === 'bearish';
+            else if (cond === 'flip_bullish') result = prev === 'bearish' && dir === 'bullish';
+            else if (cond === 'flip_bearish') result = prev === 'bullish' && dir === 'bearish';
+            ind._logMsgs?.push(`Supertrend ${dir || 'n/a'} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'ICHIMOKU': {
+            const ich  = ind.ichimoku || {};
+            const cond = block.params.condition || 'above_cloud';
+            let result = false;
+            if (cond === 'tk_cross_above') {
+                result = ich.prevTenkan != null && ich.prevKijun != null && ich.prevTenkan <= ich.prevKijun && ich.tenkan > ich.kijun;
+            } else if (cond === 'tk_cross_below') {
+                result = ich.prevTenkan != null && ich.prevKijun != null && ich.prevTenkan >= ich.prevKijun && ich.tenkan < ich.kijun;
+            } else if (ich.senkouA != null && ich.senkouB != null) {
+                const top    = Math.max(ich.senkouA, ich.senkouB);
+                const bottom = Math.min(ich.senkouA, ich.senkouB);
+                if (cond === 'above_cloud') result = ind.price > top;
+                else if (cond === 'below_cloud') result = ind.price < bottom;
+                else if (cond === 'in_cloud') result = ind.price >= bottom && ind.price <= top;
+            }
+            ind._logMsgs?.push(`Ichimoku ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'VWAP': {
+            const cond = block.params.condition || 'above';
+            const vwap = ind.vwap?.value;
+            const prev = ind.vwap?.prev;
+            const closes = ind.candles5m || [];
+            const prevPrice = closes.length >= 2 ? closes[closes.length - 2].close : null;
+            if (vwap == null) return false;
+            let result = false;
+            if (cond === 'above') result = ind.price > vwap;
+            else if (cond === 'below') result = ind.price < vwap;
+            else if (cond === 'cross_above') result = prev != null && prevPrice != null && prevPrice <= prev && ind.price > vwap;
+            else if (cond === 'cross_below') result = prev != null && prevPrice != null && prevPrice >= prev && ind.price < vwap;
+            ind._logMsgs?.push(`VWAP ${vwap.toFixed(2)} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'STOCH_RSI': {
+            const cond = block.params.condition || 'k_below';
+            const val  = +(block.params.value ?? 20);
+            const st   = ind.stochRsi || { k: 50, d: 50, prevK: 50, prevD: 50 };
+            let result = false;
+            if (cond === 'k_cross_above_d') result = st.prevK < st.prevD && st.k >= st.d;
+            else if (cond === 'k_cross_below_d') result = st.prevK > st.prevD && st.k <= st.d;
+            else if (cond === 'k_below') result = st.k < val;
+            else if (cond === 'k_above') result = st.k > val;
+            else if (cond === 'kd_both_below') result = st.k < val && st.d < val;
+            else if (cond === 'kd_both_above') result = st.k > val && st.d > val;
+            ind._logMsgs?.push(`StochRSI K${st.k?.toFixed(1)} ${cond} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'CCI': {
+            const cond = block.params.condition || 'above';
+            const val  = +(block.params.value ?? 100);
+            const cci  = ind.cci || { value: 0, prev: 0 };
+            let result = false;
+            if (cond === 'above') result = cci.value > val;
+            else if (cond === 'below') result = cci.value < val;
+            else if (cond === 'cross_above') result = cci.prev <= val && cci.value > val;
+            else if (cond === 'cross_below') result = cci.prev >= val && cci.value < val;
+            ind._logMsgs?.push(`CCI ${cci.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'WILLIAMS_R': {
+            const cond = block.params.condition || 'below';
+            const val  = +(block.params.value ?? -80);
+            const wr   = ind.williamsR || { value: -50, prev: -50 };
+            const result = compareValue(wr.value, cond === 'below' ? '<' : '>', val);
+            ind._logMsgs?.push(`Williams %R ${wr.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'MFI': {
+            const cond = block.params.condition || 'above';
+            const val  = +(block.params.value ?? 80);
+            const mfi  = ind.mfi || { value: 50, prev: 50 };
+            const result = compareValue(mfi.value, cond === 'below' ? '<' : '>', val);
+            ind._logMsgs?.push(`MFI ${mfi.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'OBV': {
+            const cond = block.params.condition || 'above_ema';
+            const obv  = ind.obv || { obv: 0, prevObv: 0, ema: 0 };
+            let result = false;
+            if (cond === 'above_ema') result = obv.obv > obv.ema;
+            else if (cond === 'below_ema') result = obv.obv < obv.ema;
+            else if (cond === 'rising') result = obv.obv > obv.prevObv;
+            else if (cond === 'falling') result = obv.obv < obv.prevObv;
+            ind._logMsgs?.push(`OBV ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'PSAR': {
+            const cond = block.params.condition || 'bullish';
+            const psar = ind.psar || { trendUp: true, prevTrendUp: true };
+            let result = false;
+            if (cond === 'bullish') result = psar.trendUp === true;
+            else if (cond === 'bearish') result = psar.trendUp === false;
+            else if (cond === 'flip_bullish') result = psar.prevTrendUp === false && psar.trendUp === true;
+            else if (cond === 'flip_bearish') result = psar.prevTrendUp === true && psar.trendUp === false;
+            ind._logMsgs?.push(`PSAR ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'VOLUME_SPIKE': {
@@ -465,11 +611,11 @@ function evaluateConditionBlocks(blocks, ind) {
 // _debugFirstScan tracks whether the one-time indicator debug log has fired
 const _debugFirstScan = new Set();
 
-async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTimeframes = []) {
+async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTimeframes = [], indicatorParams = {}) {
     // Fetch from Binance Futures (same exchange as scanner) with +1 candle so
     // we can safely drop the last open candle via slice(0, -1).
     const [cRaw, c1hRaw, c4hRaw] = await Promise.all([
-        fetchCandles(symbol, timeframe, 201),
+        fetchCandles(symbol, timeframe, 400),
         fetchCandles(symbol, '1h', 61),
         fetchCandles(symbol, '4h', 61),
     ]);
@@ -487,6 +633,38 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     const price  = closes[closes.length - 1] ?? 0;
     const stoch  = calcStochastic(candles);
     const volumeRatio = calcVolumeRatio(candles);
+
+    const ip = {
+        adxPeriod: 14,
+        supertrendPeriod: 10,
+        supertrendMultiplier: 3,
+        ichimokuTenkan: 9,
+        ichimokuKijun: 26,
+        ichimokuSenkouB: 52,
+        vwapPeriod: 20,
+        stochRsiRsiPeriod: 14,
+        stochRsiStochPeriod: 14,
+        stochRsiKPeriod: 3,
+        stochRsiDPeriod: 3,
+        cciPeriod: 20,
+        williamsPeriod: 14,
+        mfiPeriod: 14,
+        obvEmaPeriod: 20,
+        psarStep: 0.02,
+        psarMax: 0.2,
+        ...indicatorParams,
+    };
+
+    const adx        = calcADX(candles, ip.adxPeriod);
+    const supertrend = calcSupertrend(candles, ip.supertrendPeriod, ip.supertrendMultiplier);
+    const ichimoku   = calcIchimoku(candles, ip.ichimokuTenkan, ip.ichimokuKijun, ip.ichimokuSenkouB);
+    const vwap       = calcVWAP(candles, ip.vwapPeriod);
+    const stochRsi   = calcStochRSI(candles, ip.stochRsiRsiPeriod, ip.stochRsiStochPeriod, ip.stochRsiKPeriod, ip.stochRsiDPeriod);
+    const cci        = calcCCI(candles, ip.cciPeriod);
+    const williamsR  = calcWilliamsR(candles, ip.williamsPeriod);
+    const mfi        = calcMFI(candles, ip.mfiPeriod);
+    const obv        = calcOBV(candles, ip.obvEmaPeriod);
+    const psar       = calcPSAR(candles, ip.psarStep, ip.psarMax);
 
     const emas = {};
     for (const p of emaPeriods) {
@@ -509,6 +687,7 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
 
     return {
         price, rsi, prevRsi, macd, atr, volumeRatio, emas, smas, stoch,
+        adx, supertrend, ichimoku, vwap, stochRsi, cci, williamsR, mfi, obv, psar,
         trend4h:  getTrend(c4h),
         trend1h:  getTrend(c1h),
         trendMtf,
@@ -520,7 +699,33 @@ function getNeededPeriods(allBlocks) {
     const emaPeriods   = new Set();
     const smaPeriods   = new Set();
     const mtfTimeframes = new Set();
+    const indicatorParams = {};
     for (const b of allBlocks) {
+        if (b.type === 'ADX' || b.type === 'DMI') indicatorParams.adxPeriod = +(b.params.period ?? 14);
+        if (b.type === 'SUPERTREND') {
+            indicatorParams.supertrendPeriod = +(b.params.period ?? 10);
+            indicatorParams.supertrendMultiplier = +(b.params.multiplier ?? 3);
+        }
+        if (b.type === 'ICHIMOKU') {
+            indicatorParams.ichimokuTenkan = +(b.params.tenkan ?? 9);
+            indicatorParams.ichimokuKijun = +(b.params.kijun ?? 26);
+            indicatorParams.ichimokuSenkouB = +(b.params.senkouB ?? 52);
+        }
+        if (b.type === 'VWAP') indicatorParams.vwapPeriod = +(b.params.period ?? 20);
+        if (b.type === 'STOCH_RSI') {
+            indicatorParams.stochRsiRsiPeriod = +(b.params.rsiPeriod ?? 14);
+            indicatorParams.stochRsiStochPeriod = +(b.params.stochPeriod ?? 14);
+            indicatorParams.stochRsiKPeriod = +(b.params.kPeriod ?? 3);
+            indicatorParams.stochRsiDPeriod = +(b.params.dPeriod ?? 3);
+        }
+        if (b.type === 'CCI') indicatorParams.cciPeriod = +(b.params.period ?? 20);
+        if (b.type === 'WILLIAMS_R') indicatorParams.williamsPeriod = +(b.params.period ?? 14);
+        if (b.type === 'MFI') indicatorParams.mfiPeriod = +(b.params.period ?? 14);
+        if (b.type === 'OBV') indicatorParams.obvEmaPeriod = +(b.params.emaPeriod ?? 20);
+        if (b.type === 'PSAR') {
+            indicatorParams.psarStep = +(b.params.step ?? 0.02);
+            indicatorParams.psarMax = +(b.params.max ?? 0.2);
+        }
         if (b.type === 'EMA_CROSS' || b.type === 'MA_CROSS') {
             const maType = b.params.maType || 'EMA';
             const fp = +(b.params.fastPeriod ?? 12);
@@ -540,7 +745,12 @@ function getNeededPeriods(allBlocks) {
             if (b.params.tfB) mtfTimeframes.add(b.params.tfB);
         }
     }
-    return { emaPeriods: [...emaPeriods], smaPeriods: [...smaPeriods], mtfTimeframes: [...mtfTimeframes] };
+    return {
+        emaPeriods: [...emaPeriods],
+        smaPeriods: [...smaPeriods],
+        mtfTimeframes: [...mtfTimeframes],
+        indicatorParams,
+    };
 }
 
 function getSLBlock(actions) { return actions.find(b => b.type === 'STOP_LOSS'); }
@@ -614,6 +824,87 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store) {
     if (res.retCode !== 0) throw new Error(res.retMsg);
 
     return { orderId: res.result?.orderId, sl, tp, qty };
+}
+
+// ── External (TradingView webhook) orders ────────────────────
+async function getBybitStoreForUser(userId) {
+    const raw = await BybitStore.findOne({ userId }).lean();
+    const env = raw?.activeEnv || 'mainnet';
+    const cred = raw?.[env] || {};
+    if (!cred.apiKey || !cred.apiSecret) return null;
+    return { apiKey: cred.apiKey, apiSecret: cred.apiSecret, env };
+}
+
+async function getLastPrice(symbol) {
+    try {
+        const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${symbol}`);
+        if (!r.ok) return 0;
+        const j = await r.json();
+        return parseFloat(j.price) || 0;
+    } catch {
+        return 0;
+    }
+}
+
+async function placeExternalOrder(userId, { symbol, side, qty, sl = null, tp = null }) {
+    const store = await getBybitStoreForUser(userId);
+    if (!store) throw new Error('Bybit API credentials are not configured.');
+
+    const qtyNum = Number(qty);
+    if (!Number.isFinite(qtyNum) || qtyNum <= 0) throw new Error('Invalid order quantity.');
+
+    const params = {
+        category: 'linear',
+        symbol,
+        side,
+        orderType: 'Market',
+        qty: String(parseFloat(qtyNum.toFixed(6))),
+        timeInForce: 'GTC',
+    };
+    if (sl != null && Number.isFinite(Number(sl))) params.stopLoss = String(parseFloat(Number(sl).toFixed(6)));
+    if (tp != null && Number.isFinite(Number(tp))) params.takeProfit = String(parseFloat(Number(tp).toFixed(6)));
+
+    const res = await bybitRequest(store.apiKey, store.apiSecret, store.env, 'POST', '/v5/order/create', params);
+    if (res.retCode !== 0) throw new Error(res.retMsg || 'Bybit order failed.');
+
+    return {
+        orderId: res.result?.orderId || null,
+        qty: qtyNum,
+        price: await getLastPrice(symbol),
+        store,
+    };
+}
+
+async function closeExternalPosition(userId, symbol) {
+    const store = await getBybitStoreForUser(userId);
+    if (!store) throw new Error('Bybit API credentials are not configured.');
+
+    const positions = await getBybitPositions(store);
+    const position  = positions.find((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
+    if (!position) return { closed: false, price: await getLastPrice(symbol) };
+
+    const side = position.side === 'Sell' ? 'Buy' : 'Sell';
+    const qty  = position.size;
+    const params = {
+        category: 'linear',
+        symbol,
+        side,
+        orderType: 'Market',
+        qty: String(parseFloat(Number(qty).toFixed(6))),
+        timeInForce: 'GTC',
+        reduceOnly: true,
+    };
+
+    const res = await bybitRequest(store.apiKey, store.apiSecret, store.env, 'POST', '/v5/order/create', params);
+    if (res.retCode !== 0) throw new Error(res.retMsg || 'Bybit close order failed.');
+
+    return {
+        closed: true,
+        orderId: res.result?.orderId || null,
+        qty: Number(qty),
+        price: await getLastPrice(symbol),
+        store,
+    };
 }
 
 // ── Bot state registry ───────────────────────────────────────
@@ -811,7 +1102,7 @@ async function runScanCycle(userId) {
             ...ifBlocks.flatMap(b => b.conditions || []),
             ...exitConditions,
         ];
-        const { emaPeriods, smaPeriods, mtfTimeframes } = getNeededPeriods(allCondBlocks);
+        const { emaPeriods, smaPeriods, mtfTimeframes, indicatorParams } = getNeededPeriods(allCondBlocks);
 
         // ── Position guard ──
         // Always call Bybit API live. On error → default to SKIP (safe).
@@ -856,7 +1147,7 @@ async function runScanCycle(userId) {
             emit(userId, 'strategy:scan_progress', { scanned: i + 1, total: coins.length, symbol: sym });
 
             try {
-                const ind = await calcIndicators(sym, tf, emaPeriods, smaPeriods, mtfTimeframes);
+                const ind = await calcIndicators(sym, tf, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams);
 
                 // One-time debug log on first scan — verify values match scanner
                 if (!_debugFirstScan.has(userId) && sym === coins[0]) {
@@ -1207,4 +1498,8 @@ async function closeTradeManually(userId, tradeId) {
     return updated;
 }
 
-module.exports = { setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually };
+module.exports = {
+    setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually,
+    placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
+    __test: { evaluateBlock, blockSummary },
+};

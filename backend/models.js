@@ -147,6 +147,25 @@ const AutopilotStateSchema = new mongoose.Schema({
 }, { timestamps: true });
 AutopilotStateSchema.index({ userId: 1 }, { unique: true });
 
+// ── User-connected AI providers (Build with AI + AI analysis) ──
+// One user can connect any number of OpenAI-compatible or Anthropic-compatible
+// endpoints; exactly one may be the default at a time.
+const AiProviderSchema = new mongoose.Schema({
+    userId:    { type: String, required: true },
+    label:     { type: String, required: true },
+    baseUrl:   { type: String, required: true },
+    apiKey:    { type: String, default: '' },
+    model:     { type: String, required: true },
+    apiStyle:  { type: String, enum: ['openai', 'anthropic'], default: 'openai' },
+    temperature: { type: Number, default: 0.4 },
+    maxTokens: { type: Number, default: 1024 },
+    isDefault: { type: Boolean, default: false },
+    lastTestOk:      { type: Boolean, default: null },
+    lastTestMessage: { type: String, default: '' },
+    lastTestedAt:    { type: Date, default: null },
+}, { timestamps: true });
+AiProviderSchema.index({ userId: 1, updatedAt: -1 });
+
 // ── Visual Strategy Builder ──
 const StrategySchema = new mongoose.Schema({
     userId:          { type: String, required: true },
@@ -259,6 +278,37 @@ const AgentStateSchema = new mongoose.Schema({
 }, { timestamps: true });
 AgentStateSchema.index({ userId: 1 }, { unique: true });
 
+// ── Backtest / chart-replay sessions (manual backtesting tool) ──
+const BacktestTradeSchema = new mongoose.Schema({
+    direction:   { type: String, enum: ['long', 'short'], required: true },
+    entryPrice:  { type: Number, required: true },
+    entryTime:   { type: Number, required: true }, // candle open time, unix seconds
+    exitPrice:   { type: Number, default: null },
+    exitTime:    { type: Number, default: null },   // unix seconds
+    size:        { type: Number, required: true },
+    sl:          { type: Number, default: null },
+    tp:          { type: Number, default: null },
+    pnl:         { type: Number, default: 0 },
+    rMultiple:   { type: Number, default: null },
+    closeReason: { type: String, default: 'manual' }, // 'sl' | 'tp' | 'manual'
+    notes:       { type: String, default: '' },
+}, { timestamps: true });
+
+const BacktestSessionSchema = new mongoose.Schema({
+    userId:        { type: String, required: true },
+    name:          { type: String, default: '' }, // user-facing session label ("Session name" in the create wizard)
+    symbol:        { type: String, required: true },
+    timeframe:     { type: String, default: '15m' },
+    startDate:     { type: Date, required: true },
+    startBalance:  { type: Number, default: 10000 },
+    currentEquity: { type: Number, default: 10000 },
+    cursorIndex:   { type: Number, default: 0 }, // how many candles have been revealed — lets a session resume where it left off
+    cursorTime:    { type: Number, default: null }, // close time (unix seconds) of the last revealed candle — the timeframe-independent replay position, so switching timeframes keeps you at the same point in time
+    status:        { type: String, enum: ['active', 'finished'], default: 'active' },
+    trades:        { type: [BacktestTradeSchema], default: [] },
+}, { timestamps: true });
+BacktestSessionSchema.index({ userId: 1, updatedAt: -1 });
+
 // ── Auth: Users ──
 const UserSchema = new mongoose.Schema({
     firstName:           { type: String, required: true },
@@ -267,6 +317,7 @@ const UserSchema = new mongoose.Schema({
     password:            { type: String, required: true },
     phone:               { type: String, default: '' },
     role:                { type: String, enum: ['user', 'admin'], default: 'user' },
+    accountTier:         { type: String, enum: ['free', 'premium'], default: 'free' },
     licenseKey:          { type: String, default: null },
     licenseStatus:       { type: String, enum: ['inactive', 'active', 'suspended'], default: 'inactive' },
     licenseActivatedAt:  { type: Date, default: null },
@@ -364,6 +415,27 @@ const ChallengeTradeSchema = new mongoose.Schema({
     closedAt:    { type: Date, default: null },
 }, { timestamps: true });
 
+// ── TradingView webhook signals ───────────────────────────────
+// External TradingView alerts can call a per-user webhook URL. This lets a
+// trader use any indicator that exists in TradingView even when Scanr does
+// not have a matching block in its visual strategy builder.
+const TradingViewWebhookSchema = new mongoose.Schema({
+    userId:       { type: String, required: true },
+    token:        { type: String, required: true },
+    enabled:      { type: Boolean, default: true },
+    mode:         { type: String, enum: ['alert', 'trade'], default: 'alert' },
+    defaultSymbol:{ type: String, default: '' },
+    defaultQty:   { type: Number, default: 0 },
+    maxQty:       { type: Number, default: 0 },
+    lastAlertAt:  { type: Date, default: null },
+    lastAction:   { type: String, default: '' },
+    lastSymbol:   { type: String, default: '' },
+    lastError:    { type: String, default: '' },
+    alertCount:   { type: Number, default: 0 },
+}, { timestamps: true });
+TradingViewWebhookSchema.index({ userId: 1 }, { unique: true });
+TradingViewWebhookSchema.index({ token: 1 }, { unique: true });
+
 module.exports = {
     Settings:       mongoose.model('Settings',       SettingsSchema),
     Watchlist:      mongoose.model('Watchlist',      WatchlistSchema),
@@ -386,6 +458,7 @@ module.exports = {
     FundedChallenge:  mongoose.model('FundedChallenge',  FundedChallengeSchema),
     ChallengeTrade:   mongoose.model('ChallengeTrade',   ChallengeTradeSchema),
     Strategy:         mongoose.model('Strategy',         StrategySchema),
+    AiProvider:       mongoose.model('AiProvider',       AiProviderSchema),
     BotTrade:         mongoose.model('BotTrade',         BotTradeSchema),
     BotLog:           mongoose.model('BotLog',           new mongoose.Schema({
         userId:     { type: String, required: true, index: true },
@@ -395,4 +468,6 @@ module.exports = {
         message:    { type: String, required: true },
     }, { timestamps: false }).index({ userId: 1, timestamp: -1 })),
     PriceAlert:       mongoose.model('PriceAlert',       PriceAlertSchema),
+    BacktestSession:  mongoose.model('BacktestSession',  BacktestSessionSchema),
+    TradingViewWebhook: mongoose.model('TradingViewWebhook', TradingViewWebhookSchema),
 };

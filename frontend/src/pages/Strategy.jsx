@@ -97,6 +97,117 @@ const BLOCK_DEFS = {
     ],
     summary: (p) => `Stoch(${p.kPeriod},${p.dPeriod}) ${p.condition.replace(/_/g, ' ')} ${['k_cross_above_d', 'k_cross_below_d'].includes(p.condition) ? '' : p.value}`.trim(),
   },
+  ADX: {
+    label: 'ADX (trend strength)', icon: '📶', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 14, condition: '>', value: 25 },
+    params: [
+      { key: 'period', label: 'Period', type: 'number', min: 2, max: 200 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['>', '<', '>=', '<='] },
+      { key: 'value', label: 'ADX level', type: 'number', min: 0, max: 100 },
+    ],
+    summary: (p) => `ADX(${p.period}) ${p.condition} ${p.value}`,
+  },
+  DMI: {
+    label: 'DMI (+DI / −DI)', icon: '📶', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 14, direction: 'bullish' },
+    params: [
+      { key: 'period', label: 'Period', type: 'number', min: 2, max: 200 },
+      { key: 'direction', label: 'Direction', type: 'select', options: ['bullish', 'bearish'] },
+    ],
+    summary: (p) => `${p.direction === 'bearish' ? '−DI > +DI' : '+DI > −DI'} (${p.period})`,
+  },
+  SUPERTREND: {
+    label: 'Supertrend', icon: '📈', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 10, multiplier: 3, condition: 'bullish' },
+    params: [
+      { key: 'period', label: 'ATR Period', type: 'number', min: 1, max: 100 },
+      { key: 'multiplier', label: 'Multiplier', type: 'number', min: 0.5, max: 10, step: 0.1 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['bullish', 'bearish', 'flip_bullish', 'flip_bearish'] },
+    ],
+    summary: (p) => `Supertrend(${p.period}, ${p.multiplier}) ${(p.condition || 'bullish').replace(/_/g, ' ')}`,
+  },
+  ICHIMOKU: {
+    label: 'Ichimoku Cloud', icon: '☁️', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { tenkan: 9, kijun: 26, senkouB: 52, condition: 'above_cloud' },
+    params: [
+      { key: 'tenkan', label: 'Tenkan Period', type: 'number', min: 2, max: 100 },
+      { key: 'kijun', label: 'Kijun Period', type: 'number', min: 2, max: 100 },
+      { key: 'senkouB', label: 'Senkou B Period', type: 'number', min: 2, max: 200 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['above_cloud', 'below_cloud', 'in_cloud', 'tk_cross_above', 'tk_cross_below'] },
+    ],
+    summary: (p) => `Ichimoku ${(p.condition || 'above_cloud').replace(/_/g, ' ')}`,
+  },
+  VWAP: {
+    label: 'VWAP (rolling)', icon: '💧', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 20, condition: 'above' },
+    params: [
+      { key: 'period', label: 'Period', type: 'number', min: 2, max: 500 },
+      { key: 'condition', label: 'Price', type: 'select', options: ['above', 'below', 'cross_above', 'cross_below'] },
+    ],
+    summary: (p) => `Price ${(p.condition || 'above').replace(/_/g, ' ')} VWAP(${p.period})`,
+  },
+  STOCH_RSI: {
+    label: 'Stochastic RSI', icon: '〽', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { rsiPeriod: 14, stochPeriod: 14, kPeriod: 3, dPeriod: 3, condition: 'k_below', value: 20 },
+    params: [
+      { key: 'rsiPeriod', label: 'RSI Period', type: 'number', min: 2, max: 100 },
+      { key: 'stochPeriod', label: 'Stoch Period', type: 'number', min: 2, max: 100 },
+      { key: 'kPeriod', label: 'K Smoothing', type: 'number', min: 1, max: 50 },
+      { key: 'dPeriod', label: 'D Smoothing', type: 'number', min: 1, max: 50 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['k_cross_above_d', 'k_cross_below_d', 'k_below', 'k_above', 'kd_both_below', 'kd_both_above'] },
+      { key: 'value', label: 'Level', type: 'number', min: 0, max: 100 },
+    ],
+    summary: (p) => `StochRSI(${p.rsiPeriod},${p.stochPeriod}) ${(p.condition || 'k_below').replace(/_/g, ' ')} ${['k_cross_above_d', 'k_cross_below_d'].includes(p.condition) ? '' : p.value}`.trim(),
+  },
+  CCI: {
+    label: 'CCI', icon: '🌊', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 20, condition: 'above', value: 100 },
+    params: [
+      { key: 'period', label: 'Period', type: 'number', min: 2, max: 200 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['above', 'below', 'cross_above', 'cross_below'] },
+      { key: 'value', label: 'Level', type: 'number', min: -500, max: 500 },
+    ],
+    summary: (p) => `CCI(${p.period}) ${(p.condition || 'above').replace(/_/g, ' ')} ${p.value}`,
+  },
+  WILLIAMS_R: {
+    label: 'Williams %R', icon: '📉', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 14, condition: 'below', value: -80 },
+    params: [
+      { key: 'period', label: 'Period', type: 'number', min: 2, max: 200 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['above', 'below'] },
+      { key: 'value', label: 'Level', type: 'number', min: -100, max: 0 },
+    ],
+    summary: (p) => `Williams %R(${p.period}) ${p.condition} ${p.value}`,
+  },
+  MFI: {
+    label: 'MFI (money flow)', icon: '💵', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 14, condition: 'above', value: 80 },
+    params: [
+      { key: 'period', label: 'Period', type: 'number', min: 2, max: 200 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['above', 'below'] },
+      { key: 'value', label: 'Level', type: 'number', min: 0, max: 100 },
+    ],
+    summary: (p) => `MFI(${p.period}) ${p.condition} ${p.value}`,
+  },
+  OBV: {
+    label: 'OBV (on-balance volume)', icon: '📊', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { emaPeriod: 20, condition: 'above_ema' },
+    params: [
+      { key: 'emaPeriod', label: 'OBV EMA Period', type: 'number', min: 2, max: 200 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['above_ema', 'below_ema', 'rising', 'falling'] },
+    ],
+    summary: (p) => `OBV ${(p.condition || 'above_ema').replace(/_/g, ' ')}${(p.condition || 'above_ema').includes('ema') ? ` EMA(${p.emaPeriod})` : ''}`,
+  },
+  PSAR: {
+    label: 'Parabolic SAR', icon: '🎯', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { step: 0.02, max: 0.2, condition: 'bullish' },
+    params: [
+      { key: 'step', label: 'Step', type: 'number', min: 0.001, max: 1, step: 0.001 },
+      { key: 'max', label: 'Max', type: 'number', min: 0.01, max: 2, step: 0.01 },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['bullish', 'bearish', 'flip_bullish', 'flip_bearish'] },
+    ],
+    summary: (p) => `PSAR ${(p.condition || 'bullish').replace(/_/g, ' ')}`,
+  },
   CANDLE_PATTERN: {
     label: 'Candle Pattern', icon: '🕯', category: 'PRICE ACTION', zones: ['conditions'],
     defaults: { pattern: 'hammer' },
@@ -355,6 +466,63 @@ function blockToPine(block) {
       if (cond === 'kd_both_above') return `stochK > ${val} and stochD > ${val}`;
       return 'true';
     }
+    case 'ADX': return `adxVal ${pineOp(p.condition)} ${p.value}`;
+    case 'DMI': return p.direction === 'bearish' ? 'diMinus > diPlus' : 'diPlus > diMinus';
+    case 'SUPERTREND': {
+      const cond = p.condition || 'bullish';
+      if (cond === 'bullish') return 'stDir < 0';
+      if (cond === 'bearish') return 'stDir > 0';
+      if (cond === 'flip_bullish') return 'stDir < 0 and stDirPrev > 0';
+      if (cond === 'flip_bearish') return 'stDir > 0 and stDirPrev < 0';
+      return 'true';
+    }
+    case 'ICHIMOKU': {
+      const cond = p.condition || 'above_cloud';
+      if (cond === 'above_cloud') return 'close > math.max(ichiCloudA, ichiCloudB)';
+      if (cond === 'below_cloud') return 'close < math.min(ichiCloudA, ichiCloudB)';
+      if (cond === 'in_cloud') return 'close >= math.min(ichiCloudA, ichiCloudB) and close <= math.max(ichiCloudA, ichiCloudB)';
+      if (cond === 'tk_cross_above') return 'ta.crossover(ichiTenkan, ichiKijun)';
+      if (cond === 'tk_cross_below') return 'ta.crossunder(ichiTenkan, ichiKijun)';
+      return 'true';
+    }
+    case 'VWAP': {
+      if (p.condition === 'below') return 'close < vwapVal';
+      if (p.condition === 'cross_above') return 'ta.crossover(close, vwapVal)';
+      if (p.condition === 'cross_below') return 'ta.crossunder(close, vwapVal)';
+      return 'close > vwapVal';
+    }
+    case 'STOCH_RSI': {
+      const cond = p.condition || 'k_below';
+      const val = p.value ?? 20;
+      if (cond === 'k_cross_above_d') return 'ta.crossover(stochRsiK, stochRsiD)';
+      if (cond === 'k_cross_below_d') return 'ta.crossunder(stochRsiK, stochRsiD)';
+      if (cond === 'k_below') return `stochRsiK < ${val}`;
+      if (cond === 'k_above') return `stochRsiK > ${val}`;
+      if (cond === 'kd_both_below') return `stochRsiK < ${val} and stochRsiD < ${val}`;
+      if (cond === 'kd_both_above') return `stochRsiK > ${val} and stochRsiD > ${val}`;
+      return 'true';
+    }
+    case 'CCI': {
+      const val = p.value ?? 100;
+      if (p.condition === 'below') return `cciVal < ${val}`;
+      if (p.condition === 'cross_above') return `ta.crossover(cciVal, ${val})`;
+      if (p.condition === 'cross_below') return `ta.crossunder(cciVal, ${val})`;
+      return `cciVal > ${val}`;
+    }
+    case 'WILLIAMS_R': return p.condition === 'above' ? `wprVal > ${p.value}` : `wprVal < ${p.value}`;
+    case 'MFI': return p.condition === 'below' ? `mfiVal < ${p.value}` : `mfiVal > ${p.value}`;
+    case 'OBV': {
+      if (p.condition === 'below_ema') return 'obvVal < obvEma';
+      if (p.condition === 'rising') return 'obvVal > obvVal[1]';
+      if (p.condition === 'falling') return 'obvVal < obvVal[1]';
+      return 'obvVal > obvEma';
+    }
+    case 'PSAR': {
+      if (p.condition === 'bearish') return 'close < psarVal';
+      if (p.condition === 'flip_bullish') return 'close > psarVal and close[1] <= psarPrev';
+      if (p.condition === 'flip_bearish') return 'close < psarVal and close[1] >= psarPrev';
+      return 'close > psarVal';
+    }
     case 'CANDLE_PATTERN': {
       const pat = p.pattern || 'hammer';
       if (pat === 'doji') return 'math.abs(close - open) <= (high - low) * 0.1';
@@ -409,6 +577,43 @@ function generatePineScript(name, canvas) {
   const usesBB = allCondBlocks.some((b) => b.type === 'BB');
   const usesVol = allCondBlocks.some((b) => b.type === 'VOLUME_SPIKE');
   const usesStoch = allCondBlocks.some((b) => b.type === 'STOCHASTIC');
+  const usesADX = allCondBlocks.some((b) => ['ADX', 'DMI'].includes(b.type));
+  const adxBlock = allCondBlocks.find((b) => ['ADX', 'DMI'].includes(b.type));
+  const adxPeriod = adxBlock?.params.period || 14;
+  const supertrendBlock = allCondBlocks.find((b) => b.type === 'SUPERTREND');
+  const usesSupertrend = Boolean(supertrendBlock);
+  const supertrendPeriod = supertrendBlock?.params.period || 10;
+  const supertrendMultiplier = supertrendBlock?.params.multiplier || 3;
+  const ichimokuBlock = allCondBlocks.find((b) => b.type === 'ICHIMOKU');
+  const usesIchimoku = Boolean(ichimokuBlock);
+  const ichimokuTenkan = ichimokuBlock?.params.tenkan || 9;
+  const ichimokuKijun = ichimokuBlock?.params.kijun || 26;
+  const ichimokuSenkouB = ichimokuBlock?.params.senkouB || 52;
+  const vwapBlock = allCondBlocks.find((b) => b.type === 'VWAP');
+  const usesVWAP = Boolean(vwapBlock);
+  const vwapPeriod = vwapBlock?.params.period || 20;
+  const stochRsiBlock = allCondBlocks.find((b) => b.type === 'STOCH_RSI');
+  const usesStochRsi = Boolean(stochRsiBlock);
+  const stochRsiRsiPeriod = stochRsiBlock?.params.rsiPeriod || 14;
+  const stochRsiStochPeriod = stochRsiBlock?.params.stochPeriod || 14;
+  const stochRsiKPeriod = stochRsiBlock?.params.kPeriod || 3;
+  const stochRsiDPeriod = stochRsiBlock?.params.dPeriod || 3;
+  const cciBlock = allCondBlocks.find((b) => b.type === 'CCI');
+  const usesCCI = Boolean(cciBlock);
+  const cciPeriod = cciBlock?.params.period || 20;
+  const williamsBlock = allCondBlocks.find((b) => b.type === 'WILLIAMS_R');
+  const usesWilliams = Boolean(williamsBlock);
+  const williamsPeriod = williamsBlock?.params.period || 14;
+  const mfiBlock = allCondBlocks.find((b) => b.type === 'MFI');
+  const usesMFI = Boolean(mfiBlock);
+  const mfiPeriod = mfiBlock?.params.period || 14;
+  const obvBlock = allCondBlocks.find((b) => b.type === 'OBV');
+  const usesOBV = Boolean(obvBlock);
+  const obvEmaPeriod = obvBlock?.params.emaPeriod || 20;
+  const psarBlock = allCondBlocks.find((b) => b.type === 'PSAR');
+  const usesPSAR = Boolean(psarBlock);
+  const psarStep = psarBlock?.params.step || 0.02;
+  const psarMax = psarBlock?.params.max || 0.2;
   const emaPeriods = new Set();
   const smaPeriods = new Set();
   allCondBlocks.forEach((b) => {
@@ -466,6 +671,41 @@ function generatePineScript(name, canvas) {
     L.push(`stochD = ta.sma(stochK, ${dp})`);
     L.push('stochKPrev = stochK[1]');
     L.push('stochDPrev = stochD[1]');
+  }
+  if (usesADX) {
+    L.push(`[diPlus, diMinus, adxVal] = ta.dmi(${adxPeriod}, ${adxPeriod})`);
+  }
+  if (usesSupertrend) {
+    L.push(`[stValue, stDir] = ta.supertrend(${supertrendMultiplier}, ${supertrendPeriod})`);
+    L.push('stDirPrev = stDir[1]');
+  }
+  if (usesIchimoku) {
+    L.push(`ichiTenkan = (ta.highest(high, ${ichimokuTenkan}) + ta.lowest(low, ${ichimokuTenkan})) / 2`);
+    L.push(`ichiKijun = (ta.highest(high, ${ichimokuKijun}) + ta.lowest(low, ${ichimokuKijun})) / 2`);
+    L.push(`ichiSenkouB = (ta.highest(high, ${ichimokuSenkouB}) + ta.lowest(low, ${ichimokuSenkouB})) / 2`);
+    L.push('ichiSenkouA = (ichiTenkan + ichiKijun) / 2');
+    L.push(`ichiCloudA = ichiSenkouA[${ichimokuKijun}]`);
+    L.push(`ichiCloudB = ichiSenkouB[${ichimokuKijun}]`);
+  }
+  if (usesVWAP) {
+    L.push(`vwapVal = math.sum(hlc3 * volume, ${vwapPeriod}) / math.sum(volume, ${vwapPeriod})`);
+  }
+  if (usesStochRsi) {
+    L.push(`stochRsiBase = ta.rsi(close, ${stochRsiRsiPeriod})`);
+    L.push(`stochRsiRaw = ta.stoch(stochRsiBase, stochRsiBase, stochRsiBase, ${stochRsiStochPeriod})`);
+    L.push(`stochRsiK = ta.sma(stochRsiRaw, ${stochRsiKPeriod})`);
+    L.push(`stochRsiD = ta.sma(stochRsiK, ${stochRsiDPeriod})`);
+  }
+  if (usesCCI) L.push(`cciVal = ta.cci(close, ${cciPeriod})`);
+  if (usesWilliams) L.push(`wprVal = ta.wpr(${williamsPeriod})`);
+  if (usesMFI) L.push(`mfiVal = ta.mfi(hlc3, ${mfiPeriod})`);
+  if (usesOBV) {
+    L.push('obvVal = ta.obv');
+    L.push(`obvEma = ta.ema(obvVal, ${obvEmaPeriod})`);
+  }
+  if (usesPSAR) {
+    L.push(`psarVal = ta.sar(${psarStep}, ${psarStep}, ${psarMax})`);
+    L.push('psarPrev = psarVal[1]');
   }
   if (mtfTfSet.size > 0) {
     L.push('// ── Multi-Timeframe Trends ──');
@@ -851,6 +1091,19 @@ function StrategyContent() {
     if (!s) return;
     applyStrategy(s);
   }, [strategies, applyStrategy]);
+
+  // Deep link from the Strategies studio: /strategy?load=<id> opens that saved
+  // strategy straight into the canvas (used by "Configure" / "Open builder").
+  const deepLinkApplied = useRef(false);
+  useEffect(() => {
+    if (deepLinkApplied.current || !strategies.length) return;
+    const id = new URLSearchParams(window.location.search).get('load');
+    if (!id) return;
+    deepLinkApplied.current = true;
+    stratLoad(id);
+    // Drop the query param so a later refresh doesn't re-apply a stale id.
+    window.history.replaceState({}, '', window.location.pathname);
+  }, [strategies, stratLoad]);
 
   const stratNew = useCallback(() => {
     setCurrentStrategyId(null);
@@ -1577,6 +1830,7 @@ function StrategyContent() {
                         type={p.type || 'text'}
                         min={p.min}
                         max={p.max}
+                        step={p.step}
                         placeholder={p.placeholder}
                         value={editValues[p.key] ?? ''}
                         onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}
