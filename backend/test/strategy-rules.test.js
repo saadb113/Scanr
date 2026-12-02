@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { __test } = require('../strategyBot');
-const { evaluateBlock, blockSummary, getNeededPeriods } = __test;
+const { evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks, blockSummary, getNeededPeriods } = __test;
 
 function candlesFor(count, highFn, lowFn, closeFn = (i) => 100) {
     return Array.from({ length: count }, (_, i) => ({
@@ -191,4 +191,12 @@ test('every strategy condition evaluates true and false correctly', () => {
     assert.equal(periods.indicatorParams.stochKPeriod, 21);
     assert.equal(periods.indicatorParams.stochDPeriod, 5);
     assert.deepEqual(periods.emaPeriods, [9, 21]);
+
+    const trueBlock  = { type: 'RSI', params: { condition: '<', value: 30 } };
+    const falseBlock = { type: 'RSI', params: { condition: '<', value: 10 } };
+    assert.equal(evaluateConditionBlocks([trueBlock, trueBlock], ind), true, 'AND conditions');
+    assert.equal(evaluateConditionBlocks([trueBlock, falseBlock], ind), false, 'AND with false');
+    assert.equal(evaluateConditionBlocks([trueBlock, { ...falseBlock, operator: 'OR' }], ind), true, 'OR with true');
+    assert.equal(evaluateFilterBlocks([trueBlock, trueBlock], ind), true, 'all filters pass');
+    assert.equal(evaluateFilterBlocks([trueBlock, falseBlock], ind), false, 'one filter fails');
 });
