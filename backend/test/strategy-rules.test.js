@@ -6,6 +6,7 @@ const { __test } = require('../strategyBot');
 const {
     evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
     blockSummary, getNeededPeriods, resolveProtection,
+    findExitAction, calculateQuantity, isWithinTradingHours, getTrend,
 } = __test;
 
 function candlesFor(count, highFn, lowFn, closeFn = (i) => 100) {
@@ -210,11 +211,13 @@ test('every strategy condition evaluates true and false correctly', () => {
 
     // Custom periods must reach the indicator calculator.
     const periods = getNeededPeriods([
+        { type: 'RSI', params: { period: 21 } },
         { type: 'ATR', params: { period: 7 } },
         { type: 'BB', params: { period: 50 } },
         { type: 'STOCHASTIC', params: { kPeriod: 21, dPeriod: 5 } },
         { type: 'EMA_CROSS', params: { maType: 'EMA', fastPeriod: 9, slowPeriod: 21 } },
     ]);
+    assert.equal(periods.indicatorParams.rsiPeriod, 21);
     assert.equal(periods.indicatorParams.atrPeriod, 7);
     assert.equal(periods.indicatorParams.bbPeriod, 50);
     assert.equal(periods.indicatorParams.stochKPeriod, 21);
@@ -228,6 +231,169 @@ test('every strategy condition evaluates true and false correctly', () => {
     assert.equal(evaluateConditionBlocks([trueBlock, { ...falseBlock, operator: 'OR' }], ind), true, 'OR with true');
     assert.equal(evaluateFilterBlocks([trueBlock, trueBlock], ind), true, 'all filters pass');
     assert.equal(evaluateFilterBlocks([trueBlock, falseBlock], ind), false, 'one filter fails');
+});
+
+test('every condition variant evaluates correctly', () => {
+    const ind = baseInd();
+
+    // RSI comparison operators
+    check('RSI <', { type: 'RSI', params: { condition: '<', value: 25 } }, ind, false);
+    check('RSI <=', { type: 'RSI', params: { condition: '<=', value: 25 } }, ind, true);
+    check('RSI >', { type: 'RSI', params: { condition: '>', value: 25 } }, ind, false);
+    check('RSI >=', { type: 'RSI', params: { condition: '>=', value: 25 } }, ind, true);
+    check('RSI =', { type: 'RSI', params: { condition: '=', value: 25 } }, ind, true);
+
+    // SMA variants of the MA blocks
+    const smaInd = { ...ind, emas: {}, smas: { 9: 110, 21: 100, 50: 105 } };
+    check('MA_CROSS SMA above', { type: 'MA_CROSS', params: { maType: 'SMA', fastPeriod: 9, slowPeriod: 21, direction: 'above' } }, smaInd, true);
+    check('EMA_CROSS SMA below', { type: 'EMA_CROSS', params: { maType: 'SMA', fastPeriod: 9, slowPeriod: 21, direction: 'below' } }, smaInd, false);
+    check('PRICE_MA SMA above', { type: 'PRICE_MA', params: { maType: 'SMA', period: 50, direction: 'above' } }, { ...smaInd, price: 110 }, true);
+    check('PRICE_MA invalid direction fails closed', { type: 'PRICE_MA', params: { maType: 'SMA', period: 50, direction: 'sideways' } }, smaInd, false);
+    check('EMA_CROSS invalid direction fails closed', { type: 'EMA_CROSS', params: { fastPeriod: 9, slowPeriod: 21, direction: 'sideways' } }, smaInd, false);
+
+    // MACD invalid variants fail closed
+    check('MACD_CROSS invalid direction fails closed', { type: 'MACD_CROSS', params: { direction: 'sideways' } }, ind, false);
+    check('MACD_HIST invalid condition fails closed', { type: 'MACD_HIST', params: { condition: 'sideways' } }, ind, false);
+
+    // Stochastic variants
+    const stochInd = (over = {}) => ({ ...ind, stoch: { k: 30, d: 20, prevK: 10, prevD: 15, ...over } });
+    check('STOCH k_cross_above_d', { type: 'STOCHASTIC', params: { condition: 'k_cross_above_d' } }, stochInd(), true);
+    check('STOCH k_cross_below_d', { type: 'STOCHASTIC', params: { condition: 'k_cross_below_d' } }, stochInd({ k: 10, d: 20, prevK: 30, prevD: 15 }), true);
+    check('STOCH kd_both_below', { type: 'STOCHASTIC', params: { condition: 'kd_both_below', value: 35 } }, stochInd(), true);
+    check('STOCH kd_both_above', { type: 'STOCHASTIC', params: { condition: 'kd_both_above', value: 15 } }, stochInd(), true);
+    check('STOCH invalid condition fails closed', { type: 'STOCHASTIC', params: { condition: 'sideways' } }, stochInd(), false);
+
+    // Stochastic RSI variants
+    const stochRsiInd = (over = {}) => ({ ...ind, stochRsi: { k: 30, d: 20, prevK: 10, prevD: 15, ...over } });
+    check('STOCH_RSI k_cross_above_d', { type: 'STOCH_RSI', params: { condition: 'k_cross_above_d' } }, stochRsiInd(), true);
+    check('STOCH_RSI k_cross_below_d', { type: 'STOCH_RSI', params: { condition: 'k_cross_below_d' } }, stochRsiInd({ k: 10, d: 20, prevK: 30, prevD: 15 }), true);
+    check('STOCH_RSI kd_both_below', { type: 'STOCH_RSI', params: { condition: 'kd_both_below', value: 35 } }, stochRsiInd(), true);
+    check('STOCH_RSI kd_both_above', { type: 'STOCH_RSI', params: { condition: 'kd_both_above', value: 15 } }, stochRsiInd(), true);
+    check('STOCH_RSI invalid condition fails closed', { type: 'STOCH_RSI', params: { condition: 'sideways' } }, stochRsiInd(), false);
+
+    // VWAP cross below
+    const vwapDown = {
+        ...ind,
+        price: 95,
+        vwap: { value: 100, prev: 105 },
+        candles5m: [
+            { open: 100, high: 101, low: 99, close: 100, volume: 100 },
+            { open: 105, high: 111, low: 104, close: 110, volume: 100 },
+            { open: 95, high: 96, low: 94, close: 95, volume: 100 },
+        ],
+    };
+    check('VWAP cross_below', { type: 'VWAP', params: { condition: 'cross_below' } }, vwapDown, true);
+    check('VWAP invalid condition fails closed', { type: 'VWAP', params: { condition: 'sideways' } }, vwapDown, false);
+
+    // CCI cross below
+    check('CCI cross_below', { type: 'CCI', params: { condition: 'cross_below', value: 100 } }, { ...ind, cci: { value: 80, prev: 120 } }, true);
+    check('CCI invalid condition fails closed', { type: 'CCI', params: { condition: 'sideways' } }, ind, false);
+
+    // OBV falling + PSAR flip bearish
+    check('OBV falling', { type: 'OBV', params: { condition: 'falling' } }, { ...ind, obv: { obv: 170, prevObv: 180, ema: 150, prevEma: 140 } }, true);
+    check('PSAR flip bearish', { type: 'PSAR', params: { condition: 'flip_bearish' } }, { ...ind, psar: { trendUp: false, prevTrendUp: true } }, true);
+    check('PSAR invalid condition fails closed', { type: 'PSAR', params: { condition: 'sideways' } }, ind, false);
+
+    // Trend variants
+    check('TREND_4H neutral', { type: 'TREND_4H', params: { direction: 'neutral' } }, { ...ind, trend4h: 'neutral' }, true);
+    check('TREND_MTF any (neutral does not pass)', { type: 'TREND_MTF', params: { timeframe: '1h', direction: 'any' } }, { ...ind, trendMtf: { '1h': 'neutral', '4h': 'bullish' } }, false);
+    check('TREND_MTF any (bullish passes)', { type: 'TREND_MTF', params: { timeframe: '4h', direction: 'any' } }, { ...ind, trendMtf: { '1h': 'neutral', '4h': 'bullish' } }, true);
+    check('TREND_ALIGN partial', { type: 'TREND_ALIGN', params: { tfA: '1h', tfB: '4h', alignment: 'partial' } }, { ...ind, tradeDir: 'bullish', trendMtf: { '1h': 'bullish', '4h': 'bearish' } }, true);
+    check('TREND_ALIGN full fails when split', { type: 'TREND_ALIGN', params: { tfA: '1h', tfB: '4h', alignment: 'full' } }, { ...ind, tradeDir: 'bullish', trendMtf: { '1h': 'bullish', '4h': 'bearish' } }, false);
+
+    // DMI / Williams / MFI invalid variants fail closed
+    check('DMI invalid direction fails closed', { type: 'DMI', params: { direction: 'sideways' } }, ind, false);
+    check('WILLIAMS_R invalid condition fails closed', { type: 'WILLIAMS_R', params: { condition: 'sideways', value: -50 } }, ind, false);
+    check('MFI invalid condition fails closed', { type: 'MFI', params: { condition: 'sideways', value: 50 } }, ind, false);
+
+    // DAY_OF_WEEK accepts numeric arrays too
+    const pktDay = new Date(Date.now() + 5 * 3600000).getUTCDay();
+    check('DAY_OF_WEEK numeric true', { type: 'DAY_OF_WEEK', params: { days: [pktDay] } }, ind, true);
+    check('DAY_OF_WEEK numeric false', { type: 'DAY_OF_WEEK', params: { days: [(pktDay + 1) % 7] } }, ind, false);
+
+    // Multi-timeframe trend classification
+    const trendCandles = (step) => Array.from({ length: 80 }, (_, i) => ({
+        open: 100 + i * step, high: 101 + i * step, low: 99 + i * step,
+        close: 100 + i * step, volume: 100,
+    }));
+    assert.equal(getTrend(trendCandles(1)), 'bullish');
+    assert.equal(getTrend(trendCandles(-1)), 'bearish');
+    assert.equal(getTrend(trendCandles(0)), 'neutral');
+    assert.equal(getTrend(trendCandles(1).slice(0, 10)), 'neutral', 'short history is neutral');
+});
+
+test('every candle pattern is detected and rejected correctly', () => {
+    const mk = (open, high, low, close) => ({ open, high, low, close, volume: 100 });
+    const patternInd = (c1, c2, c3) => ({
+        ...baseInd(),
+        candles5m: [mk(...c1), mk(...c2), mk(...c3)],
+    });
+    const filler = [100, 101, 99, 100];
+
+    const cases = [
+        ['hammer', [100, 101.2, 97, 101]],
+        ['shooting_star', [101, 103, 99.8, 100]],
+        ['doji', [100, 105, 95, 100.1]],
+        ['bullish_engulfing', [99, 107, 98, 106], [105, 106, 99, 100]],
+        ['bearish_engulfing', [106, 107, 98, 99], [100, 106, 99, 105]],
+        ['morning_star', [99.5, 103.5, 99, 103], [99, 100, 98, 99.1], [105, 106, 99, 100]],
+        ['evening_star', [105, 105.5, 100.5, 101], [105, 106, 104, 104.9], [100, 106, 99, 105]],
+        ['pinbar', [100, 103, 99.9, 100.5]],
+    ];
+
+    for (const [pattern, c3, c2 = filler, c1 = filler] of cases) {
+        check(`pattern ${pattern}`, { type: 'CANDLE_PATTERN', params: { pattern } }, patternInd(c1, c2, c3), true);
+    }
+
+    const neutral = patternInd(filler, filler, [100, 100.2, 99.8, 100.1]);
+    check('pattern hammer false', { type: 'CANDLE_PATTERN', params: { pattern: 'hammer' } }, neutral, false);
+    check('pattern doji false', { type: 'CANDLE_PATTERN', params: { pattern: 'doji' } }, neutral, false);
+    check('pattern unknown fails closed', { type: 'CANDLE_PATTERN', params: { pattern: 'unicorn' } }, neutral, false);
+});
+
+test('exit actions, position sizing and trading hours are correct', () => {
+    const ind = baseInd();
+    const trueCond  = { type: 'RSI', params: { condition: '<', value: 30 } };
+    const falseCond = { type: 'RSI', params: { condition: '<', value: 10 } };
+    const exitAction = { type: 'EXIT_POSITION', params: {} };
+    const enterAction = { type: 'ENTER_LONG', params: {} };
+
+    const exitIf = { type: 'if', conditions: [trueCond], actions: [exitAction] };
+    const falseIf = { type: 'if', conditions: [falseCond], actions: [exitAction] };
+    const entryIf = { type: 'if', conditions: [trueCond], actions: [enterAction] };
+    const elseExit = { type: 'else', conditions: [], actions: [exitAction] };
+
+    assert.equal(findExitAction([exitIf], ind)?.block, exitIf, 'matching IF exit action');
+    assert.equal(findExitAction([falseIf], ind), null, 'non-matching IF exit action');
+    assert.equal(findExitAction([entryIf, elseExit], ind), null, 'ELSE must not run after a matched IF');
+    assert.equal(findExitAction([{ ...entryIf, conditions: [falseCond] }, elseExit], ind)?.block, elseExit, 'ELSE runs after an unmatched IF');
+    assert.equal(findExitAction([{ ...exitIf, conditions: [] }], ind), null, 'empty IF conditions fail closed');
+    const elseifExit = { type: 'elseif', conditions: [trueCond], actions: [exitAction] };
+    assert.equal(findExitAction([elseifExit], ind)?.block, elseifExit, 'ELSE IF exit action');
+
+    // Position sizing
+    assert.equal(calculateQuantity({ params: { type: 'fixed_usdt', value: 100 } }, 50), 2);
+    assert.equal(calculateQuantity({ params: { type: 'pct_capital', value: 10 } }, 50, 1000), 2);
+    assert.equal(calculateQuantity({ params: { type: 'pct_capital', value: 10 } }, 50), 0.01, 'missing balance fallback');
+    assert.equal(calculateQuantity(null, 50), 0.01, 'default size');
+
+    // Trading-hour windows, including overnight
+    assert.equal(isWithinTradingHours(8, 8, 18), true);
+    assert.equal(isWithinTradingHours(18, 8, 18), true);
+    assert.equal(isWithinTradingHours(12, 8, 18), true);
+    assert.equal(isWithinTradingHours(7, 8, 18), false);
+    assert.equal(isWithinTradingHours(19, 8, 18), false);
+    assert.equal(isWithinTradingHours(22, 22, 6), true);
+    assert.equal(isWithinTradingHours(23, 22, 6), true);
+    assert.equal(isWithinTradingHours(0, 22, 6), true);
+    assert.equal(isWithinTradingHours(6, 22, 6), true);
+    assert.equal(isWithinTradingHours(7, 22, 6), false);
+    assert.equal(isWithinTradingHours(21, 22, 6), false);
+
+    // Signal-level risk blocks summarize correctly
+    assert.match(blockSummary({ type: 'STOP_LOSS', params: { type: 'signal', value: 1 } }), /TradingView/);
+    assert.match(blockSummary({ type: 'TAKE_PROFIT', params: { type: 'signal' } }), /TradingView/);
+    assert.match(blockSummary({ type: 'STOP_LOSS', params: { type: 'points', value: 5 } }), /5 pts/);
 });
 
 test('SL/TP resolution uses TradingView levels only when requested', () => {

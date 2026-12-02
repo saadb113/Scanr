@@ -237,6 +237,11 @@ function fetchBybitKlines(symbol, interval, limit = 100) {
 }
 
 // ── Condition Evaluator ──────────────────────────────────────
+// Supports normal windows (08-18) and overnight windows (22-06).
+function isWithinTradingHours(hour, start, end) {
+    return start <= end ? (hour >= start && hour <= end) : (hour >= start || hour <= end);
+}
+
 function compareValue(val, op, threshold) {
     if (val == null) return false;
     switch (op) {
@@ -333,11 +338,24 @@ function blockSummary(block) {
         case 'ENTER_SHORT':   return `→ ENTER SHORT`;
         case 'EXIT_POSITION': return `→ EXIT POSITION`;
         case 'POSITION_SIZE': return `Position Size: ${p.value ?? 1}${p.type === 'fixed_usdt' ? ' USDT' : '% capital'}`;
-        case 'STOP_LOSS':     return p.type === 'rr' ? `SL: ${p.value ?? 1}× RR` : `SL: ${p.value ?? 1}% ${p.type || 'pct'}`;
-        case 'TAKE_PROFIT':   return p.type === 'rr' ? `TP: ${p.value ?? 2}× RR` : `TP: ${p.value ?? 2}% ${p.type || 'pct'}`;
+        case 'STOP_LOSS':     return p.type === 'signal' ? 'SL: from TradingView alert'
+            : p.type === 'rr' ? `SL: ${p.value ?? 1}× RR` : `SL: ${p.value ?? 1} pts`;
+        case 'TAKE_PROFIT':   return p.type === 'signal' ? 'TP: from TradingView alert'
+            : p.type === 'rr' ? `TP: ${p.value ?? 2}× RR` : `TP: ${p.value ?? 2} pts`;
         case 'ALERT_ONLY':    return `Alert Only`;
         default:              return block.type;
     }
+}
+
+// When a strategy contains two blocks of the same indicator with different
+// periods, calcIndicators only precomputes the last period. These helpers let
+// evaluateBlock compute the other variant on demand from the same candles.
+function candlesForCalc(ind) {
+    return Array.isArray(ind.candles5m) && ind.candles5m.length > 1 ? ind.candles5m : null;
+}
+function usesPrecomputed(ind, params) {
+    if (!ind.indicatorParams) return true;
+    return Object.entries(params).every(([key, value]) => ind.indicatorParams[key] === value);
 }
 
 function evaluateBlock(block, ind) {
@@ -345,31 +363,44 @@ function evaluateBlock(block, ind) {
         case 'RSI': {
             const op  = block.params.condition || '<';
             const thr = +(block.params.value ?? 30);
-            const result = compareValue(ind.rsi, op, thr);
-            ind._logMsgs?.push(`RSI ${ind.rsi?.toFixed(1)} ${op} ${thr} ${result ? '✓' : '✗'}`);
+            const period = +(block.params.period ?? 14);
+            const candles = candlesForCalc(ind);
+            const precomputed = usesPrecomputed(ind, { rsiPeriod: period }) || !candles;
+            const value = precomputed ? ind.rsi : calcRSI(candles.map((c) => c.close), period);
+            const result = compareValue(value, op, thr);
+            ind._logMsgs?.push(`RSI(${period}) ${value?.toFixed(1)} ${op} ${thr} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'RSI_CROSS': {
             const lvl = +(block.params.level ?? 50);
             const dir = block.params.direction || 'cross_above';
+            const period = +(block.params.period ?? 14);
+            const candles = candlesForCalc(ind);
+            const precomputed = usesPrecomputed(ind, { rsiPeriod: period }) || !candles;
+            const closes = precomputed ? null : candles.map((c) => c.close);
+            const value = precomputed ? ind.rsi : calcRSI(closes, period);
+            const prev = precomputed ? ind.prevRsi : calcRSI(closes.slice(0, -1), period);
             let result;
-            if (dir === 'cross_above') result = ind.prevRsi < lvl && ind.rsi >= lvl;
-            else if (dir === 'cross_below') result = ind.prevRsi > lvl && ind.rsi <= lvl;
+            if (dir === 'cross_above') result = prev < lvl && value >= lvl;
+            else if (dir === 'cross_below') result = prev > lvl && value <= lvl;
             else result = false;
-            ind._logMsgs?.push(`RSI ${dir === 'cross_above' ? '↑' : '↓'}${lvl}(${ind.rsi?.toFixed(1)}) ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`RSI(${period}) ${dir === 'cross_above' ? '↑' : '↓'}${lvl}(${value?.toFixed(1)}) ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'MACD_CROSS': {
-            const result = block.params.direction === 'bullish'
-                ? ind.macd.hist > 0 && ind.macd.histPrev <= 0
-                : ind.macd.hist < 0 && ind.macd.histPrev >= 0;
-            ind._logMsgs?.push(`MACD ${block.params.direction || 'bullish'} cross ${result ? '✓' : '✗'}`);
+            const dir = block.params.direction || 'bullish';
+            let result = false;
+            if (dir === 'bullish') result = ind.macd.hist > 0 && ind.macd.histPrev <= 0;
+            else if (dir === 'bearish') result = ind.macd.hist < 0 && ind.macd.histPrev >= 0;
+            ind._logMsgs?.push(`MACD ${dir} cross ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'MACD_HIST': {
-            const above  = (block.params.condition || 'above') === 'above';
-            const result = above ? ind.macd.hist > 0 : ind.macd.hist < 0;
-            ind._logMsgs?.push(`MACD hist ${above ? '> 0' : '< 0'}(${ind.macd.hist?.toFixed(4)}) ${result ? '✓' : '✗'}`);
+            const cond = block.params.condition || 'above';
+            let result = false;
+            if (cond === 'above') result = ind.macd.hist > 0;
+            else if (cond === 'below') result = ind.macd.hist < 0;
+            ind._logMsgs?.push(`MACD hist ${cond} 0(${ind.macd.hist?.toFixed(4)}) ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'EMA_CROSS':
@@ -380,8 +411,11 @@ function evaluateBlock(block, ind) {
             const lookup = maType === 'SMA' ? ind.smas : ind.emas;
             const fast   = lookup[fp], slow = lookup[sp];
             if (fast == null || slow == null) return false;
-            const result = block.params.direction === 'above' ? fast > slow : fast < slow;
-            ind._logMsgs?.push(`${maType}${fp} ${block.params.direction === 'above' ? 'above' : 'below'} ${maType}${sp} ${result ? '✓' : '✗'}`);
+            const dir = block.params.direction || 'above';
+            let result = false;
+            if (dir === 'above') result = fast > slow;
+            else if (dir === 'below') result = fast < slow;
+            ind._logMsgs?.push(`${maType}${fp} ${dir} ${maType}${sp} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'PRICE_EMA':
@@ -391,23 +425,36 @@ function evaluateBlock(block, ind) {
             const lookup = maType === 'SMA' ? ind.smas : ind.emas;
             const ma     = lookup[p];
             if (ma == null) return false;
-            const result = block.params.direction === 'above' ? ind.price > ma : ind.price < ma;
-            ind._logMsgs?.push(`Price ${block.params.direction === 'below' ? 'below' : 'above'} ${maType}${p}(${ma?.toFixed(2)}) ${result ? '✓' : '✗'}`);
+            const dir = block.params.direction || 'above';
+            let result = false;
+            if (dir === 'above') result = ind.price > ma;
+            else if (dir === 'below') result = ind.price < ma;
+            ind._logMsgs?.push(`Price ${dir} ${maType}${p}(${ma?.toFixed(2)}) ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'BB': {
             const cond = block.params.condition || 'below_lower';
-            const bb = ind.bb || {};
+            const period = +(block.params.period ?? 20);
+            const candles = candlesForCalc(ind);
+            const bb = (usesPrecomputed(ind, { bbPeriod: period }) || !candles)
+                ? (ind.bb || {})
+                : calcBollingerBands(candles.map((c) => c.close), period, 2);
             let result = false;
             if (cond === 'above_upper') result = bb.upper != null && ind.price > bb.upper;
             else if (cond === 'below_lower') result = bb.lower != null && ind.price < bb.lower;
-            ind._logMsgs?.push(`BB ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`BB(${period}) ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'STOCHASTIC': {
             const cond = block.params.condition || 'k_below';
             const val  = +(block.params.value ?? 20);
-            const { k, d, prevK, prevD } = ind.stoch;
+            const kPeriod = +(block.params.kPeriod ?? 14);
+            const dPeriod = +(block.params.dPeriod ?? 3);
+            const candles = candlesForCalc(ind);
+            const stoch = (usesPrecomputed(ind, { stochKPeriod: kPeriod, stochDPeriod: dPeriod }) || !candles)
+                ? ind.stoch
+                : calcStochastic(candles, kPeriod, dPeriod);
+            const { k, d, prevK, prevD } = stoch;
             let result;
             switch (cond) {
                 case 'k_cross_above_d': result = prevK < prevD && k >= d; break;
@@ -424,23 +471,41 @@ function evaluateBlock(block, ind) {
         case 'ADX': {
             const op     = block.params.condition || '>';
             const thr    = +(block.params.value ?? 25);
-            const value  = ind.adx?.adx ?? 0;
+            const period = +(block.params.period ?? 14);
+            const candles = candlesForCalc(ind);
+            const adxData = (usesPrecomputed(ind, { adxPeriod: period }) || !candles)
+                ? ind.adx
+                : calcADX(candles, period);
+            const value  = adxData?.adx ?? 0;
             const result = compareValue(value, op, thr);
-            ind._logMsgs?.push(`ADX ${value.toFixed(1)} ${op} ${thr} ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`ADX(${period}) ${value.toFixed(1)} ${op} ${thr} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'DMI': {
             const dir   = block.params.direction || 'bullish';
-            const plus  = ind.adx?.plusDI ?? 0;
-            const minus = ind.adx?.minusDI ?? 0;
-            const result = dir === 'bearish' ? minus > plus : plus > minus;
+            const period = +(block.params.period ?? 14);
+            const candles = candlesForCalc(ind);
+            const adxData = (usesPrecomputed(ind, { adxPeriod: period }) || !candles)
+                ? ind.adx
+                : calcADX(candles, period);
+            const plus  = adxData?.plusDI ?? 0;
+            const minus = adxData?.minusDI ?? 0;
+            let result = false;
+            if (dir === 'bullish') result = plus > minus;
+            else if (dir === 'bearish') result = minus > plus;
             ind._logMsgs?.push(`DMI +${plus.toFixed(1)} / -${minus.toFixed(1)} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'SUPERTREND': {
             const cond = block.params.condition || 'bullish';
-            const dir  = ind.supertrend?.direction;
-            const prev = ind.supertrend?.prevDirection;
+            const period = +(block.params.period ?? 10);
+            const multiplier = +(block.params.multiplier ?? 3);
+            const candles = candlesForCalc(ind);
+            const st = (usesPrecomputed(ind, { supertrendPeriod: period, supertrendMultiplier: multiplier }) || !candles)
+                ? ind.supertrend
+                : calcSupertrend(candles, period, multiplier);
+            const dir  = st?.direction;
+            const prev = st?.prevDirection;
             let result = false;
             if (cond === 'bullish') result = dir === 'bullish';
             else if (cond === 'bearish') result = dir === 'bearish';
@@ -450,8 +515,16 @@ function evaluateBlock(block, ind) {
             return result;
         }
         case 'ICHIMOKU': {
-            const ich  = ind.ichimoku || {};
             const cond = block.params.condition || 'above_cloud';
+            const tenkan = +(block.params.tenkan ?? 9);
+            const kijun = +(block.params.kijun ?? 26);
+            const senkouB = +(block.params.senkouB ?? 52);
+            const candles = candlesForCalc(ind);
+            const ich = (usesPrecomputed(ind, {
+                ichimokuTenkan: tenkan, ichimokuKijun: kijun, ichimokuSenkouB: senkouB,
+            }) || !candles)
+                ? (ind.ichimoku || {})
+                : calcIchimoku(candles, tenkan, kijun, senkouB);
             let result = false;
             if (cond === 'tk_cross_above') {
                 result = ich.prevTenkan != null && ich.prevKijun != null && ich.prevTenkan <= ich.prevKijun && ich.tenkan > ich.kijun;
@@ -469,8 +542,13 @@ function evaluateBlock(block, ind) {
         }
         case 'VWAP': {
             const cond = block.params.condition || 'above';
-            const vwap = ind.vwap?.value;
-            const prev = ind.vwap?.prev;
+            const period = +(block.params.period ?? 20);
+            const candles = candlesForCalc(ind);
+            const vwapData = (usesPrecomputed(ind, { vwapPeriod: period }) || !candles)
+                ? ind.vwap
+                : calcVWAP(candles, period);
+            const vwap = vwapData?.value;
+            const prev = vwapData?.prev;
             const closes = ind.candles5m || [];
             const prevPrice = closes.length >= 2 ? closes[closes.length - 2].close : null;
             if (vwap == null) return false;
@@ -485,7 +563,17 @@ function evaluateBlock(block, ind) {
         case 'STOCH_RSI': {
             const cond = block.params.condition || 'k_below';
             const val  = +(block.params.value ?? 20);
-            const st   = ind.stochRsi || { k: 50, d: 50, prevK: 50, prevD: 50 };
+            const rsiPeriod = +(block.params.rsiPeriod ?? 14);
+            const stochPeriod = +(block.params.stochPeriod ?? 14);
+            const kPeriod = +(block.params.kPeriod ?? 3);
+            const dPeriod = +(block.params.dPeriod ?? 3);
+            const candles = candlesForCalc(ind);
+            const st = (usesPrecomputed(ind, {
+                stochRsiRsiPeriod: rsiPeriod, stochRsiStochPeriod: stochPeriod,
+                stochRsiKPeriod: kPeriod, stochRsiDPeriod: dPeriod,
+            }) || !candles)
+                ? (ind.stochRsi || { k: 50, d: 50, prevK: 50, prevD: 50 })
+                : calcStochRSI(candles, rsiPeriod, stochPeriod, kPeriod, dPeriod);
             let result = false;
             if (cond === 'k_cross_above_d') result = st.prevK < st.prevD && st.k >= st.d;
             else if (cond === 'k_cross_below_d') result = st.prevK > st.prevD && st.k <= st.d;
@@ -499,7 +587,11 @@ function evaluateBlock(block, ind) {
         case 'CCI': {
             const cond = block.params.condition || 'above';
             const val  = +(block.params.value ?? 100);
-            const cci  = ind.cci || { value: 0, prev: 0 };
+            const period = +(block.params.period ?? 20);
+            const candles = candlesForCalc(ind);
+            const cci = (usesPrecomputed(ind, { cciPeriod: period }) || !candles)
+                ? (ind.cci || { value: 0, prev: 0 })
+                : calcCCI(candles, period);
             let result = false;
             if (cond === 'above') result = cci.value > val;
             else if (cond === 'below') result = cci.value < val;
@@ -511,22 +603,38 @@ function evaluateBlock(block, ind) {
         case 'WILLIAMS_R': {
             const cond = block.params.condition || 'below';
             const val  = +(block.params.value ?? -80);
-            const wr   = ind.williamsR || { value: -50, prev: -50 };
-            const result = compareValue(wr.value, cond === 'below' ? '<' : '>', val);
+            const period = +(block.params.period ?? 14);
+            const candles = candlesForCalc(ind);
+            const wr = (usesPrecomputed(ind, { williamsPeriod: period }) || !candles)
+                ? (ind.williamsR || { value: -50, prev: -50 })
+                : calcWilliamsR(candles, period);
+            let result = false;
+            if (cond === 'below') result = wr.value < val;
+            else if (cond === 'above') result = wr.value > val;
             ind._logMsgs?.push(`Williams %R ${wr.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'MFI': {
             const cond = block.params.condition || 'above';
             const val  = +(block.params.value ?? 80);
-            const mfi  = ind.mfi || { value: 50, prev: 50 };
-            const result = compareValue(mfi.value, cond === 'below' ? '<' : '>', val);
+            const period = +(block.params.period ?? 14);
+            const candles = candlesForCalc(ind);
+            const mfi = (usesPrecomputed(ind, { mfiPeriod: period }) || !candles)
+                ? (ind.mfi || { value: 50, prev: 50 })
+                : calcMFI(candles, period);
+            let result = false;
+            if (cond === 'below') result = mfi.value < val;
+            else if (cond === 'above') result = mfi.value > val;
             ind._logMsgs?.push(`MFI ${mfi.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'OBV': {
             const cond = block.params.condition || 'above_ema';
-            const obv  = ind.obv || { obv: 0, prevObv: 0, ema: 0 };
+            const period = +(block.params.emaPeriod ?? 20);
+            const candles = candlesForCalc(ind);
+            const obv = (usesPrecomputed(ind, { obvEmaPeriod: period }) || !candles)
+                ? (ind.obv || { obv: 0, prevObv: 0, ema: 0 })
+                : calcOBV(candles, period);
             let result = false;
             if (cond === 'above_ema') result = obv.obv > obv.ema;
             else if (cond === 'below_ema') result = obv.obv < obv.ema;
@@ -537,7 +645,12 @@ function evaluateBlock(block, ind) {
         }
         case 'PSAR': {
             const cond = block.params.condition || 'bullish';
-            const psar = ind.psar || { trendUp: true, prevTrendUp: true };
+            const step = +(block.params.step ?? 0.02);
+            const max = +(block.params.max ?? 0.2);
+            const candles = candlesForCalc(ind);
+            const psar = (usesPrecomputed(ind, { psarStep: step, psarMax: max }) || !candles)
+                ? (ind.psar || { trendUp: true, prevTrendUp: true })
+                : calcPSAR(candles, step, max);
             let result = false;
             if (cond === 'bullish') result = psar.trendUp === true;
             else if (cond === 'bearish') result = psar.trendUp === false;
@@ -555,8 +668,13 @@ function evaluateBlock(block, ind) {
         case 'ATR': {
             const op     = block.params.condition || '>';
             const thr    = +(block.params.value ?? 0);
-            const result = compareValue(ind.atr, op, thr);
-            ind._logMsgs?.push(`ATR ${ind.atr?.toFixed(2)} ${op} ${thr} ${result ? '✓' : '✗'}`);
+            const period = +(block.params.period ?? 14);
+            const candles = candlesForCalc(ind);
+            const value = (usesPrecomputed(ind, { atrPeriod: period }) || !candles)
+                ? ind.atr
+                : calcATR(candles, period);
+            const result = compareValue(value, op, thr);
+            ind._logMsgs?.push(`ATR(${period}) ${value?.toFixed(2)} ${op} ${thr} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'TREND_4H': {
@@ -631,8 +749,7 @@ function evaluateBlock(block, ind) {
             const hour   = pkt.getUTCHours();
             const start  = +(block.params.startHour ?? 8);
             const end    = +(block.params.endHour ?? 18);
-            // Support overnight windows such as 22:00–06:00.
-            const result = start <= end ? (hour >= start && hour <= end) : (hour >= start || hour <= end);
+            const result = isWithinTradingHours(hour, start, end);
             const pktStr = `${String(pkt.getUTCHours()).padStart(2,'0')}:${String(pkt.getUTCMinutes()).padStart(2,'0')} PKT`;
             ind._logMsgs?.push(`${pktStr} ∈ [${start}:00-${end}:00] ${result ? '✓' : '✗'}`);
             return result;
@@ -687,6 +804,30 @@ function evaluateConditionBlocks(blocks, ind) {
     return result;
 }
 
+// Find an IF / ELSE-IF / ELSE branch whose action list contains EXIT_POSITION.
+// The branch chain stops at the first matching IF, exactly like the entry
+// chain, so an ELSE cannot fire after an earlier branch already matched.
+function findExitAction(ifBlocks, ind) {
+    let chainMatched = false;
+    for (const ifBlock of ifBlocks || []) {
+        const actions = ifBlock.actions || [];
+        const hasExitAction = actions.some((b) => b.type === 'EXIT_POSITION');
+        let condMet;
+
+        if (ifBlock.type === 'else') {
+            condMet = !chainMatched;
+        } else {
+            condMet = evaluateConditionBlocks(ifBlock.conditions || [], ind);
+        }
+        if (!condMet) continue;
+
+        chainMatched = true;
+        if (hasExitAction) return { block: ifBlock, reason: 'exit-action' };
+        break; // matched a branch without an exit action — chain is done
+    }
+    return null;
+}
+
 // ── Per-coin indicators ──────────────────────────────────────
 // _debugFirstScan tracks whether the one-time indicator debug log has fired
 const _debugFirstScan = new Set();
@@ -708,6 +849,7 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     const closes = candles.map(c => c.close);
 
     const ip = {
+        rsiPeriod: 14,
         atrPeriod: 14,
         stochKPeriod: 14,
         stochDPeriod: 3,
@@ -733,8 +875,8 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
         ...indicatorParams,
     };
 
-    const rsi    = calcRSI(closes);
-    const prevRsi = calcRSI(closes.slice(0, -1));
+    const rsi    = calcRSI(closes, ip.rsiPeriod);
+    const prevRsi = calcRSI(closes.slice(0, -1), ip.rsiPeriod);
     const macd   = calcMACD(closes);
     const atr    = calcATR(candles, ip.atrPeriod);
     const price  = closes[closes.length - 1] ?? 0;
@@ -775,6 +917,7 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     return {
         price, rsi, prevRsi, macd, atr, volumeRatio, emas, smas, stoch, bb,
         adx, supertrend, ichimoku, vwap, stochRsi, cci, williamsR, mfi, obv, psar,
+        indicatorParams: ip,
         trend4h:  getTrend(c4h),
         trend1h:  getTrend(c1h),
         trendMtf,
@@ -788,6 +931,7 @@ function getNeededPeriods(allBlocks) {
     const mtfTimeframes = new Set();
     const indicatorParams = {};
     for (const b of allBlocks) {
+        if (b.type === 'RSI' || b.type === 'RSI_CROSS') indicatorParams.rsiPeriod = +(b.params.period ?? 14);
         if (b.type === 'ATR') indicatorParams.atrPeriod = +(b.params.period ?? 14);
         if (b.type === 'BB') indicatorParams.bbPeriod = +(b.params.period ?? 20);
         if (b.type === 'STOCHASTIC') {
@@ -908,6 +1052,25 @@ function resolveProtection(side, price, atr, actions, signal = null) {
     return { sl, tp };
 }
 
+// Position-size maths, kept pure for tests. `fixed_usdt` spends a fixed
+// notional; `pct_capital` spends a percentage of the supplied balance.
+function calculateQuantity(sizeBlock, price, balance = null) {
+    if (!(price > 0)) return 0.01;
+    if (!sizeBlock) return 0.01;
+
+    const type = sizeBlock.params.type || 'pct_capital';
+    const value = +(sizeBlock.params.value ?? 1);
+    let qty;
+    if (type === 'USDT' || type === 'fixed_usdt') {
+        qty = value / price;
+    } else if (balance != null) {
+        qty = (balance * value / 100) / price;
+    } else {
+        return 0.01;
+    }
+    return Number.isFinite(qty) && qty > 0 ? parseFloat(qty.toFixed(6)) : 0;
+}
+
 // ── Order placement ──────────────────────────────────────────
 async function placeOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
     const sizeBlock = getSizeBlock(actions);
@@ -917,9 +1080,8 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
     let qty = 0.01;
     if (sizeBlock) {
         const t = sizeBlock.params.type || 'pct_capital';
-        const v = +(sizeBlock.params.value ?? 1);
         if (t === 'USDT' || t === 'fixed_usdt') {
-            qty = parseFloat((v / price).toFixed(6));
+            qty = calculateQuantity(sizeBlock, price);
         } else {
             // % of capital — fetch balance
             try {
@@ -928,7 +1090,7 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
                     'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }
                 );
                 const bal = +balRes?.result?.list?.[0]?.totalAvailableBalance ?? 100;
-                qty = parseFloat(((bal * v / 100) / price).toFixed(6));
+                qty = calculateQuantity(sizeBlock, price, bal);
             } catch (_) { qty = 0.01; }
         }
     }
@@ -1191,6 +1353,37 @@ async function checkClosedTrades(userId, store, strategyId) {
     }
 }
 
+// Close an open strategy position and update the local trade/PnL record.
+// Returns true when the position was actually closed (or alerted in alert-only
+// mode), false when the exchange close failed and the trade should be retried.
+async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, alertOnly, reason) {
+    addLog(userId, 'signal', `${symbol} — ${reason}, closing position`);
+    emit(userId, 'strategy:conditions_met', { symbol, side: 'EXIT', conditions: reason });
+
+    if (alertOnly) {
+        await consumeExternalSignal(ind._pendingSignal, strategyId);
+        return true;
+    }
+
+    try {
+        // Close the actual Bybit position size, not a default 0.01 order.
+        const result = await closeExternalPosition(userId, symbol);
+        if (!result.closed) throw new Error('No matching Bybit position found.');
+        const exitPrice = result.price || ind.price;
+        const pnl = (exitPrice - openPos.entryPrice) * (openPos.quantity || 0) * (openPos.side === 'LONG' ? 1 : -1);
+        await BotTrade.updateOne(
+            { _id: openPos._id },
+            { status: 'closed', closedAt: new Date(), exitPrice, pnl }
+        );
+        await consumeExternalSignal(ind._pendingSignal, strategyId);
+        addLog(userId, 'trade', `${symbol} exit filled @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT`);
+        return true;
+    } catch (e) {
+        addLog(userId, 'error', `Exit order failed ${symbol}: ${e.message}`);
+        return false;
+    }
+}
+
 // ── Scan cycle ───────────────────────────────────────────────
 async function runScanCycle(userId) {
     const bot = bots.get(userId);
@@ -1319,38 +1512,37 @@ async function runScanCycle(userId) {
                     (signal) => String(signal.symbol).toUpperCase() === sym
                 );
                 const openPos = await BotTrade.findOne({ userId, strategyId: bot.strategyId, symbol: sym, status: 'open' });
-                if (openPos && exitConditions.length > 0) {
+                if (openPos) {
                     ind.tradeDir = openPos.side === 'SHORT' ? 'bearish' : 'bullish';
-                    ind._pendingSignal = null;
-                    const exitMet = evaluateConditionBlocks(exitConditions, ind);
-                    if (exitMet) {
-                        addLog(userId, 'signal', `${sym} — exit condition met, closing position`);
-                        emit(userId, 'strategy:conditions_met', { symbol: sym, side: 'EXIT', conditions: 'exit' });
-                        if (alertOnly) {
-                            await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
-                        } else {
-                            try {
-                                // Close the actual Bybit position size, not a default 0.01 order.
-                                const result = await closeExternalPosition(userId, sym);
-                                if (!result.closed) throw new Error('No matching Bybit position found.');
-                                const exitPrice = result.price || ind.price;
-                                const pnl = (exitPrice - openPos.entryPrice) * (openPos.quantity || 0) * (openPos.side === 'LONG' ? 1 : -1);
-                                await BotTrade.updateOne(
-                                    { _id: openPos._id },
-                                    { status: 'closed', closedAt: new Date(), exitPrice, pnl }
-                                );
-                                await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
-                                addLog(userId, 'trade', `${sym} exit filled @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT`);
-                                foundSignals++;
-                            } catch (e) {
-                                addLog(userId, 'error', `Exit order failed ${sym}: ${e.message}`);
-                            }
+                    let exitReason = null;
+
+                    // 1) Dedicated Exit Conditions zone.
+                    if (exitConditions.length > 0) {
+                        ind._pendingSignal = null;
+                        ind._logMsgs = [];
+                        if (evaluateConditionBlocks(exitConditions, ind)) {
+                            exitReason = 'exit-conditions';
                         }
+                        ind._logMsgs = [];
+                    }
+
+                    // 2) EXIT_POSITION action inside an IF / ELSE-IF / ELSE block.
+                    if (!exitReason) {
+                        ind._pendingSignal = null;
+                        ind._logMsgs = [];
+                        const exitAction = findExitAction(ifBlocks, ind);
+                        if (exitAction) exitReason = exitAction.reason;
+                        ind._logMsgs = [];
+                    }
+
+                    if (exitReason) {
+                        const closed = await closeStrategyPosition(
+                            userId, bot.strategyId, sym, openPos, ind, alertOnly, exitReason
+                        );
+                        if (closed) foundSignals++;
                     }
                     continue; // Already in a trade — skip entry logic
                 }
-
-                if (openPos) continue; // Has open position but no exit conditions to evaluate
 
                 // Skip entry if any Bybit position is open (one at a time rule)
                 if (hasOpenPosition) {
@@ -1399,6 +1591,13 @@ async function runScanCycle(userId) {
                     const actions  = ifBlock.actions || [];
                     const dirBlock = actions.find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
                     const isAlertOnly = actions.some(b => b.type === 'ALERT_ONLY') || alertOnly;
+                    const isExitAction = actions.some(b => b.type === 'EXIT_POSITION');
+
+                    if (!dirBlock && isExitAction) {
+                        addLog(userId, 'info', `${sym} matched an exit action but no position is open — nothing to do`);
+                        matched = true;
+                        break;
+                    }
 
                     if (!dirBlock && !isAlertOnly) {
                         addLog(userId, 'warn', `${sym} matched ${ifBlock.type.toUpperCase()} but has no entry action — skipping`);
@@ -1716,7 +1915,9 @@ module.exports = {
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
     __test: {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
-        blockSummary, getNeededPeriods, calcIndicators, findExternalSignal, resolveProtection,
+        blockSummary, getNeededPeriods, calcIndicators, findExternalSignal,
+        findExitAction, resolveProtection, calculateQuantity, isWithinTradingHours,
+        getTrend, runScanCycle, bots,
     },
 };
 

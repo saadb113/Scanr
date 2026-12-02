@@ -102,6 +102,8 @@ test('indicator maths match independent references', async () => {
 
     const rsi = ti.RSI.calculate({ period: 14, values: closes }).at(-1);
     close(ind.calcRSI(closes, 14), rsi, 0.01, 'RSI');
+    const rsi21 = ti.RSI.calculate({ period: 21, values: closes }).at(-1);
+    close(ind.calcRSI(closes, 21), rsi21, 0.01, 'RSI 21');
 
     const macd = ti.MACD.calculate({
         values: closes, fastPeriod: 12, slowPeriod: 26, signalPeriod: 9,
@@ -113,6 +115,9 @@ test('indicator maths match independent references', async () => {
     close(ourMacd.hist, macd.histogram, 1e-8, 'MACD histogram');
 
     close(ind.calcATR(candles, 14), ti.ATR.calculate({ high: highs, low: lows, close: closes, period: 14 }).at(-1), 1e-8, 'ATR');
+
+    const avgVol = volumes.slice(-21, -1).reduce((a, b) => a + b, 0) / 20;
+    close(ind.calcVolumeRatio(candles, 20), volumes.at(-1) / avgVol, 1e-8, 'Volume ratio');
 
     const bb = ti.BollingerBands.calculate({ period: 20, stdDev: 2, values: closes }).at(-1);
     const ourBb = ind.calcBollingerBands(closes, 20, 2);
