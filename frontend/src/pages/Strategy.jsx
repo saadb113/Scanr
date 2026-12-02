@@ -289,7 +289,7 @@ const BLOCK_DEFS = {
     params: [
       { key: 'signal', label: 'Alert name (blank = any)', type: 'text', placeholder: 'e.g. squeeze' },
       { key: 'direction', label: 'Signal', type: 'select', options: ['buy', 'sell', 'close', 'any'] },
-      { key: 'maxAge', label: 'Max age (minutes)', type: 'number', min: 1, max: 60 },
+      { key: 'maxAge', label: 'Max age (minutes, ≤10)', type: 'number', min: 1, max: 10 },
     ],
     summary: (p) => `TradingView${p.signal ? ` "${p.signal}"` : ''} ${(p.direction || 'any').toUpperCase()} signal`,
   },

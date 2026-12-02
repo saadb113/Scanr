@@ -49,7 +49,7 @@ FILTER / CONDITION blocks (zone: filters and/or conditions)
   TREND_ALIGN         { tfA, tfB, alignment "full"|"partial" }
   TRADING_HOURS       { startHour 0-23, endHour 0-23 }                                   // filters only
   DAY_OF_WEEK         { days "Mon,Tue,Wed,Thu,Fri" }                                     // filters only
-  TRADINGVIEW_SIGNAL  { signal "alert-name", direction "buy"|"sell"|"close"|"any", maxAge 1-60 } // fed by the TradingView webhook
+  TRADINGVIEW_SIGNAL  { signal "alert-name", direction "buy"|"sell"|"close"|"any", maxAge 1-10 } // fed by the TradingView webhook
 
 ACTION / RISK blocks (zone: actions only)
   ENTER_LONG          { }
