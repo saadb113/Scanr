@@ -306,7 +306,7 @@ function calcIchimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod
     if (n < tenkanPeriod + kijunPeriod + 1) {
         return {
             tenkan: null, kijun: null, prevTenkan: null, prevKijun: null,
-            senkouA: null, senkouB: null,
+            senkouA: null, senkouB: null, cloudA: null, cloudB: null,
         };
     }
 
@@ -316,15 +316,20 @@ function calcIchimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod
     const prevTenkan = midpoint(candles, tenkanPeriod, i - 1);
     const prevKijun  = midpoint(candles, kijunPeriod, i - 1);
 
-    // The cloud plotted at the current candle was calculated `kijunPeriod`
-    // bars ago, so compare price with those shifted spans.
+    // Raw spans match TradingView's ta.ichimoku() values at the current bar.
+    const senkouA = (tenkan + kijun) / 2;
+    const senkouB = midpoint(candles, senkouBPeriod, i);
+
+    // The cloud drawn on the current candle was projected from `kijunPeriod`
+    // bars ago. Keep those shifted values separately so "above/below cloud"
+    // compares price with what the trader actually sees.
     const shifted = i - kijunPeriod;
-    const senkouA = shifted >= 0
+    const cloudA = shifted >= 0
         ? (midpoint(candles, tenkanPeriod, shifted) + midpoint(candles, kijunPeriod, shifted)) / 2
         : null;
-    const senkouB = shifted >= 0 ? midpoint(candles, senkouBPeriod, shifted) : null;
+    const cloudB = shifted >= 0 ? midpoint(candles, senkouBPeriod, shifted) : null;
 
-    return { tenkan, kijun, prevTenkan, prevKijun, senkouA, senkouB };
+    return { tenkan, kijun, prevTenkan, prevKijun, senkouA, senkouB, cloudA, cloudB };
 }
 
 // ── VWAP (rolling) ───────────────────────────────────────────
@@ -475,45 +480,42 @@ function calcPSAR(candles, step = 0.02, max = 0.2) {
         return { sar: null, prevSar: null, trendUp: true, prevTrendUp: true };
     }
 
-    let trendUp  = true;
-    let af       = step;
-    let extreme  = candles[0].high;
-    let sar      = candles[0].low;
-    let prevSar  = sar;
+    let trendUp = true;
+    let accel   = step;
+    let extreme = candles[0].high;
+    let sar     = candles[0].low;
+    let prevSar = sar;
     let prevTrendUp = trendUp;
 
     for (let i = 1; i < candles.length; i++) {
+        const curr     = candles[i];
+        const prev     = candles[i - 1];
+        const furthest = i >= 2 ? candles[i - 2] : candles[i - 1];
+
         prevSar     = sar;
         prevTrendUp = trendUp;
 
-        sar = sar + af * (extreme - sar);
+        sar = sar + accel * (extreme - sar);
 
         if (trendUp) {
-            if (candles[i].low < sar) {
-                trendUp = false;
-                sar     = extreme;
-                extreme = candles[i].low;
-                af      = step;
-            } else {
-                if (candles[i].high > extreme) {
-                    extreme = candles[i].high;
-                    af      = Math.min(max, af + step);
-                }
-                sar = Math.min(sar, candles[i - 1].low, candles[i].low);
+            sar = Math.min(sar, furthest.low, prev.low);
+            if (curr.high > extreme) {
+                extreme = curr.high;
+                accel   = Math.min(accel + step, max);
             }
         } else {
-            if (candles[i].high > sar) {
-                trendUp = true;
-                sar     = extreme;
-                extreme = candles[i].high;
-                af      = step;
-            } else {
-                if (candles[i].low < extreme) {
-                    extreme = candles[i].low;
-                    af      = Math.min(max, af + step);
-                }
-                sar = Math.max(sar, candles[i - 1].high, candles[i].high);
+            sar = Math.max(sar, furthest.high, prev.high);
+            if (curr.low < extreme) {
+                extreme = curr.low;
+                accel   = Math.min(accel + step, max);
             }
+        }
+
+        if ((trendUp && curr.low < sar) || (!trendUp && curr.high > sar)) {
+            accel   = step;
+            sar     = extreme;
+            trendUp = !trendUp;
+            extreme = trendUp ? curr.high : curr.low;
         }
     }
 

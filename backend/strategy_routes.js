@@ -110,10 +110,22 @@ router.post('/close-trade/:tradeId', async (req, res) => {
 // PUT /api/strategy/:id — update
 router.put('/:id', async (req, res) => {
     try {
+        // Never let a client change ownership or activation through a plain
+        // update. Activation is controlled by /activate and /stop.
+        const allowedFields = [
+            'name', 'blocks', 'pineScript', 'coins', 'timeframe', 'scanInterval',
+            'maxTradesPerDay', 'dailyDrawdownLimit', 'tradingHoursFrom',
+            'tradingHoursTo', 'exchange',
+        ];
+        const update = {};
+        for (const field of allowedFields) {
+            if (req.body[field] !== undefined) update[field] = req.body[field];
+        }
+
         const s = await Strategy.findOneAndUpdate(
             { _id: req.params.id, userId: req.session.userId },
-            { $set: req.body },
-            { new: true }
+            { $set: update },
+            { new: true, runValidators: true }
         );
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
         res.json({ ok: true, strategy: s });

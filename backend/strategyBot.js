@@ -4,7 +4,6 @@ const https    = require('https');
 const crypto   = require('crypto');
 const { Strategy, BotTrade, BybitStore } = require('./models');
 const { Settings, BotLog }               = require('./models');
-const notifier                            = require('./notifier');
 const { sendStrategyBotAlert }            = require('./discordNotifier');
 const { sendStrategyBotAlert: sendTelegramStrategyBotAlert } = require('./telegramNotifier');
 const {
@@ -13,6 +12,7 @@ const {
     calcRSI,
     calcMACD,
     calcATR,
+    calcBollingerBands,
     calcStochastic,
     calcVolumeRatio,
     calcADX,
@@ -256,13 +256,15 @@ function blockSummary(block) {
         case 'RSI':           return `RSI(${p.period || 14}) ${p.condition || '<'} ${p.value ?? 30}`;
         case 'RSI_CROSS':     return `RSI cross ${p.direction === 'cross_above' ? 'above' : 'below'} ${p.level ?? 50}`;
         case 'MACD_CROSS':    return `MACD Cross ${p.direction || 'bullish'}`;
-        case 'MACD_HIST':     return `MACD Hist ${p.direction === 'above' ? '> 0' : '< 0'}`;
+        case 'MACD_HIST':     return `MACD Hist ${(p.condition || 'above') === 'above' ? '> 0' : '< 0'}`;
         case 'EMA_CROSS':
         case 'MA_CROSS':      return `${p.maType || 'EMA'}(${p.fastPeriod ?? 12}) ${p.direction === 'above' ? 'above' : 'below'} ${p.maType || 'EMA'}(${p.slowPeriod ?? 26})`;
         case 'PRICE_EMA':
         case 'PRICE_MA':      return `Price ${p.direction === 'below' ? 'below' : 'above'} ${p.maType || 'EMA'}(${p.period ?? 200})`;
         case 'ATR_FILTER':    return `ATR(${p.period || 14}) ${p.condition || '>'} ${p.value ?? 0}`;
         case 'VOLUME':        return `Volume(${p.period || 20}) ${p.condition || '>'} ${p.multiplier ?? 1}×avg`;
+        case 'BB':            return `Price ${(p.condition || 'below_lower').replace(/_/g, ' ')} BB(${p.period ?? 20})`;
+        case 'STOCHASTIC':    return `Stoch(${p.kPeriod ?? 14},${p.dPeriod ?? 3}) ${(p.condition || 'k_below').replace(/_/g, ' ')} ${p.value ?? 20}`;
         case 'ADX':           return `ADX(${p.period ?? 14}) ${p.condition || '>'} ${p.value ?? 25}`;
         case 'DMI':           return `${p.direction === 'bearish' ? '−DI > +DI' : '+DI > −DI'} (${p.period ?? 14})`;
         case 'SUPERTREND':    return `Supertrend(${p.period ?? 10}, ${p.multiplier ?? 3}) ${(p.condition || 'bullish').replace(/_/g, ' ')}`;
@@ -280,13 +282,13 @@ function blockSummary(block) {
         case 'HIGHER_HIGH':   return `Higher High formed`;
         case 'LOWER_LOW':     return `Lower Low formed`;
         case 'TREND_MTF':     return `Trend(${p.timeframe || '4h'}): ${p.direction || 'bullish'}`;
-        case 'TREND_ALIGN':   return `Trend Alignment: ${p.timeframeA || '1h'} + ${p.timeframeB || '4h'}`;
+        case 'TREND_ALIGN':   return `Trend Alignment: ${p.tfA || '1h'} + ${p.tfB || '4h'}`;
         case 'TRADING_HOURS': return `Trading Hours(PKT): ${p.startHour ?? 8}:00–${p.endHour ?? 18}:00`;
-        case 'DAY_OF_WEEK':   return `Day of Week: ${(p.days || []).join('/')}`;
+        case 'DAY_OF_WEEK':   return `Day of Week: ${Array.isArray(p.days) ? p.days.join('/') : (p.days || 'Mon-Fri')}`;
         case 'ENTER_LONG':    return `→ ENTER LONG`;
         case 'ENTER_SHORT':   return `→ ENTER SHORT`;
         case 'EXIT_POSITION': return `→ EXIT POSITION`;
-        case 'POSITION_SIZE': return `Position Size: ${p.value ?? 1}% capital`;
+        case 'POSITION_SIZE': return `Position Size: ${p.value ?? 1}${p.type === 'fixed_usdt' ? ' USDT' : '% capital'}`;
         case 'STOP_LOSS':     return p.type === 'rr' ? `SL: ${p.value ?? 1}× RR` : `SL: ${p.value ?? 1}% ${p.type || 'pct'}`;
         case 'TAKE_PROFIT':   return p.type === 'rr' ? `TP: ${p.value ?? 2}× RR` : `TP: ${p.value ?? 2}% ${p.type || 'pct'}`;
         case 'ALERT_ONLY':    return `Alert Only`;
@@ -321,8 +323,9 @@ function evaluateBlock(block, ind) {
             return result;
         }
         case 'MACD_HIST': {
-            const result = block.params.direction === 'above' ? ind.macd.hist > 0 : ind.macd.hist < 0;
-            ind._logMsgs?.push(`MACD hist ${block.params.direction === 'above' ? '> 0' : '< 0'}(${ind.macd.hist?.toFixed(4)}) ${result ? '✓' : '✗'}`);
+            const above  = (block.params.condition || 'above') === 'above';
+            const result = above ? ind.macd.hist > 0 : ind.macd.hist < 0;
+            ind._logMsgs?.push(`MACD hist ${above ? '> 0' : '< 0'}(${ind.macd.hist?.toFixed(4)}) ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'EMA_CROSS':
@@ -346,6 +349,15 @@ function evaluateBlock(block, ind) {
             if (ma == null) return false;
             const result = block.params.direction === 'above' ? ind.price > ma : ind.price < ma;
             ind._logMsgs?.push(`Price ${block.params.direction === 'below' ? 'below' : 'above'} ${maType}${p}(${ma?.toFixed(2)}) ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'BB': {
+            const cond = block.params.condition || 'below_lower';
+            const bb = ind.bb || {};
+            let result = false;
+            if (cond === 'above_upper') result = bb.upper != null && ind.price > bb.upper;
+            else if (cond === 'below_lower') result = bb.lower != null && ind.price < bb.lower;
+            ind._logMsgs?.push(`BB ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'STOCHASTIC': {
@@ -401,9 +413,9 @@ function evaluateBlock(block, ind) {
                 result = ich.prevTenkan != null && ich.prevKijun != null && ich.prevTenkan <= ich.prevKijun && ich.tenkan > ich.kijun;
             } else if (cond === 'tk_cross_below') {
                 result = ich.prevTenkan != null && ich.prevKijun != null && ich.prevTenkan >= ich.prevKijun && ich.tenkan < ich.kijun;
-            } else if (ich.senkouA != null && ich.senkouB != null) {
-                const top    = Math.max(ich.senkouA, ich.senkouB);
-                const bottom = Math.min(ich.senkouA, ich.senkouB);
+            } else if (ich.cloudA != null && ich.cloudB != null) {
+                const top    = Math.max(ich.cloudA, ich.cloudB);
+                const bottom = Math.min(ich.cloudA, ich.cloudB);
                 if (cond === 'above_cloud') result = ind.price > top;
                 else if (cond === 'below_cloud') result = ind.price < bottom;
                 else if (cond === 'in_cloud') result = ind.price >= bottom && ind.price <= top;
@@ -572,21 +584,38 @@ function evaluateBlock(block, ind) {
         }
         case 'TRADING_HOURS': {
             const pkt    = new Date(Date.now() + 5 * 3600000);
-            const hr     = pkt.getUTCHours() + pkt.getUTCMinutes() / 60;
+            const hour   = pkt.getUTCHours();
             const start  = +(block.params.startHour ?? 8);
             const end    = +(block.params.endHour ?? 18);
-            const result = hr >= start && hr <= end;
+            // Support overnight windows such as 22:00–06:00.
+            const result = start <= end ? (hour >= start && hour <= end) : (hour >= start || hour <= end);
             const pktStr = `${String(pkt.getUTCHours()).padStart(2,'0')}:${String(pkt.getUTCMinutes()).padStart(2,'0')} PKT`;
             ind._logMsgs?.push(`${pktStr} ∈ [${start}:00-${end}:00] ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'DAY_OF_WEEK': {
-            const days = block.params.days || [1, 2, 3, 4, 5];
-            const pkt  = new Date(Date.now() + 5 * 3600000);
-            return days.includes(pkt.getUTCDay());
+            const names = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+            const raw   = block.params.days;
+            let days;
+            if (Array.isArray(raw)) {
+                days = raw.map((value) => Number.isFinite(Number(value)) ? Number(value) : names[String(value).slice(0, 3).toLowerCase()]).filter((value) => value != null);
+            } else if (typeof raw === 'string' && raw.trim()) {
+                days = raw.split(',').map((part) => part.trim().toLowerCase()).map((part) => {
+                    const asNumber = Number(part);
+                    return Number.isFinite(asNumber) ? asNumber : names[part.slice(0, 3)];
+                }).filter((value) => value != null);
+            } else {
+                days = [1, 2, 3, 4, 5];
+            }
+            if (!days.length) days = [1, 2, 3, 4, 5];
+            const pkt = new Date(Date.now() + 5 * 3600000);
+            const result = days.includes(pkt.getUTCDay());
+            ind._logMsgs?.push(`Day ${pkt.getUTCDay()} ${result ? '✓' : '✗'}`);
+            return result;
         }
         default:
-            return true;
+            // Unknown/unsupported condition blocks must never pass silently.
+            return false;
     }
 }
 
@@ -626,15 +655,13 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     const c4h      = c4hRaw.slice(0, -1);
 
     const closes = candles.map(c => c.close);
-    const rsi    = calcRSI(closes);
-    const prevRsi = calcRSI(closes.slice(0, -1));
-    const macd   = calcMACD(closes);
-    const atr    = calcATR(candles);
-    const price  = closes[closes.length - 1] ?? 0;
-    const stoch  = calcStochastic(candles);
-    const volumeRatio = calcVolumeRatio(candles);
 
     const ip = {
+        atrPeriod: 14,
+        stochKPeriod: 14,
+        stochDPeriod: 3,
+        bbPeriod: 20,
+        bbStdDev: 2,
         adxPeriod: 14,
         supertrendPeriod: 10,
         supertrendMultiplier: 3,
@@ -654,6 +681,15 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
         psarMax: 0.2,
         ...indicatorParams,
     };
+
+    const rsi    = calcRSI(closes);
+    const prevRsi = calcRSI(closes.slice(0, -1));
+    const macd   = calcMACD(closes);
+    const atr    = calcATR(candles, ip.atrPeriod);
+    const price  = closes[closes.length - 1] ?? 0;
+    const stoch  = calcStochastic(candles, ip.stochKPeriod, ip.stochDPeriod);
+    const bb     = calcBollingerBands(closes, ip.bbPeriod, ip.bbStdDev);
+    const volumeRatio = calcVolumeRatio(candles);
 
     const adx        = calcADX(candles, ip.adxPeriod);
     const supertrend = calcSupertrend(candles, ip.supertrendPeriod, ip.supertrendMultiplier);
@@ -686,7 +722,7 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     }
 
     return {
-        price, rsi, prevRsi, macd, atr, volumeRatio, emas, smas, stoch,
+        price, rsi, prevRsi, macd, atr, volumeRatio, emas, smas, stoch, bb,
         adx, supertrend, ichimoku, vwap, stochRsi, cci, williamsR, mfi, obv, psar,
         trend4h:  getTrend(c4h),
         trend1h:  getTrend(c1h),
@@ -701,6 +737,12 @@ function getNeededPeriods(allBlocks) {
     const mtfTimeframes = new Set();
     const indicatorParams = {};
     for (const b of allBlocks) {
+        if (b.type === 'ATR') indicatorParams.atrPeriod = +(b.params.period ?? 14);
+        if (b.type === 'BB') indicatorParams.bbPeriod = +(b.params.period ?? 20);
+        if (b.type === 'STOCHASTIC') {
+            indicatorParams.stochKPeriod = +(b.params.kPeriod ?? 14);
+            indicatorParams.stochDPeriod = +(b.params.dPeriod ?? 3);
+        }
         if (b.type === 'ADX' || b.type === 'DMI') indicatorParams.adxPeriod = +(b.params.period ?? 14);
         if (b.type === 'SUPERTREND') {
             indicatorParams.supertrendPeriod = +(b.params.period ?? 10);
@@ -796,10 +838,10 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store) {
     // Calculate quantity (use 1% of capital default)
     let qty = 0.01;
     if (sizeBlock) {
-        const t = sizeBlock.params.type || '%';
+        const t = sizeBlock.params.type || 'pct_capital';
         const v = +(sizeBlock.params.value ?? 1);
-        if (t === 'USDT') {
-            qty = parseFloat((v / price).toFixed(3));
+        if (t === 'USDT' || t === 'fixed_usdt') {
+            qty = parseFloat((v / price).toFixed(6));
         } else {
             // % of capital — fetch balance
             try {
@@ -808,9 +850,13 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store) {
                     'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }
                 );
                 const bal = +balRes?.result?.list?.[0]?.totalAvailableBalance ?? 100;
-                qty = parseFloat(((bal * v / 100) / price).toFixed(3));
+                qty = parseFloat(((bal * v / 100) / price).toFixed(6));
             } catch (_) { qty = 0.01; }
         }
+    }
+
+    if (!Number.isFinite(qty) || qty <= 0) {
+        throw new Error('Calculated order quantity is zero. Increase position size or check the current price.');
     }
 
     const orderParams = {
@@ -990,6 +1036,20 @@ async function getTelegramBotSettings(userId) {
     } catch (_) { return null; }
 }
 
+async function sendStrategyAlert(userId, text) {
+    const webhook = await getStrategyBotWebhook(userId);
+    if (webhook) {
+        sendDiscordAlert(webhook, {
+            title: '🔔 Scanr Strategy Alert',
+            color: 0xf59e0b,
+            description: text,
+            timestamp: new Date().toISOString(),
+        }).catch(() => {});
+    }
+    const tg = await getTelegramBotSettings(userId);
+    if (tg) sendTelegramMessage(tg.botToken, tg.chatId, text).catch(() => {});
+}
+
 async function checkClosedTrades(userId, store, strategyId) {
     if (!store) return;
     const openTrades = await BotTrade.find({ userId, strategyId, status: 'open' }).lean().catch(() => []);
@@ -1116,19 +1176,14 @@ async function runScanCycle(userId) {
 
         const bybitHasPos = bybitPositions.length > 0;
         const openDbCount = await BotTrade.countDocuments({ userId, strategyId: bot.strategyId, status: 'open' }).catch(() => 0);
-        const dbHasPos    = openDbCount > 0;
 
-        let hasOpenPosition;
+        // Any live Bybit position blocks new entries, even if the local DB is
+        // missing a record. A live position is the safer source of truth.
+        const hasOpenPosition = posApiError ? true : bybitHasPos;
         if (posApiError) {
-            // API unavailable — default to SKIP to avoid double-entry risk
-            hasOpenPosition = true;
             addLog(userId, 'warn', `Bybit position API error — defaulting to SKIP (safe): ${posApiError}`);
-        } else if (!bybitHasPos && dbHasPos) {
-            // Mismatch: Bybit clear, but DB has open records → checkClosedTrades will reconcile
-            hasOpenPosition = false;
-            addLog(userId, 'warn', `Position flag mismatch — Bybit shows no position, clearing hasOpenPosition flag`);
-        } else {
-            hasOpenPosition = bybitHasPos && dbHasPos;
+        } else if (!bybitHasPos && openDbCount > 0) {
+            addLog(userId, 'warn', 'Position flag mismatch — Bybit shows no position; stale DB trade will be reconciled');
         }
 
         if (!posApiError) {
@@ -1156,24 +1211,36 @@ async function runScanCycle(userId) {
                 }
                 ind._logMsgs = [];
 
+                // Filters run before the IF blocks, so direction-aware filters
+                // (TREND_ALIGN) need the strategy's primary bias up front.
+                const primaryDirBlock = ifBlocks.flatMap(b => b.actions || []).find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
+                ind.tradeDir = primaryDirBlock?.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
+
                 // ── Filters ──
                 const passFilters = evaluateFilterBlocks(filters, ind);
                 ind._logMsgs = [];
                 if (!passFilters) continue;
 
                 // ── Check open position for exit conditions ──
-                const openPos = await BotTrade.findOne({ userId, symbol: sym, status: 'open' });
+                const openPos = await BotTrade.findOne({ userId, strategyId: bot.strategyId, symbol: sym, status: 'open' });
                 if (openPos && exitConditions.length > 0) {
+                    ind.tradeDir = openPos.side === 'SHORT' ? 'bearish' : 'bullish';
                     const exitMet = evaluateConditionBlocks(exitConditions, ind);
                     if (exitMet) {
                         addLog(userId, 'signal', `${sym} — exit condition met, closing position`);
                         emit(userId, 'strategy:conditions_met', { symbol: sym, side: 'EXIT', conditions: 'exit' });
                         if (!alertOnly) {
                             try {
-                                // Place a market close order (opposite side of open position)
-                                const closeSide = openPos.side === 'LONG' ? 'Sell' : 'Buy';
-                                await placeOrder(userId, sym, closeSide, ind.price, ind.atr, [{ type: 'EXIT_POSITION', params: {} }], store);
-                                await BotTrade.updateOne({ _id: openPos._id }, { status: 'closed', closedAt: new Date(), exitPrice: ind.price, pnl: 0 });
+                                // Close the actual Bybit position size, not a default 0.01 order.
+                                const result = await closeExternalPosition(userId, sym);
+                                if (!result.closed) throw new Error('No matching Bybit position found.');
+                                const exitPrice = result.price || ind.price;
+                                const pnl = (exitPrice - openPos.entryPrice) * (openPos.quantity || 0) * (openPos.side === 'LONG' ? 1 : -1);
+                                await BotTrade.updateOne(
+                                    { _id: openPos._id },
+                                    { status: 'closed', closedAt: new Date(), exitPrice, pnl }
+                                );
+                                addLog(userId, 'trade', `${sym} exit filled @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT`);
                                 foundSignals++;
                             } catch (e) {
                                 addLog(userId, 'error', `Exit order failed ${sym}: ${e.message}`);
@@ -1221,22 +1288,29 @@ async function runScanCycle(userId) {
                     const actions  = ifBlock.actions || [];
                     const dirBlock = actions.find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
                     const isAlertOnly = actions.some(b => b.type === 'ALERT_ONLY') || alertOnly;
-                    const side     = dirBlock?.type === 'ENTER_SHORT' ? 'Sell' : 'Buy';
-                    const dir      = side === 'Buy' ? 'LONG' : 'SHORT';
+
+                    if (!dirBlock && !isAlertOnly) {
+                        addLog(userId, 'warn', `${sym} matched ${ifBlock.type.toUpperCase()} but has no entry action — skipping`);
+                        matched = true;
+                        break;
+                    }
+
+                    const side = dirBlock?.type === 'ENTER_SHORT' ? 'Sell' : 'Buy';
+                    const dir  = side === 'Buy' ? 'LONG' : 'SHORT';
 
                     emit(userId, 'strategy:conditions_met', { symbol: sym, side: dir, conditions: blockEvalStr });
 
                     if (isAlertOnly) {
                         addLog(userId, 'signal', `${sym} matched ${ifBlock.type.toUpperCase()} (${blockEvalStr}) → alert-only`);
                         try {
-                            await notifier.sendAlert(userId, `🔔 STRATEGY ALERT — ${sym}\nStrategy: ${strategy.name}\nSignal: ${dir}\nBlock: ${ifBlock.type}\nPrice: ${ind.price}\n${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`);
+                            await sendStrategyAlert(userId, `🔔 STRATEGY ALERT — ${sym}\nStrategy: ${strategy.name}\nSignal: ${dir}\nBlock: ${ifBlock.type}\nPrice: ${ind.price}\n${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`);
                         } catch (_) {}
                         matched = true;
                         break;
                     }
 
                     // Guardrail: daily drawdown check (PKT midnight)
-                    const closedToday = await BotTrade.find({ userId, openedAt: { $gte: dayStart }, status: 'closed' }).lean();
+                    const closedToday = await BotTrade.find({ userId, strategyId: bot.strategyId, openedAt: { $gte: dayStart }, status: 'closed' }).lean();
                     const todayPnL    = closedToday.reduce((s, t) => s + (t.pnl || 0), 0);
                     const ddLimit     = strategy.dailyDrawdownLimit ?? 50;
                     const ddAbs       = Math.abs(todayPnL).toFixed(2);
@@ -1501,5 +1575,6 @@ async function closeTradeManually(userId, tradeId) {
 module.exports = {
     setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually,
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
-    __test: { evaluateBlock, blockSummary },
+    __test: { evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks, blockSummary, getNeededPeriods, calcIndicators },
 };
+
