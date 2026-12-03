@@ -382,7 +382,7 @@ function newId(prefix) {
 }
 
 function emptyIfBlocks() {
-  return [{ id: 'if_main', type: 'if', timeframe: '', conditions: [], actions: [], children: [] }];
+  return [{ id: 'if_main', type: 'if', timeframe: '5m', conditions: [], actions: [], children: [] }];
 }
 
 function normalizeBlock(b) {
@@ -397,11 +397,19 @@ function normalizeIfBlock(ib) {
   const out = { ...ib };
   out.id = out.id || newId('if');
   out.type = out.type || 'if';
-  out.timeframe = out.timeframe || '';
+  out.timeframe = out.timeframe || '5m';
   out.conditions = (out.conditions || []).map(normalizeBlock);
   out.actions = (out.actions || []).map(normalizeBlock);
   out.children = (out.children || []).map(normalizeIfBlock);
   return out;
+}
+
+function collectIfTimeframes(chain, set = new Set()) {
+  for (const block of chain || []) {
+    if (block.timeframe) set.add(block.timeframe);
+    collectIfTimeframes(block.children || [], set);
+  }
+  return set;
 }
 
 function findIfInChain(chain, id) {
@@ -427,15 +435,6 @@ function updateIfInChain(chain, id, updater) {
     if (block.id === id) return updater(block);
     return { ...block, children: updateIfInChain(block.children || [], id, updater) };
   });
-}
-
-function sanitizeIfTimeframes(canvas, allowed) {
-  const sanitize = (chain) => (chain || []).map((block) => ({
-    ...block,
-    timeframe: block.timeframe && !allowed.includes(block.timeframe) ? '' : (block.timeframe || ''),
-    children: sanitize(block.children || []),
-  }));
-  return { ...canvas, ifBlocks: sanitize(canvas.ifBlocks || []) };
 }
 
 function getZoneArray(canvas, zoneKey) {
@@ -942,7 +941,7 @@ function TradeRow({ trade: t, strategies, live, onClose }) {
 
 function IfBlockCard({
   ifb, idx, parentId, depth, canDelete,
-  activeTimeframes, primaryTimeframe, dragOverZone,
+  dragOverZone,
   onDragOverZone, onDragLeaveZone, onDropZone,
   onRemoveBlock, onToggleOperator, onEditBlock,
   onRemoveIf, onAddElseIf, onAddElse, onIfTimeframeChange,
@@ -950,7 +949,6 @@ function IfBlockCard({
   const typeLabel = ifb.type === 'if' ? '🔵 IF' : ifb.type === 'elseif' ? '🟡 ELSE IF' : '⚫ ELSE';
   const condZoneKey = `if:${ifb.id}:conditions`;
   const actZoneKey = `if:${ifb.id}:actions`;
-  const extraTimeframes = activeTimeframes.filter((tf) => tf !== primaryTimeframe);
 
   return (
     <div
@@ -963,12 +961,13 @@ function IfBlockCard({
           <select
             className="if-tf-sel"
             title="Timeframe for this IF block's conditions"
-            value={ifb.timeframe || ''}
+            value={ifb.timeframe || '5m'}
             onClick={(e) => e.stopPropagation()}
             onChange={(e) => onIfTimeframeChange(ifb.id, e.target.value)}
           >
-            <option value="">{primaryTimeframe} (primary)</option>
-            {extraTimeframes.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
+            {STRAT_TIMEFRAMES.map((tf) => (
+              <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>
+            ))}
           </select>
         )}
         <span className="if-depth-badge">L{depth}</span>
@@ -1034,8 +1033,6 @@ function IfBlockCard({
               blocks={ifb.children}
               parentId={ifb.id}
               depth={depth + 1}
-              activeTimeframes={activeTimeframes}
-              primaryTimeframe={primaryTimeframe}
               dragOverZone={dragOverZone}
               onDragOverZone={onDragOverZone}
               onDragLeaveZone={onDragLeaveZone}
@@ -1071,8 +1068,6 @@ function IfChain(props) {
         parentId={parentId}
         depth={depth}
         canDelete={!(depth === 1 && idx === 0)}
-        activeTimeframes={props.activeTimeframes}
-        primaryTimeframe={props.primaryTimeframe}
         dragOverZone={props.dragOverZone}
         onDragOverZone={props.onDragOverZone}
         onDragLeaveZone={props.onDragLeaveZone}
@@ -1102,7 +1097,6 @@ function StrategyContent() {
   const [stratName, setStratName] = useState('Untitled Strategy');
   const [coins, setCoins] = useState([]);
   const [timeframe, setTimeframe] = useState('5m');
-  const [extraTimeframes, setExtraTimeframes] = useState([]);
   const [scanInterval, setScanInterval] = useState('30');
   const [exchange, setExchange] = useState('bybit');
   const [defaultExchange, setDefaultExchange] = useState('bybit');
@@ -1325,7 +1319,6 @@ function StrategyContent() {
     setStratName(s.name || 'My Strategy');
     setCoins((s.coins || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean));
     setTimeframe(s.timeframe || '5m');
-    setExtraTimeframes((s.extraTimeframes || []).slice(0, 2));
     setScanInterval(String(s.scanInterval || 30));
     setExchange(s.exchange === 'binance' ? 'binance' : 'bybit');
     setMaxTrades(String(s.maxTradesPerDay || 3));
@@ -1376,7 +1369,6 @@ function StrategyContent() {
     setStratName('Untitled Strategy');
     setCoins([]);
     setTimeframe('5m');
-    setExtraTimeframes([]);
     setScanInterval('30');
     setExchange(defaultExchange);
     setMaxTrades('3');
@@ -1397,13 +1389,15 @@ function StrategyContent() {
   const stratSave = useCallback(async () => {
     const name = stratName.trim() || 'Untitled Strategy';
     const pineScript = generatePineScript(name, canvas);
+    const ifTimeframes = [...collectIfTimeframes(canvas.ifBlocks)];
     const body = {
       name,
       blocks: canvas,
       pineScript,
       coins,
-      timeframe,
-      extraTimeframes,
+      // The hidden primary is only a fallback for filters/exit conditions.
+      timeframe: ifTimeframes[0] || timeframe || '5m',
+      extraTimeframes: [],
       scanInterval: parseInt(scanInterval, 10) || 30,
       exchange,
       maxTradesPerDay: parseInt(maxTrades, 10) || 3,
@@ -1421,7 +1415,7 @@ function StrategyContent() {
         await doPostStrategy(body);
       }
     } catch (e) { window.alert('Save failed: ' + e.message); }
-  }, [stratName, canvas, coins, timeframe, extraTimeframes, scanInterval, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, showToast]);
+  }, [stratName, canvas, coins, timeframe, scanInterval, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, showToast]);
 
   const confirmOverwrite = useCallback(async () => {
     if (!overwrite) return;
@@ -1461,34 +1455,33 @@ function StrategyContent() {
     } catch (e) { window.alert('Error: ' + e.message); }
   }, [currentStrategyId, botActive, botStrategyId, stratName, stratLoad, stratNew, showToast]);
 
-  // ── Timeframe controls ──
-  const changePrimaryTimeframe = useCallback((value) => {
-    setTimeframe(value);
-    setExtraTimeframes((prev) => prev.filter((tf) => tf !== value).slice(0, 2));
-  }, []);
-
-  const changeExtraTimeframe = useCallback((index, value) => {
-    setExtraTimeframes((prev) => {
-      const next = [prev[0] || '', prev[1] || ''];
-      next[index] = value;
-      return [...new Set(next.filter((tf) => tf && tf !== timeframe))].slice(0, 2);
-    });
-  }, [timeframe]);
-
+  // ── IF timeframe controls ──
   const setIfTimeframe = useCallback((id, value) => {
+    const nextValue = value || '5m';
+    const current = findIfInChain(canvas.ifBlocks, id);
+    if (current?.timeframe === nextValue) return;
+
+    const others = new Set();
+    const walk = (chain) => {
+      for (const block of chain || []) {
+        if (block.id !== id && block.timeframe) others.add(block.timeframe);
+        walk(block.children || []);
+      }
+    };
+    walk(canvas.ifBlocks);
+    if (!others.has(nextValue) && others.size >= 3) {
+      showToast('Maximum 3 different timeframes per strategy');
+      return;
+    }
+
     setCanvas((prev) => ({
       ...prev,
       ifBlocks: updateIfInChain(prev.ifBlocks, id, (block) => ({
         ...block,
-        timeframe: value || '',
+        timeframe: nextValue,
       })),
     }));
-  }, []);
-
-  useEffect(() => {
-    const allowed = [timeframe, ...extraTimeframes];
-    setCanvas((prev) => sanitizeIfTimeframes(prev, allowed));
-  }, [timeframe, extraTimeframes]);
+  }, [canvas, showToast]);
 
   // ── Canvas block CRUD ──
   const handleBlockDrop = useCallback((zoneKey, blockType) => {
@@ -1505,7 +1498,7 @@ function StrategyContent() {
 
       const type = blockType === 'ELSE_IF' ? 'elseif' : blockType === 'ELSE' ? 'else' : 'if';
       const child = {
-        id: newId('if'), type, timeframe: '', conditions: [], actions: [], children: [],
+        id: newId('if'), type, timeframe: parent.timeframe || '5m', conditions: [], actions: [], children: [],
       };
       const children = [...(parent.children || [])];
       if (type === 'else') {
@@ -1558,7 +1551,7 @@ function StrategyContent() {
       const elseIdx = list.findIndex((b) => b.type === 'else');
       const insertAt = elseIdx >= 0 ? Math.min(afterIdx + 1, elseIdx) : afterIdx + 1;
       list.splice(insertAt, 0, {
-        id: newId('if'), type: 'elseif', timeframe: '', conditions: [], actions: [], children: [],
+        id: newId('if'), type: 'elseif', timeframe: list[0]?.timeframe || '5m', conditions: [], actions: [], children: [],
       });
       return list;
     };
@@ -1577,7 +1570,7 @@ function StrategyContent() {
     const append = (chain) => (chain || []).some((b) => b.type === 'else')
       ? chain
       : [...(chain || []), {
-        id: newId('if_else'), type: 'else', timeframe: '', conditions: [], actions: [], children: [],
+        id: newId('if_else'), type: 'else', timeframe: chain?.[0]?.timeframe || '5m', conditions: [], actions: [], children: [],
       }];
     setCanvas((prev) => ({
       ...prev,
@@ -1919,8 +1912,6 @@ function StrategyContent() {
     if (window.innerWidth <= 768 || ('ontouchstart' in window)) openMobilePicker(type);
   }
 
-  const activeTimeframes = [timeframe, ...extraTimeframes];
-
   return (
     <div className="strat-page">
       {/* ── Top bar ── */}
@@ -2041,32 +2032,6 @@ function StrategyContent() {
                 </div>
               </div>
               <div className="bot-field">
-                <label>Primary Timeframe</label>
-                <select className="strat-tf-sel" value={timeframe} onChange={(e) => changePrimaryTimeframe(e.target.value)}>
-                  {STRAT_TIMEFRAMES.map((tf) => (
-                    <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="bot-field">
-                <label>Extra Timeframe 1</label>
-                <select className="strat-tf-sel" value={extraTimeframes[0] || ''} onChange={(e) => changeExtraTimeframe(0, e.target.value)}>
-                  <option value="">None</option>
-                  {STRAT_TIMEFRAMES
-                    .filter((tf) => tf !== timeframe && tf !== extraTimeframes[1])
-                    .map((tf) => <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>)}
-                </select>
-              </div>
-              <div className="bot-field">
-                <label>Extra Timeframe 2</label>
-                <select className="strat-tf-sel" value={extraTimeframes[1] || ''} onChange={(e) => changeExtraTimeframe(1, e.target.value)}>
-                  <option value="">None</option>
-                  {STRAT_TIMEFRAMES
-                    .filter((tf) => tf !== timeframe && tf !== extraTimeframes[0])
-                    .map((tf) => <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>)}
-                </select>
-              </div>
-              <div className="bot-field">
                 <label>Check Every</label>
                 <select className="strat-tf-sel" value={scanInterval} onChange={(e) => setScanInterval(e.target.value)}>
                   {SCAN_INTERVALS.map((item) => (
@@ -2112,8 +2077,6 @@ function StrategyContent() {
             blocks={canvas.ifBlocks}
             parentId={null}
             depth={1}
-            activeTimeframes={activeTimeframes}
-            primaryTimeframe={timeframe}
             dragOverZone={dragOverZone}
             onDragOverZone={onDragOverZone}
             onDragLeaveZone={onDragLeaveZone}

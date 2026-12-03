@@ -6,7 +6,8 @@ const { __test } = require('../strategyBot');
 const {
     evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
     blockSummary, getNeededPeriods, resolveProtection,
-    findExitAction, findMatchingIfBranch, calculateQuantity, isWithinTradingHours, getTrend,
+    findExitAction, findMatchingIfBranch, calculateQuantity, isWithinTradingHours,
+    getTrend, getStrategyTimeframes,
 } = __test;
 
 function candlesFor(count, highFn, lowFn, closeFn = (i) => 100) {
@@ -469,6 +470,81 @@ test('nested IF chains use per-IF timeframes and fall back correctly', () => {
     };
     match = findMatchingIfBranch([deep], ind, { filters: [] });
     assert.equal(match.depth, 3, 'fourth level must not be evaluated');
+});
+
+test('nested IF indicators use the timeframe selected on each IF block', () => {
+    const frames = {
+        '15m': {
+            ...baseInd(), price: 200, rsi: 80,
+            cci: { value: 150, prev: 120 },
+            stoch: { k: 80, d: 75, prevK: 70, prevD: 60 },
+        },
+        '1m': {
+            ...baseInd(), price: 100, rsi: 20,
+            cci: { value: -150, prev: -120 },
+            stoch: { k: 10, d: 15, prevK: 5, prevD: 20 },
+        },
+        '5m': {
+            ...baseInd(), price: 150, rsi: 50,
+            cci: { value: -50, prev: -40 },
+            stoch: { k: 25, d: 22, prevK: 20, prevD: 18 },
+        },
+    };
+    const ind = { ...baseInd(), price: 175, byTimeframe: frames };
+    const enterLong = { type: 'ENTER_LONG', params: {} };
+    const enterShort = { type: 'ENTER_SHORT', params: {} };
+
+    const strategy = {
+        type: 'if',
+        timeframe: '15m',
+        conditions: [{ type: 'RSI', params: { condition: '>', value: 70 } }],
+        actions: [enterLong],
+        children: [{
+            type: 'if',
+            timeframe: '1m',
+            conditions: [{ type: 'CCI', params: { condition: 'below', value: -100 } }],
+            actions: [],
+            children: [{
+                type: 'if',
+                timeframe: '5m',
+                conditions: [{ type: 'STOCHASTIC', params: { condition: 'k_below', value: 30 } }],
+                actions: [enterShort],
+            }],
+        }],
+    };
+
+    let match = findMatchingIfBranch([strategy], ind, { filters: [] });
+    assert.equal(match.depth, 3);
+    assert.equal(match.ifBlock.actions[0].type, 'ENTER_SHORT');
+    assert.match(match.blockEvalStr, /^\[5m\]/, 'deepest branch reports its own timeframe');
+    assert.match(match.blockEvalStr, /Stoch/i, 'deepest condition uses the 5m stochastic value');
+
+    // The same 5m IF must fail when the 5m indicator is false, even if the
+    // 1m and 15m indicators are still true.
+    const falseFrame = {
+        ...strategy,
+        children: [{
+            ...strategy.children[0],
+            children: [{
+                ...strategy.children[0].children[0],
+                conditions: [{ type: 'STOCHASTIC', params: { condition: 'k_above', value: 80 } }],
+            }],
+        }],
+    };
+    match = findMatchingIfBranch([falseFrame], ind, { filters: [] });
+    assert.equal(match.depth, 1, 'false 5m condition falls back to the parent');
+    assert.equal(match.ifBlock.actions[0].type, 'ENTER_LONG');
+
+    // IF timeframes drive the computed set; stale extra timeframes are ignored.
+    assert.deepEqual(
+        getStrategyTimeframes({
+            timeframe: '5m',
+            extraTimeframes: ['1h'],
+            blocks: { ifBlocks: [strategy] },
+        }),
+        ['15m', '1m', '5m'],
+        'active timeframes come from IF blocks'
+    );
 });
 
 test('every candle pattern is detected and rejected correctly', () => {

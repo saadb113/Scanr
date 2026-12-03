@@ -915,7 +915,8 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
             view._pendingSignal = ind._pendingSignal;
             condMet = evaluateConditionBlocks(ifBlock.conditions || [], view);
             syncPendingSignal(ind, view);
-            blockEvalStr = (ind._logMsgs || []).join(' AND ') || ifBlock.type;
+            const conditionText = (ind._logMsgs || []).join(' AND ');
+            blockEvalStr = `[${ifBlock.timeframe || 'default'}] ${conditionText || ifBlock.type}`;
             ind._logMsgs = [];
         }
 
@@ -1772,12 +1773,17 @@ function collectIfConditions(chain, list) {
 }
 
 function getStrategyTimeframes(strategy) {
-    const set = new Set([
+    // IF-level timeframes are the source of truth once they exist. The
+    // strategy-level timeframe remains only as a fallback for legacy rules
+    // and filters/exit conditions.
+    const ifTimeframes = new Set();
+    collectIfTimeframes(strategy.blocks?.ifBlocks || [], ifTimeframes);
+    if (ifTimeframes.size > 0) return [...ifTimeframes].slice(0, 3);
+
+    return [...new Set([
         String(strategy.timeframe || '5m').toLowerCase(),
         ...(strategy.extraTimeframes || []).map((value) => String(value || '').toLowerCase()),
-    ].filter(Boolean));
-    collectIfTimeframes(strategy.blocks?.ifBlocks || [], set);
-    return [...set].slice(0, 3);
+    ].filter(Boolean))].slice(0, 3);
 }
 
 // ── Scan cycle ───────────────────────────────────────────────
@@ -2306,7 +2312,7 @@ module.exports = {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
         blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal,
         findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, isWithinTradingHours,
-        getTrend, runScanCycle, bots,
+        getTrend, getStrategyTimeframes, runScanCycle, bots,
         getBinanceStoreForUser, getExecutionStore, getExchangePositions,
         getBinancePositions, closeBinancePosition, placeBinanceOrder,
     },
