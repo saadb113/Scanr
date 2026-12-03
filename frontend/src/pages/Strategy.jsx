@@ -336,9 +336,21 @@ const BLOCK_DEFS = {
     ],
     summary: (p) => `Size: ${p.value}${p.type === 'pct_capital' ? '% capital' : ' USDT'}`,
   },
+  IF: {
+    label: 'IF Block', icon: '🔵', category: 'LOGIC', zones: ['nested'],
+    defaults: {}, params: [], summary: () => 'IF block',
+  },
+  ELSE_IF: {
+    label: 'ELSE IF Block', icon: '🟡', category: 'LOGIC', zones: ['nested'],
+    defaults: {}, params: [], summary: () => 'ELSE IF block',
+  },
+  ELSE: {
+    label: 'ELSE Block', icon: '⚫', category: 'LOGIC', zones: ['nested'],
+    defaults: {}, params: [], summary: () => 'ELSE block',
+  },
 };
 
-const LIB_CATEGORIES = ['INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'RISK'];
+const LIB_CATEGORIES = ['INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'LOGIC', 'RISK'];
 const STRAT_TIMEFRAMES = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d'];
 const SCAN_INTERVALS = [
   { value: '15', label: '15 seconds' },
@@ -370,7 +382,7 @@ function newId(prefix) {
 }
 
 function emptyIfBlocks() {
-  return [{ id: 'if_main', type: 'if', conditions: [], actions: [] }];
+  return [{ id: 'if_main', type: 'if', timeframe: '', conditions: [], actions: [], children: [] }];
 }
 
 function normalizeBlock(b) {
@@ -381,12 +393,48 @@ function normalizeBlock(b) {
   return out;
 }
 
+function normalizeIfBlock(ib) {
+  const out = { ...ib };
+  out.id = out.id || newId('if');
+  out.type = out.type || 'if';
+  out.timeframe = out.timeframe || '';
+  out.conditions = (out.conditions || []).map(normalizeBlock);
+  out.actions = (out.actions || []).map(normalizeBlock);
+  out.children = (out.children || []).map(normalizeIfBlock);
+  return out;
+}
+
+function findIfInChain(chain, id) {
+  for (const block of chain || []) {
+    if (block.id === id) return block;
+    const found = findIfInChain(block.children || [], id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function updateIfInChain(chain, id, updater) {
+  return (chain || []).map((block) => {
+    if (block.id === id) return updater(block);
+    return { ...block, children: updateIfInChain(block.children || [], id, updater) };
+  });
+}
+
+function sanitizeIfTimeframes(canvas, allowed) {
+  const sanitize = (chain) => (chain || []).map((block) => ({
+    ...block,
+    timeframe: block.timeframe && !allowed.includes(block.timeframe) ? '' : (block.timeframe || ''),
+    children: sanitize(block.children || []),
+  }));
+  return { ...canvas, ifBlocks: sanitize(canvas.ifBlocks || []) };
+}
+
 function getZoneArray(canvas, zoneKey) {
   if (zoneKey === 'filters') return canvas.filters;
   if (zoneKey === 'exit') return canvas.exitConditions;
   if (zoneKey.startsWith('if:')) {
     const parts = zoneKey.split(':');
-    const ifb = canvas.ifBlocks.find((b) => b.id === parts[1]);
+    const ifb = findIfInChain(canvas.ifBlocks, parts[1]);
     return ifb ? ifb[parts[2]] : null;
   }
   return null;
@@ -399,7 +447,10 @@ function setZoneArray(canvas, zoneKey, newArr) {
     const parts = zoneKey.split(':');
     return {
       ...canvas,
-      ifBlocks: canvas.ifBlocks.map((b) => (b.id === parts[1] ? { ...b, [parts[2]]: newArr } : b)),
+      ifBlocks: updateIfInChain(canvas.ifBlocks, parts[1], (block) => ({
+        ...block,
+        [parts[2]]: newArr,
+      })),
     };
   }
   return canvas;
@@ -410,10 +461,14 @@ function findBlockInCanvas(canvas, blockId) {
     { arr: canvas.filters, key: 'filters' },
     { arr: canvas.exitConditions, key: 'exit' },
   ];
-  canvas.ifBlocks.forEach((ifb) => {
-    zones.push({ arr: ifb.conditions, key: `if:${ifb.id}:conditions` });
-    zones.push({ arr: ifb.actions, key: `if:${ifb.id}:actions` });
-  });
+  const walk = (chain) => {
+    for (const ifb of chain || []) {
+      zones.push({ arr: ifb.conditions, key: `if:${ifb.id}:conditions` });
+      zones.push({ arr: ifb.actions, key: `if:${ifb.id}:actions` });
+      walk(ifb.children || []);
+    }
+  };
+  walk(canvas.ifBlocks);
   for (const { arr, key } of zones) {
     const block = arr.find((b) => b.id === blockId);
     if (block) return { block, zoneKey: key };
@@ -425,16 +480,35 @@ function computeMobileZones(blockType, canvas) {
   const def = BLOCK_DEFS[blockType];
   if (!def) return [];
   const zones = [];
+
+  if (def.zones.includes('nested')) {
+    const walk = (chain, depth) => {
+      for (const ifb of chain || []) {
+        if (depth < 3) {
+          const label = ifb.type === 'if' ? 'IF' : ifb.type === 'elseif' ? 'ELSE IF' : 'ELSE';
+          zones.push({ key: `nested:${ifb.id}:${depth}`, label: `🧩 Inside ${label} (depth ${depth + 1})` });
+        }
+        walk(ifb.children || [], depth + 1);
+      }
+    };
+    walk(canvas.ifBlocks, 1);
+    return zones;
+  }
+
   if (def.zones.includes('filters')) zones.push({ key: 'filters', label: '📋 Filters' });
-  canvas.ifBlocks.forEach((ifb, idx) => {
-    const typeLabel = ifb.type === 'if' ? 'IF' : ifb.type === 'elseif' ? `ELSE IF ${idx}` : 'ELSE';
-    if (ifb.type !== 'else' && def.zones.includes('conditions')) {
-      zones.push({ key: `if:${ifb.id}:conditions`, label: `🔵 ${typeLabel} — Conditions` });
+  const walk = (chain, depth) => {
+    for (const ifb of chain || []) {
+      const typeLabel = ifb.type === 'if' ? `IF${depth > 1 ? ` ${depth}` : ''}` : ifb.type === 'elseif' ? 'ELSE IF' : 'ELSE';
+      if (ifb.type !== 'else' && def.zones.includes('conditions')) {
+        zones.push({ key: `if:${ifb.id}:conditions`, label: `🔵 ${typeLabel} — Conditions` });
+      }
+      if (def.zones.includes('actions')) {
+        zones.push({ key: `if:${ifb.id}:actions`, label: `⚡ ${typeLabel} — Actions` });
+      }
+      walk(ifb.children || [], depth + 1);
     }
-    if (def.zones.includes('actions')) {
-      zones.push({ key: `if:${ifb.id}:actions`, label: `⚡ ${typeLabel} — Actions` });
-    }
-  });
+  };
+  walk(canvas.ifBlocks, 1);
   if (def.zones.includes('conditions')) zones.push({ key: 'exit', label: '🚪 Exit Conditions' });
   return zones;
 }
@@ -814,20 +888,12 @@ export default function Strategy() {
   );
 }
 
-function BlockCard({
-  block, idx, zoneKey, onRemove, onToggleOp, onEdit,
-  timeframes = [], primaryTimeframe = '5m', onTimeframeChange,
-}) {
+function BlockCard({ block, idx, zoneKey, onRemove, onToggleOp, onEdit }) {
   const def = BLOCK_DEFS[block.type];
   if (!def) return null;
   const isConditionZone = zoneKey === 'exit' || (zoneKey.startsWith('if:') && zoneKey.endsWith(':conditions'));
   const showOp = isConditionZone && idx > 0;
   const op = block.operator || 'AND';
-  const extraTimeframes = timeframes.filter((tf) => tf !== primaryTimeframe);
-  const canUseTimeframe = Boolean(onTimeframeChange)
-    && (def.category === 'INDICATORS' || def.category === 'PRICE ACTION')
-    && def.zones.some((zone) => zone === 'filters' || zone === 'conditions');
-  const selectedTimeframe = extraTimeframes.includes(block.timeframe) ? block.timeframe : '';
   return (
     <div className="strat-block-card" onClick={() => onEdit(zoneKey, block.id)}>
       {showOp && (
@@ -843,21 +909,6 @@ function BlockCard({
       <span className="bc-icon">{def.icon}</span>
       <span className="bc-label">{def.label}</span>
       <span className="bc-params">{def.summary(block.params)}</span>
-      {canUseTimeframe && extraTimeframes.length > 0 && (
-        <select
-          className="bc-tf"
-          title="Condition timeframe"
-          value={selectedTimeframe}
-          onClick={(e) => e.stopPropagation()}
-          onChange={(e) => {
-            e.stopPropagation();
-            onTimeframeChange(zoneKey, block.id, e.target.value);
-          }}
-        >
-          <option value="">{primaryTimeframe}</option>
-          {extraTimeframes.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
-        </select>
-      )}
       <button type="button" className="bc-remove" title="Remove" onClick={(e) => { e.stopPropagation(); onRemove(zoneKey, block.id); }}>✕</button>
     </div>
   );
@@ -888,6 +939,178 @@ function TradeRow({ trade: t, strategies, live, onClose }) {
       <td>{isOpen && <button type="button" className="hist-close-btn" onClick={() => onClose(t._id)}>Close</button>}</td>
     </tr>
   );
+}
+
+function IfBlockCard({
+  ifb, idx, parentId, depth, canDelete,
+  activeTimeframes, primaryTimeframe, dragOverZone,
+  onDragOverZone, onDragLeaveZone, onDropZone,
+  onRemoveBlock, onToggleOperator, onEditBlock,
+  onRemoveIf, onAddElseIf, onAddElse, onIfTimeframeChange,
+}) {
+  const typeLabel = ifb.type === 'if' ? '🔵 IF' : ifb.type === 'elseif' ? '🟡 ELSE IF' : '⚫ ELSE';
+  const condZoneKey = `if:${ifb.id}:conditions`;
+  const actZoneKey = `if:${ifb.id}:actions`;
+  const nestedZoneKey = `nested:${ifb.id}:${depth}`;
+  const extraTimeframes = activeTimeframes.filter((tf) => tf !== primaryTimeframe);
+
+  return (
+    <div
+      className={`strat-if-block if-type-${ifb.type}${depth > 1 ? ' nested-if' : ''}`}
+      style={depth > 1 ? { marginLeft: '0.85rem' } : undefined}
+    >
+      <div className="strat-if-header">
+        <span className="if-header-type">{typeLabel}</span>
+        {ifb.type !== 'else' && (
+          <select
+            className="if-tf-sel"
+            title="Timeframe for this IF block's conditions"
+            value={ifb.timeframe || ''}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => onIfTimeframeChange(ifb.id, e.target.value)}
+          >
+            <option value="">{primaryTimeframe} (primary)</option>
+            {extraTimeframes.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
+          </select>
+        )}
+        <span className="if-depth-badge">L{depth}</span>
+        {canDelete && (
+          <button type="button" className="if-delete-btn" title="Delete block" onClick={() => onRemoveIf(ifb.id)}>✕</button>
+        )}
+      </div>
+
+      <div className="strat-if-body">
+        {ifb.type !== 'else' && (
+          <>
+            <div className="strat-if-sublabel">Conditions — drag here</div>
+            <div
+              className={`strat-zone-drop${dragOverZone === condZoneKey ? ' drag-over' : ''}`}
+              onDragOver={(e) => onDragOverZone(e, condZoneKey)}
+              onDragLeave={() => onDragLeaveZone(condZoneKey)}
+              onDrop={(e) => onDropZone(e, condZoneKey)}
+            >
+              {ifb.conditions.length === 0
+                ? <div className="strat-zone-empty">Drop condition blocks here</div>
+                : ifb.conditions.map((blk, i) => (
+                  <BlockCard
+                    key={blk.id}
+                    block={blk}
+                    idx={i}
+                    zoneKey={condZoneKey}
+                    onRemove={onRemoveBlock}
+                    onToggleOp={onToggleOperator}
+                    onEdit={onEditBlock}
+                  />
+                ))}
+            </div>
+          </>
+        )}
+
+        <div className="strat-then-label">THEN</div>
+        <div
+          className={`strat-zone-drop${dragOverZone === actZoneKey ? ' drag-over' : ''}`}
+          onDragOver={(e) => onDragOverZone(e, actZoneKey)}
+          onDragLeave={() => onDragLeaveZone(actZoneKey)}
+          onDrop={(e) => onDropZone(e, actZoneKey)}
+        >
+          {ifb.actions.length === 0
+            ? <div className="strat-zone-empty">Drop action blocks here (Enter Long/Short, SL, TP, Size)</div>
+            : ifb.actions.map((blk, i) => (
+              <BlockCard
+                key={blk.id}
+                block={blk}
+                idx={i}
+                zoneKey={actZoneKey}
+                onRemove={onRemoveBlock}
+                onToggleOp={onToggleOperator}
+                onEdit={onEditBlock}
+              />
+            ))}
+        </div>
+
+        {depth < 3 && (
+          <>
+            <div className="strat-nested-label">Nested logic — drag IF / ELSE IF / ELSE here</div>
+            <div
+              className={`strat-nested-zone${dragOverZone === nestedZoneKey ? ' drag-over' : ''}`}
+              onDragOver={(e) => onDragOverZone(e, nestedZoneKey)}
+              onDragLeave={() => onDragLeaveZone(nestedZoneKey)}
+              onDrop={(e) => onDropZone(e, nestedZoneKey)}
+            >
+              {(ifb.children || []).length === 0
+                ? <div className="strat-zone-empty">Drag IF / ELSE IF / ELSE here</div>
+                : (
+                  <IfChain
+                    blocks={ifb.children}
+                    parentId={ifb.id}
+                    depth={depth + 1}
+                    activeTimeframes={activeTimeframes}
+                    primaryTimeframe={primaryTimeframe}
+                    dragOverZone={dragOverZone}
+                    onDragOverZone={onDragOverZone}
+                    onDragLeaveZone={onDragLeaveZone}
+                    onDropZone={onDropZone}
+                    onRemoveBlock={onRemoveBlock}
+                    onToggleOperator={onToggleOperator}
+                    onEditBlock={onEditBlock}
+                    onRemoveIf={onRemoveIf}
+                    onAddElseIf={onAddElseIf}
+                    onAddElse={onAddElse}
+                    onIfTimeframeChange={onIfTimeframeChange}
+                  />
+                )}
+            </div>
+          </>
+        )}
+
+        {depth >= 3 && (ifb.children || []).length > 0 && (
+          <div className="strat-nested-limit">Max 3 nesting levels — deeper blocks are ignored.</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function IfChain(props) {
+  const {
+    blocks, parentId, depth,
+  } = props;
+  const list = blocks || [];
+  const nonElse = list.filter((block) => block.type !== 'else');
+  const hasElse = list.some((block) => block.type === 'else');
+
+  return list.map((ifb, idx) => (
+    <Fragment key={ifb.id}>
+      <IfBlockCard
+        ifb={ifb}
+        idx={idx}
+        parentId={parentId}
+        depth={depth}
+        canDelete={!(depth === 1 && idx === 0)}
+        activeTimeframes={props.activeTimeframes}
+        primaryTimeframe={props.primaryTimeframe}
+        dragOverZone={props.dragOverZone}
+        onDragOverZone={props.onDragOverZone}
+        onDragLeaveZone={props.onDragLeaveZone}
+        onDropZone={props.onDropZone}
+        onRemoveBlock={props.onRemoveBlock}
+        onToggleOperator={props.onToggleOperator}
+        onEditBlock={props.onEditBlock}
+        onRemoveIf={props.onRemoveIf}
+        onAddElseIf={props.onAddElseIf}
+        onAddElse={props.onAddElse}
+        onIfTimeframeChange={props.onIfTimeframeChange}
+      />
+      {ifb.type !== 'else' && (
+        <div className="strat-add-btn-wrap" style={depth > 1 ? { marginLeft: '0.85rem' } : undefined}>
+          <button type="button" className="strat-add-if-btn" onClick={() => props.onAddElseIf(parentId, idx)}>+ Add ELSE IF</button>
+          {!hasElse && idx === nonElse.length - 1 && (
+            <button type="button" className="strat-add-if-btn else" onClick={() => props.onAddElse(parentId)}>+ Add ELSE</button>
+          )}
+        </div>
+      )}
+    </Fragment>
+  ));
 }
 
 function StrategyContent() {
@@ -1129,18 +1352,13 @@ function StrategyContent() {
     if (blk.ifBlocks) {
       nextCanvas = {
         filters: (blk.filters || []).map(normalizeBlock),
-        ifBlocks: blk.ifBlocks.map((ib) => ({
-          id: ib.id || newId('if'),
-          type: ib.type || 'if',
-          conditions: (ib.conditions || []).map(normalizeBlock),
-          actions: (ib.actions || []).map(normalizeBlock),
-        })),
+        ifBlocks: blk.ifBlocks.map(normalizeIfBlock),
         exitConditions: (blk.exitConditions || []).map(normalizeBlock),
       };
     } else {
       nextCanvas = {
         filters: (blk.filters || []).map(normalizeBlock),
-        ifBlocks: [{ id: 'if_main', type: 'if', conditions: (blk.conditions || []).map(normalizeBlock), actions: (blk.actions || []).map(normalizeBlock) }],
+        ifBlocks: [normalizeIfBlock({ id: 'if_main', type: 'if', conditions: blk.conditions || [], actions: blk.actions || [] })],
         exitConditions: [],
       };
     }
@@ -1273,20 +1491,52 @@ function StrategyContent() {
     });
   }, [timeframe]);
 
-  const changeBlockTimeframe = useCallback((zoneKey, blockId, value) => {
-    setCanvas((prev) => {
-      const arr = getZoneArray(prev, zoneKey);
-      if (!arr) return prev;
-      return setZoneArray(prev, zoneKey, arr.map((block) => (
-        block.id === blockId ? { ...block, timeframe: value || undefined } : block
-      )));
-    });
+  const setIfTimeframe = useCallback((id, value) => {
+    setCanvas((prev) => ({
+      ...prev,
+      ifBlocks: updateIfInChain(prev.ifBlocks, id, (block) => ({
+        ...block,
+        timeframe: value || '',
+      })),
+    }));
   }, []);
+
+  useEffect(() => {
+    const allowed = [timeframe, ...extraTimeframes];
+    setCanvas((prev) => sanitizeIfTimeframes(prev, allowed));
+  }, [timeframe, extraTimeframes]);
 
   // ── Canvas block CRUD ──
   const handleBlockDrop = useCallback((zoneKey, blockType) => {
     const def = BLOCK_DEFS[blockType];
     if (!def) return false;
+
+    if (zoneKey.startsWith('nested:')) {
+      if (!def.zones.includes('nested')) return false;
+      const [, parentId, depthRaw] = zoneKey.split(':');
+      const depth = Number(depthRaw) || 1;
+      if (depth >= 3) return false;
+      const type = blockType === 'ELSE_IF' ? 'elseif' : blockType === 'ELSE' ? 'else' : 'if';
+      const child = {
+        id: newId('if'), type, timeframe: '', conditions: [], actions: [], children: [],
+      };
+      setCanvas((prev) => ({
+        ...prev,
+        ifBlocks: updateIfInChain(prev.ifBlocks, parentId, (block) => {
+          const children = [...(block.children || [])];
+          if (type === 'else') {
+            if (children.some((item) => item.type === 'else')) return block;
+            children.push(child);
+          } else {
+            const elseIdx = children.findIndex((item) => item.type === 'else');
+            children.splice(elseIdx >= 0 ? elseIdx : children.length, 0, child);
+          }
+          return { ...block, children };
+        }),
+      }));
+      return true;
+    }
+
     let zoneType = zoneKey;
     if (zoneKey.startsWith('if:')) zoneType = zoneKey.split(':')[2];
     else if (zoneKey === 'exit') zoneType = 'conditions';
@@ -1317,27 +1567,51 @@ function StrategyContent() {
     });
   }, []);
 
-  const addElseIf = useCallback((afterIdx) => {
-    setCanvas((prev) => {
-      const list = [...prev.ifBlocks];
+  const addElseIf = useCallback((parentId, afterIdx) => {
+    const insert = (chain) => {
+      const list = [...(chain || [])];
       const elseIdx = list.findIndex((b) => b.type === 'else');
       const insertAt = elseIdx >= 0 ? Math.min(afterIdx + 1, elseIdx) : afterIdx + 1;
-      list.splice(insertAt, 0, { id: newId('if'), type: 'elseif', conditions: [], actions: [] });
-      return { ...prev, ifBlocks: list };
-    });
+      list.splice(insertAt, 0, {
+        id: newId('if'), type: 'elseif', timeframe: '', conditions: [], actions: [], children: [],
+      });
+      return list;
+    };
+    setCanvas((prev) => ({
+      ...prev,
+      ifBlocks: parentId
+        ? updateIfInChain(prev.ifBlocks, parentId, (block) => ({
+          ...block,
+          children: insert(block.children || []),
+        }))
+        : insert(prev.ifBlocks),
+    }));
   }, []);
 
-  const addElse = useCallback(() => {
-    setCanvas((prev) => (prev.ifBlocks.some((b) => b.type === 'else')
-      ? prev
-      : { ...prev, ifBlocks: [...prev.ifBlocks, { id: newId('if_else'), type: 'else', conditions: [], actions: [] }] }));
+  const addElse = useCallback((parentId) => {
+    const append = (chain) => (chain || []).some((b) => b.type === 'else')
+      ? chain
+      : [...(chain || []), {
+        id: newId('if_else'), type: 'else', timeframe: '', conditions: [], actions: [], children: [],
+      }];
+    setCanvas((prev) => ({
+      ...prev,
+      ifBlocks: parentId
+        ? updateIfInChain(prev.ifBlocks, parentId, (block) => ({
+          ...block,
+          children: append(block.children || []),
+        }))
+        : append(prev.ifBlocks),
+    }));
   }, []);
 
   const removeIfBlock = useCallback((id) => {
     setCanvas((prev) => {
-      const idx = prev.ifBlocks.findIndex((b) => b.id === id);
-      if (idx === -1 || (idx === 0 && prev.ifBlocks[0].type === 'if')) return prev;
-      return { ...prev, ifBlocks: prev.ifBlocks.filter((b) => b.id !== id) };
+      if (prev.ifBlocks[0]?.id === id) return prev;
+      const remove = (chain) => (chain || [])
+        .filter((b) => b.id !== id)
+        .map((b) => ({ ...b, children: remove(b.children || []) }));
+      return { ...prev, ifBlocks: remove(prev.ifBlocks) };
     });
   }, []);
 
@@ -1370,6 +1644,7 @@ function StrategyContent() {
   // ── Drag & drop handlers (native HTML5 DnD, no library) ──
   const onDropZone = useCallback((e, zoneKey) => {
     e.preventDefault();
+    e.stopPropagation();
     setDragOverZone(null);
     const type = e.dataTransfer.getData('block-type');
     if (!type || !BLOCK_DEFS[type]) return;
@@ -1378,6 +1653,7 @@ function StrategyContent() {
 
   const onDragOverZone = useCallback((e, zoneKey) => {
     e.preventDefault();
+    e.stopPropagation();
     e.dataTransfer.dropEffect = 'copy';
     setDragOverZone(zoneKey);
   }, []);
@@ -1646,9 +1922,6 @@ function StrategyContent() {
   }, [filteredTrades]);
 
   const runningStrategyName = strategies.find((s) => s._id === botStrategyId)?.name || '—';
-  const hasElse = canvas.ifBlocks.some((b) => b.type === 'else');
-  const nonElseLength = canvas.ifBlocks.filter((b) => b.type !== 'else').length;
-
   const blocksByCategory = useMemo(() => {
     const map = {};
     LIB_CATEGORIES.forEach((cat) => {
@@ -1740,7 +2013,7 @@ function StrategyContent() {
               {canvas.filters.length === 0
                 ? <div className="strat-zone-empty">Drag filter blocks here</div>
                 : canvas.filters.map((blk, idx) => (
-                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="filters" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} timeframes={activeTimeframes} primaryTimeframe={timeframe} onTimeframeChange={changeBlockTimeframe} />
+                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="filters" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
                 ))}
             </div>
           </div>
@@ -1850,62 +2123,24 @@ function StrategyContent() {
             </div>
           </div>
 
-          {canvas.ifBlocks.map((ifb, idx) => {
-            const typeLabel = ifb.type === 'if' ? '🔵 IF' : ifb.type === 'elseif' ? '🟡 ELSE IF' : '⚫ ELSE';
-            const canDelete = !(ifb.type === 'if' && idx === 0);
-            const condZoneKey = `if:${ifb.id}:conditions`;
-            const actZoneKey = `if:${ifb.id}:actions`;
-            return (
-              <Fragment key={ifb.id}>
-                <div className={`strat-if-block if-type-${ifb.type}`}>
-                  <div className="strat-if-header">
-                    <span className="if-header-type">{typeLabel}</span>
-                    {canDelete && <button type="button" className="if-delete-btn" title="Delete block" onClick={() => removeIfBlock(ifb.id)}>✕</button>}
-                  </div>
-                  <div className="strat-if-body">
-                    {ifb.type !== 'else' && (
-                      <>
-                        <div className="strat-if-sublabel">Conditions — drag here</div>
-                        <div
-                          className={`strat-zone-drop${dragOverZone === condZoneKey ? ' drag-over' : ''}`}
-                          onDragOver={(e) => onDragOverZone(e, condZoneKey)}
-                          onDragLeave={() => onDragLeaveZone(condZoneKey)}
-                          onDrop={(e) => onDropZone(e, condZoneKey)}
-                        >
-                          {ifb.conditions.length === 0
-                            ? <div className="strat-zone-empty">Drop condition blocks here</div>
-                            : ifb.conditions.map((blk, i) => (
-                              <BlockCard key={blk.id} block={blk} idx={i} zoneKey={condZoneKey} onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} timeframes={activeTimeframes} primaryTimeframe={timeframe} onTimeframeChange={changeBlockTimeframe} />
-                            ))}
-                        </div>
-                      </>
-                    )}
-                    <div className="strat-then-label">THEN</div>
-                    <div
-                      className={`strat-zone-drop${dragOverZone === actZoneKey ? ' drag-over' : ''}`}
-                      onDragOver={(e) => onDragOverZone(e, actZoneKey)}
-                      onDragLeave={() => onDragLeaveZone(actZoneKey)}
-                      onDrop={(e) => onDropZone(e, actZoneKey)}
-                    >
-                      {ifb.actions.length === 0
-                        ? <div className="strat-zone-empty">Drop action blocks here (Enter Long/Short, SL, TP, Size)</div>
-                        : ifb.actions.map((blk, i) => (
-                          <BlockCard key={blk.id} block={blk} idx={i} zoneKey={actZoneKey} onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
-                        ))}
-                    </div>
-                  </div>
-                </div>
-                {ifb.type !== 'else' && (
-                  <div className="strat-add-btn-wrap">
-                    <button type="button" className="strat-add-if-btn" onClick={() => addElseIf(idx)}>+ Add ELSE IF</button>
-                    {!hasElse && idx === nonElseLength - 1 && (
-                      <button type="button" className="strat-add-if-btn else" onClick={addElse}>+ Add ELSE</button>
-                    )}
-                  </div>
-                )}
-              </Fragment>
-            );
-          })}
+          <IfChain
+            blocks={canvas.ifBlocks}
+            parentId={null}
+            depth={1}
+            activeTimeframes={activeTimeframes}
+            primaryTimeframe={timeframe}
+            dragOverZone={dragOverZone}
+            onDragOverZone={onDragOverZone}
+            onDragLeaveZone={onDragLeaveZone}
+            onDropZone={onDropZone}
+            onRemoveBlock={removeBlock}
+            onToggleOperator={toggleOperator}
+            onEditBlock={openBlockEdit}
+            onRemoveIf={removeIfBlock}
+            onAddElseIf={addElseIf}
+            onAddElse={addElse}
+            onIfTimeframeChange={setIfTimeframe}
+          />
 
           <div className="strat-zone strat-zone-exit" style={{ marginTop: '0.5rem' }}>
             <div className="strat-zone-header">
@@ -1921,7 +2156,7 @@ function StrategyContent() {
               {canvas.exitConditions.length === 0
                 ? <div className="strat-zone-empty">Drag condition blocks here</div>
                 : canvas.exitConditions.map((blk, idx) => (
-                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="exit" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} timeframes={activeTimeframes} primaryTimeframe={timeframe} onTimeframeChange={changeBlockTimeframe} />
+                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="exit" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
                 ))}
             </div>
           </div>

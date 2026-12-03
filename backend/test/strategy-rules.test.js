@@ -6,7 +6,7 @@ const { __test } = require('../strategyBot');
 const {
     evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
     blockSummary, getNeededPeriods, resolveProtection,
-    findExitAction, calculateQuantity, isWithinTradingHours, getTrend,
+    findExitAction, findMatchingIfBranch, calculateQuantity, isWithinTradingHours, getTrend,
 } = __test;
 
 function candlesFor(count, highFn, lowFn, closeFn = (i) => 100) {
@@ -346,6 +346,129 @@ test('multi-timeframe blocks use their own timeframe data', () => {
         true,
         'different timeframes can be combined in one strategy'
     );
+});
+
+test('nested IF chains use per-IF timeframes and fall back correctly', () => {
+    const fast = { ...baseInd(), rsi: 20, prevRsi: 25, price: 100 };
+    const slow = { ...baseInd(), rsi: 80, prevRsi: 75, price: 200 };
+    const ind = {
+        ...baseInd(),
+        rsi: 50,
+        price: 150,
+        byTimeframe: { '1m': fast, '15m': slow },
+    };
+
+    const rsi = (timeframe, condition, value) => ({
+        type: 'RSI', timeframe, params: { period: 14, condition, value },
+    });
+    const enterLong = { type: 'ENTER_LONG', params: {} };
+    const enterShort = { type: 'ENTER_SHORT', params: {} };
+    const exitPosition = { type: 'EXIT_POSITION', params: {} };
+
+    const parent = {
+        type: 'if',
+        timeframe: '15m',
+        conditions: [rsi('15m', '>', 70)],
+        actions: [enterLong],
+        children: [
+            {
+                type: 'if',
+                timeframe: '1m',
+                conditions: [rsi('1m', '<', 30)],
+                actions: [],
+                children: [{
+                    type: 'if',
+                    timeframe: '1m',
+                    conditions: [rsi('1m', '<', 30)],
+                    actions: [enterShort],
+                }],
+            },
+            {
+                type: 'elseif',
+                timeframe: '1m',
+                conditions: [rsi('1m', '>', 90)],
+                actions: [exitPosition],
+            },
+            {
+                type: 'else',
+                conditions: [],
+                actions: [exitPosition],
+            },
+        ],
+    };
+
+    let match = findMatchingIfBranch([parent], ind, { filters: [] });
+    assert.ok(match, 'nested chain should match');
+    assert.equal(match.depth, 3, 'deepest IF should win');
+    assert.equal(match.ifBlock.actions[0].type, 'ENTER_SHORT');
+    assert.deepEqual(
+        match.path.map((block) => block.timeframe),
+        ['15m', '1m', '1m'],
+        'path keeps each IF timeframe'
+    );
+
+    // If the nested condition is false, the parent action is used.
+    const fallback = {
+        ...parent,
+        children: [{
+            type: 'if', timeframe: '1m',
+            conditions: [rsi('1m', '>', 90)], actions: [exitPosition],
+        }],
+    };
+    match = findMatchingIfBranch([fallback], ind, { filters: [] });
+    assert.equal(match.depth, 1, 'parent branch should be used when child is false');
+    assert.equal(match.ifBlock.actions[0].type, 'ENTER_LONG');
+
+    // Nested ELSE IF works like the top-level chain.
+    const elseIf = {
+        type: 'if',
+        timeframe: '15m',
+        conditions: [rsi('15m', '>', 70)],
+        actions: [],
+        children: [
+            {
+                type: 'if', timeframe: '1m',
+                conditions: [rsi('1m', '<', 10)], actions: [],
+            },
+            {
+                type: 'elseif', timeframe: '1m',
+                conditions: [rsi('1m', '<', 30)], actions: [enterLong],
+            },
+        ],
+    };
+    match = findMatchingIfBranch([elseIf], ind, { filters: [] });
+    assert.equal(match.depth, 2);
+    assert.equal(match.ifBlock.type, 'elseif');
+    assert.equal(match.ifBlock.actions[0].type, 'ENTER_LONG');
+
+    // AND/OR condition operators still apply inside a nested IF.
+    const andOr = {
+        type: 'if',
+        timeframe: '1m',
+        conditions: [
+            rsi('1m', '<', 10),
+            { ...rsi('1m', '<', 30), operator: 'OR' },
+        ],
+        actions: [enterLong],
+    };
+    match = findMatchingIfBranch([andOr], ind, { filters: [] });
+    assert.ok(match, 'nested OR condition should match');
+
+    // Depth is capped at three levels.
+    const deep = {
+        type: 'if', timeframe: '15m', conditions: [rsi('15m', '>', 70)], actions: [enterLong],
+        children: [{
+            type: 'if', timeframe: '1m', conditions: [rsi('1m', '<', 30)], actions: [enterLong],
+            children: [{
+                type: 'if', timeframe: '1m', conditions: [rsi('1m', '<', 30)], actions: [enterLong],
+                children: [{
+                    type: 'if', timeframe: '1m', conditions: [rsi('1m', '<', 30)], actions: [enterShort],
+                }],
+            }],
+        }],
+    };
+    match = findMatchingIfBranch([deep], ind, { filters: [] });
+    assert.equal(match.depth, 3, 'fourth level must not be evaluated');
 });
 
 test('every candle pattern is detected and rejected correctly', () => {

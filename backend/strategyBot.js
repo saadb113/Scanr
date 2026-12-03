@@ -835,23 +835,138 @@ function evaluateConditionBlocks(blocks, ind) {
 // Find an IF / ELSE-IF / ELSE branch whose action list contains EXIT_POSITION.
 // The branch chain stops at the first matching IF, exactly like the entry
 // chain, so an ELSE cannot fire after an earlier branch already matched.
-function findExitAction(ifBlocks, ind) {
+function timeframeView(ind, timeframe, tradeDir) {
+    const frame = timeframe && ind.byTimeframe?.[timeframe];
+    if (!frame) {
+        ind.tradeDir = tradeDir;
+        return { view: ind, frame: ind };
+    }
+    const view = {
+        ...frame,
+        byTimeframe: ind.byTimeframe,
+        tradeDir,
+        externalSignals: ind.externalSignals,
+        _logMsgs: ind._logMsgs,
+        _pendingSignal: ind._pendingSignal,
+        trend4h: frame.trend4h ?? ind.trend4h,
+        trend1h: frame.trend1h ?? ind.trend1h,
+        trendMtf: frame.trendMtf && Object.keys(frame.trendMtf).length
+            ? frame.trendMtf
+            : ind.trendMtf,
+    };
+    return { view, frame };
+}
+
+function syncPendingSignal(ind, view) {
+    if (view._pendingSignal && view._pendingSignal !== ind._pendingSignal) {
+        ind._pendingSignal = view._pendingSignal;
+    }
+}
+
+function isActionableBranch(ifBlock) {
+    return (ifBlock.actions || []).some((block) => (
+        ['ENTER_LONG', 'ENTER_SHORT', 'EXIT_POSITION', 'ALERT_ONLY'].includes(block.type)
+    ));
+}
+
+// Walk an IF / ELSE IF / ELSE chain, including nested children. Returns the
+// deepest matching branch (or the parent when no child is actionable).
+function findMatchingIfBranch(ifBlocks, ind, options = {}) {
+    const {
+        filters = [],
+        depth = 1,
+        skipFilters = false,
+        parentTradeDir = 'bullish',
+    } = options;
+
     let chainMatched = false;
+
     for (const ifBlock of ifBlocks || []) {
         const actions = ifBlock.actions || [];
-        const hasExitAction = actions.some((b) => b.type === 'EXIT_POSITION');
-        let condMet;
+        const dirBlock = actions.find((block) => ['ENTER_LONG', 'ENTER_SHORT'].includes(block.type));
+        const tradeDir = dirBlock
+            ? (dirBlock.type === 'ENTER_SHORT' ? 'bearish' : 'bullish')
+            : parentTradeDir;
+        const { view, frame } = timeframeView(ind, ifBlock.timeframe, tradeDir);
+
+        // Filters gate entries only. Exits pass skipFilters so an old entry
+        // filter can never prevent a position from closing.
+        if (!skipFilters && filters.length) {
+            ind._logMsgs = [];
+            view._logMsgs = ind._logMsgs;
+            view._pendingSignal = ind._pendingSignal;
+            const passFilters = evaluateFilterBlocks(filters, view);
+            syncPendingSignal(ind, view);
+            if (!passFilters) {
+                ind._logMsgs = [];
+                continue;
+            }
+        }
+
+        let condMet = false;
+        let blockEvalStr = '';
 
         if (ifBlock.type === 'else') {
             condMet = !chainMatched;
+            blockEvalStr = 'ELSE';
         } else {
-            condMet = evaluateConditionBlocks(ifBlock.conditions || [], ind);
+            ind._logMsgs = [];
+            view._logMsgs = ind._logMsgs;
+            view._pendingSignal = ind._pendingSignal;
+            condMet = evaluateConditionBlocks(ifBlock.conditions || [], view);
+            syncPendingSignal(ind, view);
+            blockEvalStr = (ind._logMsgs || []).join(' AND ') || ifBlock.type;
+            ind._logMsgs = [];
         }
-        if (!condMet) continue;
 
+        if (!condMet) continue;
         chainMatched = true;
-        if (hasExitAction) return { block: ifBlock, reason: 'exit-action' };
-        break; // matched a branch without an exit action — chain is done
+        ind.tradeDir = tradeDir;
+
+        let result = {
+            ifBlock,
+            frame,
+            view,
+            depth,
+            blockEvalStr,
+            path: [ifBlock],
+            hasAction: isActionableBranch(ifBlock),
+        };
+
+        if (ifBlock.children?.length && depth < 3) {
+            const child = findMatchingIfBranch(ifBlock.children, ind, {
+                filters,
+                depth: depth + 1,
+                skipFilters,
+                parentTradeDir: tradeDir,
+            });
+            if (child?.hasAction) {
+                result = {
+                    ...child,
+                    path: [ifBlock, ...child.path],
+                };
+            }
+        }
+
+        return result;
+    }
+
+    return null;
+}
+
+function findExitAction(ifBlocks, ind, parentTradeDir = 'bullish') {
+    const branch = findMatchingIfBranch(ifBlocks, ind, {
+        filters: [],
+        skipFilters: true,
+        parentTradeDir,
+    });
+    if (!branch) return null;
+
+    for (let i = (branch.path || []).length - 1; i >= 0; i--) {
+        const block = branch.path[i];
+        if ((block.actions || []).some((item) => item.type === 'EXIT_POSITION')) {
+            return { block, reason: 'exit-action', frame: branch.frame };
+        }
     }
     return null;
 }
@@ -1642,6 +1757,29 @@ async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, a
     }
 }
 
+function collectIfTimeframes(chain, set) {
+    for (const block of chain || []) {
+        if (block.timeframe) set.add(String(block.timeframe).toLowerCase());
+        collectIfTimeframes(block.children || [], set);
+    }
+}
+
+function collectIfConditions(chain, list) {
+    for (const block of chain || []) {
+        list.push(...(block.conditions || []));
+        collectIfConditions(block.children || [], list);
+    }
+}
+
+function getStrategyTimeframes(strategy) {
+    const set = new Set([
+        String(strategy.timeframe || '5m').toLowerCase(),
+        ...(strategy.extraTimeframes || []).map((value) => String(value || '').toLowerCase()),
+    ].filter(Boolean));
+    collectIfTimeframes(strategy.blocks?.ifBlocks || [], set);
+    return [...set].slice(0, 3);
+}
+
 // ── Scan cycle ───────────────────────────────────────────────
 async function runScanCycle(userId) {
     const bot = bots.get(userId);
@@ -1657,10 +1795,7 @@ async function runScanCycle(userId) {
         const coins     = strategy.coins?.length ? strategy.coins : ['BTCUSDT', 'ETHUSDT'];
         const maxTPD    = strategy.maxTradesPerDay || 3;
         const tf        = strategy.timeframe || '5m';
-        const signalTimeframes = [...new Set([
-            tf,
-            ...(strategy.extraTimeframes || []).map((value) => String(value || '').toLowerCase()),
-        ].filter(Boolean))].slice(0, 3);
+        const signalTimeframes = getStrategyTimeframes(strategy);
         addLog(userId, 'info', `Signal timeframes: ${signalTimeframes.join(', ')} | check every ${strategy.scanInterval || 30}s`);
 
         // Guardrail: max trades per day (counted from PKT midnight)
@@ -1699,12 +1834,10 @@ async function runScanCycle(userId) {
         }
         const exitConditions = blocks.exitConditions || [];
 
-        // Collect all condition blocks for indicator period detection
-        const allCondBlocks = [
-            ...filters,
-            ...ifBlocks.flatMap(b => b.conditions || []),
-            ...exitConditions,
-        ];
+        // Collect all condition blocks (including nested IF children) for
+        // indicator period detection.
+        const allCondBlocks = [...filters, ...exitConditions];
+        collectIfConditions(ifBlocks, allCondBlocks);
         const { emaPeriods, smaPeriods, mtfTimeframes, indicatorParams } = getNeededPeriods(allCondBlocks);
 
         // ── Position guard ──
@@ -1798,7 +1931,11 @@ async function runScanCycle(userId) {
                     if (!exitReason) {
                         ind._pendingSignal = null;
                         ind._logMsgs = [];
-                        const exitAction = findExitAction(ifBlocks, ind);
+                        const exitAction = findExitAction(
+                            ifBlocks,
+                            ind,
+                            openPos.side === 'SHORT' ? 'bearish' : 'bullish'
+                        );
                         if (exitAction) exitReason = exitAction.reason;
                         ind._logMsgs = [];
                     }
@@ -1819,126 +1956,92 @@ async function runScanCycle(userId) {
                     continue;
                 }
 
-                // ── IF / ELSE IF / ELSE evaluation ──
-                let matched = false;
-                for (const ifBlock of ifBlocks) {
-                    // Expose trade direction to TREND_ALIGN evaluation.
-                    const ifActions  = ifBlock.actions || [];
-                    const ifDirBlock = ifActions.find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
-                    ind.tradeDir = ifDirBlock?.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
-                    // A signal is only consumed after this branch acts on it.
-                    ind._pendingSignal = null;
+                // ── Nested IF / ELSE IF / ELSE evaluation ──
+                ind._pendingSignal = null;
+                const matchedBranch = findMatchingIfBranch(ifBlocks, ind, {
+                    filters,
+                    depth: 1,
+                    parentTradeDir: 'bullish',
+                });
 
-                    // Filters gate entries, never exits. Evaluate per branch so
-                    // direction-aware filters work for both long and short IFs.
-                    ind._logMsgs = [];
-                    if (!evaluateFilterBlocks(filters, ind)) {
-                        ind._logMsgs = [];
-                        continue;
-                    }
-                    ind._logMsgs = [];
-
-                    let condMet = false;
-                    let blockEvalStr = '';
-
-                    if (ifBlock.type === 'else') {
-                        condMet = true; // ELSE always matches if we get here
-                        blockEvalStr = 'ELSE';
-                    } else {
-                        ind._logMsgs = [];
-                        condMet = evaluateConditionBlocks(ifBlock.conditions || [], ind);
-                        blockEvalStr = (ind._logMsgs || []).join(' AND ') || ifBlock.type;
-                        ind._logMsgs = [];
-
-                        if (!condMet) {
-                            addLog(userId, 'info', `${sym} — ${ifBlock.type.toUpperCase()} (${blockEvalStr}) ✗`);
-                            continue;
-                        }
-                    }
-
-                    const actions  = ifBlock.actions || [];
+                if (matchedBranch) {
+                    const ifBlock = matchedBranch.ifBlock;
+                    const actions = ifBlock.actions || [];
                     const dirBlock = actions.find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
                     const isAlertOnly = actions.some(b => b.type === 'ALERT_ONLY') || alertOnly;
                     const isExitAction = actions.some(b => b.type === 'EXIT_POSITION');
+                    const branchInd = matchedBranch.frame || ind;
+                    const blockEvalStr = matchedBranch.blockEvalStr;
 
                     if (!dirBlock && isExitAction) {
                         addLog(userId, 'info', `${sym} matched an exit action but no position is open — nothing to do`);
-                        matched = true;
-                        break;
-                    }
-
-                    if (!dirBlock && !isAlertOnly) {
+                    } else if (!dirBlock && !isAlertOnly) {
                         addLog(userId, 'warn', `${sym} matched ${ifBlock.type.toUpperCase()} but has no entry action — skipping`);
-                        matched = true;
-                        break;
+                    } else {
+                        const side = dirBlock?.type === 'ENTER_SHORT' ? 'Sell' : 'Buy';
+                        const dir  = side === 'Buy' ? 'LONG' : 'SHORT';
+
+                        emit(userId, 'strategy:conditions_met', { symbol: sym, side: dir, conditions: blockEvalStr });
+
+                        if (isAlertOnly) {
+                            addLog(userId, 'signal', `${sym} matched ${ifBlock.type.toUpperCase()} (${blockEvalStr}) → alert-only`);
+                            try {
+                                await sendStrategyAlert(userId, `🔔 STRATEGY ALERT — ${sym}\nStrategy: ${strategy.name}\nSignal: ${dir}\nBlock: ${ifBlock.type}\nPrice: ${branchInd.price}\n${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`);
+                            } catch (_) {}
+                            await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
+                        } else {
+                            // Guardrail: daily drawdown check (PKT midnight)
+                            const closedToday = await BotTrade.find({ userId, strategyId: bot.strategyId, openedAt: { $gte: dayStart }, status: 'closed' }).lean();
+                            const todayPnL    = closedToday.reduce((s, t) => s + (t.pnl || 0), 0);
+                            const ddLimit     = strategy.dailyDrawdownLimit ?? 50;
+                            const ddAbs       = Math.abs(todayPnL).toFixed(2);
+                            const ddSign      = todayPnL >= 0 ? '+' : '-';
+                            if (todayPnL < 0 && Math.abs(todayPnL) >= ddLimit) {
+                                addLog(userId, 'warn', `Drawdown check — Today PnL: -$${ddAbs} — limit: $${ddLimit} — stopping bot`);
+                                await stopBot(userId);
+                                return;
+                            }
+                            addLog(userId, 'info', `Drawdown check — Today PnL: ${ddSign}$${ddAbs} — limit: $${ddLimit} — OK`);
+
+                            // Place order using the matched IF branch's timeframe
+                            // (price/ATR may be from a 1m or 15m frame).
+                            try {
+                                const { orderId, sl, tp, qty, entryPrice } = await placeOrder(
+                                    userId, sym, side, branchInd.price, branchInd.atr, actions, store, ind._pendingSignal
+                                );
+                                await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
+                                const branchPath = (matchedBranch.path || []).map((block) => block.timeframe || 'primary');
+                                await BotTrade.create({
+                                    userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
+                                    entryPrice: entryPrice || branchInd.price, sl, tp, quantity: qty, status: 'open',
+                                    conditionsMet: {
+                                        conditions: blockEvalStr,
+                                        depth: matchedBranch.depth,
+                                        timeframes: branchPath,
+                                    },
+                                });
+                                addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} depth ${matchedBranch.depth} (${blockEvalStr}) → ${dir} @ ${entryPrice || branchInd.price} | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | Qty: ${qty} | ${strategyExchange}`);
+                                emit(userId, 'strategy:order_placed', { symbol: sym, side: dir, entry: branchInd.price, sl, tp });
+                                // Discord notification
+                                getStrategyBotWebhook(userId).then(wh => {
+                                    if (wh) sendStrategyBotAlert(wh, 'trade_placed', {
+                                        symbol: sym, direction: dir, entryPrice: entryPrice || branchInd.price,
+                                        sl, tp, qty, strategyName: strategy.name,
+                                    }).catch(() => {});
+                                }).catch(() => {});
+                                getTelegramBotSettings(userId).then(tg => {
+                                    if (tg) sendTelegramStrategyBotAlert(tg.botToken, tg.chatId, 'trade_placed', {
+                                        symbol: sym, direction: dir, entryPrice: entryPrice || branchInd.price,
+                                        sl, tp, qty, strategyName: strategy.name,
+                                    }).catch(() => {});
+                                }).catch(() => {});
+                                foundSignals++;
+                            } catch (e) {
+                                addLog(userId, 'error', `Order failed ${sym}: ${e.message}`);
+                                emit(userId, 'strategy:order_failed', { symbol: sym, error: e.message });
+                            }
+                        }
                     }
-
-                    const side = dirBlock?.type === 'ENTER_SHORT' ? 'Sell' : 'Buy';
-                    const dir  = side === 'Buy' ? 'LONG' : 'SHORT';
-
-                    emit(userId, 'strategy:conditions_met', { symbol: sym, side: dir, conditions: blockEvalStr });
-
-                    if (isAlertOnly) {
-                        addLog(userId, 'signal', `${sym} matched ${ifBlock.type.toUpperCase()} (${blockEvalStr}) → alert-only`);
-                        try {
-                            await sendStrategyAlert(userId, `🔔 STRATEGY ALERT — ${sym}\nStrategy: ${strategy.name}\nSignal: ${dir}\nBlock: ${ifBlock.type}\nPrice: ${ind.price}\n${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`);
-                        } catch (_) {}
-                        await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
-                        matched = true;
-                        break;
-                    }
-
-                    // Guardrail: daily drawdown check (PKT midnight)
-                    const closedToday = await BotTrade.find({ userId, strategyId: bot.strategyId, openedAt: { $gte: dayStart }, status: 'closed' }).lean();
-                    const todayPnL    = closedToday.reduce((s, t) => s + (t.pnl || 0), 0);
-                    const ddLimit     = strategy.dailyDrawdownLimit ?? 50;
-                    const ddAbs       = Math.abs(todayPnL).toFixed(2);
-                    const ddSign      = todayPnL >= 0 ? '+' : '-';
-                    if (todayPnL < 0 && Math.abs(todayPnL) >= ddLimit) {
-                        addLog(userId, 'warn', `Drawdown check — Today PnL: -$${ddAbs} — limit: $${ddLimit} — stopping bot`);
-                        await stopBot(userId);
-                        return;
-                    }
-                    addLog(userId, 'info', `Drawdown check — Today PnL: ${ddSign}$${ddAbs} — limit: $${ddLimit} — OK`);
-
-                    // Place order
-                    try {
-                        const { orderId, sl, tp, qty, entryPrice } = await placeOrder(
-                            userId, sym, side, ind.price, ind.atr, actions, store, ind._pendingSignal
-                        );
-                        await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
-                        await BotTrade.create({
-                            userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
-                            entryPrice: entryPrice || ind.price, sl, tp, quantity: qty, status: 'open',
-                            conditionsMet: { conditions: blockEvalStr },
-                        });
-                        addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} (${blockEvalStr}) → ${dir} @ ${entryPrice || ind.price} | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | Qty: ${qty} | ${strategyExchange}`);
-                        emit(userId, 'strategy:order_placed', { symbol: sym, side: dir, entry: ind.price, sl, tp });
-                        // Discord notification
-                        getStrategyBotWebhook(userId).then(wh => {
-                            if (wh) sendStrategyBotAlert(wh, 'trade_placed', {
-                                symbol: sym, direction: dir, entryPrice: ind.price,
-                                sl, tp, qty, strategyName: strategy.name,
-                            }).catch(() => {});
-                        }).catch(() => {});
-                        getTelegramBotSettings(userId).then(tg => {
-                            if (tg) sendTelegramStrategyBotAlert(tg.botToken, tg.chatId, 'trade_placed', {
-                                symbol: sym, direction: dir, entryPrice: ind.price,
-                                sl, tp, qty, strategyName: strategy.name,
-                            }).catch(() => {});
-                        }).catch(() => {});
-                        foundSignals++;
-                    } catch (e) {
-                        addLog(userId, 'error', `Order failed ${sym}: ${e.message}`);
-                        emit(userId, 'strategy:order_failed', { symbol: sym, error: e.message });
-                    }
-
-                    matched = true;
-                    break; // Stop after first matching block
-                }
-
-                if (!matched) {
-                    // Silent — no need to log every non-match
                 }
 
             } catch (e) {
@@ -1974,10 +2077,7 @@ async function pollCandle(userId) {
 
         const tf      = strategy.timeframe || '5m';
         const refCoin = strategy.coins?.[0] || 'BTCUSDT';
-        const timeframes = [...new Set([
-            tf,
-            ...(strategy.extraTimeframes || []).map((value) => String(value || '').toLowerCase()),
-        ].filter(Boolean))].slice(0, 3);
+        const timeframes = getStrategyTimeframes(strategy);
 
         // Use Binance (same source as indicator calculation) to detect a close
         // on any of the selected signal timeframes.
@@ -2205,7 +2305,7 @@ module.exports = {
     __test: {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
         blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal,
-        findExitAction, resolveProtection, calculateQuantity, isWithinTradingHours,
+        findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, isWithinTradingHours,
         getTrend, runScanCycle, bots,
         getBinanceStoreForUser, getExecutionStore, getExchangePositions,
         getBinancePositions, closeBinancePosition, placeBinanceOrder,
