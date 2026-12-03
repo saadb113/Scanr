@@ -13,7 +13,7 @@ const tgBot = require('./telegramBot');
 const {
     User, License, AppSettings,
     Settings, Watchlist, FilterVis, PosSettings,
-    Drawings, KimiSettings, KimiCache, BybitStore,
+    Drawings, KimiSettings, KimiCache, BybitStore, BinanceStore,
     AgentSettings, AgentSession, AgentTrade, AgentState,
     FundedChallenge, ChallengeTrade, Contact,
     Strategy, BotTrade, PriceAlert, AiProvider,
@@ -24,6 +24,8 @@ const strategyRoutes = require('./strategy_routes');
 const backtestRoutes = require('./backtest_routes');
 const strategyBot    = require('./strategyBot');
 const tradingViewWebhook = require('./tradingViewWebhook');
+const binanceApi     = require('./binance');
+const credentials    = require('./utils/credentials');
 const { sendDiscordAlert, orderSummaryEmbed, priceAlertEmbed } = require('./discordNotifier');
 const { sendTelegramMessage, orderSummaryText, priceAlertText } = require('./telegramNotifier');
 const { analyzeWithAI, testAIProvider }                        = require('./aiAnalysis');
@@ -881,6 +883,138 @@ app.get('/api/bybit/test', async (req, res) => {
             res.json({ ok: false, error: result.retMsg, env });
         }
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+// ── Binance credentials ───────────────────────────────────────
+const BINANCE_SCOPES = new Set(['spot_futures', 'spot', 'futures']);
+
+function normalizeBinanceScope(value, fallback = 'futures') {
+    return BINANCE_SCOPES.has(value) ? value : fallback;
+}
+
+function binancePublicStatus(doc) {
+    const masked = doc?.apiKeyMasked
+        || binanceApi.maskApiKey(credentials.decrypt(doc?.apiKey || ''));
+    return {
+        connected: Boolean(doc?.connected && doc?.apiKey && doc?.apiSecret),
+        scope: doc?.scope || 'futures',
+        testnet: doc ? doc.testnet !== false : true,
+        apiKeyMasked: masked || '',
+        lastTestedAt: doc?.lastTestedAt || null,
+        lastTestOk: doc?.lastTestOk ?? null,
+        lastTestMessage: doc?.lastTestMessage || '',
+    };
+}
+
+app.get('/api/binance-store', async (req, res) => {
+    try {
+        const doc = await BinanceStore.findOne({ userId: req.appUserId }).lean();
+        res.json(binancePublicStatus(doc));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.post('/api/settings/binance/save', async (req, res) => {
+    try {
+        const body = req.body || {};
+        if (body.disconnect === true) {
+            await BinanceStore.deleteOne({ userId: req.appUserId });
+            return res.json({ ok: true, binance: binancePublicStatus(null) });
+        }
+
+        const testnet = body.testnet === true || body.testnet === 'true';
+        const scope = normalizeBinanceScope(body.scope);
+        const apiKey = String(body.apiKey || '').trim();
+        const apiSecret = String(body.apiSecret || '').trim();
+        const hasAnyKey = Boolean(apiKey || apiSecret);
+        let doc = await BinanceStore.findOne({ userId: req.appUserId });
+
+        if (hasAnyKey) {
+            if (!apiKey || !apiSecret) {
+                return res.status(400).json({ ok: false, error: 'Enter both the API key and API secret.' });
+            }
+            if (apiKey.length < 16 || apiSecret.length < 16) {
+                return res.status(400).json({ ok: false, error: 'That does not look like a valid Binance API key/secret.' });
+            }
+            doc = await BinanceStore.findOneAndUpdate(
+                { userId: req.appUserId },
+                {
+                    $set: {
+                        apiKey: credentials.encrypt(apiKey),
+                        apiSecret: credentials.encrypt(apiSecret),
+                        apiKeyMasked: binanceApi.maskApiKey(apiKey),
+                        connected: true,
+                        testnet,
+                        scope,
+                        lastTestOk: null,
+                        lastTestMessage: '',
+                    },
+                },
+                { new: true, upsert: true, setDefaultsOnInsert: true }
+            );
+        } else if (doc) {
+            // No new key supplied: update the selected scope/environment only.
+            doc.testnet = testnet;
+            doc.scope = scope;
+            await doc.save();
+        } else {
+            return res.status(400).json({ ok: false, error: 'Enter a Binance API key and secret first.' });
+        }
+
+        res.json({ ok: true, binance: binancePublicStatus(doc) });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message });
+    }
+});
+
+app.post('/api/settings/binance/test', async (req, res) => {
+    try {
+        const body = req.body || {};
+        let apiKey = String(body.apiKey || '').trim();
+        let apiSecret = String(body.apiSecret || '').trim();
+        let testnet = body.testnet === true || body.testnet === 'true';
+        let scope = normalizeBinanceScope(body.scope);
+        let savedDoc = null;
+
+        if (!apiKey && !apiSecret) {
+            savedDoc = await BinanceStore.findOne({ userId: req.appUserId });
+            if (!savedDoc) {
+                return res.status(400).json({ ok: false, error: 'Enter a Binance API key and secret first.' });
+            }
+            apiKey = credentials.decrypt(savedDoc.apiKey);
+            apiSecret = credentials.decrypt(savedDoc.apiSecret);
+            if (!apiKey || !apiSecret) {
+                return res.status(400).json({ ok: false, error: 'Saved Binance credentials could not be decrypted. Re-save them.' });
+            }
+            if (body.testnet === undefined) testnet = savedDoc.testnet !== false;
+            if (body.scope === undefined) scope = savedDoc.scope || 'futures';
+        } else if (!apiKey || !apiSecret) {
+            return res.status(400).json({ ok: false, error: 'Enter both the API key and API secret.' });
+        }
+
+        const result = await binanceApi.testBinanceCredentials({ apiKey, apiSecret, testnet, scope });
+
+        if (savedDoc) {
+            savedDoc.lastTestedAt = new Date();
+            savedDoc.lastTestOk = result.ok;
+            savedDoc.lastTestMessage = result.message || '';
+            await savedDoc.save().catch(() => {});
+        }
+
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message });
+    }
+});
+
+app.delete('/api/binance-store', async (req, res) => {
+    try {
+        await BinanceStore.deleteOne({ userId: req.appUserId });
+        res.json({ ok: true, binance: binancePublicStatus(null) });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message });
+    }
 });
 
 app.post('/api/bybit/proxy', async (req, res) => {

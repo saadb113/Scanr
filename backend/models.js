@@ -128,10 +128,16 @@ BybitStoreSchema.index({ userId: 1 }, { unique: true });
 // ── Binance credentials ──
 const BinanceStoreSchema = new mongoose.Schema({
     userId:      { type: String, default: 'default' },
+    // Both fields are encrypted at rest by utils/credentials.js.
     apiKey:      { type: String, default: '' },
     apiSecret:   { type: String, default: '' },
+    apiKeyMasked:{ type: String, default: '' },
+    scope:       { type: String, enum: ['spot_futures', 'spot', 'futures'], default: 'futures' },
     testnet:     { type: Boolean, default: true },
     connected:   { type: Boolean, default: false },
+    lastTestedAt:{ type: Date, default: null },
+    lastTestOk:  { type: Boolean, default: null },
+    lastTestMessage: { type: String, default: '' },
 }, { timestamps: true });
 BinanceStoreSchema.index({ userId: 1 }, { unique: true });
 

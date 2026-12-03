@@ -1,80 +1,324 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../../api/client';
 import PasswordField from '../PasswordField';
 
-// The Binance integration's backend was never implemented — /api/binance-store,
-// /api/settings/binance/save and /api/settings/binance/test don't exist anywhere in
-// server.js, even though the BinanceStore Mongoose model does. Ported as a real UI
-// (not stubbed out) so it's ready the moment that backend gets built, but every
-// action here will currently fail with a clear message rather than hang silently.
-export default function BinanceModal({ open, onClose }) {
+const BINANCE_API_PAGE = 'https://www.binance.com/en/my/settings/api-management';
+
+const SCOPES = [
+  { id: 'spot_futures', label: 'Spot + Futures' },
+  { id: 'spot', label: 'Spot' },
+  { id: 'futures', label: 'Futures', recommended: true },
+];
+
+function scopeLabel(id) {
+  return SCOPES.find((scope) => scope.id === id)?.label || 'Futures';
+}
+
+export default function BinanceModal({ open, onClose, onSaved }) {
+  const [config, setConfig] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [tab, setTab] = useState('api');
+  const [scope, setScope] = useState('futures');
+  const [testnet, setTestnet] = useState(true);
   const [apiKey, setApiKey] = useState('');
   const [apiSecret, setApiSecret] = useState('');
-  const [testnet, setTestnet] = useState(true);
+  const [showKeys, setShowKeys] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState(null);
 
-  async function testConnection() {
+  const load = useCallback(async () => {
+    setLoading(true);
+    setMsg(null);
     try {
-      await api.post('/api/settings/binance/test', { apiKey, apiSecret, testnet });
-      setMsg({ ok: true, text: '✓ Connection OK' });
-    } catch (e) {
-      setMsg({ ok: false, text: `✗ ${e.message}` });
+      const data = await api.get('/api/binance-store');
+      setConfig(data || null);
+      setScope(data?.scope || 'futures');
+      setTestnet(data ? data.testnet !== false : true);
+    } catch (error) {
+      setMsg({ ok: false, text: error.message });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab('api');
+    setShowKeys(false);
+    setApiKey('');
+    setApiSecret('');
+    load();
+  }, [open, load]);
+
+  async function testConnection() {
+    setTesting(true);
+    setMsg(null);
+    try {
+      const body = { testnet, scope };
+      if (apiKey || apiSecret) {
+        body.apiKey = apiKey;
+        body.apiSecret = apiSecret;
+      }
+      const data = await api.post('/api/settings/binance/test', body);
+      const parts = [];
+      if (data.spot) parts.push(`Spot: ${data.spot.ok ? 'OK' : data.spot.error}`);
+      if (data.futures) parts.push(`Futures: ${data.futures.ok ? 'OK' : data.futures.error}`);
+      setMsg({
+        ok: Boolean(data.ok),
+        text: `${data.ok ? '✓' : '✗'} ${data.message || parts.join(' · ') || 'Test complete'}`,
+      });
+      if (data.ok) setShowKeys(true);
+    } catch (error) {
+      setMsg({ ok: false, text: error.message });
+    } finally {
+      setTesting(false);
     }
   }
 
   async function save() {
+    setSaving(true);
+    setMsg(null);
     try {
-      await api.post('/api/settings/binance/save', { apiKey, apiSecret, testnet });
-      setMsg({ ok: true, text: '✓ Saved' });
-    } catch (e) {
-      setMsg({ ok: false, text: `✗ ${e.message}` });
+      const data = await api.post('/api/settings/binance/save', {
+        apiKey,
+        apiSecret,
+        testnet,
+        scope,
+      });
+      setConfig(data.binance || null);
+      setApiKey('');
+      setApiSecret('');
+      setMsg({ ok: true, text: '✓ Binance credentials saved.' });
+      onSaved?.();
+    } catch (error) {
+      setMsg({ ok: false, text: error.message });
+    } finally {
+      setSaving(false);
     }
   }
 
   async function disconnect() {
+    if (!window.confirm('Disconnect Binance and delete the saved API key?')) return;
+    setSaving(true);
+    setMsg(null);
     try {
-      await api.post('/api/settings/binance/save', { apiKey: '', apiSecret: '' });
-      setApiKey(''); setApiSecret('');
-      setMsg({ ok: true, text: 'Disconnected' });
-    } catch (e) {
-      setMsg({ ok: false, text: `✗ ${e.message}` });
+      await api.del('/api/binance-store');
+      setConfig(null);
+      setApiKey('');
+      setApiSecret('');
+      setMsg({ ok: true, text: 'Binance disconnected.' });
+      onSaved?.();
+    } catch (error) {
+      setMsg({ ok: false, text: error.message });
+    } finally {
+      setSaving(false);
     }
   }
 
   if (!open) return null;
 
+  const connected = Boolean(config?.connected);
+
   return (
     <div className="int-modal-bg open" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="int-modal">
-        <div className="int-modal-hdr">
-          <div className="int-modal-title">🟡 Binance Futures Integration</div>
-          <button className="int-modal-close" onClick={onClose}>✕</button>
+      <div className="int-modal binance-connect-modal">
+        <div className="binance-connect-head">
+          <button type="button" className="binance-back" onClick={onClose} aria-label="Back">‹</button>
+          <div className="binance-connect-title">Connect exchange</div>
+          <button type="button" className="int-modal-close" onClick={onClose} aria-label="Close">✕</button>
         </div>
-        <div className="int-modal-body">
-          <div className="sp-grid" style={{ alignItems: 'start' }}>
-            <div className="sp-card">
-              <div className="sp-card-title">🟡 Binance API Credentials</div>
-              <div className="s-row"><label>API Key</label><PasswordField value={apiKey} onChange={setApiKey} placeholder="Binance API key…" /></div>
-              <div className="s-row"><label>API Secret</label><PasswordField value={apiSecret} onChange={setApiSecret} placeholder="Binance API secret…" /></div>
-              <div className="filter-toggle-row" style={{ margin: '0.25rem 0 0.5rem 0' }}>
-                <span className="filter-toggle-label"><span className="fdot" style={{ background: '#f59e0b' }} />Use Testnet</span>
-                <label className="toggle-switch"><input type="checkbox" checked={testnet} onChange={(e) => setTestnet(e.target.checked)} /><span className="slider" /></label>
-              </div>
-              <div style={{ display: 'flex', gap: '0.5rem' }}>
-                <button onClick={testConnection} style={{ flex: 1, background: '#1a1f2e', border: '1px solid #252d3d', color: '#e5e9f2', borderRadius: 8, padding: '0.45rem', fontWeight: 600, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>🔌 Test Connection</button>
-                <button onClick={save} style={{ flex: 1, background: 'linear-gradient(135deg,#a16207,#f59e0b)', color: '#fff', border: 'none', borderRadius: 8, padding: '0.45rem', fontWeight: 800, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>💾 Save</button>
-              </div>
-              <button onClick={disconnect} style={{ width: '100%', marginTop: '0.6rem', background: '#2d0a0a', border: '1px solid #7f1d1d', color: '#f87171', borderRadius: 8, padding: '0.45rem', fontWeight: 700, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>Disconnect</button>
-              {msg && <div style={{ textAlign: 'center', fontSize: 13, marginTop: '0.5rem', fontWeight: 600, color: msg.ok ? '#4ade80' : '#f87171' }}>{msg.text}</div>}
-            </div>
-            <div className="sp-card" style={{ background: '#0a0d12' }}>
-              <div className="sp-card-title">📋 Setup Guide</div>
-              <div style={{ fontSize: 13, color: '#7a8499', lineHeight: 1.85, display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-                <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.7rem 0.85rem', borderLeft: '3px solid #f59e0b' }}><div style={{ color: '#f59e0b', fontWeight: 700, fontSize: 12, marginBottom: '0.4rem' }}>🔑 Get Futures API Keys</div>1. Binance → API Management<br />2. Enable <strong style={{ color: '#e5e9f2' }}>Futures</strong> permissions<br />3. For testnet use futures testnet keys<br />4. Paste key + secret here</div>
-                <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.7rem 0.85rem', borderLeft: '3px solid #60a5fa' }}><div style={{ color: '#60a5fa', fontWeight: 700, fontSize: 12, marginBottom: '0.25rem' }}>🧪 Testnet</div>Keep testnet enabled while testing bot/trade flows. Disable only when you are ready for live trading.</div>
-              </div>
-            </div>
+
+        <div className="int-modal-body binance-connect-body">
+          <div className="binance-exchange-row">
+            <span className="binance-logo" aria-hidden="true">◆</span>
+            <span className="binance-exchange-name">Binance</span>
+            <span className="binance-chevron" aria-hidden="true">⌄</span>
           </div>
+
+          <div className="binance-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'fast'}
+              className={`binance-tab${tab === 'fast' ? ' active' : ''}`}
+              onClick={() => setTab('fast')}
+            >
+              ⚡ Fast connect
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'api'}
+              className={`binance-tab${tab === 'api' ? ' active' : ''}`}
+              onClick={() => setTab('api')}
+            >
+              API key
+            </button>
+          </div>
+
+          {tab === 'fast' ? (
+            <div className="binance-fast-panel">
+              <div className="binance-steps">
+                <div className="binance-step">
+                  <span className="binance-step-num">1</span>
+                  <span>Click “Connect with Binance”.</span>
+                </div>
+                <div className="binance-step">
+                  <span className="binance-step-num">2</span>
+                  <span>Log in to your Binance account and confirm access.</span>
+                </div>
+                <div className="binance-step">
+                  <span className="binance-step-num">3</span>
+                  <span>Scanr receives a read + trade key automatically.</span>
+                </div>
+              </div>
+              <div className="binance-fast-note">
+                Fast connect uses Binance’s <strong>Link &amp; Trade Fast API</strong>. It requires Binance
+                partner approval (entity KYB, OAuth security review and a Client ID). Scanr is not approved
+                for that program yet, so use <strong>API key</strong> below.
+              </div>
+              <button type="button" className="binance-cta" disabled>
+                Fast connect requires Binance approval
+              </button>
+            </div>
+          ) : (
+            <div className="binance-api-panel">
+              <div className="binance-field-label">Accounts to connect</div>
+              <div className="binance-scope">
+                {SCOPES.map((item) => (
+                  <button
+                    type="button"
+                    key={item.id}
+                    className={`binance-scope-btn${scope === item.id ? ' active' : ''}`}
+                    onClick={() => setScope(item.id)}
+                  >
+                    {item.label}
+                    {item.recommended && <span className="binance-recommended">Recommended</span>}
+                  </button>
+                ))}
+              </div>
+
+              <div className="binance-scope-hint">
+                Futures is required for strategy trading. Spot can be connected for future features.
+              </div>
+
+              <div className="binance-steps">
+                <div className="binance-step">
+                  <span className="binance-step-num">1</span>
+                  <span>Click “Open Binance API Management”.</span>
+                </div>
+                <div className="binance-step">
+                  <span className="binance-step-num">2</span>
+                  <span>
+                    Create a <strong>System generated</strong> key, enable <strong>Read</strong> and the
+                    permissions you selected, and leave <strong>Withdrawals off</strong>.
+                  </span>
+                </div>
+                <div className="binance-step">
+                  <span className="binance-step-num">3</span>
+                  <span>Paste the key and secret below, test the connection, then save.</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="binance-cta"
+                onClick={() => window.open(BINANCE_API_PAGE, '_blank', 'noopener,noreferrer')}
+              >
+                Open Binance API Management ↗
+              </button>
+
+              {connected && (
+                <div className="binance-connected">
+                  <div>
+                    <span className="binance-connected-dot" />
+                    <strong>Connected</strong>
+                    <span className="binance-connected-meta">
+                      {config.apiKeyMasked || '••••'} · {scopeLabel(config.scope)} · {config.testnet !== false ? 'Testnet' : 'Mainnet'}
+                    </span>
+                  </div>
+                  <button type="button" className="binance-disconnect" onClick={disconnect} disabled={saving}>
+                    Disconnect
+                  </button>
+                </div>
+              )}
+
+              {config?.lastTestedAt && (
+                <div className={`binance-last-test ${config.lastTestOk ? 'ok' : 'fail'}`}>
+                  Last test: {config.lastTestOk ? 'OK' : 'Failed'}
+                  {config.lastTestMessage ? ` — ${config.lastTestMessage}` : ''}
+                </div>
+              )}
+
+              <button type="button" className="binance-replace" onClick={() => setShowKeys((value) => !value)}>
+                {showKeys ? 'Hide API fields' : connected ? 'Replace API key' : 'Enter API key'}
+              </button>
+
+              {(showKeys || !connected) && (
+                <div className="binance-key-form">
+                  <div className="s-row">
+                    <label>API Key</label>
+                    <PasswordField
+                      value={apiKey}
+                      onChange={setApiKey}
+                      placeholder={connected ? `Saved: ${config.apiKeyMasked || '••••'}` : 'Binance API key…'}
+                    />
+                  </div>
+                  <div className="s-row">
+                    <label>API Secret</label>
+                    <PasswordField
+                      value={apiSecret}
+                      onChange={setApiSecret}
+                      placeholder={connected ? 'Leave blank to keep the saved secret' : 'Binance API secret…'}
+                    />
+                  </div>
+                  <div className="filter-toggle-row" style={{ margin: '0.25rem 0 0.6rem 0' }}>
+                    <span className="filter-toggle-label">
+                      <span className="fdot" style={{ background: '#f59e0b' }} />
+                      Use Testnet
+                    </span>
+                    <label className="toggle-switch">
+                      <input
+                        type="checkbox"
+                        checked={testnet}
+                        onChange={(e) => setTestnet(e.target.checked)}
+                      />
+                      <span className="slider" />
+                    </label>
+                  </div>
+                  <div className="binance-form-actions">
+                    <button type="button" className="binance-secondary" onClick={testConnection} disabled={testing || loading}>
+                      {testing ? 'Testing…' : '🔌 Test Connection'}
+                    </button>
+                    <button type="button" className="binance-save" onClick={save} disabled={saving || loading}>
+                      {saving ? 'Saving…' : '💾 Save'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {connected && !showKeys && (
+                <div className="binance-save-scope">
+                  <button type="button" className="binance-save" onClick={save} disabled={saving || loading}>
+                    {saving ? 'Saving…' : 'Save account scope'}
+                  </button>
+                </div>
+              )}
+
+              <div className="binance-footnote">
+                Scanr only needs <strong>Read</strong> and <strong>Trade</strong> permissions. Never enable
+                withdrawals. Futures keys may also require the Scanr server IP to be whitelisted in Binance.
+              </div>
+            </div>
+          )}
+
+          {loading && <div className="binance-loading">Loading Binance settings…</div>}
+          {msg && (
+            <div className={`binance-msg ${msg.ok ? 'ok' : 'fail'}`}>
+              {msg.text}
+            </div>
+          )}
         </div>
       </div>
     </div>

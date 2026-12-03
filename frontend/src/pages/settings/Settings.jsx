@@ -10,7 +10,7 @@ import ProfileTab from './tabs/ProfileTab';
 import AgentTab from './tabs/AgentTab';
 import BybitModal from './modals/BybitModal';
 import BinanceModal from './modals/BinanceModal';
-import KimiModal from './modals/KimiModal';
+import AiProviderModal from './modals/AiProviderModal';
 import DiscordModal from './modals/DiscordModal';
 import TelegramModal from './modals/TelegramModal';
 import './Settings.css';
@@ -34,9 +34,15 @@ const TABS = [
 
 export default function Settings() {
   const [tab, setTab] = useState('appearance');
-  const [modal, setModal] = useState(null); // 'bybit' | 'binance' | 'kimi' | 'discord' | 'telegram' | null
+  const [modal, setModal] = useState(null); // 'bybit' | 'binance' | 'discord' | 'telegram' | 'ai-provider' | null
+  const [editingProvider, setEditingProvider] = useState(null);
   const [integrationsRefreshKey, setIntegrationsRefreshKey] = useState(0);
   const refreshIntegrations = () => setIntegrationsRefreshKey((k) => k + 1);
+
+  function openProviderModal(provider) {
+    setEditingProvider(provider || null);
+    setModal('ai-provider');
+  }
 
   // Auto-open a tab when navigated here via "Edit Profile" or similar (Layout.jsx sets this).
   useEffect(() => {
@@ -44,9 +50,14 @@ export default function Settings() {
       const requested = sessionStorage.getItem('settings_tab');
       if (!requested) return;
       sessionStorage.removeItem('settings_tab');
-      if (requested === 'bybit' || requested === 'ai') {
+      if (requested === 'bybit') {
         setTab('integrations');
-        setTimeout(() => setModal(requested === 'ai' ? 'kimi' : 'bybit'), 100);
+        setTimeout(() => setModal('bybit'), 100);
+        return;
+      }
+      if (requested === 'ai' || requested === 'ai-provider') {
+        setTab('integrations');
+        setTimeout(() => { setEditingProvider(null); setModal('ai-provider'); }, 100);
         return;
       }
       setTab(requested);
@@ -92,15 +103,26 @@ export default function Settings() {
           {tab === 'filters' && <FiltersTab />}
           {tab === 'coins' && <CoinsTab />}
           {tab === 'drawings' && <DrawingsTab />}
-          {tab === 'integrations' && <IntegrationsTab key={integrationsRefreshKey} onOpenModal={setModal} />}
+          {tab === 'integrations' && (
+            <IntegrationsTab
+              key={integrationsRefreshKey}
+              onOpenModal={setModal}
+              onEditProvider={openProviderModal}
+            />
+          )}
           {tab === 'profile' && <ProfileTab />}
           {tab === 'agent' && <AgentTab />}
         </div>
       </div>
 
       <BybitModal open={modal === 'bybit'} onClose={() => { setModal(null); refreshIntegrations(); }} />
-      <BinanceModal open={modal === 'binance'} onClose={() => { setModal(null); refreshIntegrations(); }} />
-      <KimiModal open={modal === 'kimi'} onClose={() => setModal(null)} onSaved={refreshIntegrations} />
+      <BinanceModal open={modal === 'binance'} onClose={() => { setModal(null); refreshIntegrations(); }} onSaved={refreshIntegrations} />
+      <AiProviderModal
+        open={modal === 'ai-provider'}
+        provider={editingProvider}
+        onClose={() => { setModal(null); setEditingProvider(null); refreshIntegrations(); }}
+        onSaved={refreshIntegrations}
+      />
       <DiscordModal open={modal === 'discord'} onClose={() => setModal(null)} onSaved={refreshIntegrations} />
       <TelegramModal open={modal === 'telegram'} onClose={() => setModal(null)} onSaved={refreshIntegrations} />
     </div>
