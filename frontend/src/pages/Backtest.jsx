@@ -1217,7 +1217,7 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
   const positionRef = useRef(position);
   positionRef.current = position;
 
-  // The chart can pan/zoom underneath the handles, so their Y position is
+  // The chart can pan/zoom underneath the lines, so their Y position is
   // updated directly in a rAF loop instead of forcing a React re-render.
   useEffect(() => {
     let frame = 0;
@@ -1235,7 +1235,7 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
           if (drag?.type === type) return;
           const y = series.priceToCoordinate(price);
           if (y == null) { node.style.display = 'none'; return; }
-          node.style.display = 'flex';
+          node.style.display = 'block';
           node.style.transform = `translateY(${Math.round(y - node.offsetHeight / 2)}px)`;
         });
       }
@@ -1299,7 +1299,7 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
       pnlEl.textContent = signed(pnl);
       pnlEl.className = pnl >= 0 ? 'up' : 'down';
     }
-    const line = priceLinesRef.current?.[drag.type];
+    const line = priceLinesRef.current?.[position.positionId]?.[drag.type];
     if (line) {
       try { line.applyOptions({ price }); } catch { /* line removed */ }
     }
@@ -1311,7 +1311,7 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
     dragRef.current = null;
     drag.node.classList.remove('dragging');
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
-    if (drag.price != null) onCommit(drag.type, drag.price);
+    if (drag.price != null) onCommit(position.positionId, drag.type, drag.price);
   }
 
   function cancelDrag(event) {
@@ -1321,7 +1321,7 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
     drag.node.classList.remove('dragging');
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
     const pos = positionRef.current;
-    if (pos) onCommit(drag.type, drag.type === 'sl' ? pos.sl : pos.tp);
+    if (pos) onCommit(position.positionId, drag.type, drag.type === 'sl' ? pos.sl : pos.tp);
   }
 
   const level = (type) => {
@@ -1333,16 +1333,18 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
     return (
       <div
         ref={type === 'sl' ? slRef : tpRef}
-        className={`btv-level-handle ${type}`}
+        className={`btv-level-row ${type}`}
         onPointerDown={(event) => beginDrag(type, event)}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
         onPointerCancel={cancelDrag}
-        title={`Drag to move ${type.toUpperCase()}`}
+        title={`Drag the ${type.toUpperCase()} line to move it`}
       >
-        <span className="btv-level-tag">{type.toUpperCase()}</span>
-        <span data-price>{fmtPrice(price)}</span>
-        <span data-pnl className={pnl >= 0 ? 'up' : 'down'}>{signed(pnl)}</span>
+        <div className={`btv-level-handle ${type}`}>
+          <span className="btv-level-tag">{type.toUpperCase()}</span>
+          <span data-price>{fmtPrice(price)}</span>
+          <span data-pnl className={pnl >= 0 ? 'up' : 'down'}>{signed(pnl)}</span>
+        </div>
       </div>
     );
   };
@@ -1353,7 +1355,21 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
 // ═══════════════════════════════════════════════════════════════════════
 //  Replay screen — the actual chart-replay + simulation loop
 // ═══════════════════════════════════════════════════════════════════════
-function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCursorTime, initialTrades, initialOpenPosition, onExit }) {
+function normalizeOpenPositions(session) {
+  const list = Array.isArray(session?.openPositions) && session.openPositions.length
+    ? session.openPositions
+    : (session?.openPosition ? [session.openPosition] : []);
+  return list.map((position, index) => ({
+    ...position,
+    positionId: position.positionId || `legacy_${session?._id || 'session'}_${index}_${position.entryTime || 0}`,
+  }));
+}
+
+function newPositionId() {
+  return `pos_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCursorTime, initialTrades, initialOpenPositions, onExit }) {
   const containerRef = useRef(null);
   const chartRef = useRef(null);
   const seriesRef = useRef(null);
@@ -1388,9 +1404,15 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
   const [speed, setSpeed] = useState(1);
 
-  const [openPosition, setOpenPositionState] = useState(initialOpenPosition || null);
-  const openPositionRef = useRef(initialOpenPosition || null);
-  const setOpenPosition = useCallback((p) => { openPositionRef.current = p; setOpenPositionState(p); }, []);
+  const [openPositions, setOpenPositionsState] = useState(() => initialOpenPositions || []);
+  const openPositionsRef = useRef(initialOpenPositions || []);
+  const setOpenPositions = useCallback((nextOrUpdater) => {
+    const next = typeof nextOrUpdater === 'function'
+      ? nextOrUpdater(openPositionsRef.current)
+      : nextOrUpdater;
+    openPositionsRef.current = next;
+    setOpenPositionsState(next);
+  }, []);
 
   const [trades, setTrades] = useState(initialTrades);
   const [toast, setToast] = useState(null);
@@ -1455,11 +1477,14 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   //    live open position, never stored as separate state that could drift. ──
   const realizedPnl = useMemo(() => trades.reduce((sum, t) => sum + (t.pnl || 0), 0), [trades]);
   const unrealizedPnl = useMemo(() => {
-    if (!openPosition || lastPrice == null) return 0;
-    return openPosition.direction === 'long'
-      ? (lastPrice - openPosition.entryPrice) * openPosition.size
-      : (openPosition.entryPrice - lastPrice) * openPosition.size;
-  }, [openPosition, lastPrice]);
+    if (lastPrice == null) return 0;
+    return openPositions.reduce((sum, position) => {
+      const pnl = position.direction === 'long'
+        ? (lastPrice - position.entryPrice) * position.size
+        : (position.entryPrice - lastPrice) * position.size;
+      return sum + pnl;
+    }, 0);
+  }, [openPositions, lastPrice]);
   const equity = session.startBalance + realizedPnl + unrealizedPnl;
   useEffect(() => { equityRef.current = equity; }, [equity]);
 
@@ -1493,7 +1518,8 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       cursorTime: anchorSecRef.current,
       timeframe: timeframeRef.current,
       currentEquity: equityRef.current,
-      openPosition: openPositionRef.current || null,
+      openPosition: null,
+      openPositions: openPositionsRef.current,
       ...(status ? { status } : {}),
     };
     if (view?.from != null && view?.to != null && view.to > view.from) {
@@ -1714,9 +1740,9 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       // Closing flips the action: long exit is a sell, short exit is a buy.
       pushAction(trade.exitTime, trade.direction === 'long' ? 'sell' : 'buy');
     });
-    if (openPosition) {
-      pushAction(openPosition.entryTime, openPosition.direction === 'long' ? 'buy' : 'sell');
-    }
+    openPositions.forEach((position) => {
+      pushAction(position.entryTime, position.direction === 'long' ? 'buy' : 'sell');
+    });
 
     const seen = new Set();
     const next = [];
@@ -1735,7 +1761,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         });
       });
     markers.setMarkers(next);
-  }, [trades, openPosition, candleData, revealIndex]);
+  }, [trades, openPositions, candleData, revealIndex]);
 
   // Hovered OHLC readout.
   useEffect(() => {
@@ -1792,41 +1818,61 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     return () => document.removeEventListener('keydown', onKey);
   }, [setChartTool, isFullscreen]);
 
-  // Re-draw price lines for a resumed open position once the chart exists.
+  // Re-draw price lines for resumed open positions once the chart exists.
   useEffect(() => {
-    if (openPositionRef.current && seriesRef.current) placePriceLines(openPositionRef.current);
+    if (openPositionsRef.current.length && seriesRef.current) syncPositionLines(openPositionsRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function placePriceLines(position) {
     const s = seriesRef.current;
-    if (!s) return;
-    removePriceLines();
-    const { bull, bear, grey } = colorsRef.current;
+    if (!s || !position?.positionId) return;
+    const { bull, bear } = colorsRef.current;
+    const entryColor = position.direction === 'long' ? '#2b7fff' : '#f4495f';
     const lines = {};
-    lines.entry = s.createPriceLine({ price: position.entryPrice, color: grey, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'Entry' });
+    lines.entry = s.createPriceLine({
+      price: position.entryPrice,
+      color: entryColor,
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      axisLabelVisible: false,
+      title: position.direction === 'long' ? 'Long' : 'Short',
+    });
     // SL/TP get their own draggable labels, so the built-in axis labels stay
     // hidden to avoid drawing two tags on the price scale.
     if (position.sl != null) lines.sl = s.createPriceLine({ price: position.sl, color: bear, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: 'SL' });
     if (position.tp != null) lines.tp = s.createPriceLine({ price: position.tp, color: bull, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: 'TP' });
-    priceLinesRef.current = lines;
+    priceLinesRef.current[position.positionId] = lines;
   }
 
-  function updatePositionLevel(type, price) {
-    const pos = openPositionRef.current;
+  function syncPositionLines(positions) {
+    removePriceLines();
+    (positions || []).forEach(placePriceLines);
+  }
+
+  function updatePositionLevel(positionId, type, price) {
+    const current = openPositionsRef.current;
+    const pos = current.find((position) => position.positionId === positionId);
     if (!pos || price == null) return;
     if (type === 'sl' && pos.sl == null) return;
     if (type === 'tp' && pos.tp == null) return;
     const next = { ...pos, [type]: price };
     next.initialRisk = next.sl != null ? Math.abs(next.entryPrice - next.sl) * next.size : null;
-    setOpenPosition(next);
-    placePriceLines(next);
+    const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
+    setOpenPositions(nextPositions);
+    syncPositionLines(nextPositions);
     saveCheckpoint();
   }
 
   function removePriceLines() {
     const s = seriesRef.current;
-    Object.values(priceLinesRef.current || {}).forEach((l) => { if (l) { try { s.removePriceLine(l); } catch { /* already gone */ } } });
+    Object.values(priceLinesRef.current || {}).forEach((lines) => {
+      Object.values(lines || {}).forEach((line) => {
+        if (line) {
+          try { s.removePriceLine(line); } catch { /* already gone */ }
+        }
+      });
+    });
     priceLinesRef.current = {};
   }
 
@@ -1897,25 +1943,26 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   //    the worse case for the trader — SL fills first — rather than
   //    optimistically assuming the TP. ──
   function checkFillAndClose(candle) {
-    const pos = openPositionRef.current;
-    if (!pos) return;
-    let slHit = false, tpHit = false;
-    if (pos.direction === 'long') {
-      slHit = pos.sl != null && candle.low <= pos.sl;
-      tpHit = pos.tp != null && candle.high >= pos.tp;
-    } else {
-      slHit = pos.sl != null && candle.high >= pos.sl;
-      tpHit = pos.tp != null && candle.low <= pos.tp;
-    }
-    if (!slHit && !tpHit) return;
-    const reason = slHit ? 'sl' : 'tp'; // ambiguous same-candle case resolves to SL (worse case) — see comment above
-    const exitPrice = slHit ? pos.sl : pos.tp;
-    closePosition(exitPrice, candle.time, reason);
+    const snapshot = [...openPositionsRef.current];
+    snapshot.forEach((pos) => {
+      let slHit = false, tpHit = false;
+      if (pos.direction === 'long') {
+        slHit = pos.sl != null && candle.low <= pos.sl;
+        tpHit = pos.tp != null && candle.high >= pos.tp;
+      } else {
+        slHit = pos.sl != null && candle.high >= pos.sl;
+        tpHit = pos.tp != null && candle.low <= pos.tp;
+      }
+      if (!slHit && !tpHit) return;
+      const reason = slHit ? 'sl' : 'tp'; // ambiguous same-candle case resolves to SL (worse case) — see comment above
+      const exitPrice = slHit ? pos.sl : pos.tp;
+      closePositionById(pos.positionId, exitPrice, candle.time, reason);
+    });
   }
 
-  function closePosition(exitPrice, exitTime, reason) {
-    const pos = openPositionRef.current;
-    if (!pos) return;
+  function closePositionById(positionId, exitPrice, exitTime, reason, silent = false) {
+    const pos = openPositionsRef.current.find((position) => position.positionId === positionId);
+    if (!pos) return 0;
     const pnl = pos.direction === 'long' ? (exitPrice - pos.entryPrice) * pos.size : (pos.entryPrice - exitPrice) * pos.size;
     const rMultiple = pos.initialRisk ? pnl / pos.initialRisk : null;
     const localId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -1925,12 +1972,16 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       exitPrice, exitTime, size: pos.size, sl: pos.sl, tp: pos.tp, pnl, rMultiple,
       closeReason: reason, notes: '',
     };
+    const nextPositions = openPositionsRef.current.filter((position) => position.positionId !== positionId);
     setTrades((prev) => [...prev, tradeRecord]);
-    setOpenPosition(null);
-    removePriceLines();
+    setOpenPositions(nextPositions);
+    syncPositionLines(nextPositions);
     persistTrade(localId, tradeRecord);
     saveCheckpoint();
-    showToast(`${pos.direction.toUpperCase()} closed ${reason === 'sl' ? 'at stop-loss' : reason === 'tp' ? 'at take-profit' : 'manually'} — ${signed(pnl)} USDT`);
+    if (!silent) {
+      showToast(`${pos.direction.toUpperCase()} closed ${reason === 'sl' ? 'at stop-loss' : reason === 'tp' ? 'at take-profit' : 'manually'} — ${signed(pnl)} USDT`);
+    }
+    return pnl;
   }
 
   // ── The core replay reveal step ──
@@ -2001,7 +2052,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   }
 
   function openTradeTicket(dir) {
-    if (openPositionRef.current) { showToast('Close the open position first.'); return false; }
     if (revealIndexRef.current < 1) { showToast('Press Play or Step first — no candle revealed yet.'); return false; }
     const entryPrice = lastPrice;
     const sl = slInput !== '' ? parseFloat(slInput) : null;
@@ -2038,9 +2088,19 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (!Number.isFinite(size) || size <= 0) { showToast('Enter a valid quantity.'); return false; }
 
     const initialRisk = sl != null ? Math.abs(entryPrice - sl) * size : null;
-    const position = { direction: dir, entryPrice, entryTime: candleData[revealIndexRef.current - 1].time, size, sl, tp, initialRisk };
-    setOpenPosition(position);
-    placePriceLines(position);
+    const position = {
+      positionId: newPositionId(),
+      direction: dir,
+      entryPrice,
+      entryTime: candleData[revealIndexRef.current - 1].time,
+      size,
+      sl,
+      tp,
+      initialRisk,
+    };
+    const nextPositions = [...openPositionsRef.current, position];
+    setOpenPositions(nextPositions);
+    syncPositionLines(nextPositions);
     saveCheckpoint();
     showToast(`${dir.toUpperCase()} opened @ ${fmtPrice(entryPrice)} — size ${size.toFixed(4)}`);
     return true;
@@ -2048,12 +2108,12 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
   // The bottom bar is a fast market-order ticket: side + lot size only.
   function placeQuickOrder(dir) {
-    if (openPositionRef.current) { showToast('Close the open position first.'); return false; }
     if (revealIndexRef.current < 1 || lastPrice == null) { showToast('Press Play or Step first — no candle revealed yet.'); return false; }
     if (atEnd) { showToast('Replay is complete — no more candles to trade.'); return false; }
     const size = parseFloat(quickQty);
     if (!Number.isFinite(size) || size <= 0) { showToast('Enter a valid lot size.'); return false; }
     const position = {
+      positionId: newPositionId(),
       direction: dir,
       entryPrice: lastPrice,
       entryTime: candleData[revealIndexRef.current - 1].time,
@@ -2062,8 +2122,9 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       tp: null,
       initialRisk: null,
     };
-    setOpenPosition(position);
-    placePriceLines(position);
+    const nextPositions = [...openPositionsRef.current, position];
+    setOpenPositions(nextPositions);
+    syncPositionLines(nextPositions);
     saveCheckpoint();
     showToast(`${dir.toUpperCase()} opened @ ${fmtPrice(lastPrice)} — ${size} lots`);
     return true;
@@ -2144,9 +2205,62 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     setQty((notional / lastPrice).toFixed(4));
   }
 
-  function handleManualClose() {
-    if (!openPositionRef.current || lastPrice == null) return;
-    closePosition(lastPrice, candleData[revealIndexRef.current - 1].time, 'manual');
+  function pnlForPosition(position, price = lastPrice) {
+    if (!position || price == null) return 0;
+    return position.direction === 'long'
+      ? (price - position.entryPrice) * position.size
+      : (position.entryPrice - price) * position.size;
+  }
+
+  function handleManualClose(positionId) {
+    if (!positionId || lastPrice == null) return;
+    closePositionById(positionId, lastPrice, candleData[revealIndexRef.current - 1].time, 'manual');
+  }
+
+  function handleCloseAll() {
+    const positions = [...openPositionsRef.current];
+    if (!positions.length || lastPrice == null) return;
+    const exitTime = candleData[revealIndexRef.current - 1]?.time;
+    let total = 0;
+    positions.forEach((position) => {
+      total += closePositionById(position.positionId, lastPrice, exitTime, 'manual', true);
+    });
+    showToast(`${positions.length} position${positions.length === 1 ? '' : 's'} closed manually — ${signed(total)} USDT`);
+  }
+
+  function bracketPosition(pos) {
+    const distance = Math.max(Math.abs(pos.entryPrice) * 0.01, 0.000001);
+    const sl = pos.sl ?? (pos.direction === 'long' ? pos.entryPrice - distance : pos.entryPrice + distance);
+    const tp = pos.tp ?? (pos.direction === 'long' ? pos.entryPrice + distance : pos.entryPrice - distance);
+    return {
+      ...pos,
+      sl,
+      tp,
+      initialRisk: Math.abs(pos.entryPrice - sl) * pos.size,
+    };
+  }
+
+  function setDefaultBrackets(positionId) {
+    const current = openPositionsRef.current;
+    const pos = current.find((position) => position.positionId === positionId);
+    if (!pos) return;
+    const nextPositions = current.map((position) => (position.positionId === positionId ? bracketPosition(position) : position));
+    setOpenPositions(nextPositions);
+    syncPositionLines(nextPositions);
+    saveCheckpoint();
+    showToast('SL/TP added — drag the lines on the chart to adjust');
+  }
+
+  function addMissingBrackets() {
+    const current = openPositionsRef.current;
+    if (!current.length) return;
+    const nextPositions = current.map((position) => (
+      position.sl == null || position.tp == null ? bracketPosition(position) : position
+    ));
+    setOpenPositions(nextPositions);
+    syncPositionLines(nextPositions);
+    saveCheckpoint();
+    showToast('SL/TP added — drag the lines on the chart to adjust');
   }
 
   function updateTradeNotes(localKey, notes) {
@@ -2179,7 +2293,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const previewRisk = previewSize && slInput !== '' && lastPrice != null
     ? Math.abs(lastPrice - parseFloat(slInput)) * previewSize
     : 0;
-  const quickDisabled = atEnd || revealIndex < 1 || Boolean(openPosition);
+  const quickDisabled = atEnd || revealIndex < 1;
   const directionUp = direction === 'long';
 
   return (
@@ -2315,13 +2429,16 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             </div>
           )}
 
-          <PositionLevelHandles
-            position={openPosition}
-            seriesRef={seriesRef}
-            containerRef={containerRef}
-            priceLinesRef={priceLinesRef}
-            onCommit={updatePositionLevel}
-          />
+          {openPositions.map((position) => (
+            <PositionLevelHandles
+              key={position.positionId}
+              position={position}
+              seriesRef={seriesRef}
+              containerRef={containerRef}
+              priceLinesRef={priceLinesRef}
+              onCommit={updatePositionLevel}
+            />
+          ))}
 
           {chartTool === 'hline' && (
             <div className="btv-draw-layer" onClick={handleChartDraw} role="presentation" />
@@ -2390,102 +2507,114 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
               </header>
 
               <div className="btv-panel-body">
-                {openPosition ? (
-                  <div className="btv-position-card">
-                    <div className="btv-position-title">
-                      <span className={openPosition.direction}>{openPosition.direction.toUpperCase()}</span>
-                      <strong className={unrealizedPnl >= 0 ? 'up' : 'down'}>{signed(unrealizedPnl)} USDT</strong>
+                {openPositions.length > 0 && (
+                  <div className="btv-open-positions">
+                    <div className="btv-open-head">
+                      <span>Open positions ({openPositions.length})</span>
+                      <button type="button" onClick={handleCloseAll}>Close all</button>
                     </div>
-                    <div className="btv-position-grid">
-                      <span>Entry<strong>{fmtPrice(openPosition.entryPrice)}</strong></span>
-                      <span>Size<strong>{openPosition.size.toFixed(4)}</strong></span>
-                      <span>Stop loss<strong>{openPosition.sl != null ? fmtPrice(openPosition.sl) : '—'}</strong></span>
-                      <span>Take profit<strong>{openPosition.tp != null ? fmtPrice(openPosition.tp) : '—'}</strong></span>
-                      <span>Last<strong>{fmtPrice(lastPrice)}</strong></span>
-                      <span>Risk at stop<strong>{openPosition.initialRisk != null ? fmtUsd(openPosition.initialRisk) : '—'}</strong></span>
-                    </div>
-                    <button type="button" className="btv-place sell" onClick={handleManualClose}>Close position</button>
+                    {openPositions.map((position) => {
+                      const pnl = pnlForPosition(position);
+                      return (
+                        <div className="btv-open-row" key={position.positionId}>
+                          <div className="btv-open-row-main">
+                            <span className={position.direction}>{position.direction.toUpperCase()}</span>
+                            <strong>{position.size.toFixed(4)} @ {fmtPrice(position.entryPrice)}</strong>
+                            <small className={pnl >= 0 ? 'up' : 'down'}>{signed(pnl)}</small>
+                          </div>
+                          <div className="btv-open-row-actions">
+                            {(position.sl == null || position.tp == null) && (
+                              <button type="button" onClick={() => setDefaultBrackets(position.positionId)}>+ SL/TP</button>
+                            )}
+                            <button type="button" onClick={() => handleManualClose(position.positionId)}>Close</button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ) : (
-                  <>
-                    <div className="btv-seg btv-dir-seg">
-                      <button type="button" className={direction === 'long' ? 'active buy' : ''} onClick={() => setDirection('long')}>
-                        Buy / Long
-                      </button>
-                      <button type="button" className={direction === 'short' ? 'active sell' : ''} onClick={() => setDirection('short')}>
-                        Sell / Short
-                      </button>
-                    </div>
-
-                    <div className="btv-seg">
-                      <button type="button" className={sizeMode === 'risk' ? 'active' : ''} onClick={() => setSizeMode('risk')}>Risk %</button>
-                      <button type="button" className={sizeMode === 'qty' ? 'active' : ''} onClick={() => setSizeMode('qty')}>Fixed qty</button>
-                    </div>
-
-                    <label className="btv-field">
-                      <span>
-                        {sizeMode === 'risk' ? 'Risk % of equity' : 'Position size'}
-                        <small>
-                          {sizeMode === 'risk'
-                            ? fmtUsd(equity * ((parseFloat(riskPct) || 0) / 100))
-                            : session.symbol.replace('USDT', '')}
-                        </small>
-                      </span>
-                      {sizeMode === 'risk' ? (
-                        <input
-                          className="btv-input" type="number" step="0.1" min="0.1" max="100"
-                          value={riskPct} onChange={(e) => setRiskPct(e.target.value)}
-                        />
-                      ) : (
-                        <input
-                          className="btv-input" type="number" step="any" min="0" placeholder="0.00"
-                          value={qty} onChange={(e) => setQty(e.target.value)}
-                        />
-                      )}
-                    </label>
-
-                    <div className="btv-presets">
-                      {(sizeMode === 'risk'
-                        ? [[0.1, '1%'], [0.25, '2.5%'], [0.5, '5%'], [1, 'Max']]
-                        : [[0.1, '10%'], [0.25, '25%'], [0.5, '50%'], [1, 'Max']]
-                      ).map(([fraction, label]) => (
-                        <button key={label} type="button" onClick={() => applyPreset(fraction)}>{label}</button>
-                      ))}
-                    </div>
-
-                    <div className="btv-field-grid">
-                      <label className="btv-field">
-                        <span>Stop loss {sizeMode === 'risk' && <em>*</em>}</span>
-                        <input
-                          className="btv-input" type="number" step="any" placeholder="price"
-                          value={slInput} onChange={(e) => setSlInput(e.target.value)}
-                        />
-                      </label>
-                      <label className="btv-field">
-                        <span>Take profit</span>
-                        <input
-                          className="btv-input" type="number" step="any" placeholder="optional"
-                          value={tpInput} onChange={(e) => setTpInput(e.target.value)}
-                        />
-                      </label>
-                    </div>
-
-                    <div className="btv-summary">
-                      <span>Est. size / risk</span>
-                      <strong>{previewSize ? `${previewSize.toFixed(4)} · ${fmtUsd(previewRisk)}` : '—'}</strong>
-                    </div>
-
-                    <button
-                      type="button"
-                      className={`btv-place ${directionUp ? 'buy' : 'sell'}`}
-                      disabled={atEnd || revealIndex < 1}
-                      onClick={() => { if (openTradeTicket(direction)) setSidePanel(null); }}
-                    >
-                      {directionUp ? 'Buy / Long' : 'Sell / Short'} · Virtual
-                    </button>
-                    <p className="btv-last-price">Last {fmtPrice(lastPrice)}</p>
-                  </>
                 )}
+
+                <div className="btv-new-order-label">
+                  <span>{openPositions.length ? 'New position' : 'Order ticket'}</span>
+                  <small>Paper · {session.symbol}</small>
+                </div>
+
+                <div className="btv-seg btv-dir-seg">
+                  <button type="button" className={direction === 'long' ? 'active buy' : ''} onClick={() => setDirection('long')}>
+                    Buy / Long
+                  </button>
+                  <button type="button" className={direction === 'short' ? 'active sell' : ''} onClick={() => setDirection('short')}>
+                    Sell / Short
+                  </button>
+                </div>
+
+                <div className="btv-seg">
+                  <button type="button" className={sizeMode === 'risk' ? 'active' : ''} onClick={() => setSizeMode('risk')}>Risk %</button>
+                  <button type="button" className={sizeMode === 'qty' ? 'active' : ''} onClick={() => setSizeMode('qty')}>Fixed qty</button>
+                </div>
+
+                <label className="btv-field">
+                  <span>
+                    {sizeMode === 'risk' ? 'Risk % of equity' : 'Position size'}
+                    <small>
+                      {sizeMode === 'risk'
+                        ? fmtUsd(equity * ((parseFloat(riskPct) || 0) / 100))
+                        : session.symbol.replace('USDT', '')}
+                    </small>
+                  </span>
+                  {sizeMode === 'risk' ? (
+                    <input
+                      className="btv-input" type="number" step="0.1" min="0.1" max="100"
+                      value={riskPct} onChange={(e) => setRiskPct(e.target.value)}
+                    />
+                  ) : (
+                    <input
+                      className="btv-input" type="number" step="any" min="0" placeholder="0.00"
+                      value={qty} onChange={(e) => setQty(e.target.value)}
+                    />
+                  )}
+                </label>
+
+                <div className="btv-presets">
+                  {(sizeMode === 'risk'
+                    ? [[0.1, '1%'], [0.25, '2.5%'], [0.5, '5%'], [1, 'Max']]
+                    : [[0.1, '10%'], [0.25, '25%'], [0.5, '50%'], [1, 'Max']]
+                  ).map(([fraction, label]) => (
+                    <button key={label} type="button" onClick={() => applyPreset(fraction)}>{label}</button>
+                  ))}
+                </div>
+
+                <div className="btv-field-grid">
+                  <label className="btv-field">
+                    <span>Stop loss {sizeMode === 'risk' && <em>*</em>}</span>
+                    <input
+                      className="btv-input" type="number" step="any" placeholder="price"
+                      value={slInput} onChange={(e) => setSlInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="btv-field">
+                    <span>Take profit</span>
+                    <input
+                      className="btv-input" type="number" step="any" placeholder="optional"
+                      value={tpInput} onChange={(e) => setTpInput(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div className="btv-summary">
+                  <span>Est. size / risk</span>
+                  <strong>{previewSize ? `${previewSize.toFixed(4)} · ${fmtUsd(previewRisk)}` : '—'}</strong>
+                </div>
+
+                <button
+                  type="button"
+                  className={`btv-place ${directionUp ? 'buy' : 'sell'}`}
+                  disabled={atEnd || revealIndex < 1}
+                  onClick={() => { if (openTradeTicket(direction)) setSidePanel(null); }}
+                >
+                  {directionUp ? 'Buy / Long' : 'Sell / Short'} · Virtual
+                </button>
+                <p className="btv-last-price">Last {fmtPrice(lastPrice)}</p>
               </div>
             </aside>
           )}
@@ -2499,15 +2628,20 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
                 </button>
               </header>
               <div className="btv-panel-body">
-                <span className="btv-panel-sub">Position</span>
-                {openPosition ? (
-                  <div className="btv-object-row">
-                    <span className={openPosition.direction}>{openPosition.direction.toUpperCase()} {openPosition.size.toFixed(4)}</span>
-                    <button type="button" onClick={handleManualClose}>Close</button>
+                <span className="btv-panel-sub">Positions</span>
+                {openPositions.length === 0 ? (
+                  <p className="btv-empty-text">No open positions.</p>
+                ) : openPositions.map((position) => (
+                  <div className="btv-object-row" key={position.positionId}>
+                    <span className={position.direction}>{position.direction.toUpperCase()} {position.size.toFixed(4)}</span>
+                    <div className="btv-object-actions">
+                      {(position.sl == null || position.tp == null) && (
+                        <button type="button" onClick={() => setDefaultBrackets(position.positionId)}>+ SL/TP</button>
+                      )}
+                      <button type="button" onClick={() => handleManualClose(position.positionId)}>Close</button>
+                    </div>
                   </div>
-                ) : (
-                  <p className="btv-empty-text">No open position.</p>
-                )}
+                ))}
                 <span className="btv-panel-sub">Drawings</span>
                 <div className="btv-object-row"><span>Horizontal lines</span><strong>{drawingCount}</strong></div>
                 {drawingCount > 0 && <button type="button" className="btv-text-btn" onClick={clearDrawings}>Clear drawings</button>}
@@ -2608,9 +2742,16 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
               <button type="button" onClick={() => adjustQuickQty(0.01)} aria-label="Increase lot size">+</button>
             </div>
           </label>
-          {openPosition && (
-            <button type="button" className="btv-bottom-close" onClick={handleManualClose}>
-              Close {openPosition.direction.toUpperCase()}
+          {openPositions.some((position) => position.sl == null || position.tp == null) && (
+            <button type="button" className="btv-bottom-brackets" onClick={addMissingBrackets} title="Add default SL/TP lines, then drag them on the chart">
+              + SL/TP
+            </button>
+          )}
+          {openPositions.length > 0 && (
+            <button type="button" className="btv-bottom-close" onClick={handleCloseAll}>
+              {openPositions.length === 1
+                ? `Close ${openPositions[0].direction.toUpperCase()}`
+                : `Close all (${openPositions.length})`}
               <strong className={unrealizedPnl >= 0 ? 'up' : 'down'}>{signed(unrealizedPnl)}</strong>
             </button>
           )}
@@ -2786,7 +2927,7 @@ function BacktestContent() {
           initialRevealIndex={replayData.initialRevealIndex}
           initialCursorTime={replayData.initialCursorTime}
           initialTrades={replayData.initialTrades}
-          initialOpenPosition={replayData.session.openPosition || null}
+          initialOpenPositions={normalizeOpenPositions(replayData.session)}
           onExit={handleExit}
         />
       ) : mode === 'session' && sessionDetail ? (

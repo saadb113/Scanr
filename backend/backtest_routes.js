@@ -79,7 +79,7 @@ router.get('/:id', async (req, res) => {
 // PUT /api/backtest/:id — update session-level fields (status / equity / replay cursor / timeframe)
 router.put('/:id', async (req, res) => {
     try {
-        const allowed = ['currentEquity', 'status', 'cursorIndex', 'cursorTime', 'viewFrom', 'viewTo', 'timeframe', 'name', 'openPosition'];
+        const allowed = ['currentEquity', 'status', 'cursorIndex', 'cursorTime', 'viewFrom', 'viewTo', 'timeframe', 'name', 'openPosition', 'openPositions'];
         const set = {};
         allowed.forEach((k) => { if (req.body[k] !== undefined) set[k] = req.body[k]; });
         if (set.timeframe !== undefined && !TIMEFRAMES.includes(set.timeframe)) delete set.timeframe;
@@ -90,30 +90,36 @@ router.put('/:id', async (req, res) => {
             if (Number.isFinite(value)) set[key] = value;
             else delete set[key];
         });
-        if (set.openPosition !== undefined) {
-            const p = set.openPosition;
-            if (p === null) {
-                set.openPosition = null;
-            } else if (typeof p !== 'object') {
-                delete set.openPosition;
-            } else {
-                const entryPrice = Number(p.entryPrice);
-                const entryTime = Number(p.entryTime);
-                const size = Number(p.size);
-                if (!['long', 'short'].includes(p.direction) || !Number.isFinite(entryPrice) || !Number.isFinite(entryTime) || !Number.isFinite(size) || size <= 0) {
-                    delete set.openPosition;
-                } else {
-                    set.openPosition = {
-                        direction: p.direction,
-                        entryPrice,
-                        entryTime,
-                        size,
-                        sl: p.sl == null ? null : Number(p.sl),
-                        tp: p.tp == null ? null : Number(p.tp),
-                        initialRisk: p.initialRisk == null ? null : Number(p.initialRisk),
-                    };
-                }
+        const sanitizePosition = (p) => {
+            if (!p || typeof p !== 'object') return null;
+            const entryPrice = Number(p.entryPrice);
+            const entryTime = Number(p.entryTime);
+            const size = Number(p.size);
+            if (!['long', 'short'].includes(p.direction) || !Number.isFinite(entryPrice) || !Number.isFinite(entryTime) || !Number.isFinite(size) || size <= 0) {
+                return null;
             }
+            return {
+                positionId: p.positionId ? String(p.positionId) : null,
+                direction: p.direction,
+                entryPrice,
+                entryTime,
+                size,
+                sl: p.sl == null ? null : Number(p.sl),
+                tp: p.tp == null ? null : Number(p.tp),
+                initialRisk: p.initialRisk == null ? null : Number(p.initialRisk),
+            };
+        };
+        if (set.openPosition !== undefined) {
+            if (set.openPosition === null) set.openPosition = null;
+            else {
+                const position = sanitizePosition(set.openPosition);
+                if (position) set.openPosition = position;
+                else delete set.openPosition;
+            }
+        }
+        if (set.openPositions !== undefined) {
+            if (!Array.isArray(set.openPositions)) delete set.openPositions;
+            else set.openPositions = set.openPositions.map(sanitizePosition).filter(Boolean);
         }
         const session = await BacktestSession.findOneAndUpdate(
             { _id: req.params.id, userId: req.session.userId },

@@ -1254,11 +1254,22 @@ body.bt-modal-open { overflow: hidden; }
 }
 
 /* -- Draggable SL/TP handles -- */
+.btv-level-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 8;
+  height: 14px;
+  cursor: ns-resize;
+  pointer-events: auto;
+  touch-action: none;
+}
+.btv-level-row.dragging { z-index: 9; }
 .btv-level-handle {
   position: absolute;
-  top: 0;
+  top: 50%;
   right: 84px;
-  z-index: 8;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1271,17 +1282,17 @@ body.bt-modal-open { overflow: hidden; }
   cursor: ns-resize;
   font: 600 9px var(--font-mono, monospace);
   user-select: none;
-  touch-action: none;
+  transform: translateY(-50%);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
   white-space: nowrap;
 }
-.btv-level-handle.sl { border-color: rgba(244, 73, 95, 0.62); }
-.btv-level-handle.tp { border-color: rgba(34, 197, 133, 0.62); }
-.btv-level-handle:hover,
-.btv-level-handle.dragging {
+.btv-level-row:hover .btv-level-handle,
+.btv-level-row.dragging .btv-level-handle {
   border-color: #f0b90b;
   box-shadow: 0 0 0 2px rgba(240, 185, 11, 0.16), 0 4px 14px rgba(0, 0, 0, 0.45);
 }
+.btv-level-handle.sl { border-color: rgba(244, 73, 95, 0.62); }
+.btv-level-handle.tp { border-color: rgba(34, 197, 133, 0.62); }
 .btv-level-handle .btv-level-tag {
   padding: 1px 3px;
   border-radius: 3px;
@@ -1563,3 +1574,92 @@ body.bt-modal-open { overflow: hidden; }
   font: 600 10px var(--font-ui, sans-serif);
 }
 .btv-chart-loading i { color: #2b7fff; }
+
+/* -- Multiple open positions -- */
+.btv-open-positions {
+  display: grid;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #15202d;
+}
+.btv-open-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #718096;
+  font: 800 8px var(--font-ui, sans-serif);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+.btv-open-head button {
+  border: 0;
+  background: transparent;
+  color: #ff98a4;
+  font: 700 8px var(--font-ui, sans-serif);
+  cursor: pointer;
+}
+.btv-open-row {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid #162231;
+  border-radius: 6px;
+  background: #0a1119;
+}
+.btv-open-row-main { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.btv-open-row-main span {
+  flex-shrink: 0;
+  padding: 2px 5px;
+  border-radius: 3px;
+  font: 800 8px var(--font-ui, sans-serif);
+}
+.btv-open-row-main span.long { background: rgba(43, 127, 255, 0.16); color: #9ac4ff; }
+.btv-open-row-main span.short { background: rgba(244, 73, 95, 0.16); color: #ff98a4; }
+.btv-open-row-main strong {
+  overflow: hidden;
+  color: #b9c6d6;
+  font: 600 9px var(--font-mono, monospace);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.btv-open-row-main small { margin-left: auto; font: 700 9px var(--font-mono, monospace); }
+.btv-open-row-actions { display: flex; justify-content: flex-end; gap: 5px; }
+.btv-open-row-actions button {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid #1d2938;
+  border-radius: 4px;
+  background: #0b121b;
+  color: #8fa0b5;
+  font: 700 8px var(--font-ui, sans-serif);
+  cursor: pointer;
+}
+.btv-open-row-actions button:hover { border-color: #2b7fff; color: #cfe2ff; }
+.btv-new-order-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 3px;
+  color: #718096;
+  font: 800 8px var(--font-ui, sans-serif);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+.btv-new-order-label small { color: #536275; font: 500 8px var(--font-ui, sans-serif); text-transform: none; letter-spacing: 0; }
+.btv-object-actions { display: flex; align-items: center; gap: 4px; }
+.btv-object-actions button { color: #8fc0ff; }
+.btv-object-actions button:last-child { color: #ff9aa6; }
+.btv-bottom-brackets {
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid rgba(34, 197, 133, 0.35);
+  border-radius: 6px;
+  background: rgba(34, 197, 133, 0.08);
+  color: #6ee7b7;
+  font: 700 9px var(--font-ui, sans-serif);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btv-bottom-brackets:hover { border-color: #22c585; background: rgba(34, 197, 133, 0.14); }

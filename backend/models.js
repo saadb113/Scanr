@@ -304,6 +304,7 @@ const BacktestTradeSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 const BacktestOpenPositionSchema = new mongoose.Schema({
+    positionId:  { type: String, default: null },
     direction:   { type: String, enum: ['long', 'short'], required: true },
     entryPrice:  { type: Number, required: true },
     entryTime:   { type: Number, required: true },
@@ -325,7 +326,8 @@ const BacktestSessionSchema = new mongoose.Schema({
     cursorTime:    { type: Number, default: null }, // close time (unix seconds) of the last revealed candle - the timeframe-independent replay position, so switching timeframes keeps you at the same point in time
     viewFrom:      { type: Number, default: null }, // first visible chart time (unix seconds) - restores the user's last pan/zoom
     viewTo:        { type: Number, default: null }, // last visible chart time (unix seconds)
-    openPosition:  { type: BacktestOpenPositionSchema, default: null }, // survives refresh/sign-out so an open paper trade can resume
+    openPosition:  { type: BacktestOpenPositionSchema, default: null }, // legacy single-position field
+    openPositions: { type: [BacktestOpenPositionSchema], default: [] }, // concurrent paper positions
     status:        { type: String, enum: ['active', 'finished'], default: 'active' },
     trades:        { type: [BacktestTradeSchema], default: [] },
 }, { timestamps: true });
