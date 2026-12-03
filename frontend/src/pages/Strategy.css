@@ -845,23 +845,3 @@
   border-color: #26364a;
   background: rgba(13, 20, 32, 0.45);
 }
-.strat-nested-label {
-  font-size: 0.68rem;
-  font-weight: 700;
-  color: #6b7897;
-  text-transform: uppercase;
-  letter-spacing: 0.4px;
-  margin: 0.85rem 0 0.35rem;
-}
-.strat-nested-zone {
-  border: 1px dashed #2a3545;
-  border-radius: 7px;
-  padding: 0.5rem;
-  min-height: 44px;
-  background: #0a111b;
-}
-.strat-nested-zone.drag-over {
-  border-color: #29ffb8;
-  background: rgba(41, 255, 184, 0.04);
-}
-.strat-nested-limit { font-size: 0.68rem; color: #f59e0b; margin-top: 0.5rem; }
