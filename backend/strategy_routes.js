@@ -121,6 +121,9 @@ router.put('/:id', async (req, res) => {
         for (const field of allowedFields) {
             if (req.body[field] !== undefined) update[field] = req.body[field];
         }
+        if (update.exchange !== undefined) {
+            update.exchange = update.exchange === 'binance' ? 'binance' : 'bybit';
+        }
 
         const s = await Strategy.findOneAndUpdate(
             { _id: req.params.id, userId: req.session.userId },

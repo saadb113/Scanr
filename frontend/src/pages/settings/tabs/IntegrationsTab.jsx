@@ -211,12 +211,11 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
           <label>Preferred Exchange</label>
           <select className="s-input-full" style={{ maxWidth: 260 }} value={exchange} onChange={(e) => saveExchange(e.target.value)}>
             <option value="bybit">Bybit</option>
-            <option value="binance" disabled>Binance Futures (execution coming next)</option>
+            <option value="binance">Binance Futures</option>
           </select>
         </div>
         <div style={{ fontSize: 11, color: '#6b7897', lineHeight: 1.6, marginTop: 8 }}>
-          Binance keys can be connected and tested now. Live Binance order execution is wired separately;
-          strategies continue to execute on Bybit until that adapter is enabled.
+          New strategies default to this exchange. Each strategy can override it in the Strategy Builder.
         </div>
         {exchangeMsg && <span style={{ fontSize: '0.82rem', color: exchangeMsg.ok ? '#48bb78' : '#f87171', fontWeight: 600, marginTop: '0.4rem', display: 'inline-block' }}>{exchangeMsg.text}</span>}
       </div>

@@ -192,6 +192,7 @@ const StrategySchema = new mongoose.Schema({
 const BotTradeSchema = new mongoose.Schema({
     userId:        { type: String, required: true },
     strategyId:    { type: String, required: true },
+    exchange:      { type: String, enum: ['bybit', 'binance'], default: 'bybit' },
     symbol:        { type: String, required: true },
     side:          { type: String, required: true },
     entryPrice:    { type: Number, default: 0 },

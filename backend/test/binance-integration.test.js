@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 process.env.CREDENTIALS_KEY = 'scanr-test-credentials-key';
 const binance = require('../binance');
 const credentials = require('../utils/credentials');
+const { __test } = require('../strategyBot');
 
 test('Binance API keys are masked and encrypted at rest', () => {
     assert.equal(binance.maskApiKey('ABCDEFGHIJKLMNOPQRSTUVWXYZ123456'), 'ABCD••••3456');
@@ -76,6 +77,127 @@ test('Binance permission errors map to a useful message', async () => {
         assert.match(result.futures.error, /Invalid API key, IP, or permissions/i);
     } finally {
         global.fetch = originalFetch;
+    }
+});
+
+test('Binance quantity and price rounding respect exchange filters', () => {
+    assert.equal(binance.roundDownToStep(0.0019, 0.001), '0.001');
+    assert.equal(binance.roundDownToStep(1.239, 0.01), '1.23');
+    assert.equal(binance.roundToTick(57014.94, 0.1), '57014.9');
+    assert.equal(binance.roundToTick(57014.96, 0.1), '57015.0');
+});
+
+test('Binance order placement uses market entry and Algo SL/TP', async () => {
+    const originalSigned = binance.signedRequest;
+    const originalFilters = binance.getExchangeFilters;
+    const calls = [];
+    binance.getExchangeFilters = async () => ({
+        stepSize: 0.001, minQty: 0.001, tickSize: 0.1, minNotional: 5,
+    });
+    binance.signedRequest = async ({ method, path, params }) => {
+        calls.push({ method, path, params });
+        if (path === '/fapi/v2/account') {
+            return { ok: true, status: 200, data: { availableBalance: '5000', totalWalletBalance: '5000' } };
+        }
+        if (path === '/fapi/v1/positionSide/dual') {
+            return { ok: true, status: 200, data: { dualSidePosition: false } };
+        }
+        if (path === '/fapi/v1/order' && method === 'POST') {
+            return { ok: true, status: 200, data: { orderId: 11, status: 'FILLED', avgPrice: '100' } };
+        }
+        if (path === '/fapi/v1/order' && method === 'GET') {
+            return { ok: true, status: 200, data: { orderId: 11, avgPrice: '100' } };
+        }
+        if (path === '/fapi/v1/algoOrder') {
+            return { ok: true, status: 200, data: { algoId: params.type === 'STOP_MARKET' ? 21 : 22, algoStatus: 'NEW' } };
+        }
+        throw new Error(`Unexpected Binance call ${method} ${path}`);
+    };
+
+    try {
+        const result = await __test.placeBinanceOrder(
+            'user1',
+            'BTCUSDT',
+            'Buy',
+            100,
+            1,
+            [
+                { type: 'STOP_LOSS', params: { type: 'points', value: 5 } },
+                { type: 'TAKE_PROFIT', params: { type: 'points', value: 10 } },
+                { type: 'POSITION_SIZE', params: { type: 'fixed_usdt', value: 100 } },
+            ],
+            { exchange: 'binance', apiKey: `test-${Date.now()}`, apiSecret: 'secret', testnet: true }
+        );
+
+        assert.equal(result.entryPrice, 100);
+        assert.equal(result.qty, 1);
+        assert.equal(result.sl, 95);
+        assert.equal(result.tp, 110);
+        assert.equal(result.protection.length, 2);
+
+        const slCall = calls.find((call) => call.path === '/fapi/v1/algoOrder' && call.params.type === 'STOP_MARKET');
+        const tpCall = calls.find((call) => call.path === '/fapi/v1/algoOrder' && call.params.type === 'TAKE_PROFIT_MARKET');
+        assert.ok(slCall, 'stop loss algo order missing');
+        assert.ok(tpCall, 'take profit algo order missing');
+        assert.equal(slCall.params.algoType, 'CONDITIONAL');
+        assert.equal(slCall.params.closePosition, 'true');
+        assert.equal(slCall.params.triggerPrice, '95.0');
+        assert.equal(tpCall.params.triggerPrice, '110.0');
+    } finally {
+        binance.signedRequest = originalSigned;
+        binance.getExchangeFilters = originalFilters;
+    }
+});
+
+test('Binance close cancels Algo protection and flattens the position', async () => {
+    const originalSigned = binance.signedRequest;
+    const originalFilters = binance.getExchangeFilters;
+    const calls = [];
+    binance.getExchangeFilters = async () => ({
+        stepSize: 0.001, minQty: 0.001, tickSize: 0.1, minNotional: 5,
+    });
+    binance.signedRequest = async ({ method, path, params }) => {
+        calls.push({ method, path, params });
+        if (path === '/fapi/v1/openAlgoOrders') {
+            return { ok: true, status: 200, data: [{ algoId: 31, type: 'STOP_MARKET' }] };
+        }
+        if (path === '/fapi/v1/algoOrder' && method === 'DELETE') {
+            return { ok: true, status: 200, data: { algoId: 31 } };
+        }
+        if (path === '/fapi/v1/openOrders') {
+            return { ok: true, status: 200, data: [] };
+        }
+        if (path === '/fapi/v1/positionSide/dual') {
+            return { ok: true, status: 200, data: { dualSidePosition: false } };
+        }
+        if (path === '/fapi/v2/positionRisk') {
+            return { ok: true, status: 200, data: [{ symbol: 'BTCUSDT', positionAmt: '0.5', entryPrice: '100', positionSide: 'BOTH' }] };
+        }
+        if (path === '/fapi/v1/order' && method === 'POST') {
+            return { ok: true, status: 200, data: { orderId: 41, status: 'FILLED' } };
+        }
+        if (path === '/fapi/v1/order' && method === 'GET') {
+            return { ok: true, status: 200, data: { orderId: 41, avgPrice: '104.5' } };
+        }
+        throw new Error(`Unexpected Binance call ${method} ${path}`);
+    };
+
+    try {
+        const result = await __test.closeBinancePosition(
+            { exchange: 'binance', apiKey: `close-${Date.now()}`, apiSecret: 'secret', testnet: true },
+            'BTCUSDT'
+        );
+        assert.equal(result.closed, true);
+        assert.equal(result.qty, 0.5);
+        assert.equal(result.price, 104.5);
+        assert.ok(calls.some((call) => call.path === '/fapi/v1/algoOrder' && call.method === 'DELETE'), 'algo cancel missing');
+        const close = calls.find((call) => call.path === '/fapi/v1/order' && call.method === 'POST');
+        assert.equal(close.params.side, 'SELL');
+        assert.equal(close.params.reduceOnly, 'true');
+        assert.equal(close.params.quantity, '0.500');
+    } finally {
+        binance.signedRequest = originalSigned;
+        binance.getExchangeFilters = originalFilters;
     }
 });
 

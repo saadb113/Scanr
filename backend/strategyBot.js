@@ -2,8 +2,10 @@
 
 const https    = require('https');
 const crypto   = require('crypto');
-const { Strategy, BotTrade, BybitStore, ExternalSignal } = require('./models');
+const { Strategy, BotTrade, BybitStore, BinanceStore, ExternalSignal } = require('./models');
 const { Settings, BotLog }               = require('./models');
+const binanceApi                        = require('./binance');
+const credentials                       = require('./utils/credentials');
 const { sendStrategyBotAlert }            = require('./discordNotifier');
 const { sendStrategyBotAlert: sendTelegramStrategyBotAlert } = require('./telegramNotifier');
 const {
@@ -1071,8 +1073,112 @@ function calculateQuantity(sizeBlock, price, balance = null) {
     return Number.isFinite(qty) && qty > 0 ? parseFloat(qty.toFixed(6)) : 0;
 }
 
+// ── Binance USDT-M order placement ──────────────────────────
+async function placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+    const sizeBlock = getSizeBlock(actions);
+    const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+
+    let balance = 0;
+    try {
+        const account = await binanceSigned(store, 'GET', '/fapi/v2/account');
+        balance = Number(account.availableBalance) || Number(account.totalWalletBalance) || 0;
+    } catch (_) { /* fall through with the default size */ }
+
+    let qty = calculateQuantity(sizeBlock, price, balance);
+    qty = Number(binanceApi.roundDownToStep(qty, filters.stepSize));
+    if (!(qty > 0) || qty < filters.minQty || qty * price < filters.minNotional) {
+        throw new Error(
+            `Binance order size is too small (qty ${qty}, min ${filters.minQty}, ` +
+            `min notional ${filters.minNotional} USDT).`
+        );
+    }
+
+    const { sl, tp } = resolveProtection(side, price, atr, actions, signal);
+    const slBlock = getSLBlock(actions);
+    const tpBlock = getTPBlock(actions);
+    const dual = await binancePositionMode(store);
+    const positionSide = dual ? (side === 'Buy' ? 'LONG' : 'SHORT') : undefined;
+
+    const entryParams = {
+        symbol,
+        side: side === 'Buy' ? 'BUY' : 'SELL',
+        type: 'MARKET',
+        quantity: String(qty),
+        newOrderRespType: 'RESULT',
+    };
+    if (positionSide) entryParams.positionSide = positionSide;
+
+    const entry = await binanceSigned(store, 'POST', '/fapi/v1/order', entryParams);
+    const detail = await binanceSigned(store, 'GET', '/fapi/v1/order', {
+        symbol, orderId: entry.orderId,
+    }).catch(() => entry);
+    const fillPrice = Number(detail.avgPrice) || Number(entry.avgPrice) || price;
+
+    // Keep the strategy's risk distance, but anchor it to the actual fill.
+    let finalSl = null;
+    let finalTp = null;
+    if (sl != null) {
+        finalSl = slBlock?.params.type === 'signal'
+            ? sl
+            : (side === 'Buy' ? fillPrice - Math.abs(price - sl) : fillPrice + Math.abs(price - sl));
+    }
+    if (tp != null) {
+        finalTp = tpBlock?.params.type === 'signal'
+            ? tp
+            : (side === 'Buy' ? fillPrice + Math.abs(price - tp) : fillPrice - Math.abs(price - tp));
+    }
+
+    const invalidSl = finalSl != null && (side === 'Buy' ? finalSl >= fillPrice : finalSl <= fillPrice);
+    const invalidTp = finalTp != null && (side === 'Buy' ? finalTp <= fillPrice : finalTp >= fillPrice);
+    if (invalidSl || invalidTp) {
+        await closeBinancePosition(store, symbol).catch(() => {});
+        throw new Error('Binance SL/TP is on the wrong side of the fill price; position closed.');
+    }
+
+    const protection = [];
+    const placeProtection = (type, triggerPrice) => {
+        const params = {
+            algoType: 'CONDITIONAL',
+            symbol,
+            side: side === 'Buy' ? 'SELL' : 'BUY',
+            type,
+            triggerPrice: binanceApi.roundToTick(triggerPrice, filters.tickSize),
+            closePosition: 'true',
+            workingType: 'MARK_PRICE',
+        };
+        if (positionSide) params.positionSide = positionSide;
+        return binanceSigned(store, 'POST', '/fapi/v1/algoOrder', params);
+    };
+
+    try {
+        if (finalSl != null) {
+            protection.push({ type: 'SL', order: await placeProtection('STOP_MARKET', finalSl) });
+        }
+        if (finalTp != null) {
+            protection.push({ type: 'TP', order: await placeProtection('TAKE_PROFIT_MARKET', finalTp) });
+        }
+    } catch (error) {
+        // Never leave an unprotected market position behind.
+        await closeBinancePosition(store, symbol).catch(() => {});
+        throw new Error(`Binance protection order failed; position closed. ${error.message}`);
+    }
+
+    return {
+        orderId: entry.orderId,
+        sl: finalSl,
+        tp: finalTp,
+        qty,
+        entryPrice: fillPrice,
+        protection,
+    };
+}
+
 // ── Order placement ──────────────────────────────────────────
 async function placeOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+    if (store?.exchange === 'binance') {
+        return placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal);
+    }
+
     const sizeBlock = getSizeBlock(actions);
     const { sl, tp } = resolveProtection(side, price, atr, actions, signal);
 
@@ -1109,7 +1215,7 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
     const res = await bybitRequest(store.apiKey, store.apiSecret, store.env, 'POST', '/v5/order/create', orderParams);
     if (res.retCode !== 0) throw new Error(res.retMsg);
 
-    return { orderId: res.result?.orderId, sl, tp, qty };
+    return { orderId: res.result?.orderId, sl, tp, qty, entryPrice: price };
 }
 
 // ── External (TradingView webhook) orders ────────────────────
@@ -1118,7 +1224,120 @@ async function getBybitStoreForUser(userId) {
     const env = raw?.activeEnv || 'mainnet';
     const cred = raw?.[env] || {};
     if (!cred.apiKey || !cred.apiSecret) return null;
-    return { apiKey: cred.apiKey, apiSecret: cred.apiSecret, env };
+    return { exchange: 'bybit', apiKey: cred.apiKey, apiSecret: cred.apiSecret, env };
+}
+
+async function getBinanceStoreForUser(userId) {
+    const raw = await BinanceStore.findOne({ userId }).lean();
+    if (!raw?.apiKey || !raw?.apiSecret) return null;
+    const apiKey = credentials.decrypt(raw.apiKey);
+    const apiSecret = credentials.decrypt(raw.apiSecret);
+    if (!apiKey || !apiSecret) return null;
+    return {
+        exchange: 'binance',
+        apiKey,
+        apiSecret,
+        testnet: raw.testnet !== false,
+    };
+}
+
+async function getExecutionStore(userId, exchange = 'bybit') {
+    return exchange === 'binance'
+        ? getBinanceStoreForUser(userId)
+        : getBybitStoreForUser(userId);
+}
+
+async function binanceSigned(store, method, path, params = {}) {
+    const result = await binanceApi.signedRequest({
+        apiKey: store.apiKey,
+        apiSecret: store.apiSecret,
+        testnet: store.testnet !== false,
+        market: 'futures',
+        method,
+        path,
+        params,
+    });
+    if (!result.ok || result.data?.code !== undefined) {
+        throw new Error(result.data?.msg || `Binance request failed (${result.status})`);
+    }
+    return result.data;
+}
+
+const _binanceModeCache = new Map();
+async function binancePositionMode(store) {
+    const key = `${store.testnet !== false ? 'demo' : 'live'}:${store.apiKey.slice(0, 10)}`;
+    const cached = _binanceModeCache.get(key);
+    if (cached && Date.now() - cached.cachedAt < 300000) return cached.dual;
+    const data = await binanceSigned(store, 'GET', '/fapi/v1/positionSide/dual');
+    const dual = data.dualSidePosition === true;
+    _binanceModeCache.set(key, { dual, cachedAt: Date.now() });
+    return dual;
+}
+
+async function getBinancePositions(store) {
+    const positions = await binanceSigned(store, 'GET', '/fapi/v2/positionRisk');
+    return positions
+        .filter((position) => Number(position.positionAmt) !== 0)
+        .map((position) => ({
+            symbol: position.symbol,
+            side: Number(position.positionAmt) > 0 ? 'Buy' : 'Sell',
+            size: Math.abs(Number(position.positionAmt)),
+            entryPrice: Number(position.entryPrice) || 0,
+            positionSide: position.positionSide,
+        }));
+}
+
+async function getExchangePositions(store) {
+    if (!store) return [];
+    if (store.exchange === 'binance') return getBinancePositions(store);
+    return getBybitPositions(store);
+}
+
+async function closeBinancePosition(store, symbol) {
+    // Protection orders live on the Algo service and must be cancelled first.
+    try {
+        const algoOrders = await binanceSigned(store, 'GET', '/fapi/v1/openAlgoOrders', { symbol });
+        for (const order of algoOrders) {
+            await binanceSigned(store, 'DELETE', '/fapi/v1/algoOrder', {
+                symbol, algoId: order.algoId,
+            }).catch(() => {});
+        }
+    } catch (_) {}
+    try {
+        const orders = await binanceSigned(store, 'GET', '/fapi/v1/openOrders', { symbol });
+        for (const order of orders) {
+            await binanceSigned(store, 'DELETE', '/fapi/v1/order', {
+                symbol, orderId: order.orderId,
+            }).catch(() => {});
+        }
+    } catch (_) {}
+
+    const positions = await getBinancePositions(store);
+    const position = positions.find((item) => String(item.symbol).toUpperCase() === String(symbol).toUpperCase());
+    if (!position) return { closed: false, price: await getLastPrice(symbol) };
+
+    const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+    const dual = await binancePositionMode(store);
+    const params = {
+        symbol,
+        side: position.side === 'Buy' ? 'SELL' : 'BUY',
+        type: 'MARKET',
+        quantity: binanceApi.roundDownToStep(position.size, filters.stepSize),
+        newOrderRespType: 'RESULT',
+    };
+    if (dual) params.positionSide = position.positionSide;
+    else params.reduceOnly = 'true';
+
+    const order = await binanceSigned(store, 'POST', '/fapi/v1/order', params);
+    const detail = await binanceSigned(store, 'GET', '/fapi/v1/order', {
+        symbol, orderId: order.orderId,
+    }).catch(() => order);
+    return {
+        closed: true,
+        orderId: order.orderId || null,
+        qty: position.size,
+        price: Number(detail.avgPrice) || Number(order.avgPrice) || await getLastPrice(symbol),
+    };
 }
 
 async function getLastPrice(symbol) {
@@ -1157,13 +1376,17 @@ async function placeExternalOrder(userId, { symbol, side, qty, sl = null, tp = n
         orderId: res.result?.orderId || null,
         qty: qtyNum,
         price: await getLastPrice(symbol),
-        store,
     };
 }
 
-async function closeExternalPosition(userId, symbol) {
-    const store = await getBybitStoreForUser(userId);
-    if (!store) throw new Error('Bybit API credentials are not configured.');
+async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') {
+    const store = storeOrExchange && typeof storeOrExchange === 'object'
+        ? storeOrExchange
+        : await getExecutionStore(userId, storeOrExchange);
+    if (!store) {
+        throw new Error(`${storeOrExchange === 'binance' ? 'Binance' : 'Bybit'} API credentials are not configured.`);
+    }
+    if (store.exchange === 'binance') return closeBinancePosition(store, symbol);
 
     const positions = await getBybitPositions(store);
     const position  = positions.find((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
@@ -1189,7 +1412,6 @@ async function closeExternalPosition(userId, symbol) {
         orderId: res.result?.orderId || null,
         qty: Number(qty),
         price: await getLastPrice(symbol),
-        store,
     };
 }
 
@@ -1297,27 +1519,25 @@ async function checkClosedTrades(userId, store, strategyId) {
 
     // If the position API is unavailable, do NOT assume every trade closed.
     // That would fabricate exits and corrupt PnL/drawdown accounting.
-    let bybitPositions;
+    let exchangePositions;
     try {
-        bybitPositions = await getBybitPositions(store);
+        exchangePositions = await getExchangePositions(store);
     } catch (error) {
         addLog(userId, 'warn', `Could not reconcile open trades — keeping them: ${error.message}`);
         return;
     }
-    const openSymbols = new Set(bybitPositions.map(p => p.symbol));
+    const openSymbols = new Set(exchangePositions.map(p => p.symbol));
 
     const webhook     = await getStrategyBotWebhook(userId);
     const tgSettings  = await getTelegramBotSettings(userId);
     const strategyDoc = await Strategy.findById(strategyId).lean().catch(() => null);
 
     for (const trade of openTrades) {
-        if (openSymbols.has(trade.symbol)) continue; // still open on Bybit
+        if (openSymbols.has(trade.symbol)) continue; // still open on the exchange
 
         let exitPrice = trade.entryPrice;
         try {
-            const pr = await bybitRequest(store.apiKey, store.apiSecret, store.env,
-                'GET', '/v5/market/tickers', { category: 'linear', symbol: trade.symbol });
-            exitPrice = parseFloat(pr?.result?.list?.[0]?.lastPrice) || trade.entryPrice;
+            exitPrice = (await getLastPrice(trade.symbol)) || trade.entryPrice;
         } catch (_) {}
 
         // Determine if TP or SL hit
@@ -1356,7 +1576,7 @@ async function checkClosedTrades(userId, store, strategyId) {
 // Close an open strategy position and update the local trade/PnL record.
 // Returns true when the position was actually closed (or alerted in alert-only
 // mode), false when the exchange close failed and the trade should be retried.
-async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, alertOnly, reason) {
+async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, alertOnly, reason, store) {
     addLog(userId, 'signal', `${symbol} — ${reason}, closing position`);
     emit(userId, 'strategy:conditions_met', { symbol, side: 'EXIT', conditions: reason });
 
@@ -1366,9 +1586,9 @@ async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, a
     }
 
     try {
-        // Close the actual Bybit position size, not a default 0.01 order.
-        const result = await closeExternalPosition(userId, symbol);
-        if (!result.closed) throw new Error('No matching Bybit position found.');
+        // Close the actual exchange position size, not a default 0.01 order.
+        const result = await closeExternalPosition(userId, symbol, store);
+        if (!result.closed) throw new Error('No matching exchange position found.');
         const exitPrice = result.price || ind.price;
         const pnl = (exitPrice - openPos.entryPrice) * (openPos.quantity || 0) * (openPos.side === 'LONG' ? 1 : -1);
         await BotTrade.updateOne(
@@ -1411,14 +1631,14 @@ async function runScanCycle(userId) {
             return;
         }
 
-        const rawStore = await BybitStore.findOne({ userId }).lean();
-        const _env  = rawStore?.activeEnv || 'mainnet';
-        const _cred = rawStore?.[_env] || {};
-        const store = (_cred.apiKey && _cred.apiSecret)
-            ? { apiKey: _cred.apiKey, apiSecret: _cred.apiSecret, env: _env }
-            : null;
+        const strategyExchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
+        const store = await getExecutionStore(userId, strategyExchange);
         const alertOnly = !store;
-        if (alertOnly) addLog(userId, 'info', 'No Bybit API credentials — running in alert-only mode');
+        if (alertOnly) {
+            addLog(userId, 'info', `No ${strategyExchange === 'binance' ? 'Binance' : 'Bybit'} API credentials — running in alert-only mode`);
+        } else {
+            addLog(userId, 'info', `Execution exchange: ${strategyExchange === 'binance' ? (store.testnet !== false ? 'Binance Demo' : 'Binance Live') : 'Bybit'}`);
+        }
 
         // Check if any open BotTrades were closed on Bybit (TP/SL hit)
         await checkClosedTrades(userId, store, bot.strategyId);
@@ -1449,7 +1669,7 @@ async function runScanCycle(userId) {
         let bybitPositions = [];
         let posApiError    = null;
         try {
-            bybitPositions = store ? await getBybitPositions(store) : [];
+            bybitPositions = store ? await getExchangePositions(store) : [];
         } catch (e) {
             posApiError = e.message;
         }
@@ -1469,9 +1689,9 @@ async function runScanCycle(userId) {
         if (!posApiError) {
             if (hasOpenPosition) {
                 const topPos = bybitPositions[0];
-                addLog(userId, 'info', `Bybit check — ${bybitPositions.length} open position(s)${topPos ? ` (${topPos.symbol} ${topPos.side || ''})` : ''} — skipping scan`);
+                addLog(userId, 'info', `${strategyExchange === 'binance' ? 'Binance' : 'Bybit'} check — ${bybitPositions.length} open position(s)${topPos ? ` (${topPos.symbol} ${topPos.side || ''})` : ''} — skipping scan`);
             } else {
-                addLog(userId, 'info', `Bybit check — 0 open positions — proceeding with scan`);
+                addLog(userId, 'info', `${strategyExchange === 'binance' ? 'Binance' : 'Bybit'} check — 0 open positions — proceeding with scan`);
             }
         }
 
@@ -1537,7 +1757,7 @@ async function runScanCycle(userId) {
 
                     if (exitReason) {
                         const closed = await closeStrategyPosition(
-                            userId, bot.strategyId, sym, openPos, ind, alertOnly, exitReason
+                            userId, bot.strategyId, sym, openPos, ind, alertOnly, exitReason, store
                         );
                         if (closed) foundSignals++;
                     }
@@ -1635,16 +1855,16 @@ async function runScanCycle(userId) {
 
                     // Place order
                     try {
-                        const { orderId, sl, tp, qty } = await placeOrder(
+                        const { orderId, sl, tp, qty, entryPrice } = await placeOrder(
                             userId, sym, side, ind.price, ind.atr, actions, store, ind._pendingSignal
                         );
                         await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
                         await BotTrade.create({
-                            userId, strategyId: bot.strategyId, symbol: sym, side: dir,
-                            entryPrice: ind.price, sl, tp, quantity: qty, status: 'open',
+                            userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
+                            entryPrice: entryPrice || ind.price, sl, tp, quantity: qty, status: 'open',
                             conditionsMet: { conditions: blockEvalStr },
                         });
-                        addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} (${blockEvalStr}) → ${dir} @ ${ind.price} | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | Qty: ${qty}`);
+                        addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} (${blockEvalStr}) → ${dir} @ ${entryPrice || ind.price} | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | Qty: ${qty} | ${strategyExchange}`);
                         emit(userId, 'strategy:order_placed', { symbol: sym, side: dir, entry: ind.price, sl, tp });
                         // Discord notification
                         getStrategyBotWebhook(userId).then(wh => {
@@ -1764,7 +1984,7 @@ async function startBot(userId, strategyId) {
             lastSignalScan: 0, timerId: setBotTimer(userId),
         };
         bots.set(userId, bot);
-        addLog(userId, 'info', `Bot started — strategy: "${strategy?.name}" | coins: ${(strategy?.coins || []).join(', ') || 'default'} | if-blocks: ${(strategy?.blocks?.ifBlocks || []).length}`);
+        addLog(userId, 'info', `Bot started - strategy: "${strategy?.name}" | exchange: ${strategy?.exchange || 'bybit'} | coins: ${(strategy?.coins || []).join(', ') || 'default'} | if-blocks: ${(strategy?.blocks?.ifBlocks || []).length}`);
         const _maxTPD = strategy?.maxTradesPerDay;
         if (!_maxTPD) addLog(userId, 'warn', `maxTradesPerDay not set — defaulting to 3`);
         else          addLog(userId, 'info', `Max trades per day: ${_maxTPD} (loaded from strategy)`);
@@ -1846,33 +2066,36 @@ async function closeTradeManually(userId, tradeId) {
     if (!trade)              throw new Error('Trade not found');
     if (trade.status !== 'open') throw new Error('Trade already closed');
 
-    const rawStore = await BybitStore.findOne({ userId }).lean();
-    const _env  = rawStore?.activeEnv || 'mainnet';
-    const _cred = rawStore?.[_env] || {};
-    const store = (_cred.apiKey && _cred.apiSecret)
-        ? { apiKey: _cred.apiKey, apiSecret: _cred.apiSecret, env: _env }
-        : null;
+    const strategyDoc = await Strategy.findById(trade.strategyId).lean().catch(() => null);
+    const exchange = trade.exchange || strategyDoc?.exchange || 'bybit';
+    const store = await getExecutionStore(userId, exchange);
 
     let exitPrice = trade.entryPrice;
 
     if (store) {
-        // Fetch current market price
-        try {
-            const pr = await bybitRequest(store.apiKey, store.apiSecret, store.env,
-                'GET', '/v5/market/tickers', { category: 'linear', symbol: trade.symbol });
-            exitPrice = parseFloat(pr?.result?.list?.[0]?.lastPrice) || trade.entryPrice;
-        } catch (_) {}
+        if (store.exchange === 'binance') {
+            const result = await closeExternalPosition(userId, trade.symbol, store);
+            if (!result.closed) throw new Error('No matching Binance position found.');
+            exitPrice = result.price || await getLastPrice(trade.symbol) || trade.entryPrice;
+        } else {
+            // Fetch current market price
+            try {
+                const pr = await bybitRequest(store.apiKey, store.apiSecret, store.env,
+                    'GET', '/v5/market/tickers', { category: 'linear', symbol: trade.symbol });
+                exitPrice = parseFloat(pr?.result?.list?.[0]?.lastPrice) || trade.entryPrice;
+            } catch (_) {}
 
-        // Place market close order
-        const closeSide = trade.side === 'LONG' ? 'Sell' : 'Buy';
-        const closeRes  = await bybitRequest(store.apiKey, store.apiSecret, store.env,
-            'POST', '/v5/order/create', {
-                category: 'linear', symbol: trade.symbol,
-                side: closeSide, orderType: 'Market',
-                qty: String(trade.quantity || 0.01),
-                timeInForce: 'GTC', reduceOnly: true,
-            });
-        if (closeRes.retCode !== 0) throw new Error(closeRes.retMsg);
+            // Place market close order
+            const closeSide = trade.side === 'LONG' ? 'Sell' : 'Buy';
+            const closeRes  = await bybitRequest(store.apiKey, store.apiSecret, store.env,
+                'POST', '/v5/order/create', {
+                    category: 'linear', symbol: trade.symbol,
+                    side: closeSide, orderType: 'Market',
+                    qty: String(trade.quantity || 0.01),
+                    timeInForce: 'GTC', reduceOnly: true,
+                });
+            if (closeRes.retCode !== 0) throw new Error(closeRes.retMsg);
+        }
     }
 
     const pnl = (exitPrice - trade.entryPrice) * (trade.quantity || 0.01) * (trade.side === 'LONG' ? 1 : -1);
@@ -1918,6 +2141,8 @@ module.exports = {
         blockSummary, getNeededPeriods, calcIndicators, findExternalSignal,
         findExitAction, resolveProtection, calculateQuantity, isWithinTradingHours,
         getTrend, runScanCycle, bots,
+        getBinanceStoreForUser, getExecutionStore, getExchangePositions,
+        getBinancePositions, closeBinancePosition, placeBinanceOrder,
     },
 };
 

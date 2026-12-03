@@ -19,6 +19,80 @@ function baseUrl(testnet, market) {
     return (testnet ? BASES.testnet : BASES.mainnet)[market];
 }
 
+function stepDecimals(step) {
+    const text = String(step);
+    return text.includes('.') ? text.split('.')[1].length : 0;
+}
+
+function roundDownToStep(value, step) {
+    const number = Number(value);
+    const size = Number(step);
+    if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
+    return (Math.floor(number / size) * size).toFixed(stepDecimals(size));
+}
+
+function roundToTick(value, tick) {
+    const number = Number(value);
+    const size = Number(tick);
+    if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
+    return (Math.round(number / size) * size).toFixed(stepDecimals(size));
+}
+
+const _filterCache = new Map();
+const FILTER_TTL_MS = 5 * 60 * 1000;
+
+async function publicRequest({ testnet = false, market = 'futures', path, params = {}, timeoutMs = 10000 }) {
+    const search = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+        if (value === undefined || value === null || value === '') continue;
+        search.append(key, String(value));
+    }
+    const query = search.toString();
+    const url = `${baseUrl(testnet, market)}${path}${query ? `?${query}` : ''}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const response = await fetch(url, { signal: controller.signal });
+        const text = await response.text();
+        let data;
+        try {
+            data = text ? JSON.parse(text) : {};
+        } catch (_) {
+            data = { raw: text };
+        }
+        if (!response.ok) throw new Error(data?.msg || `Binance public request failed (${response.status})`);
+        return data;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function getExchangeFilters(symbol, testnet = false) {
+    const key = `${testnet ? 'demo' : 'live'}:${symbol}`;
+    const cached = _filterCache.get(key);
+    if (cached && Date.now() - cached.cachedAt < FILTER_TTL_MS) return cached.value;
+
+    const data = await publicRequest({
+        testnet,
+        market: 'futures',
+        path: '/fapi/v1/exchangeInfo',
+        params: { symbol },
+    });
+    const info = data.symbols?.find((item) => item.symbol === symbol) || data.symbols?.[0];
+    if (!info) throw new Error(`Binance symbol ${symbol} not found.`);
+    const lot = info.filters.find((filter) => filter.filterType === 'LOT_SIZE') || {};
+    const price = info.filters.find((filter) => filter.filterType === 'PRICE_FILTER') || {};
+    const notional = info.filters.find((filter) => filter.filterType === 'MIN_NOTIONAL') || {};
+    const value = {
+        stepSize: Number(lot.stepSize) || 0.001,
+        minQty: Number(lot.minQty) || Number(lot.stepSize) || 0.001,
+        tickSize: Number(price.tickSize) || 0.1,
+        minNotional: Number(notional.notional) || 5,
+    };
+    _filterCache.set(key, { value, cachedAt: Date.now() });
+    return value;
+}
+
 function maskApiKey(key) {
     const value = String(key || '');
     if (!value) return '';
@@ -162,4 +236,8 @@ module.exports = {
     maskApiKey,
     binanceErrorMessage,
     baseUrl,
+    publicRequest,
+    getExchangeFilters,
+    roundDownToStep,
+    roundToTick,
 };

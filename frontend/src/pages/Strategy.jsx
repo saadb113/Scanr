@@ -862,6 +862,9 @@ function StrategyContent() {
   const [stratName, setStratName] = useState('Untitled Strategy');
   const [coins, setCoins] = useState([]);
   const [timeframe, setTimeframe] = useState('5m');
+  const [exchange, setExchange] = useState('bybit');
+  const [defaultExchange, setDefaultExchange] = useState('bybit');
+  const [binanceStatus, setBinanceStatus] = useState(null);
   const [maxTrades, setMaxTrades] = useState('3');
   const [drawdownLimit, setDrawdownLimit] = useState('50');
   const [canvas, setCanvas] = useState(() => ({ filters: [], ifBlocks: emptyIfBlocks(), exitConditions: [] }));
@@ -1063,12 +1066,24 @@ function StrategyContent() {
 
   useEffect(() => { setTradePage(1); }, [filterStrategy, filterDir, filterStatus, sortPnl]);
 
+  useEffect(() => {
+    api.get('/api/binance-store')
+      .then((data) => setBinanceStatus(data || null))
+      .catch(() => setBinanceStatus(null));
+    api.get('/api/settings')
+      .then((settings) => {
+        if (settings?.defaultExchange === 'binance') setDefaultExchange('binance');
+      })
+      .catch(() => {});
+  }, []);
+
   // ── Save / load / delete ──
   const applyStrategy = useCallback((s) => {
     setCurrentStrategyId(s._id);
     setStratName(s.name || 'My Strategy');
     setCoins((s.coins || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean));
     setTimeframe(s.timeframe || '5m');
+    setExchange(s.exchange === 'binance' ? 'binance' : 'bybit');
     setMaxTrades(String(s.maxTradesPerDay || 3));
     setDrawdownLimit(String(s.dailyDrawdownLimit || 50));
 
@@ -1122,10 +1137,11 @@ function StrategyContent() {
     setStratName('Untitled Strategy');
     setCoins([]);
     setTimeframe('5m');
+    setExchange(defaultExchange);
     setMaxTrades('3');
     setDrawdownLimit('50');
     setDdStatus({ text: '', color: '#6b7897' });
-  }, []);
+  }, [defaultExchange]);
 
   const doPostStrategy = useCallback(async (body) => {
     try {
@@ -1146,6 +1162,7 @@ function StrategyContent() {
       pineScript,
       coins,
       timeframe,
+      exchange,
       maxTradesPerDay: parseInt(maxTrades, 10) || 3,
       dailyDrawdownLimit: parseFloat(drawdownLimit) || 50,
     };
@@ -1161,7 +1178,7 @@ function StrategyContent() {
         await doPostStrategy(body);
       }
     } catch (e) { window.alert('Save failed: ' + e.message); }
-  }, [stratName, canvas, coins, timeframe, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, showToast]);
+  }, [stratName, canvas, coins, timeframe, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, showToast]);
 
   const confirmOverwrite = useCallback(async () => {
     if (!overwrite) return;
@@ -1705,6 +1722,25 @@ function StrategyContent() {
                     <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>
                   ))}
                 </select>
+              </div>
+              <div className="bot-field">
+                <label>Exchange</label>
+                <select className="strat-tf-sel" value={exchange} onChange={(e) => setExchange(e.target.value)}>
+                  <option value="bybit">Bybit</option>
+                  <option value="binance">Binance Futures</option>
+                </select>
+                {exchange === 'binance' && binanceStatus && (
+                  <div style={{
+                    fontSize: '0.7rem',
+                    marginTop: '0.3rem',
+                    color: binanceStatus.connected ? '#4ade80' : '#f59e0b',
+                    lineHeight: 1.4,
+                  }}>
+                    {binanceStatus.connected
+                      ? `Connected · ${binanceStatus.testnet ? 'Demo' : 'Live'} · Futures`
+                      : 'Binance not connected — bot will run alert-only'}
+                  </div>
+                )}
               </div>
               <div className="bot-field">
                 <label>Max Trades / Day</label>
