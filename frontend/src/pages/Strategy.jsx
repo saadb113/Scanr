@@ -339,6 +339,16 @@ const BLOCK_DEFS = {
 };
 
 const LIB_CATEGORIES = ['INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'RISK'];
+const STRAT_TIMEFRAMES = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d'];
+const SCAN_INTERVALS = [
+  { value: '15', label: '15 seconds' },
+  { value: '30', label: '30 seconds' },
+  { value: '60', label: '1 minute' },
+  { value: '120', label: '2 minutes' },
+  { value: '300', label: '5 minutes' },
+  { value: '600', label: '10 minutes' },
+  { value: '900', label: '15 minutes' },
+];
 
 // Coin autocomplete suggestions — ported from the inline <script> at the
 // bottom of public/strategy.html.
@@ -804,12 +814,20 @@ export default function Strategy() {
   );
 }
 
-function BlockCard({ block, idx, zoneKey, onRemove, onToggleOp, onEdit }) {
+function BlockCard({
+  block, idx, zoneKey, onRemove, onToggleOp, onEdit,
+  timeframes = [], primaryTimeframe = '5m', onTimeframeChange,
+}) {
   const def = BLOCK_DEFS[block.type];
   if (!def) return null;
   const isConditionZone = zoneKey === 'exit' || (zoneKey.startsWith('if:') && zoneKey.endsWith(':conditions'));
   const showOp = isConditionZone && idx > 0;
   const op = block.operator || 'AND';
+  const extraTimeframes = timeframes.filter((tf) => tf !== primaryTimeframe);
+  const canUseTimeframe = Boolean(onTimeframeChange)
+    && (def.category === 'INDICATORS' || def.category === 'PRICE ACTION')
+    && def.zones.some((zone) => zone === 'filters' || zone === 'conditions');
+  const selectedTimeframe = extraTimeframes.includes(block.timeframe) ? block.timeframe : '';
   return (
     <div className="strat-block-card" onClick={() => onEdit(zoneKey, block.id)}>
       {showOp && (
@@ -825,6 +843,21 @@ function BlockCard({ block, idx, zoneKey, onRemove, onToggleOp, onEdit }) {
       <span className="bc-icon">{def.icon}</span>
       <span className="bc-label">{def.label}</span>
       <span className="bc-params">{def.summary(block.params)}</span>
+      {canUseTimeframe && extraTimeframes.length > 0 && (
+        <select
+          className="bc-tf"
+          title="Condition timeframe"
+          value={selectedTimeframe}
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => {
+            e.stopPropagation();
+            onTimeframeChange(zoneKey, block.id, e.target.value);
+          }}
+        >
+          <option value="">{primaryTimeframe}</option>
+          {extraTimeframes.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
+        </select>
+      )}
       <button type="button" className="bc-remove" title="Remove" onClick={(e) => { e.stopPropagation(); onRemove(zoneKey, block.id); }}>✕</button>
     </div>
   );
@@ -862,6 +895,8 @@ function StrategyContent() {
   const [stratName, setStratName] = useState('Untitled Strategy');
   const [coins, setCoins] = useState([]);
   const [timeframe, setTimeframe] = useState('5m');
+  const [extraTimeframes, setExtraTimeframes] = useState([]);
+  const [scanInterval, setScanInterval] = useState('30');
   const [exchange, setExchange] = useState('bybit');
   const [defaultExchange, setDefaultExchange] = useState('bybit');
   const [binanceStatus, setBinanceStatus] = useState(null);
@@ -1083,6 +1118,8 @@ function StrategyContent() {
     setStratName(s.name || 'My Strategy');
     setCoins((s.coins || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean));
     setTimeframe(s.timeframe || '5m');
+    setExtraTimeframes((s.extraTimeframes || []).slice(0, 2));
+    setScanInterval(String(s.scanInterval || 30));
     setExchange(s.exchange === 'binance' ? 'binance' : 'bybit');
     setMaxTrades(String(s.maxTradesPerDay || 3));
     setDrawdownLimit(String(s.dailyDrawdownLimit || 50));
@@ -1137,6 +1174,8 @@ function StrategyContent() {
     setStratName('Untitled Strategy');
     setCoins([]);
     setTimeframe('5m');
+    setExtraTimeframes([]);
+    setScanInterval('30');
     setExchange(defaultExchange);
     setMaxTrades('3');
     setDrawdownLimit('50');
@@ -1162,6 +1201,8 @@ function StrategyContent() {
       pineScript,
       coins,
       timeframe,
+      extraTimeframes,
+      scanInterval: parseInt(scanInterval, 10) || 30,
       exchange,
       maxTradesPerDay: parseInt(maxTrades, 10) || 3,
       dailyDrawdownLimit: parseFloat(drawdownLimit) || 50,
@@ -1178,7 +1219,7 @@ function StrategyContent() {
         await doPostStrategy(body);
       }
     } catch (e) { window.alert('Save failed: ' + e.message); }
-  }, [stratName, canvas, coins, timeframe, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, showToast]);
+  }, [stratName, canvas, coins, timeframe, extraTimeframes, scanInterval, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, showToast]);
 
   const confirmOverwrite = useCallback(async () => {
     if (!overwrite) return;
@@ -1217,6 +1258,30 @@ function StrategyContent() {
       else stratNew();
     } catch (e) { window.alert('Error: ' + e.message); }
   }, [currentStrategyId, botActive, botStrategyId, stratName, stratLoad, stratNew, showToast]);
+
+  // ── Timeframe controls ──
+  const changePrimaryTimeframe = useCallback((value) => {
+    setTimeframe(value);
+    setExtraTimeframes((prev) => prev.filter((tf) => tf !== value).slice(0, 2));
+  }, []);
+
+  const changeExtraTimeframe = useCallback((index, value) => {
+    setExtraTimeframes((prev) => {
+      const next = [prev[0] || '', prev[1] || ''];
+      next[index] = value;
+      return [...new Set(next.filter((tf) => tf && tf !== timeframe))].slice(0, 2);
+    });
+  }, [timeframe]);
+
+  const changeBlockTimeframe = useCallback((zoneKey, blockId, value) => {
+    setCanvas((prev) => {
+      const arr = getZoneArray(prev, zoneKey);
+      if (!arr) return prev;
+      return setZoneArray(prev, zoneKey, arr.map((block) => (
+        block.id === blockId ? { ...block, timeframe: value || undefined } : block
+      )));
+    });
+  }, []);
 
   // ── Canvas block CRUD ──
   const handleBlockDrop = useCallback((zoneKey, blockType) => {
@@ -1596,6 +1661,8 @@ function StrategyContent() {
     if (window.innerWidth <= 768 || ('ontouchstart' in window)) openMobilePicker(type);
   }
 
+  const activeTimeframes = [timeframe, ...extraTimeframes];
+
   return (
     <div className="strat-page">
       {/* ── Top bar ── */}
@@ -1673,7 +1740,7 @@ function StrategyContent() {
               {canvas.filters.length === 0
                 ? <div className="strat-zone-empty">Drag filter blocks here</div>
                 : canvas.filters.map((blk, idx) => (
-                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="filters" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
+                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="filters" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} timeframes={activeTimeframes} primaryTimeframe={timeframe} onTimeframeChange={changeBlockTimeframe} />
                 ))}
             </div>
           </div>
@@ -1716,12 +1783,41 @@ function StrategyContent() {
                 </div>
               </div>
               <div className="bot-field">
-                <label>Timeframe</label>
-                <select className="strat-tf-sel" value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>
-                  {['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d'].map((tf) => (
+                <label>Primary Timeframe</label>
+                <select className="strat-tf-sel" value={timeframe} onChange={(e) => changePrimaryTimeframe(e.target.value)}>
+                  {STRAT_TIMEFRAMES.map((tf) => (
                     <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>
                   ))}
                 </select>
+              </div>
+              <div className="bot-field">
+                <label>Extra Timeframe 1</label>
+                <select className="strat-tf-sel" value={extraTimeframes[0] || ''} onChange={(e) => changeExtraTimeframe(0, e.target.value)}>
+                  <option value="">None</option>
+                  {STRAT_TIMEFRAMES
+                    .filter((tf) => tf !== timeframe && tf !== extraTimeframes[1])
+                    .map((tf) => <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>)}
+                </select>
+              </div>
+              <div className="bot-field">
+                <label>Extra Timeframe 2</label>
+                <select className="strat-tf-sel" value={extraTimeframes[1] || ''} onChange={(e) => changeExtraTimeframe(1, e.target.value)}>
+                  <option value="">None</option>
+                  {STRAT_TIMEFRAMES
+                    .filter((tf) => tf !== timeframe && tf !== extraTimeframes[0])
+                    .map((tf) => <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>)}
+                </select>
+              </div>
+              <div className="bot-field">
+                <label>Check Every</label>
+                <select className="strat-tf-sel" value={scanInterval} onChange={(e) => setScanInterval(e.target.value)}>
+                  {SCAN_INTERVALS.map((item) => (
+                    <option key={item.value} value={item.value}>{item.label}</option>
+                  ))}
+                </select>
+                <div style={{ fontSize: '0.7rem', color: '#6b7897', marginTop: '0.3rem', lineHeight: 1.4 }}>
+                  How often to check for a new candle close. Restart the bot after changing.
+                </div>
               </div>
               <div className="bot-field">
                 <label>Exchange</label>
@@ -1779,7 +1875,7 @@ function StrategyContent() {
                           {ifb.conditions.length === 0
                             ? <div className="strat-zone-empty">Drop condition blocks here</div>
                             : ifb.conditions.map((blk, i) => (
-                              <BlockCard key={blk.id} block={blk} idx={i} zoneKey={condZoneKey} onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
+                              <BlockCard key={blk.id} block={blk} idx={i} zoneKey={condZoneKey} onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} timeframes={activeTimeframes} primaryTimeframe={timeframe} onTimeframeChange={changeBlockTimeframe} />
                             ))}
                         </div>
                       </>
@@ -1825,7 +1921,7 @@ function StrategyContent() {
               {canvas.exitConditions.length === 0
                 ? <div className="strat-zone-empty">Drag condition blocks here</div>
                 : canvas.exitConditions.map((blk, idx) => (
-                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="exit" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
+                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="exit" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} timeframes={activeTimeframes} primaryTimeframe={timeframe} onTimeframeChange={changeBlockTimeframe} />
                 ))}
             </div>
           </div>

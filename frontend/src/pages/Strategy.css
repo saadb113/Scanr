@@ -803,3 +803,16 @@
   .coins-tagger     { max-width: 100%; }
   .strat-btn-full   { font-size: 0.95rem; padding: 0.65rem; }
 }
+
+.strat-block-card .bc-tf {
+  background: #0d1420;
+  border: 1px solid #2a3545;
+  color: #9aa3b5;
+  font-family: inherit;
+  font-size: 0.68rem;
+  font-weight: 700;
+  border-radius: 4px;
+  padding: 0.1rem 0.25rem;
+  cursor: pointer;
+}
+.strat-block-card .bc-tf:hover { border-color: #29ffb8; color: #d8f5e6; }

@@ -27,6 +27,8 @@ test('calcIndicators applies custom strategy periods', async () => {
     utils.fetchCandles = async (symbol, interval) => {
         if (interval === '1h') return hourly;
         if (interval === '4h') return fourHour;
+        if (interval === '1m') return makeCandles(450, 100);
+        if (interval === '15m') return makeCandles(450, 200);
         return entry;
     };
 
@@ -93,6 +95,13 @@ test('calcIndicators applies custom strategy periods', async () => {
         price < bb20.lower,
         'BB 20 below-lower on-demand'
     );
+
+    const multi = await __test.calcIndicatorsForTimeframes(
+        'BTCUSDT', ['1m', '5m', '15m', '1h', '4h'], [12], [50], [], { rsiPeriod: 14 }
+    );
+    assert.deepEqual(Object.keys(multi), ['1m', '5m', '15m'], 'only three timeframes are computed');
+    assert.ok(multi['1m'].price > multi['5m'].price, '1m frame uses its own candles');
+    assert.ok(multi['15m'].price > multi['1m'].price, '15m frame uses its own candles');
 
     utils.fetchCandles = originalFetch;
     delete require.cache[require.resolve('../strategyBot')];

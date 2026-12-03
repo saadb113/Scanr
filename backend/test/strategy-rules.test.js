@@ -322,6 +322,32 @@ test('every condition variant evaluates correctly', () => {
     assert.equal(getTrend(trendCandles(1).slice(0, 10)), 'neutral', 'short history is neutral');
 });
 
+test('multi-timeframe blocks use their own timeframe data', () => {
+    const fast = { ...baseInd(), rsi: 20, prevRsi: 25, price: 100 };
+    const slow = { ...baseInd(), rsi: 80, prevRsi: 75, price: 200 };
+    const multi = {
+        ...baseInd(),
+        rsi: 50,
+        price: 150,
+        byTimeframe: { '1m': fast, '15m': slow },
+    };
+
+    check('1m RSI below', { type: 'RSI', params: { condition: '<', value: 30 }, timeframe: '1m' }, multi, true);
+    check('15m RSI above', { type: 'RSI', params: { condition: '>', value: 70 }, timeframe: '15m' }, multi, true);
+    check('15m RSI below is false', { type: 'RSI', params: { condition: '<', value: 30 }, timeframe: '15m' }, multi, false);
+    check('missing timeframe falls back to primary', { type: 'RSI', params: { condition: '<', value: 30 }, timeframe: '4h' }, multi, false);
+    check('no timeframe uses primary', { type: 'RSI', params: { condition: '>', value: 40 }, timeframe: '' }, multi, true);
+
+    assert.equal(
+        evaluateConditionBlocks([
+            { type: 'RSI', params: { condition: '<', value: 30 }, timeframe: '1m' },
+            { type: 'RSI', params: { condition: '>', value: 70 }, timeframe: '15m' },
+        ], multi),
+        true,
+        'different timeframes can be combined in one strategy'
+    );
+});
+
 test('every candle pattern is detected and rejected correctly', () => {
     const mk = (open, high, low, close) => ({ open, high, low, close, volume: 100 });
     const patternInd = (c1, c2, c3) => ({

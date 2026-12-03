@@ -181,6 +181,8 @@ const StrategySchema = new mongoose.Schema({
     isActive:        { type: Boolean, default: false },
     coins:           { type: [String], default: [] },
     timeframe:       { type: String, default: '5m' },
+    // Up to two additional signal timeframes (primary + extras = max 3).
+    extraTimeframes: { type: [String], default: [] },
     scanInterval:    { type: Number, default: 30 },
     maxTradesPerDay:     { type: Number, default: 3 },
     dailyDrawdownLimit:  { type: Number, default: 50 },

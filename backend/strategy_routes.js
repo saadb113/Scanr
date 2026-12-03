@@ -5,6 +5,29 @@ const router     = express.Router();
 const bot        = require('./strategyBot');
 const { Strategy, BotTrade, BotLog } = require('./models');
 
+const VALID_TIMEFRAMES = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d']);
+
+function normalizeTimeframe(value, fallback = '5m') {
+    const tf = String(value || '').toLowerCase();
+    return VALID_TIMEFRAMES.has(tf) ? tf : fallback;
+}
+
+function normalizeExtraTimeframes(primary, extras) {
+    const first = normalizeTimeframe(primary);
+    const list = Array.isArray(extras) ? extras : [];
+    return [...new Set(
+        list
+            .map((tf) => normalizeTimeframe(tf, ''))
+            .filter((tf) => tf && tf !== first)
+    )].slice(0, 2);
+}
+
+function normalizeScanInterval(value, fallback = 30) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(900, Math.max(15, Math.round(number)));
+}
+
 // GET /api/strategy — all strategies for user
 router.get('/', async (req, res) => {
     try {
@@ -79,15 +102,17 @@ router.delete('/trades/clear', async (req, res) => {
 // POST /api/strategy — create new
 router.post('/', async (req, res) => {
     try {
-        const { name, blocks, pineScript, coins, timeframe, scanInterval, maxTradesPerDay, dailyDrawdownLimit, exchange } = req.body;
+        const { name, blocks, pineScript, coins, timeframe, extraTimeframes, scanInterval, maxTradesPerDay, dailyDrawdownLimit, exchange } = req.body;
+        const primaryTimeframe = normalizeTimeframe(timeframe);
         const s = await Strategy.create({
             userId: req.session.userId,
             name: name || 'My Strategy',
             blocks: blocks || { filters: [], conditions: [], actions: [] },
             pineScript: pineScript || '',
             coins: coins || [],
-            timeframe: timeframe || '5m',
-            scanInterval: scanInterval || 30,
+            timeframe: primaryTimeframe,
+            extraTimeframes: normalizeExtraTimeframes(primaryTimeframe, extraTimeframes),
+            scanInterval: normalizeScanInterval(scanInterval),
             maxTradesPerDay: maxTradesPerDay || 3,
             // Bug fix (Strategy Builder React migration): dailyDrawdownLimit was accepted by
             // PUT (which $sets the raw body) but silently dropped on create, so new strategies
@@ -113,8 +138,8 @@ router.put('/:id', async (req, res) => {
         // Never let a client change ownership or activation through a plain
         // update. Activation is controlled by /activate and /stop.
         const allowedFields = [
-            'name', 'blocks', 'pineScript', 'coins', 'timeframe', 'scanInterval',
-            'maxTradesPerDay', 'dailyDrawdownLimit', 'tradingHoursFrom',
+            'name', 'blocks', 'pineScript', 'coins', 'timeframe', 'extraTimeframes',
+            'scanInterval', 'maxTradesPerDay', 'dailyDrawdownLimit', 'tradingHoursFrom',
             'tradingHoursTo', 'exchange',
         ];
         const update = {};
@@ -123,6 +148,15 @@ router.put('/:id', async (req, res) => {
         }
         if (update.exchange !== undefined) {
             update.exchange = update.exchange === 'binance' ? 'binance' : 'bybit';
+        }
+        if (update.timeframe !== undefined) {
+            update.timeframe = normalizeTimeframe(update.timeframe);
+        }
+        if (update.extraTimeframes !== undefined) {
+            update.extraTimeframes = normalizeExtraTimeframes(update.timeframe || '5m', update.extraTimeframes);
+        }
+        if (update.scanInterval !== undefined) {
+            update.scanInterval = normalizeScanInterval(update.scanInterval);
         }
 
         const s = await Strategy.findOneAndUpdate(

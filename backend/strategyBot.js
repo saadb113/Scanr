@@ -360,7 +360,7 @@ function usesPrecomputed(ind, params) {
     return Object.entries(params).every(([key, value]) => ind.indicatorParams[key] === value);
 }
 
-function evaluateBlock(block, ind) {
+function evaluateBlockInternal(block, ind) {
     switch (block.type) {
         case 'RSI': {
             const op  = block.params.condition || '<';
@@ -789,6 +789,32 @@ function evaluateBlock(block, ind) {
     }
 }
 
+// Resolve a block's optional timeframe against the precomputed per-timeframe
+// indicator sets. Empty/unknown timeframes use the strategy's primary set.
+function evaluateBlock(block, ind) {
+    const timeframe = block?.timeframe;
+    const frame = timeframe && ind.byTimeframe?.[timeframe];
+    if (!frame) return evaluateBlockInternal(block, ind);
+
+    const view = {
+        ...frame,
+        tradeDir: ind.tradeDir,
+        externalSignals: ind.externalSignals,
+        _logMsgs: ind._logMsgs,
+        _pendingSignal: ind._pendingSignal,
+        trend4h: frame.trend4h ?? ind.trend4h,
+        trend1h: frame.trend1h ?? ind.trend1h,
+        trendMtf: frame.trendMtf && Object.keys(frame.trendMtf).length
+            ? frame.trendMtf
+            : ind.trendMtf,
+    };
+    const result = evaluateBlockInternal(block, view);
+    if (view._pendingSignal && view._pendingSignal !== ind._pendingSignal) {
+        ind._pendingSignal = view._pendingSignal;
+    }
+    return result;
+}
+
 function evaluateFilterBlocks(blocks, ind) {
     for (const b of blocks) {
         if (!evaluateBlock(b, ind)) return false;
@@ -925,6 +951,17 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
         trendMtf,
         candles5m: candles,
     };
+}
+
+// Precompute one indicator set per signal timeframe (max 3).
+async function calcIndicatorsForTimeframes(symbol, timeframes, emaPeriods, smaPeriods, mtfTimeframes = [], indicatorParams = {}) {
+    const list = [...new Set((timeframes || []).filter(Boolean))].slice(0, 3);
+    if (!list.length) list.push('5m');
+    const entries = await Promise.all(list.map(async (timeframe) => [
+        timeframe,
+        await calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams),
+    ]));
+    return Object.fromEntries(entries);
 }
 
 function getNeededPeriods(allBlocks) {
@@ -1433,9 +1470,10 @@ function clearBotTimer(userId) {
     }
 }
 
-function setBotTimer(userId) {
+function setBotTimer(userId, scanInterval = 30) {
     clearBotTimer(userId); // always evict the previous timer first
-    const id = setInterval(() => pollCandle(userId), 30000);
+    const seconds = Math.min(900, Math.max(15, Number(scanInterval) || 30));
+    const id = setInterval(() => pollCandle(userId), seconds * 1000);
     _timers.set(userId, id);
     if (_timers.size > 1) {
         // This should never be > total active users — log if something looks wrong
@@ -1619,6 +1657,11 @@ async function runScanCycle(userId) {
         const coins     = strategy.coins?.length ? strategy.coins : ['BTCUSDT', 'ETHUSDT'];
         const maxTPD    = strategy.maxTradesPerDay || 3;
         const tf        = strategy.timeframe || '5m';
+        const signalTimeframes = [...new Set([
+            tf,
+            ...(strategy.extraTimeframes || []).map((value) => String(value || '').toLowerCase()),
+        ].filter(Boolean))].slice(0, 3);
+        addLog(userId, 'info', `Signal timeframes: ${signalTimeframes.join(', ')} | check every ${strategy.scanInterval || 30}s`);
 
         // Guardrail: max trades per day (counted from PKT midnight)
         const dayStart    = getPKTDayStart();
@@ -1719,7 +1762,12 @@ async function runScanCycle(userId) {
             emit(userId, 'strategy:scan_progress', { scanned: i + 1, total: coins.length, symbol: sym });
 
             try {
-                const ind = await calcIndicators(sym, tf, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams);
+                const byTimeframe = await calcIndicatorsForTimeframes(
+                    sym, signalTimeframes, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams
+                );
+                const ind = byTimeframe[tf] || Object.values(byTimeframe)[0];
+                if (!ind) throw new Error('No indicator data returned for the selected timeframes.');
+                ind.byTimeframe = byTimeframe;
 
                 // One-time debug log on first scan — verify values match scanner
                 if (!_debugFirstScan.has(userId) && sym === coins[0]) {
@@ -1926,16 +1974,34 @@ async function pollCandle(userId) {
 
         const tf      = strategy.timeframe || '5m';
         const refCoin = strategy.coins?.[0] || 'BTCUSDT';
+        const timeframes = [...new Set([
+            tf,
+            ...(strategy.extraTimeframes || []).map((value) => String(value || '').toLowerCase()),
+        ].filter(Boolean))].slice(0, 3);
 
-        // Use Binance (same source as indicator calculation) to detect candle close
-        const candles = await fetchCandles(refCoin, tf, 2);
-        if (!candles.length) return;
+        // Use Binance (same source as indicator calculation) to detect a close
+        // on any of the selected signal timeframes.
+        const snapshots = await Promise.all(timeframes.map(async (frame) => [
+            frame,
+            await fetchCandles(refCoin, frame, 2),
+        ]));
+        const lastCandleTs = (bot.lastCandleTs && typeof bot.lastCandleTs === 'object')
+            ? bot.lastCandleTs
+            : {};
+        let newTimeframe = null;
+        for (const [frame, candles] of snapshots) {
+            if (!candles.length) continue;
+            const latestTs = candles[candles.length - 1].time;
+            if (!lastCandleTs[frame] || latestTs > lastCandleTs[frame]) {
+                lastCandleTs[frame] = latestTs;
+                if (!newTimeframe) newTimeframe = frame;
+            }
+        }
+        bot.lastCandleTs = lastCandleTs;
 
-        const latestTs = candles[candles.length - 1].time;
         let scanned = false;
-        if (!bot.lastCandleTs || latestTs > bot.lastCandleTs) {
-            bot.lastCandleTs = latestTs;
-            addLog(userId, 'info', `New ${tf} candle detected — scanning`);
+        if (newTimeframe) {
+            addLog(userId, 'info', `New ${newTimeframe} candle detected - scanning`);
             // Wait 500ms for Binance to finalize the closed candle before scanning
             await new Promise(r => setTimeout(r, 500));
             await runScanCycle(userId);
@@ -1981,7 +2047,7 @@ async function startBot(userId, strategyId) {
 
         const bot = {
             strategyId, status: 'idle', lastScan: null, lastCandleTs: null,
-            lastSignalScan: 0, timerId: setBotTimer(userId),
+            lastSignalScan: 0, timerId: setBotTimer(userId, strategy?.scanInterval),
         };
         bots.set(userId, bot);
         addLog(userId, 'info', `Bot started - strategy: "${strategy?.name}" | exchange: ${strategy?.exchange || 'bybit'} | coins: ${(strategy?.coins || []).join(', ') || 'default'} | if-blocks: ${(strategy?.blocks?.ifBlocks || []).length}`);
@@ -2138,7 +2204,7 @@ module.exports = {
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
     __test: {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
-        blockSummary, getNeededPeriods, calcIndicators, findExternalSignal,
+        blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal,
         findExitAction, resolveProtection, calculateQuantity, isWithinTradingHours,
         getTrend, runScanCycle, bots,
         getBinanceStoreForUser, getExecutionStore, getExchangePositions,
