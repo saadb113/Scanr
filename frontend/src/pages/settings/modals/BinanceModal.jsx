@@ -5,25 +5,13 @@ import PasswordField from '../PasswordField';
 const BINANCE_API_PAGE = 'https://www.binance.com/en/my/settings/api-management';
 const BINANCE_DEMO_PAGE = 'https://demo.binance.com/en/futures';
 
-const SCOPES = [
-  { id: 'spot_futures', label: 'Spot + Futures' },
-  { id: 'spot', label: 'Spot' },
-  { id: 'futures', label: 'Futures', recommended: true },
-];
-
-function scopeLabel(id) {
-  return SCOPES.find((scope) => scope.id === id)?.label || 'Futures';
-}
-
 export default function BinanceModal({ open, onClose, onSaved }) {
   const [config, setConfig] = useState(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState('api');
-  const [scope, setScope] = useState('futures');
   const [testnet, setTestnet] = useState(true);
   const [apiKey, setApiKey] = useState('');
   const [apiSecret, setApiSecret] = useState('');
-  const [showKeys, setShowKeys] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState(null);
@@ -34,7 +22,6 @@ export default function BinanceModal({ open, onClose, onSaved }) {
     try {
       const data = await api.get('/api/binance-store');
       setConfig(data || null);
-      setScope(data?.scope || 'futures');
       setTestnet(data ? data.testnet !== false : true);
     } catch (error) {
       setMsg({ ok: false, text: error.message });
@@ -46,7 +33,6 @@ export default function BinanceModal({ open, onClose, onSaved }) {
   useEffect(() => {
     if (!open) return;
     setTab('api');
-    setShowKeys(false);
     setApiKey('');
     setApiSecret('');
     load();
@@ -56,20 +42,16 @@ export default function BinanceModal({ open, onClose, onSaved }) {
     setTesting(true);
     setMsg(null);
     try {
-      const body = { testnet, scope };
+      const body = { testnet, scope: 'futures' };
       if (apiKey || apiSecret) {
         body.apiKey = apiKey;
         body.apiSecret = apiSecret;
       }
       const data = await api.post('/api/settings/binance/test', body);
-      const parts = [];
-      if (data.spot) parts.push(`Spot: ${data.spot.ok ? 'OK' : data.spot.error}`);
-      if (data.futures) parts.push(`Futures: ${data.futures.ok ? 'OK' : data.futures.error}`);
       setMsg({
         ok: Boolean(data.ok),
-        text: `${data.ok ? '✓' : '✗'} ${data.message || parts.join(' · ') || 'Test complete'}`,
+        text: `${data.ok ? '✓' : '✗'} ${data.message || 'Test complete'}`,
       });
-      if (data.ok) setShowKeys(true);
     } catch (error) {
       setMsg({ ok: false, text: error.message });
     } finally {
@@ -85,7 +67,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
         apiKey,
         apiSecret,
         testnet,
-        scope,
+        scope: 'futures',
       });
       setConfig(data.binance || null);
       setApiKey('');
@@ -185,25 +167,6 @@ export default function BinanceModal({ open, onClose, onSaved }) {
             </div>
           ) : (
             <div className="binance-api-panel">
-              <div className="binance-field-label">Accounts to connect</div>
-              <div className="binance-scope">
-                {SCOPES.map((item) => (
-                  <button
-                    type="button"
-                    key={item.id}
-                    className={`binance-scope-btn${scope === item.id ? ' active' : ''}`}
-                    onClick={() => setScope(item.id)}
-                  >
-                    {item.label}
-                    {item.recommended && <span className="binance-recommended">Recommended</span>}
-                  </button>
-                ))}
-              </div>
-
-              <div className="binance-scope-hint">
-                Futures is required for strategy trading. Spot can be connected for future features.
-              </div>
-
               <div className="binance-steps">
                 <div className="binance-step">
                   <span className="binance-step-num">1</span>
@@ -216,7 +179,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
                   <span>
                     {testnet
                       ? <>Open your profile → <strong>Demo Trading API</strong> → <strong>Create API</strong>.</>
-                      : <>Create a <strong>System generated</strong> key, enable <strong>Read</strong> and the permissions you selected, and leave <strong>Withdrawals off</strong>.</>}
+                      : <>Create a <strong>System generated</strong> key, enable <strong>Read</strong> and <strong>Futures</strong>, and leave <strong>Withdrawals off</strong>.</>}
                   </span>
                 </div>
                 <div className="binance-step">
@@ -239,7 +202,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
                     <span className="binance-connected-dot" />
                     <strong>Connected</strong>
                     <span className="binance-connected-meta">
-                      {config.apiKeyMasked || '••••'} · {scopeLabel(config.scope)} · {config.testnet !== false ? 'Testnet' : 'Mainnet'}
+                      {config.apiKeyMasked || '••••'} · Futures · {config.testnet !== false ? 'Demo' : 'Live'}
                     </span>
                   </div>
                   <button type="button" className="binance-disconnect" onClick={disconnect} disabled={saving}>
@@ -255,68 +218,56 @@ export default function BinanceModal({ open, onClose, onSaved }) {
                 </div>
               )}
 
-              <button type="button" className="binance-replace" onClick={() => setShowKeys((value) => !value)}>
-                {showKeys ? 'Hide API fields' : connected ? 'Replace API key' : 'Enter API key'}
-              </button>
-
-              {(showKeys || !connected) && (
-                <div className="binance-key-form">
-                  <div className="s-row">
-                    <label>API Key</label>
-                    <PasswordField
-                      value={apiKey}
-                      onChange={setApiKey}
-                      placeholder={connected ? `Saved: ${config.apiKeyMasked || '••••'}` : 'Binance API key…'}
-                    />
-                  </div>
-                  <div className="s-row">
-                    <label>API Secret</label>
-                    <PasswordField
-                      value={apiSecret}
-                      onChange={setApiSecret}
-                      placeholder={connected ? 'Leave blank to keep the saved secret' : 'Binance API secret…'}
-                    />
-                  </div>
-                  <div className="filter-toggle-row" style={{ margin: '0.25rem 0 0.6rem 0' }}>
-                    <span className="filter-toggle-label">
-                      <span className="fdot" style={{ background: '#f59e0b' }} />
-                      Use Testnet / Demo
-                    </span>
-                    <label className="toggle-switch">
-                      <input
-                        type="checkbox"
-                        checked={testnet}
-                        onChange={(e) => setTestnet(e.target.checked)}
-                      />
-                      <span className="slider" />
-                    </label>
-                  </div>
-                  <div className="binance-form-actions">
-                    <button type="button" className="binance-secondary" onClick={testConnection} disabled={testing || loading}>
-                      {testing ? 'Testing…' : '🔌 Test Connection'}
-                    </button>
-                    <button type="button" className="binance-save" onClick={save} disabled={saving || loading}>
-                      {saving ? 'Saving…' : '💾 Save'}
-                    </button>
-                  </div>
+              <div className="binance-key-form">
+                <div className="s-row">
+                  <label>API Key</label>
+                  <PasswordField
+                    value={apiKey}
+                    onChange={setApiKey}
+                    placeholder={connected ? `Saved: ${config.apiKeyMasked || '••••'}` : 'Binance API key…'}
+                  />
                 </div>
-              )}
-
-              {connected && !showKeys && (
-                <div className="binance-save-scope">
+                <div className="s-row">
+                  <label>API Secret</label>
+                  <PasswordField
+                    value={apiSecret}
+                    onChange={setApiSecret}
+                    placeholder={connected ? 'Leave blank to keep the saved secret' : 'Binance API secret…'}
+                  />
+                </div>
+                <div className="filter-toggle-row" style={{ margin: '0.25rem 0 0.6rem 0' }}>
+                  <span className="filter-toggle-label">
+                    <span className="fdot" style={{ background: '#f59e0b' }} />
+                    Use Binance Demo Trading
+                  </span>
+                  <label className="toggle-switch">
+                    <input
+                      type="checkbox"
+                      checked={testnet}
+                      onChange={(e) => setTestnet(e.target.checked)}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+                <div className="binance-form-actions">
+                  <button type="button" className="binance-secondary" onClick={testConnection} disabled={testing || loading}>
+                    {testing ? 'Testing…' : '🔌 Test Connection'}
+                  </button>
                   <button type="button" className="binance-save" onClick={save} disabled={saving || loading}>
-                    {saving ? 'Saving…' : 'Save account scope'}
+                    {saving ? 'Saving…' : '💾 Save'}
                   </button>
                 </div>
-              )}
+              </div>
 
               <div className="binance-footnote">
+                One API key/secret pair works for Spot and Futures permissions. Scanr only uses
+                <strong> Futures</strong>, so no separate Spot key is needed.
                 {testnet
-                  ? <>Futures testnet is now <strong>Binance Demo Trading</strong> at demo.binance.com.
+                  ? <> Futures testnet is now <strong>Binance Demo Trading</strong> at demo.binance.com.
                     Create the key under <strong>Profile → Demo Trading API</strong>. Live Binance keys
                     do not work in Demo Trading.</>
-                  : <>Scanr only needs <strong>Read</strong> and <strong>Trade</strong> permissions. Never
-                    enable withdrawals. Futures keys may also require the Scanr server IP to be whitelisted.</>}
+                  : <> Enable <strong>Read</strong> and <strong>Futures</strong> on the key and never enable
+                    withdrawals. Futures keys may also require the Scanr server IP to be whitelisted.</>}
               </div>
             </div>
           )}
