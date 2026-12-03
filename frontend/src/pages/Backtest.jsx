@@ -85,10 +85,24 @@ function resolveResume(session, candles, timeframe) {
   return { idx, anchor };
 }
 
+// Candles for a session/timeframe never change, so keep them in memory. This
+// makes switching back to an already-loaded timeframe instant and also speeds
+// up reopening a session during the same browser session.
+const REPLAY_CANDLE_CACHE = new Map();
+const REPLAY_CACHE_LIMIT = 18;
+
 async function fetchReplayCandles(symbol, startDate, timeframe) {
+  const cacheKey = `${symbol}|${String(startDate).slice(0, 10)}|${timeframe}`;
+  if (REPLAY_CANDLE_CACHE.has(cacheKey)) return REPLAY_CANDLE_CACHE.get(cacheKey);
   const sinceMs = new Date(startDate).getTime();
   if (Number.isNaN(sinceMs)) throw new Error('Pick a valid replay date.');
-  return fetchBinanceKlinesRange(symbol, timeframe, sinceMs);
+  const candles = await fetchBinanceKlinesRange(symbol, timeframe, sinceMs);
+  if (REPLAY_CANDLE_CACHE.size >= REPLAY_CACHE_LIMIT) {
+    const oldest = REPLAY_CANDLE_CACHE.keys().next().value;
+    REPLAY_CANDLE_CACHE.delete(oldest);
+  }
+  REPLAY_CANDLE_CACHE.set(cacheKey, candles);
+  return candles;
 }
 
 function isoDaysAgo(days) {
@@ -1339,7 +1353,7 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
 // ═══════════════════════════════════════════════════════════════════════
 //  Replay screen — the actual chart-replay + simulation loop
 // ═══════════════════════════════════════════════════════════════════════
-function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCursorTime, initialTrades, onExit }) {
+function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCursorTime, initialTrades, initialOpenPosition, onExit }) {
   const containerRef = useRef(null);
   const chartRef = useRef(null);
   const seriesRef = useRef(null);
@@ -1374,8 +1388,8 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
   const [speed, setSpeed] = useState(1);
 
-  const [openPosition, setOpenPositionState] = useState(null);
-  const openPositionRef = useRef(null);
+  const [openPosition, setOpenPositionState] = useState(initialOpenPosition || null);
+  const openPositionRef = useRef(initialOpenPosition || null);
   const setOpenPosition = useCallback((p) => { openPositionRef.current = p; setOpenPositionState(p); }, []);
 
   const [trades, setTrades] = useState(initialTrades);
@@ -1391,6 +1405,11 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const markersRef = useRef(null);
   const candleMapRef = useRef(new Map());
   const chartToolRef = useRef('cursor');
+  const checkpointTimerRef = useRef(null);
+  const viewRangeRef = useRef({
+    from: session.viewFrom != null && Number.isFinite(Number(session.viewFrom)) ? Number(session.viewFrom) : null,
+    to: session.viewTo != null && Number.isFinite(Number(session.viewTo)) ? Number(session.viewTo) : null,
+  });
 
   const [sidePanel, setSidePanel] = useState(null); // 'order' | 'objects' | 'settings'
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
@@ -1466,16 +1485,36 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const displayChange = displayCandle && previousCandle ? displayCandle.close - previousCandle.close : 0;
   const displayChangePct = previousCandle?.close ? (displayChange / previousCandle.close) * 100 : 0;
 
-  // ── Persist a checkpoint (resume cursor + equity + optional status) ──
+  // ── Persist a checkpoint (resume cursor + visible chart range + equity) ──
   const saveCheckpoint = useCallback((status) => {
-    api.put(`/api/backtest/${session._id}`, {
+    const view = viewRangeRef.current;
+    const payload = {
       cursorIndex: revealIndexRef.current,
       cursorTime: anchorSecRef.current,
       timeframe: timeframeRef.current,
       currentEquity: equityRef.current,
+      openPosition: openPositionRef.current || null,
       ...(status ? { status } : {}),
-    }).catch(() => { /* best-effort — replay state stays correct locally either way */ });
+    };
+    if (view?.from != null && view?.to != null && view.to > view.from) {
+      payload.viewFrom = Math.round(view.from);
+      payload.viewTo = Math.round(view.to);
+    }
+    // keepalive lets the PUT finish when the user signs out, closes the tab,
+    // or navigates away in the middle of a replay.
+    api.put(`/api/backtest/${session._id}`, payload, { keepalive: true })
+      .catch(() => { /* best-effort — replay state stays correct locally either way */ });
   }, [session._id]);
+
+  // Throttled checkpoint while the replay is running. A full save happens on
+  // pause, exit, tab hide, and unmount.
+  const scheduleCheckpoint = useCallback(() => {
+    if (checkpointTimerRef.current) return;
+    checkpointTimerRef.current = window.setTimeout(() => {
+      checkpointTimerRef.current = null;
+      saveCheckpoint();
+    }, 1200);
+  }, [saveCheckpoint]);
 
   // ── Chart setup — created once per session, destroyed on unmount ──
   useEffect(() => {
@@ -1526,7 +1565,17 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     lineSeriesRef.current = {};
     markersRef.current = createSeriesMarkers(series, []);
 
+    // Remember the user's last pan/zoom. The time range is stored in the
+    // session so it survives sign-out, navigation and a full reload.
+    const onVisibleRange = (range) => {
+      if (!range || typeof range.from !== 'number' || typeof range.to !== 'number') return;
+      viewRangeRef.current = { from: Math.round(range.from), to: Math.round(range.to) };
+      scheduleCheckpoint();
+    };
+    chart.timeScale().subscribeVisibleTimeRangeChange(onVisibleRange);
+
     return () => {
+      chart.timeScale().unsubscribeVisibleTimeRangeChange(onVisibleRange);
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
@@ -1569,7 +1618,25 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       } catch { /* chart gone */ }
     } else if (initialFrameRef.current) {
       initialFrameRef.current = false;
-      try { chartRef.current?.timeScale().fitContent(); } catch { /* chart gone */ }
+      try {
+        const ts = chartRef.current?.timeScale();
+        const n = revealIndexRef.current;
+        const lastRevealed = candleData[n - 1];
+        const saved = viewRangeRef.current;
+        if (ts && saved?.from != null && saved?.to != null && lastRevealed) {
+          const dataEnd = lastRevealed.time + tfSec(timeframeRef.current);
+          const from = Math.max(saved.from, candleData[0].time);
+          const to = Math.min(saved.to, dataEnd);
+          if (to > from) ts.setVisibleRange({ from, to });
+          else if (n > INITIAL_VISIBLE_CANDLES) ts.setVisibleLogicalRange({ from: n - INITIAL_VISIBLE_CANDLES, to: n + 2 });
+          else ts.fitContent();
+        } else if (ts) {
+          // Never fit the entire revealed history on resume - that makes a
+          // 5,000-candle replay look like it restarted at the first candle.
+          if (n > INITIAL_VISIBLE_CANDLES) ts.setVisibleLogicalRange({ from: n - INITIAL_VISIBLE_CANDLES, to: n + 2 });
+          else ts.fitContent();
+        }
+      } catch { /* chart gone */ }
     }
   }, [candleData]);
 
@@ -1754,6 +1821,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     next.initialRisk = next.sl != null ? Math.abs(next.entryPrice - next.sl) * next.size : null;
     setOpenPosition(next);
     placePriceLines(next);
+    saveCheckpoint();
   }
 
   function removePriceLines() {
@@ -1768,6 +1836,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   // the same moment in history instead of the same bar count.
   const changeTimeframe = useCallback(async (nextTf) => {
     if (nextTf === timeframeRef.current || tfLoading) return;
+    viewRangeRef.current = { from: null, to: null };
     setPlaying(false);
     setTfLoading(true);
     setPendingTf(nextTf);
@@ -1796,8 +1865,13 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       setCandleData(next);
       setRevealIndex(idx);
       // Persist immediately so a refresh reopens on this timeframe + position.
-      api.put(`/api/backtest/${session._id}`, { timeframe: nextTf, cursorIndex: idx, cursorTime: anchor })
-        .catch(() => { /* best-effort */ });
+      api.put(`/api/backtest/${session._id}`, {
+        timeframe: nextTf,
+        cursorIndex: idx,
+        cursorTime: anchor,
+        viewFrom: null,
+        viewTo: null,
+      }, { keepalive: true }).catch(() => { /* best-effort */ });
     } catch (e) {
       showToast(`Could not load ${nextTf} candles: ${e.message}`);
     } finally {
@@ -1855,6 +1929,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     setOpenPosition(null);
     removePriceLines();
     persistTrade(localId, tradeRecord);
+    saveCheckpoint();
     showToast(`${pos.direction.toUpperCase()} closed ${reason === 'sl' ? 'at stop-loss' : reason === 'tp' ? 'at take-profit' : 'manually'} — ${signed(pnl)} USDT`);
   }
 
@@ -1867,10 +1942,18 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     checkFillAndClose(candle);
     setRevealIndex(idx + 1);
     anchorSecRef.current = barCloseSec(candle, timeframeRef.current);
-    if (idx + 1 >= candleData.length) { setPlaying(false); saveCheckpoint('finished'); }
+    scheduleCheckpoint();
+    if (idx + 1 >= candleData.length) {
+      setPlaying(false);
+      if (checkpointTimerRef.current) {
+        clearTimeout(checkpointTimerRef.current);
+        checkpointTimerRef.current = null;
+      }
+      saveCheckpoint('finished');
+    }
     return true;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candleData, setPlaying, setRevealIndex, saveCheckpoint]);
+  }, [candleData, setPlaying, setRevealIndex, saveCheckpoint, scheduleCheckpoint]);
 
   useEffect(() => {
     if (!playing) return undefined;
@@ -1884,7 +1967,33 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (!playing) saveCheckpoint();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing]);
-  useEffect(() => () => saveCheckpoint(), [saveCheckpoint]);
+
+  // Flush immediately when the tab is hidden or the page is unloaded.
+  useEffect(() => {
+    const flush = () => {
+      if (checkpointTimerRef.current) {
+        clearTimeout(checkpointTimerRef.current);
+        checkpointTimerRef.current = null;
+      }
+      saveCheckpoint();
+    };
+    const onVisibility = () => { if (document.visibilityState === 'hidden') flush(); };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [saveCheckpoint]);
+
+  // Final flush on unmount.
+  useEffect(() => () => {
+    if (checkpointTimerRef.current) {
+      clearTimeout(checkpointTimerRef.current);
+      checkpointTimerRef.current = null;
+    }
+    saveCheckpoint();
+  }, [saveCheckpoint]);
 
   function handleStepForward() {
     if (playing) return;
@@ -1932,6 +2041,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     const position = { direction: dir, entryPrice, entryTime: candleData[revealIndexRef.current - 1].time, size, sl, tp, initialRisk };
     setOpenPosition(position);
     placePriceLines(position);
+    saveCheckpoint();
     showToast(`${dir.toUpperCase()} opened @ ${fmtPrice(entryPrice)} — size ${size.toFixed(4)}`);
     return true;
   }
@@ -1954,6 +2064,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     };
     setOpenPosition(position);
     placePriceLines(position);
+    saveCheckpoint();
     showToast(`${dir.toUpperCase()} opened @ ${fmtPrice(lastPrice)} — ${size} lots`);
     return true;
   }
@@ -2197,6 +2308,12 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
         <section className="btv-chart-shell">
           <div className="btv-chart" ref={containerRef} />
+
+          {tfLoading && (
+            <div className="btv-chart-loading" role="status">
+              <div><i className="fa-solid fa-circle-notch fa-spin" /> Loading {pendingTf} candles…</div>
+            </div>
+          )}
 
           <PositionLevelHandles
             position={openPosition}
@@ -2669,6 +2786,7 @@ function BacktestContent() {
           initialRevealIndex={replayData.initialRevealIndex}
           initialCursorTime={replayData.initialCursorTime}
           initialTrades={replayData.initialTrades}
+          initialOpenPosition={replayData.session.openPosition || null}
           onExit={handleExit}
         />
       ) : mode === 'session' && sessionDetail ? (
@@ -2686,6 +2804,18 @@ function BacktestContent() {
           createError={createError}
           onClearCreateError={() => setCreateError(null)}
         />
+      )}
+
+      {openingId && (
+        <div className="bt-loading-overlay" role="status">
+          <div className="bt-loading-card">
+            <i className="fa-solid fa-circle-notch fa-spin" />
+            <div>
+              <strong>{mode === 'session' ? 'Loading chart…' : 'Loading session…'}</strong>
+              <span>{mode === 'session' ? 'Fetching candles and restoring your replay position' : 'Getting your session summary'}</span>
+            </div>
+          </div>
+        </div>
       )}
     </>
   );

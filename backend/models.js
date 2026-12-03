@@ -303,6 +303,16 @@ const BacktestTradeSchema = new mongoose.Schema({
     notes:       { type: String, default: '' },
 }, { timestamps: true });
 
+const BacktestOpenPositionSchema = new mongoose.Schema({
+    direction:   { type: String, enum: ['long', 'short'], required: true },
+    entryPrice:  { type: Number, required: true },
+    entryTime:   { type: Number, required: true },
+    size:        { type: Number, required: true },
+    sl:          { type: Number, default: null },
+    tp:          { type: Number, default: null },
+    initialRisk: { type: Number, default: null },
+}, { _id: false });
+
 const BacktestSessionSchema = new mongoose.Schema({
     userId:        { type: String, required: true },
     name:          { type: String, default: '' }, // user-facing session label ("Session name" in the create wizard)
@@ -312,7 +322,10 @@ const BacktestSessionSchema = new mongoose.Schema({
     startBalance:  { type: Number, default: 10000 },
     currentEquity: { type: Number, default: 10000 },
     cursorIndex:   { type: Number, default: 0 }, // how many candles have been revealed — lets a session resume where it left off
-    cursorTime:    { type: Number, default: null }, // close time (unix seconds) of the last revealed candle — the timeframe-independent replay position, so switching timeframes keeps you at the same point in time
+    cursorTime:    { type: Number, default: null }, // close time (unix seconds) of the last revealed candle - the timeframe-independent replay position, so switching timeframes keeps you at the same point in time
+    viewFrom:      { type: Number, default: null }, // first visible chart time (unix seconds) - restores the user's last pan/zoom
+    viewTo:        { type: Number, default: null }, // last visible chart time (unix seconds)
+    openPosition:  { type: BacktestOpenPositionSchema, default: null }, // survives refresh/sign-out so an open paper trade can resume
     status:        { type: String, enum: ['active', 'finished'], default: 'active' },
     trades:        { type: [BacktestTradeSchema], default: [] },
 }, { timestamps: true });

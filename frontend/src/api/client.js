@@ -35,6 +35,6 @@ async function request(path, options = {}) {
 export const api = {
   get: (path) => request(path),
   post: (path, body) => request(path, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
-  put: (path, body) => request(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined }),
+  put: (path, body, options = {}) => request(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined, ...options }),
   del: (path, body) => request(path, { method: 'DELETE', body: body ? JSON.stringify(body) : undefined }),
 };
