@@ -1218,6 +1218,7 @@ function PositionLevelHandles({
   const slRef = useRef(null);
   const tpRef = useRef(null);
   const dragRef = useRef(null);
+  const buttonDragRef = useRef(null);
   const positionRef = useRef(position);
   positionRef.current = position;
 
@@ -1237,7 +1238,7 @@ function PositionLevelHandles({
       const series = seriesRef.current;
       const pos = positionRef.current;
       if (series && pos) {
-        const drag = dragRef.current;
+        const drag = dragRef.current || buttonDragRef.current;
         const levels = [
           { type: 'entry', price: pos.entryPrice, node: entryRef.current },
           { type: 'sl', price: pos.sl, node: slRef.current },
@@ -1336,6 +1337,77 @@ function PositionLevelHandles({
     if (pos) onCommit(position.positionId, drag.type, drag.type === 'sl' ? pos.sl : pos.tp);
   }
 
+  // Pressing the TP/SL button starts a drag in one gesture. If the level does
+  // not exist yet it is created immediately, then follows the pointer.
+  function startButtonDrag(type, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (buttonDragRef.current) return;
+    if (position[type] != null) {
+      beginDrag(type, event);
+      return;
+    }
+    onAddBracket(position.positionId, type);
+    const rect = containerRef.current?.getBoundingClientRect();
+    const series = seriesRef.current;
+    if (!rect || !series) return;
+    const drag = { type, rect, price: null };
+    buttonDragRef.current = drag;
+
+    const onMove = (moveEvent) => {
+      const pos = positionRef.current;
+      if (!pos) return;
+      const y = Math.max(0, Math.min(drag.rect.height - 28, moveEvent.clientY - drag.rect.top));
+      let price = series.coordinateToPrice(y);
+      if (price == null) return;
+      const eps = Math.max(Math.abs(pos.entryPrice) * 0.000005, 0.000001);
+      if (type === 'sl') {
+        price = pos.direction === 'long'
+          ? Math.min(price, pos.entryPrice - eps)
+          : Math.max(price, pos.entryPrice + eps);
+      } else {
+        price = pos.direction === 'long'
+          ? Math.max(price, pos.entryPrice + eps)
+          : Math.min(price, pos.entryPrice - eps);
+      }
+      drag.price = price;
+      const line = priceLinesRef.current?.[position.positionId]?.[type];
+      if (line) {
+        try { line.applyOptions({ price }); } catch { /* line not ready */ }
+      }
+      const row = document.querySelector(
+        `.btv-level-row[data-position-id="${position.positionId}"][data-level="${type}"]`,
+      );
+      if (row) {
+        row.style.transform = `translateY(${Math.round(y - row.offsetHeight / 2)}px)`;
+        const pnlEl = row.querySelector('[data-pnl]');
+        if (pnlEl) {
+          const pnl = pos.direction === 'long'
+            ? (price - pos.entryPrice) * pos.size
+            : (pos.entryPrice - price) * pos.size;
+          pnlEl.textContent = `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`;
+          pnlEl.className = `btv-line-pnl ${pnl >= 0 ? 'up' : 'down'}`;
+        }
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (buttonDragRef.current === drag) buttonDragRef.current = null;
+    };
+    const onUp = () => {
+      const finalPrice = drag.price;
+      cleanup();
+      if (finalPrice != null) onCommit(position.positionId, type, finalPrice);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
   const stopPointer = (event) => { event.stopPropagation(); };
 
   const entryPnl = lastPrice == null ? 0 : pnlAt(lastPrice);
@@ -1347,6 +1419,8 @@ function PositionLevelHandles({
       <div
         ref={type === 'sl' ? slRef : tpRef}
         className={`btv-level-row ${type}`}
+        data-position-id={position.positionId}
+        data-level={type}
         onPointerDown={(event) => beginDrag(type, event)}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
@@ -1378,18 +1452,16 @@ function PositionLevelHandles({
           <button
             type="button"
             className={`btv-bracket-btn tp${position.tp != null ? ' active' : ''}`}
-            onPointerDown={stopPointer}
-            onClick={() => onAddBracket(position.positionId, 'tp')}
-            title={position.tp == null ? 'Add take profit' : 'TP is set — drag its line'}
+            onPointerDown={(event) => startButtonDrag('tp', event)}
+            title={position.tp == null ? 'Press and drag to place take profit' : 'Press and drag to move take profit'}
           >
             {position.tp == null ? '+TP' : 'TP'}
           </button>
           <button
             type="button"
             className={`btv-bracket-btn sl${position.sl != null ? ' active' : ''}`}
-            onPointerDown={stopPointer}
-            onClick={() => onAddBracket(position.positionId, 'sl')}
-            title={position.sl == null ? 'Add stop loss' : 'SL is set — drag its line'}
+            onPointerDown={(event) => startButtonDrag('sl', event)}
+            title={position.sl == null ? 'Press and drag to place stop loss' : 'Press and drag to move stop loss'}
           >
             {position.sl == null ? '+SL' : 'SL'}
           </button>

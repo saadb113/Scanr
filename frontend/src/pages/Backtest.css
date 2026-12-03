@@ -1289,7 +1289,7 @@ body.bt-modal-open { overflow: hidden; }
   color: #8fa0b5;
   font: 800 8px var(--font-ui, sans-serif);
   letter-spacing: 0.2px;
-  cursor: pointer;
+  cursor: ns-resize;
 }
 .btv-bracket-btn.tp { color: #6ee7b7; }
 .btv-bracket-btn.sl { color: #fbbf24; }
