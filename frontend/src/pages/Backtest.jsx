@@ -1210,12 +1210,24 @@ function fmtVolume(value) {
 // ═══════════════════════════════════════════════════════════════════════
 //  Draggable SL / TP handles
 // ═══════════════════════════════════════════════════════════════════════
-function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef, onCommit }) {
+function PositionLevelHandles({
+  position, lastPrice, seriesRef, containerRef, priceLinesRef,
+  onCommit, onAddBracket, onRemoveBracket, onClose,
+}) {
+  const entryRef = useRef(null);
   const slRef = useRef(null);
   const tpRef = useRef(null);
   const dragRef = useRef(null);
   const positionRef = useRef(position);
   positionRef.current = position;
+
+  const fmtSize = (value) => Number(value).toLocaleString('en-US', { maximumFractionDigits: 4 });
+  const fmtMoney = (value) => `${value >= 0 ? '+' : '-'}$${Math.abs(value).toFixed(2)}`;
+  const pnlAt = (price) => (
+    position.direction === 'long'
+      ? (price - position.entryPrice) * position.size
+      : (position.entryPrice - price) * position.size
+  );
 
   // The chart can pan/zoom underneath the lines, so their Y position is
   // updated directly in a rAF loop instead of forcing a React re-render.
@@ -1226,10 +1238,12 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
       const pos = positionRef.current;
       if (series && pos) {
         const drag = dragRef.current;
-        [
+        const levels = [
+          { type: 'entry', price: pos.entryPrice, node: entryRef.current },
           { type: 'sl', price: pos.sl, node: slRef.current },
           { type: 'tp', price: pos.tp, node: tpRef.current },
-        ].forEach(({ type, price, node }) => {
+        ];
+        levels.forEach(({ type, price, node }) => {
           if (!node) return;
           if (price == null) { node.style.display = 'none'; return; }
           if (drag?.type === type) return;
@@ -1289,15 +1303,13 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
     drag.price = price;
     const node = drag.node;
     node.style.transform = `translateY(${Math.round(y - node.offsetHeight / 2)}px)`;
-    const priceEl = node.querySelector('[data-price]');
-    if (priceEl) priceEl.textContent = fmtPrice(price);
     const pnlEl = node.querySelector('[data-pnl]');
     if (pnlEl) {
       const pnl = pos.direction === 'long'
         ? (price - pos.entryPrice) * pos.size
         : (pos.entryPrice - price) * pos.size;
-      pnlEl.textContent = signed(pnl);
-      pnlEl.className = pnl >= 0 ? 'up' : 'down';
+      pnlEl.textContent = `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`;
+      pnlEl.className = `btv-line-pnl ${pnl >= 0 ? 'up' : 'down'}`;
     }
     const line = priceLinesRef.current?.[position.positionId]?.[drag.type];
     if (line) {
@@ -1324,12 +1336,13 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
     if (pos) onCommit(position.positionId, drag.type, drag.type === 'sl' ? pos.sl : pos.tp);
   }
 
+  const stopPointer = (event) => { event.stopPropagation(); };
+
+  const entryPnl = lastPrice == null ? 0 : pnlAt(lastPrice);
   const level = (type) => {
     const price = type === 'sl' ? position.sl : position.tp;
     if (price == null) return null;
-    const pnl = position.direction === 'long'
-      ? (price - position.entryPrice) * position.size
-      : (position.entryPrice - price) * position.size;
+    const pnl = pnlAt(price);
     return (
       <div
         ref={type === 'sl' ? slRef : tpRef}
@@ -1340,16 +1353,64 @@ function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef
         onPointerCancel={cancelDrag}
         title={`Drag the ${type.toUpperCase()} line to move it`}
       >
-        <div className={`btv-level-handle ${type}`}>
-          <span className="btv-level-tag">{type.toUpperCase()}</span>
-          <span data-price>{fmtPrice(price)}</span>
-          <span data-pnl className={pnl >= 0 ? 'up' : 'down'}>{signed(pnl)}</span>
+        <div className={`btv-level-pill ${type}`}>
+          <span className="btv-line-size">{fmtSize(position.size)}</span>
+          <span data-pnl className={`btv-line-pnl ${pnl >= 0 ? 'up' : 'down'}`}>{fmtMoney(pnl)}</span>
+          <button
+            type="button"
+            className="btv-line-close"
+            onPointerDown={stopPointer}
+            onClick={(event) => { event.stopPropagation(); onRemoveBracket(position.positionId, type); }}
+            title={`Remove ${type.toUpperCase()}`}
+            aria-label={`Remove ${type.toUpperCase()}`}
+          >
+            ×
+          </button>
         </div>
       </div>
     );
   };
 
-  return <>{level('sl')}{level('tp')}</>;
+  return (
+    <>
+      <div ref={entryRef} className={`btv-entry-row ${position.direction}`}>
+        <div className={`btv-entry-pill ${position.direction}`}>
+          <button
+            type="button"
+            className={`btv-bracket-btn tp${position.tp != null ? ' active' : ''}`}
+            onPointerDown={stopPointer}
+            onClick={() => onAddBracket(position.positionId, 'tp')}
+            title={position.tp == null ? 'Add take profit' : 'TP is set — drag its line'}
+          >
+            {position.tp == null ? '+TP' : 'TP'}
+          </button>
+          <button
+            type="button"
+            className={`btv-bracket-btn sl${position.sl != null ? ' active' : ''}`}
+            onPointerDown={stopPointer}
+            onClick={() => onAddBracket(position.positionId, 'sl')}
+            title={position.sl == null ? 'Add stop loss' : 'SL is set — drag its line'}
+          >
+            {position.sl == null ? '+SL' : 'SL'}
+          </button>
+          <span className="btv-line-size">{fmtSize(position.size)}</span>
+          <span className={`btv-line-pnl ${entryPnl >= 0 ? 'up' : 'down'}`}>{fmtMoney(entryPnl)}</span>
+          <button
+            type="button"
+            className="btv-line-close"
+            onPointerDown={stopPointer}
+            onClick={() => onClose(position.positionId)}
+            title="Close position"
+            aria-label="Close position"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+      {level('sl')}
+      {level('tp')}
+    </>
+  );
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1827,21 +1888,20 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   function placePriceLines(position) {
     const s = seriesRef.current;
     if (!s || !position?.positionId) return;
-    const { bull, bear } = colorsRef.current;
-    const entryColor = position.direction === 'long' ? '#2b7fff' : '#f4495f';
+    const entryColor = '#2b7fff';
     const lines = {};
     lines.entry = s.createPriceLine({
       price: position.entryPrice,
       color: entryColor,
       lineWidth: 1,
-      lineStyle: LineStyle.Dashed,
+      lineStyle: LineStyle.Solid,
       axisLabelVisible: false,
       title: position.direction === 'long' ? 'Long' : 'Short',
     });
     // SL/TP get their own draggable labels, so the built-in axis labels stay
     // hidden to avoid drawing two tags on the price scale.
-    if (position.sl != null) lines.sl = s.createPriceLine({ price: position.sl, color: bear, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: 'SL' });
-    if (position.tp != null) lines.tp = s.createPriceLine({ price: position.tp, color: bull, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: 'TP' });
+    if (position.sl != null) lines.sl = s.createPriceLine({ price: position.sl, color: '#f59e0b', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'SL' });
+    if (position.tp != null) lines.tp = s.createPriceLine({ price: position.tp, color: '#22c585', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'TP' });
     priceLinesRef.current[position.positionId] = lines;
   }
 
@@ -2228,10 +2288,24 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     showToast(`${positions.length} position${positions.length === 1 ? '' : 's'} closed manually — ${signed(total)} USDT`);
   }
 
+  function bracketPrice(pos, type) {
+    // Keep a new bracket inside the currently visible price range so the user
+    // can immediately see and drag the line instead of it appearing off-screen.
+    const visible = seriesRef.current?.priceScale('right')?.getVisibleRange();
+    const span = visible ? Math.abs(visible.to - visible.from) : Math.abs(pos.entryPrice) * 0.01;
+    const distance = Math.min(
+      Math.max(span * 0.18, Math.abs(pos.entryPrice) * 0.0005),
+      Math.abs(pos.entryPrice) * 0.01,
+    );
+    if (type === 'sl') {
+      return pos.direction === 'long' ? pos.entryPrice - distance : pos.entryPrice + distance;
+    }
+    return pos.direction === 'long' ? pos.entryPrice + distance : pos.entryPrice - distance;
+  }
+
   function bracketPosition(pos) {
-    const distance = Math.max(Math.abs(pos.entryPrice) * 0.01, 0.000001);
-    const sl = pos.sl ?? (pos.direction === 'long' ? pos.entryPrice - distance : pos.entryPrice + distance);
-    const tp = pos.tp ?? (pos.direction === 'long' ? pos.entryPrice + distance : pos.entryPrice - distance);
+    const sl = pos.sl ?? bracketPrice(pos, 'sl');
+    const tp = pos.tp ?? bracketPrice(pos, 'tp');
     return {
       ...pos,
       sl,
@@ -2251,16 +2325,38 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     showToast('SL/TP added — drag the lines on the chart to adjust');
   }
 
-  function addMissingBrackets() {
+  function addBracket(positionId, type) {
     const current = openPositionsRef.current;
-    if (!current.length) return;
-    const nextPositions = current.map((position) => (
-      position.sl == null || position.tp == null ? bracketPosition(position) : position
-    ));
+    const pos = current.find((position) => position.positionId === positionId);
+    if (!pos) return;
+    if (pos[type] != null) {
+      showToast(`${type.toUpperCase()} is already set — drag its line to adjust`);
+      return;
+    }
+    const price = bracketPrice(pos, type);
+    const next = {
+      ...pos,
+      [type]: price,
+      ...(type === 'sl' ? { initialRisk: Math.abs(pos.entryPrice - price) * pos.size } : {}),
+    };
+    const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
     setOpenPositions(nextPositions);
     syncPositionLines(nextPositions);
     saveCheckpoint();
-    showToast('SL/TP added — drag the lines on the chart to adjust');
+    showToast(`${type.toUpperCase()} added — drag the line to adjust`);
+  }
+
+  function removeBracket(positionId, type) {
+    const current = openPositionsRef.current;
+    const pos = current.find((position) => position.positionId === positionId);
+    if (!pos || pos[type] == null) return;
+    const next = { ...pos, [type]: null };
+    if (type === 'sl') next.initialRisk = null;
+    const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
+    setOpenPositions(nextPositions);
+    syncPositionLines(nextPositions);
+    saveCheckpoint();
+    showToast(`${type.toUpperCase()} removed`);
   }
 
   function updateTradeNotes(localKey, notes) {
@@ -2433,10 +2529,14 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             <PositionLevelHandles
               key={position.positionId}
               position={position}
+              lastPrice={lastPrice}
               seriesRef={seriesRef}
               containerRef={containerRef}
               priceLinesRef={priceLinesRef}
               onCommit={updatePositionLevel}
+              onAddBracket={addBracket}
+              onRemoveBracket={removeBracket}
+              onClose={handleManualClose}
             />
           ))}
 
@@ -2742,11 +2842,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
               <button type="button" onClick={() => adjustQuickQty(0.01)} aria-label="Increase lot size">+</button>
             </div>
           </label>
-          {openPositions.some((position) => position.sl == null || position.tp == null) && (
-            <button type="button" className="btv-bottom-brackets" onClick={addMissingBrackets} title="Add default SL/TP lines, then drag them on the chart">
-              + SL/TP
-            </button>
-          )}
           {openPositions.length > 0 && (
             <button type="button" className="btv-bottom-close" onClick={handleCloseAll}>
               {openPositions.length === 1
