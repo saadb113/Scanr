@@ -475,7 +475,7 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError }) {
 // ═══════════════════════════════════════════════════════════════════════
 //  Session library — the backtesting landing page
 // ═══════════════════════════════════════════════════════════════════════
-function Landing({ onOpenSession, onCreate, creating, createError, onClearCreateError }) {
+function Landing({ onViewSession, onCreate, creating, createError, onClearCreateError }) {
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState('');
@@ -545,7 +545,7 @@ function Landing({ onOpenSession, onCreate, creating, createError, onClearCreate
   // Card / "continue" click — surface a failed load as a toast instead of an
   // unhandled rejection.
   function openCard(id) {
-    Promise.resolve(onOpenSession(id)).catch((e) => notify(e?.message || 'Could not open the session.'));
+    Promise.resolve(onViewSession(id)).catch((e) => notify(e?.message || 'Could not open the session.'));
   }
 
   async function confirmAction() {
@@ -833,6 +833,265 @@ function Landing({ onOpenSession, onCreate, creating, createError, onClearCreate
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+//  Session summary
+// ═══════════════════════════════════════════════════════════════════════
+function buildMonthlyBuckets(trades) {
+  const map = new Map();
+  trades.forEach((trade) => {
+    if (trade.exitTime == null || trade.pnl == null) return;
+    const date = new Date(trade.exitTime * 1000);
+    const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    map.set(key, (map.get(key) || 0) + trade.pnl);
+  });
+  return [...map.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(-6)
+    .map(([key, value]) => {
+      const [year, month] = key.split('-').map(Number);
+      return {
+        key,
+        label: new Date(year, month - 1, 1).toLocaleDateString('en-US', { month: 'short' }),
+        value,
+      };
+    });
+}
+
+function buildDailyBuckets(trades) {
+  const map = new Map();
+  trades.forEach((trade) => {
+    if (trade.exitTime == null || trade.pnl == null) return;
+    const date = new Date(trade.exitTime * 1000);
+    const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    map.set(key, (map.get(key) || 0) + trade.pnl);
+  });
+  return [...map.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(-7)
+    .map(([key, value]) => {
+      const [year, month, day] = key.split('-').map(Number);
+      return {
+        key,
+        label: new Date(year, month - 1, day).toLocaleDateString('en-US', { weekday: 'short' }),
+        value,
+      };
+    });
+}
+
+function PerformanceBars({ data, emptyText }) {
+  if (!data.length) return <div className="bts-empty-chart">{emptyText}</div>;
+  const max = Math.max(...data.map((item) => Math.abs(item.value)), 1);
+  return (
+    <div className="bts-bars">
+      {data.map((item) => {
+        const height = Math.max(3, (Math.abs(item.value) / max) * 46);
+        return (
+          <div className="bts-bar-col" key={item.key} title={`${item.label}: ${signed(item.value)} USDT`}>
+            <span className="bts-bar-value">{item.value ? signed(item.value, 0) : ''}</span>
+            <div className="bts-bar-track">
+              <div
+                className={`bts-bar ${item.value >= 0 ? 'pos' : 'neg'}`}
+                style={{ height: `${height}%` }}
+              />
+            </div>
+            <span className="bts-bar-label">{item.label}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function SessionDetail({ session, onBack, onOpenChart, opening }) {
+  const trades = session.trades || [];
+  const status = sessionStatus(session);
+
+  const closedTrades = useMemo(
+    () => [...trades]
+      .filter((trade) => trade.pnl != null)
+      .sort((a, b) => (b.exitTime || 0) - (a.exitTime || 0)),
+    [trades],
+  );
+
+  const metrics = useMemo(() => {
+    const wins = closedTrades.filter((trade) => trade.pnl > 0);
+    const losses = closedTrades.filter((trade) => trade.pnl < 0);
+    const totalPnl = closedTrades.reduce((sum, trade) => sum + (trade.pnl || 0), 0);
+    const grossWin = wins.reduce((sum, trade) => sum + trade.pnl, 0);
+    const grossLoss = Math.abs(losses.reduce((sum, trade) => sum + trade.pnl, 0));
+    const avgWin = wins.length ? grossWin / wins.length : 0;
+    const avgLoss = losses.length ? grossLoss / losses.length : 0;
+    const rVals = closedTrades.map((trade) => trade.rMultiple).filter((value) => value != null && Number.isFinite(value));
+    return {
+      wins: wins.length,
+      losses: losses.length,
+      total: closedTrades.length,
+      totalPnl,
+      winRate: closedTrades.length ? (wins.length / closedTrades.length) * 100 : 0,
+      riskReward: avgLoss > 0 ? avgWin / avgLoss : (avgWin > 0 ? Infinity : 0),
+      avgR: rVals.length ? rVals.reduce((sum, value) => sum + value, 0) / rVals.length : null,
+      roi: session.startBalance ? (totalPnl / session.startBalance) * 100 : 0,
+    };
+  }, [closedTrades, session.startBalance]);
+
+  const equityPoints = useMemo(() => {
+    let running = Number(session.startBalance) || 0;
+    const points = [running];
+    [...closedTrades].reverse().forEach((trade) => {
+      running += trade.pnl || 0;
+      points.push(running);
+    });
+    return points;
+  }, [closedTrades, session.startBalance]);
+
+  const balance = equityPoints[equityPoints.length - 1]
+    ?? (Number(session.currentEquity) || Number(session.startBalance) || 0);
+  const monthly = useMemo(() => buildMonthlyBuckets(closedTrades), [closedTrades]);
+  const daily = useMemo(() => buildDailyBuckets(closedTrades), [closedTrades]);
+  const lastTrade = closedTrades[0] || null;
+
+  const statCards = [
+    { label: 'Total P&L', value: `${signed(metrics.totalPnl)} USDT`, tone: metrics.totalPnl >= 0 ? 'pos' : 'neg' },
+    { label: 'Win rate', value: `${metrics.winRate.toFixed(1)}%` },
+    { label: 'Risk / reward', value: metrics.riskReward === Infinity ? '∞' : metrics.riskReward.toFixed(2) },
+    { label: 'Wins', value: metrics.wins, tone: 'pos' },
+    { label: 'Losses', value: metrics.losses, tone: 'neg' },
+    { label: 'ROI', value: `${metrics.roi >= 0 ? '+' : ''}${metrics.roi.toFixed(2)}%`, tone: metrics.roi >= 0 ? 'pos' : 'neg' },
+  ];
+
+  const goToChart = (
+    <button type="button" className="bts-btn primary" onClick={onOpenChart} disabled={opening}>
+      {opening
+        ? <><i className="fa-solid fa-circle-notch fa-spin" /> Loading chart…</>
+        : <>Go to chart <i className="fa-solid fa-arrow-right" /></>}
+    </button>
+  );
+
+  return (
+    <div className="bts-page">
+      <div className="bts-topbar">
+        <button type="button" className="bts-back" onClick={onBack}>
+          <i className="fa-solid fa-arrow-left" /> All sessions
+        </button>
+        <div className="bts-topbar-actions">
+          <span className={`bt-status-pill ${status.key}`}><i className="fa-solid fa-circle" /> {status.label}</span>
+          {goToChart}
+        </div>
+      </div>
+
+      <div className="bts-heading">
+        <div>
+          <span className="bts-eyebrow">SESSION SUMMARY</span>
+          <h1>{sessionTitle(session)}</h1>
+          <p>{session.symbol} · Binance USDT-M futures · {session.timeframe} · Historical from {fmtDate(session.startDate)}</p>
+        </div>
+      </div>
+
+      <div className="bts-hero">
+        <section className="bts-card bts-session-card">
+          <span className="bts-eyebrow">MANUAL REPLAY</span>
+          <h2>{sessionTitle(session)}</h2>
+          <div className="bts-meta-line">{session.symbol} · Binance · {session.timeframe}</div>
+          <div className="bts-meta-line">Started {fmtDate(session.startDate)}</div>
+          <div className="bts-meta-line">
+            {lastTrade ? `Last trade ${fmtTime(lastTrade.exitTime)}` : 'No closed trades yet'}
+          </div>
+          <div className="bts-go-wrap">{goToChart}</div>
+        </section>
+
+        <section className="bts-card bts-balance-card">
+          <span className="bts-label">Account balance</span>
+          <strong className="bts-balance-value">{money(balance)}</strong>
+          <div className="bts-balance-sub">Starting balance <strong>{money(session.startBalance)}</strong></div>
+          <div className="bts-balance-sub">
+            Total P&L
+            <strong className={metrics.totalPnl >= 0 ? 'pos' : 'neg'}>{signed(metrics.totalPnl)} USDT</strong>
+          </div>
+          <div className="bts-balance-sub">
+            ROI
+            <strong className={metrics.roi >= 0 ? 'pos' : 'neg'}>{metrics.roi >= 0 ? '+' : ''}{metrics.roi.toFixed(2)}%</strong>
+          </div>
+        </section>
+
+        <section className="bts-card bts-details-card">
+          <span className="bts-label">Session details</span>
+          <div className="bts-detail-row"><span>Mode</span><strong>Manual replay</strong></div>
+          <div className="bts-detail-row"><span>Market</span><strong>Binance USDT-M</strong></div>
+          <div className="bts-detail-row"><span>Timeframe</span><strong>{session.timeframe}</strong></div>
+          <div className="bts-detail-row"><span>Closed trades</span><strong>{metrics.total}</strong></div>
+          <div className="bts-detail-row"><span>Win rate</span><strong>{metrics.winRate.toFixed(1)}%</strong></div>
+        </section>
+      </div>
+
+      <div className="bts-chart-grid">
+        <section className="bts-card">
+          <div className="bts-card-head"><h3>Equity</h3><span>{metrics.total} closed trades</span></div>
+          <EquityCurve points={equityPoints} />
+          <div className="bts-equity-meta">
+            <span>Start <strong>{money(equityPoints[0])}</strong></span>
+            <span>Now <strong className={balance >= equityPoints[0] ? 'pos' : 'neg'}>{money(balance)}</strong></span>
+          </div>
+        </section>
+        <section className="bts-card">
+          <div className="bts-card-head"><h3>Monthly performance</h3></div>
+          <PerformanceBars data={monthly} emptyText="No closed trades yet." />
+        </section>
+        <section className="bts-card">
+          <div className="bts-card-head"><h3>Daily performance</h3></div>
+          <PerformanceBars data={daily} emptyText="No closed trades yet." />
+        </section>
+      </div>
+
+      <div className="bts-stat-grid">
+        {statCards.map((card) => (
+          <div className="bts-stat-card" key={card.label}>
+            <span>{card.label}</span>
+            <strong className={card.tone ? card.tone : ''}>{card.value}</strong>
+          </div>
+        ))}
+      </div>
+
+      <section className="bts-card bts-trades-card">
+        <div className="bts-card-head">
+          <h3>Recent trades</h3>
+          <span>{closedTrades.length} {closedTrades.length === 1 ? 'trade' : 'trades'}</span>
+        </div>
+        <div className="bts-table-wrap">
+          <table className="bts-table">
+            <thead>
+              <tr>
+                <th>Date</th><th>Side</th><th>Entry</th><th>Exit</th>
+                <th>Size</th><th>P&amp;L</th><th>R</th><th>Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              {closedTrades.length === 0 ? (
+                <tr>
+                  <td className="bts-empty-row" colSpan={8}>No closed trades yet. Go to the chart and place your first replay trade.</td>
+                </tr>
+              ) : closedTrades.map((trade, index) => {
+                const result = trade.pnl > 0 ? 'Win' : trade.pnl < 0 ? 'Loss' : 'Break-even';
+                return (
+                  <tr key={trade._id || trade._localId || `${trade.exitTime}-${index}`}>
+                    <td>{fmtTime(trade.exitTime)}</td>
+                    <td className={trade.direction === 'long' ? 'bts-long' : 'bts-short'}>{trade.direction.toUpperCase()}</td>
+                    <td>{fmtPrice(trade.entryPrice)}</td>
+                    <td>{fmtPrice(trade.exitPrice)}</td>
+                    <td>{Number(trade.size || 0).toFixed(4)}</td>
+                    <td className={trade.pnl >= 0 ? 'pos' : 'neg'}>{signed(trade.pnl)}</td>
+                    <td>{trade.rMultiple != null ? `${trade.rMultiple >= 0 ? '+' : ''}${trade.rMultiple.toFixed(2)}` : '—'}</td>
+                    <td className={result === 'Win' ? 'pos' : result === 'Loss' ? 'neg' : ''}>{result}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 //  Chart indicators
 // ═══════════════════════════════════════════════════════════════════════
 const INDICATOR_DEFS = {
@@ -932,6 +1191,149 @@ function fmtVolume(value) {
   if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
   if (v >= 1e3) return `${(v / 1e3).toFixed(2)}K`;
   return v.toFixed(2);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  Draggable SL / TP handles
+// ═══════════════════════════════════════════════════════════════════════
+function PositionLevelHandles({ position, seriesRef, containerRef, priceLinesRef, onCommit }) {
+  const slRef = useRef(null);
+  const tpRef = useRef(null);
+  const dragRef = useRef(null);
+  const positionRef = useRef(position);
+  positionRef.current = position;
+
+  // The chart can pan/zoom underneath the handles, so their Y position is
+  // updated directly in a rAF loop instead of forcing a React re-render.
+  useEffect(() => {
+    let frame = 0;
+    const place = () => {
+      const series = seriesRef.current;
+      const pos = positionRef.current;
+      if (series && pos) {
+        const drag = dragRef.current;
+        [
+          { type: 'sl', price: pos.sl, node: slRef.current },
+          { type: 'tp', price: pos.tp, node: tpRef.current },
+        ].forEach(({ type, price, node }) => {
+          if (!node) return;
+          if (price == null) { node.style.display = 'none'; return; }
+          if (drag?.type === type) return;
+          const y = series.priceToCoordinate(price);
+          if (y == null) { node.style.display = 'none'; return; }
+          node.style.display = 'flex';
+          node.style.transform = `translateY(${Math.round(y - node.offsetHeight / 2)}px)`;
+        });
+      }
+      frame = window.requestAnimationFrame(place);
+    };
+    frame = window.requestAnimationFrame(place);
+    return () => window.cancelAnimationFrame(frame);
+  }, [position, seriesRef, containerRef]);
+
+  if (!position) return null;
+
+  function beginDrag(type, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const node = type === 'sl' ? slRef.current : tpRef.current;
+    const pos = positionRef.current;
+    const series = seriesRef.current;
+    if (!node || !pos || !series) return;
+    const price = type === 'sl' ? pos.sl : pos.tp;
+    if (price == null) return;
+    dragRef.current = {
+      type,
+      node,
+      price,
+      rect: containerRef.current?.getBoundingClientRect() || null,
+    };
+    node.classList.add('dragging');
+    try { node.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+  }
+
+  function moveDrag(event) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    event.preventDefault();
+    const series = seriesRef.current;
+    const pos = positionRef.current;
+    if (!series || !pos || !drag.rect) return;
+    const y = Math.max(0, Math.min(drag.rect.height - 28, event.clientY - drag.rect.top));
+    let price = series.coordinateToPrice(y);
+    if (price == null) return;
+    const eps = Math.max(Math.abs(pos.entryPrice) * 0.000005, 0.000001);
+    if (drag.type === 'sl') {
+      price = pos.direction === 'long'
+        ? Math.min(price, pos.entryPrice - eps)
+        : Math.max(price, pos.entryPrice + eps);
+    } else {
+      price = pos.direction === 'long'
+        ? Math.max(price, pos.entryPrice + eps)
+        : Math.min(price, pos.entryPrice - eps);
+    }
+    drag.price = price;
+    const node = drag.node;
+    node.style.transform = `translateY(${Math.round(y - node.offsetHeight / 2)}px)`;
+    const priceEl = node.querySelector('[data-price]');
+    if (priceEl) priceEl.textContent = fmtPrice(price);
+    const pnlEl = node.querySelector('[data-pnl]');
+    if (pnlEl) {
+      const pnl = pos.direction === 'long'
+        ? (price - pos.entryPrice) * pos.size
+        : (pos.entryPrice - price) * pos.size;
+      pnlEl.textContent = signed(pnl);
+      pnlEl.className = pnl >= 0 ? 'up' : 'down';
+    }
+    const line = priceLinesRef.current?.[drag.type];
+    if (line) {
+      try { line.applyOptions({ price }); } catch { /* line removed */ }
+    }
+  }
+
+  function endDrag(event) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    if (drag.price != null) onCommit(drag.type, drag.price);
+  }
+
+  function cancelDrag(event) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    const pos = positionRef.current;
+    if (pos) onCommit(drag.type, drag.type === 'sl' ? pos.sl : pos.tp);
+  }
+
+  const level = (type) => {
+    const price = type === 'sl' ? position.sl : position.tp;
+    if (price == null) return null;
+    const pnl = position.direction === 'long'
+      ? (price - position.entryPrice) * position.size
+      : (position.entryPrice - price) * position.size;
+    return (
+      <div
+        ref={type === 'sl' ? slRef : tpRef}
+        className={`btv-level-handle ${type}`}
+        onPointerDown={(event) => beginDrag(type, event)}
+        onPointerMove={moveDrag}
+        onPointerUp={endDrag}
+        onPointerCancel={cancelDrag}
+        title={`Drag to move ${type.toUpperCase()}`}
+      >
+        <span className="btv-level-tag">{type.toUpperCase()}</span>
+        <span data-price>{fmtPrice(price)}</span>
+        <span data-pnl className={pnl >= 0 ? 'up' : 'down'}>{signed(pnl)}</span>
+      </div>
+    );
+  };
+
+  return <>{level('sl')}{level('tp')}</>;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1228,28 +1630,45 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     });
   }, [candleData, revealIndex, activeIndicators]);
 
-  // Entry/exit markers for closed simulated trades.
+  // Buy = green up arrow, sell = red down arrow. Open positions are marked
+  // immediately, and closing a trade produces the opposite arrow at the exit.
   useEffect(() => {
     const markers = markersRef.current;
     if (!markers) return;
     const lastTime = candleData[revealIndex - 1]?.time ?? 0;
-    const next = [];
+    const actions = [];
+    const pushAction = (time, action) => {
+      if (time && time <= lastTime) actions.push({ time, action });
+    };
+
     trades.forEach((trade) => {
-      if (trade.entryTime && trade.entryTime <= lastTime) {
-        next.push({ time: trade.entryTime, position: 'belowBar', color: '#4f8cff', shape: 'arrowUp' });
-      }
-      if (trade.exitTime && trade.exitTime <= lastTime) {
-        next.push({
-          time: trade.exitTime,
-          position: 'aboveBar',
-          color: trade.pnl >= 0 ? '#22c585' : '#f4495f',
-          shape: 'arrowDown',
-        });
-      }
+      // Entering a long is a buy; entering a short is a sell.
+      pushAction(trade.entryTime, trade.direction === 'long' ? 'buy' : 'sell');
+      // Closing flips the action: long exit is a sell, short exit is a buy.
+      pushAction(trade.exitTime, trade.direction === 'long' ? 'sell' : 'buy');
     });
-    next.sort((a, b) => a.time - b.time);
+    if (openPosition) {
+      pushAction(openPosition.entryTime, openPosition.direction === 'long' ? 'buy' : 'sell');
+    }
+
+    const seen = new Set();
+    const next = [];
+    actions
+      .sort((a, b) => a.time - b.time)
+      .forEach(({ time, action }) => {
+        const key = `${time}:${action}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const buy = action === 'buy';
+        next.push({
+          time,
+          position: buy ? 'belowBar' : 'aboveBar',
+          color: buy ? '#22c585' : '#f4495f',
+          shape: buy ? 'arrowUp' : 'arrowDown',
+        });
+      });
     markers.setMarkers(next);
-  }, [trades, candleData, revealIndex]);
+  }, [trades, openPosition, candleData, revealIndex]);
 
   // Hovered OHLC readout.
   useEffect(() => {
@@ -1319,9 +1738,22 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     const { bull, bear, grey } = colorsRef.current;
     const lines = {};
     lines.entry = s.createPriceLine({ price: position.entryPrice, color: grey, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'Entry' });
-    if (position.sl != null) lines.sl = s.createPriceLine({ price: position.sl, color: bear, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: 'SL' });
-    if (position.tp != null) lines.tp = s.createPriceLine({ price: position.tp, color: bull, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: 'TP' });
+    // SL/TP get their own draggable labels, so the built-in axis labels stay
+    // hidden to avoid drawing two tags on the price scale.
+    if (position.sl != null) lines.sl = s.createPriceLine({ price: position.sl, color: bear, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: 'SL' });
+    if (position.tp != null) lines.tp = s.createPriceLine({ price: position.tp, color: bull, lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: 'TP' });
     priceLinesRef.current = lines;
+  }
+
+  function updatePositionLevel(type, price) {
+    const pos = openPositionRef.current;
+    if (!pos || price == null) return;
+    if (type === 'sl' && pos.sl == null) return;
+    if (type === 'tp' && pos.tp == null) return;
+    const next = { ...pos, [type]: price };
+    next.initialRisk = next.sl != null ? Math.abs(next.entryPrice - next.sl) * next.size : null;
+    setOpenPosition(next);
+    placePriceLines(next);
   }
 
   function removePriceLines() {
@@ -1642,7 +2074,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   return (
     <div className={`btv-page${isFullscreen ? ' is-fullscreen' : ''}`} ref={pageRef}>
       <header className="btv-topbar">
-        <button type="button" className="btv-icon-btn" onClick={handleExit} title="Back to sessions" aria-label="Back to sessions">
+        <button type="button" className="btv-icon-btn" onClick={handleExit} title="Back to session summary" aria-label="Back to session summary">
           <i className="fa-solid fa-arrow-left" />
         </button>
 
@@ -1765,6 +2197,14 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
         <section className="btv-chart-shell">
           <div className="btv-chart" ref={containerRef} />
+
+          <PositionLevelHandles
+            position={openPosition}
+            seriesRef={seriesRef}
+            containerRef={containerRef}
+            priceLinesRef={priceLinesRef}
+            onCommit={updatePositionLevel}
+          />
 
           {chartTool === 'hline' && (
             <div className="btv-draw-layer" onClick={handleChartDraw} role="presentation" />
@@ -2116,14 +2556,30 @@ export default function Backtest() {
 }
 
 function BacktestContent() {
-  const [mode, setMode] = useState('setup'); // 'setup' | 'replay'
+  const [mode, setMode] = useState('setup'); // 'setup' | 'session' | 'replay'
+  const [sessionDetail, setSessionDetail] = useState(null);
   const [replayData, setReplayData] = useState(null); // { session, candles, initialRevealIndex, ... }
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState(null);
   const [openingId, setOpeningId] = useState(null);
 
+  // Clicking a session card loads the session summary first. The chart is only
+  // loaded (and candles fetched) after the explicit "Go to chart" action.
+  const viewSession = useCallback(async (sessionId) => {
+    setOpeningId(sessionId);
+    try {
+      const d = await api.get(`/api/backtest/${sessionId}`);
+      if (!d.ok) throw new Error(d.error || 'Could not load session');
+      setSessionDetail(d.session);
+      setMode('session');
+      return true;
+    } finally {
+      setOpeningId(null);
+    }
+  }, []);
+
   // Load an existing session and open its replay. Throws on failure so callers
-  // can surface the reason (the wizard and the session cards both use it).
+  // can surface the reason (the summary page and the create wizard both use it).
   const openSession = useCallback(async (sessionId) => {
     setOpeningId(sessionId);
     try {
@@ -2136,6 +2592,7 @@ function BacktestContent() {
         throw new Error('Not enough historical data for that symbol/date — try a more recent date or a different symbol.');
       }
       const { idx: initialRevealIndex, anchor: initialCursorTime } = resolveResume(session, candles, tf);
+      setSessionDetail(session);
       setReplayData({
         session,
         candles,
@@ -2167,22 +2624,44 @@ function BacktestContent() {
     }
   }, [openSession]);
 
-  function handleExit() {
-    setReplayData(null);
+  const openChart = useCallback(async (sessionId) => {
+    try {
+      await openSession(sessionId);
+    } catch (e) {
+      window.alert(`Could not open chart: ${e.message}`);
+    }
+  }, [openSession]);
+
+  const backToLibrary = useCallback(() => {
+    setSessionDetail(null);
     setMode('setup');
-  }
+  }, []);
+
+  // Leaving the chart returns to the updated session summary, not the library.
+  const handleExit = useCallback(async () => {
+    const sessionId = replayData?.session?._id || sessionDetail?._id || null;
+    setReplayData(null);
+    if (!sessionId) {
+      setMode('setup');
+      return;
+    }
+    // Avoid flashing the session library while the fresh summary is fetched.
+    if (sessionDetail) setMode('session');
+    // Trade POSTs and the checkpoint PUT are fire-and-forget; give them a
+    // moment to land before re-reading the summary.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    try {
+      const d = await api.get(`/api/backtest/${sessionId}`);
+      if (d.ok) setSessionDetail(d.session);
+      setMode('session');
+    } catch {
+      setMode('setup');
+    }
+  }, [replayData, sessionDetail]);
 
   return (
     <>
-      {mode === 'setup' || !replayData ? (
-        <Landing
-          onOpenSession={openSession}
-          onCreate={createSession}
-          creating={creating || Boolean(openingId)}
-          createError={createError}
-          onClearCreateError={() => setCreateError(null)}
-        />
-      ) : (
+      {mode === 'replay' && replayData ? (
         <ReplayScreen
           key={replayData.session._id}
           session={replayData.session}
@@ -2191,6 +2670,21 @@ function BacktestContent() {
           initialCursorTime={replayData.initialCursorTime}
           initialTrades={replayData.initialTrades}
           onExit={handleExit}
+        />
+      ) : mode === 'session' && sessionDetail ? (
+        <SessionDetail
+          session={sessionDetail}
+          onBack={backToLibrary}
+          onOpenChart={() => openChart(sessionDetail._id)}
+          opening={Boolean(openingId)}
+        />
+      ) : (
+        <Landing
+          onViewSession={viewSession}
+          onCreate={createSession}
+          creating={creating || Boolean(openingId)}
+          createError={createError}
+          onClearCreateError={() => setCreateError(null)}
         />
       )}
     </>
