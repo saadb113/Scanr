@@ -1575,6 +1575,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const [quickQty, setQuickQty] = useState('0.01');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
+  const [hideBalance, setHideBalance] = useState(false);
 
   const setChartTool = useCallback((tool) => {
     chartToolRef.current = tool;
@@ -2463,6 +2464,9 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     : 0;
   const quickDisabled = atEnd || revealIndex < 1;
   const directionUp = direction === 'long';
+  const sessionPnl = equity - (Number(session.startBalance) || 0);
+  const balanceText = hideBalance ? '••••••' : fmtUsd(equity);
+  const pnlText = hideBalance ? '••••' : `${sessionPnl >= 0 ? '+' : '-'}$${Math.abs(sessionPnl).toFixed(2)}`;
 
   return (
     <div className={`btv-page${isFullscreen ? ' is-fullscreen' : ''}`} ref={pageRef}>
@@ -2960,8 +2964,30 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         </div>
 
         <div className="btv-bottom-meta">
-          <span className="btv-paper"><i className="fa-solid fa-circle" /> Paper</span>
-          <span>{lastCandle ? fmtTime(lastCandle.time) : 'Not started'}</span>
+          <div className="btv-balance-pill" title="Account balance and session P&L">
+            <i className="fa-solid fa-wallet" />
+            <strong>{balanceText}</strong>
+            <span className={`btv-balance-dot ${sessionPnl >= 0 ? 'up' : 'down'}`} />
+            <span className={`btv-balance-pnl ${sessionPnl >= 0 ? 'up' : 'down'}`}>{pnlText}</span>
+          </div>
+          <button
+            type="button"
+            className="btv-meta-btn"
+            onClick={() => setHideBalance((hidden) => !hidden)}
+            title={hideBalance ? 'Show balance' : 'Hide balance'}
+            aria-label={hideBalance ? 'Show balance' : 'Hide balance'}
+          >
+            <i className={`fa-solid ${hideBalance ? 'fa-eye-slash' : 'fa-eye'}`} />
+          </button>
+          <button
+            type="button"
+            className="btv-meta-btn"
+            onClick={() => setSidePanel(sidePanel === 'objects' ? null : 'objects')}
+            title="Open positions"
+            aria-label="Open positions"
+          >
+            <i className="fa-solid fa-list-ul" />
+          </button>
         </div>
       </footer>
 
