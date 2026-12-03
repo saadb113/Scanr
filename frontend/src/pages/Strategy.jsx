@@ -1012,7 +1012,9 @@ function IfBlockCard({
         >
           {ifb.actions.length === 0 && (ifb.children || []).length === 0 && (
             <div className="strat-zone-empty">
-              Drop actions or IF / ELSE blocks here (Enter Long/Short, SL, TP, Size)
+              {depth >= 3
+                ? 'Drop action blocks here (Enter Long/Short, SL, TP, Size)'
+                : 'Drop actions or IF / ELSE blocks here (Enter Long/Short, SL, TP, Size)'}
             </div>
           )}
 
@@ -1640,6 +1642,74 @@ function StrategyContent() {
     setDragOverZone((z) => (z === zoneKey ? null : z));
   }, []);
 
+  // Keep dragging usable over long distances: while a block is being dragged,
+  // auto-scroll whichever list (palette or canvas) the pointer is near.
+  useEffect(() => {
+    const EDGE = 120;
+    let pointerX = 0;
+    let pointerY = 0;
+    let rafId = null;
+
+    const findScroller = (start) => {
+      let el = start;
+      while (el && el !== document.body && el !== document.documentElement) {
+        const style = window.getComputedStyle(el);
+        if (/(auto|scroll|overlay)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 2) {
+          return el;
+        }
+        el = el.parentElement;
+      }
+      return null;
+    };
+
+    const step = () => {
+      rafId = null;
+      const scroller = findScroller(document.elementFromPoint(pointerX, pointerY));
+      if (scroller) {
+        const rect = scroller.getBoundingClientRect();
+        const fromTop = pointerY - rect.top;
+        const fromBottom = rect.bottom - pointerY;
+        if (fromTop < EDGE) {
+          scroller.scrollTop -= Math.max(6, Math.round((EDGE - fromTop) / 5));
+        } else if (fromBottom < EDGE) {
+          scroller.scrollTop += Math.max(6, Math.round((EDGE - fromBottom) / 5));
+        }
+      } else if (pointerY < EDGE) {
+        window.scrollBy(0, -Math.max(6, Math.round((EDGE - pointerY) / 5)));
+      } else if (pointerY > window.innerHeight - EDGE) {
+        window.scrollBy(0, Math.max(6, Math.round((EDGE - (window.innerHeight - pointerY)) / 5)));
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    const isBlockDrag = (e) => {
+      const types = e.dataTransfer?.types;
+      return types ? Array.from(types).includes('block-type') : false;
+    };
+
+    const handleDragOver = (e) => {
+      if (!isBlockDrag(e)) return;
+      pointerX = e.clientX;
+      pointerY = e.clientY;
+      if (rafId == null) rafId = window.requestAnimationFrame(step);
+    };
+
+    const stop = () => {
+      if (rafId != null) window.cancelAnimationFrame(rafId);
+      rafId = null;
+    };
+
+    document.addEventListener('dragover', handleDragOver);
+    document.addEventListener('dragend', stop, true);
+    document.addEventListener('drop', stop, true);
+    return () => {
+      stop();
+      document.removeEventListener('dragover', handleDragOver);
+      document.removeEventListener('dragend', stop, true);
+      document.removeEventListener('drop', stop, true);
+    };
+  }, []);
+
   // ── Mobile tap-to-add zone picker ──
   const openMobilePicker = useCallback((type) => {
     const zones = computeMobileZones(type, canvas);
@@ -1909,7 +1979,9 @@ function StrategyContent() {
   }, []);
 
   function handleLibraryBlockClick(type) {
-    if (window.innerWidth <= 768 || ('ontouchstart' in window)) openMobilePicker(type);
+    // Tap/click is a fallback to dragging: pick the destination zone from a
+    // list, so a block can be added even when the target is off-screen.
+    openMobilePicker(type);
   }
 
   return (
@@ -1950,7 +2022,9 @@ function StrategyContent() {
       <div className="strat-builder">
         {/* LEFT: Block library */}
         <div className="strat-lib-outer">
-          <div className="strat-lib-heading">Blocks</div>
+          <div className="strat-lib-heading">
+            Blocks <span className="strat-lib-hint">drag or click</span>
+          </div>
           <div className="strat-library">
             {LIB_CATEGORIES.map((cat) => (
               <Fragment key={cat}>
@@ -1962,6 +2036,7 @@ function StrategyContent() {
                     key={type}
                     className="strat-lib-block"
                     draggable
+                    title="Drag into a zone, or click to choose one"
                     onDragStart={(e) => { e.dataTransfer.setData('block-type', type); e.dataTransfer.effectAllowed = 'copy'; }}
                     onClick={() => handleLibraryBlockClick(type)}
                   >
