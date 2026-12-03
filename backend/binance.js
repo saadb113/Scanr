@@ -10,7 +10,8 @@ const BASES = {
     },
     testnet: {
         spot: 'https://testnet.binance.vision',
-        futures: 'https://testnet.binancefuture.com',
+        // Binance retired the old futures testnet UI; Demo Trading uses this API host.
+        futures: 'https://demo-fapi.binance.com',
     },
 };
 

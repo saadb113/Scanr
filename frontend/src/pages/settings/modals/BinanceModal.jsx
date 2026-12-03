@@ -3,6 +3,7 @@ import { api } from '../../../api/client';
 import PasswordField from '../PasswordField';
 
 const BINANCE_API_PAGE = 'https://www.binance.com/en/my/settings/api-management';
+const BINANCE_DEMO_PAGE = 'https://demo.binance.com/en/futures';
 
 const SCOPES = [
   { id: 'spot_futures', label: 'Spot + Futures' },
@@ -206,13 +207,16 @@ export default function BinanceModal({ open, onClose, onSaved }) {
               <div className="binance-steps">
                 <div className="binance-step">
                   <span className="binance-step-num">1</span>
-                  <span>Click “Open Binance API Management”.</span>
+                  <span>
+                    Click “Open Binance {testnet ? 'Demo Trading' : 'API Management'}”.
+                  </span>
                 </div>
                 <div className="binance-step">
                   <span className="binance-step-num">2</span>
                   <span>
-                    Create a <strong>System generated</strong> key, enable <strong>Read</strong> and the
-                    permissions you selected, and leave <strong>Withdrawals off</strong>.
+                    {testnet
+                      ? <>Open your profile → <strong>Demo Trading API</strong> → <strong>Create API</strong>.</>
+                      : <>Create a <strong>System generated</strong> key, enable <strong>Read</strong> and the permissions you selected, and leave <strong>Withdrawals off</strong>.</>}
                   </span>
                 </div>
                 <div className="binance-step">
@@ -224,9 +228,9 @@ export default function BinanceModal({ open, onClose, onSaved }) {
               <button
                 type="button"
                 className="binance-cta"
-                onClick={() => window.open(BINANCE_API_PAGE, '_blank', 'noopener,noreferrer')}
+                onClick={() => window.open(testnet ? BINANCE_DEMO_PAGE : BINANCE_API_PAGE, '_blank', 'noopener,noreferrer')}
               >
-                Open Binance API Management ↗
+                Open Binance {testnet ? 'Demo Trading' : 'API Management'} ↗
               </button>
 
               {connected && (
@@ -276,7 +280,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
                   <div className="filter-toggle-row" style={{ margin: '0.25rem 0 0.6rem 0' }}>
                     <span className="filter-toggle-label">
                       <span className="fdot" style={{ background: '#f59e0b' }} />
-                      Use Testnet
+                      Use Testnet / Demo
                     </span>
                     <label className="toggle-switch">
                       <input
@@ -307,8 +311,12 @@ export default function BinanceModal({ open, onClose, onSaved }) {
               )}
 
               <div className="binance-footnote">
-                Scanr only needs <strong>Read</strong> and <strong>Trade</strong> permissions. Never enable
-                withdrawals. Futures keys may also require the Scanr server IP to be whitelisted in Binance.
+                {testnet
+                  ? <>Futures testnet is now <strong>Binance Demo Trading</strong> at demo.binance.com.
+                    Create the key under <strong>Profile → Demo Trading API</strong>. Live Binance keys
+                    do not work in Demo Trading.</>
+                  : <>Scanr only needs <strong>Read</strong> and <strong>Trade</strong> permissions. Never
+                    enable withdrawals. Futures keys may also require the Scanr server IP to be whitelisted.</>}
               </div>
             </div>
           )}

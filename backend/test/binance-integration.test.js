@@ -48,7 +48,7 @@ test('Binance test connection signs a futures account request', async () => {
         assert.equal(result.futures.canTrade, true);
         assert.equal(result.futures.balance, 123.45);
 
-        assert.ok(captured.url.startsWith('https://testnet.binancefuture.com/fapi/v2/account?'));
+        assert.ok(captured.url.startsWith('https://demo-fapi.binance.com/fapi/v2/account?'));
         assert.match(captured.url, /timestamp=\d+/);
         assert.match(captured.url, /recvWindow=5000/);
         assert.match(captured.url, /signature=[a-f0-9]{64}/);
