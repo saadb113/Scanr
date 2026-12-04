@@ -3,9 +3,9 @@ import { drawModalPrice, drawModalRSI, drawModalMACD, drawObj, segDist } from '.
 import { calcPositionSize } from './positionCalc';
 
 const TOOLS = [
-  { id: 'brush', key: 'b', title: 'Brush (B)' },
-  { id: 'trendline', key: 't', title: 'Trendline (T)' },
-  { id: 'eraser', key: 'e', title: 'Eraser (E)' },
+  { id: 'brush', key: 'b', title: 'Brush (B)', icon: 'fa-paintbrush' },
+  { id: 'trendline', key: 't', title: 'Trendline (T)', icon: 'fa-slash' },
+  { id: 'eraser', key: 'e', title: 'Eraser (E)', icon: 'fa-eraser' },
 ];
 
 // Coin-detail modal: hand-rolled canvas price/RSI/MACD charts, a freehand
@@ -19,7 +19,7 @@ const TOOLS = [
 // this modal links out to them instead (see "More Details" / "Trade on
 // Bybit" below).
 export default function CoinModal({
-  sym, data, timeframe, tfLabel, colors, priceType,
+  sym, data, timeframe, tfLabel, timeframeOptions, onTimeframeChange, colors, priceType,
   rsiLen, fastLen, slowLen, signalLen,
   posSettings, starred, onToggleWatchlist,
   initialDrawObjs, onSaveDrawing,
@@ -59,11 +59,12 @@ export default function CoinModal({
 
   function sizeCanvases() {
     [priceRef.current, rsiRef.current, macdRef.current].forEach((c) => {
-      if (!c || !c.parentElement) return;
+      if (!c) return;
+      const rect = c.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
       const pr = window.devicePixelRatio || 1;
-      const W = c.parentElement.clientWidth - 2, H = c.parentElement.clientHeight - 2;
-      c.width = W * pr; c.height = H * pr;
-      c.style.width = `${W}px`; c.style.height = `${H}px`;
+      c.width = Math.max(1, Math.round(rect.width * pr));
+      c.height = Math.max(1, Math.round(rect.height * pr));
     });
   }
 
@@ -206,6 +207,23 @@ export default function CoinModal({
   const signalLast = data?.signal?.length ? data.signal[data.signal.length - 1] : null;
   const dp = macdLast != null ? (Math.abs(macdLast) > 10 ? 2 : Math.abs(macdLast) > 1 ? 4 : 6) : 4;
   const rsiColor = rsiLast != null ? (rsiLast >= 70 ? colors.rsiOB : rsiLast <= 30 ? colors.rsiOS : colors.rsi) : colors.rsi;
+
+  const closes = data?.ohlc?.map((candle) => candle[3]) || [];
+  const lastPrice = data?.price ?? closes[closes.length - 1] ?? null;
+  const prevClose = closes.length > 1 ? closes[closes.length - 2] : null;
+  const changePct = lastPrice != null && prevClose ? ((lastPrice - prevClose) / prevClose) * 100 : null;
+  const formatPrice = (value) => {
+    if (!Number.isFinite(value)) return '—';
+    if (value >= 1000) return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    if (value >= 1) return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return value.toFixed(5);
+  };
+  const bias = aiResult?.direction === 'LONG' ? 'LONG bias'
+    : aiResult?.direction === 'SHORT' ? 'SHORT bias'
+      : data?.flags?.mxBull ? 'Bullish bias'
+        : data?.flags?.mxBear ? 'Bearish bias' : 'Neutral bias';
+  const biasClass = bias.startsWith('LONG') || bias.startsWith('Bullish') ? 'badge-bull'
+    : bias.startsWith('SHORT') || bias.startsWith('Bearish') ? 'badge-bear' : 'badge-neutral';
 
   let posSizeStr = null;
   const capital = parseFloat(posSettings.capital) || 0;
@@ -382,6 +400,11 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
     navigate(`/coin-detail?sym=${encodeURIComponent(sym)}`);
   }
 
+  function openTerminal() {
+    onClose();
+    navigate(`/terminal?symbol=${encodeURIComponent(sym)}`);
+  }
+
   const usageDisabled = aiUsage && !aiUsage.isPremium && Number(aiUsage.used || 0) >= Number(aiUsage.limit || 3);
   const usageLabel = aiUsage
     ? (aiUsage.isPremium ? 'AI ∞' : `${Math.min(Number(aiUsage.used || 0), Number(aiUsage.limit || 3))}/${aiUsage.limit || 3}`)
@@ -393,179 +416,227 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
     : null;
 
   return (
-    <div className="modal open" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="modal-content" ref={wrapRef}>
-        <div className="modal-header">
-          <h2>{sym}</h2>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <button
-              type="button" onClick={openCoinDetail} title="Open detailed chart & trade"
-              style={{ background: '#0d1a0d', border: '1px solid #22c55e', borderRadius: 5, padding: '0.2rem 0.6rem', fontSize: 12, fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit', color: '#22c55e', whiteSpace: 'nowrap' }}
-            ><i className="fa-solid fa-magnifying-glass" /> More Details</button>
-            <button
-              type="button" className="modal-wl-btn" onClick={() => onToggleWatchlist(sym)}
-              title={starred ? 'Remove from Watchlist' : 'Add to Watchlist'}
-              style={{ background: 'none', border: `1px solid ${starred ? '#ffd700' : '#252d3d'}`, borderRadius: 6, padding: '0.2rem 0.55rem', cursor: 'pointer', fontSize: '1rem', color: starred ? '#ffd700' : '#3a4560', transition: 'all 0.15s' }}
-            >★</button>
-            <button type="button" className="modal-close" onClick={onClose}>&times;</button>
-          </div>
-        </div>
-
-        <div className="modal-infobar">
-          <span className="inf">Price: <span className="val">{data ? data.price.toFixed(4) : '—'}</span></span>
-          <span className="inf">RSI: <span className="val" style={{ color: rsiColor }}>{rsiLast != null ? rsiLast.toFixed(2) : '—'}</span></span>
-          <span className="inf">MACD: <span className="val" style={{ color: '#63b3ed' }}>{macdLast != null ? macdLast.toFixed(dp) : '—'}</span></span>
-          <span className="inf">Signal: <span className="val" style={{ color: '#f6ad55' }}>{signalLast != null ? signalLast.toFixed(dp) : '—'}</span></span>
-          <span className="inf">Hist: <span className="val" style={{ color: histLast != null ? (histLast >= 0 ? colors.bull : colors.bear) : undefined }}>{histLast != null ? histLast.toFixed(dp) : '—'}</span></span>
-          {posSizeStr && <span className="inf">Pos: <span className="val" style={{ color: '#f59e0b' }}>{posSizeStr}</span></span>}
-        </div>
-
-        <div className="modal-toolbar">
-          <div style={{ display: 'flex', gap: 4 }}>
-            {TOOLS.map((t) => (
-              <button
-                key={t.id} type="button" className={`tool-btn${tool === t.id ? ' active' : ''}`} title={t.title}
-                onClick={() => setTool(t.id)}
-              >
-                {t.id === 'brush' && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z" /><line x1="16" y1="8" x2="2" y2="22" /><line x1="17.5" y1="15" x2="9" y2="15" /></svg>}
-                {t.id === 'trendline' && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="20" x2="21" y2="4" /></svg>}
-                {t.id === 'eraser' && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M7 21h10" /><path d="M3 12l2-2 7.5-7.5 5 5L5 17l-2-2z" /></svg>}
+    <>
+      <div
+        className="modal-scrim"
+        onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+      >
+        <div
+          className="coin-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${sym} details`}
+          ref={wrapRef}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="coin-modal-head">
+            <div className="coin-modal-title">
+              <span className="sym">{sym.replace('USDT', '')}/USDT</span>
+              <span className={`badge ${biasClass}`}>{bias}</span>
+            </div>
+            <div className="flex gap-2 items-center">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => onToggleWatchlist(sym)}>
+                <i className={starred ? 'fa-solid fa-star' : 'fa-regular fa-star'} /> {starred ? 'Watching' : 'Watch'}
               </button>
-            ))}
+              <button type="button" className="btn btn-secondary btn-sm" onClick={openCoinDetail}>
+                <i className="fa-solid fa-arrow-up-right-from-square" /> Details
+              </button>
+              <button type="button" className="modal-close" onClick={onClose} aria-label="Close">
+                <i className="fa-solid fa-xmark" />
+              </button>
+            </div>
           </div>
-          <div className="tb-sep" />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <input type="range" min="1" max="20" value={size} onChange={(e) => setSize(+e.target.value)} style={{ width: 60, accentColor: '#29ffb8' }} />
-            <span style={{ fontSize: 12, color: '#29ffb8', minWidth: 14 }}>{size}</span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <input type="color" value={color} onChange={(e) => setColor(e.target.value)} style={{ width: 26, height: 26, borderRadius: 4, border: '1px solid #252d3d', cursor: 'pointer' }} />
-          </div>
-          <div className="tb-actions">
-            <button type="button" className="tool-btn" title="Undo (Ctrl+Z)" disabled={histIdx <= 0} onClick={undo}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 7v6h6" /><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" /></svg>
-            </button>
-            <button type="button" className="tool-btn" title="Redo (Ctrl+Y)" disabled={histIdx >= historyRef.current.length - 1} onClick={redo}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 7v6h-6" /><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3-2.7" /></svg>
-            </button>
-            <button type="button" className="btn-sm btn-danger" onClick={clearDraws}>Clear</button>
-            <button type="button" className="btn-sm btn-export" onClick={exportBoth}>Export</button>
-            <button type="button" className="ai-analyze-btn" title="Analyze with AI" disabled={usageDisabled} onClick={runAiAnalysis}>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="12" cy="12" r="3" /><path d="M12 2v3M12 19v3M4.22 4.22l2.12 2.12M17.66 17.66l2.12 2.12M2 12h3M19 12h3M4.22 19.78l2.12-2.12M17.66 6.34l2.12-2.12" /></svg>
-              Analyze with AI
-              {usageLabel && <div style={{ color: '#fff', fontSize: 11 }}>{usageLabel}</div>}
-            </button>
-          </div>
-        </div>
 
-        <div className="modal-charts-wrap">
-          <div className={`ai-panel${aiOpen ? ' open' : ''}`}>
-            <div className="ai-panel-header">
-              <div className="ai-panel-title">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M12 2a10 10 0 1 0 10 10" /><path d="M12 8v4l3 3" /></svg>
-                AI Analysis
-              </div>
-              <button type="button" className="ai-close-panel" onClick={closeAiPanel}>&times;</button>
+          <div className="coin-modal-infobar">
+            <div className="infobar-item">Price<b className="mono">{formatPrice(lastPrice)}</b></div>
+            <div className="infobar-item">
+              24h Change
+              <b className={`mono ${changePct == null ? '' : changePct >= 0 ? 'text-bull' : 'text-bear'}`}>
+                {changePct == null ? '—' : `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%`}
+              </b>
             </div>
-            <div className="ai-content">
-              {aiLoading && <div className="ai-loading"><div className="ai-spinner" />AI is analyzing {sym} with full candle data…</div>}
-              {!aiLoading && aiError && <div className="ai-error">⚠ {aiError}</div>}
-              {!aiLoading && !aiError && aiResult && (
-                <div className="ai-result">
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem' }}>
-                    <div className={`ai-direction-badge ${aiResult.direction === 'LONG' ? 'long' : aiResult.direction === 'SHORT' ? 'short' : 'neutral'}`}>
-                      {aiResult.direction === 'LONG' ? '▲' : aiResult.direction === 'SHORT' ? '▼' : '◆'} {aiResult.direction}
-                      <span style={{ fontSize: '0.72rem', fontWeight: 500, opacity: 0.75 }}> {sym} · {tfLabel}</span>
-                    </div>
-                    {aiResult.confidence && (
-                      <div style={{ background: 'rgba(0,0,0,0.3)', border: '1px solid #44444488', borderRadius: 6, padding: '0.25rem 0.65rem', fontSize: 11, fontWeight: 700 }}>
-                        Confidence: {aiResult.confidence}
-                      </div>
-                    )}
-                  </div>
-                  <div className="ai-metrics" style={{ gridTemplateColumns: 'repeat(4,1fr)' }}>
-                    <div className="ai-metric-card"><div className="ai-metric-label">Entry</div><div className="ai-metric-val">{aiResult.entry ?? '—'}</div></div>
-                    <div className="ai-metric-card"><div className="ai-metric-label">Stop Loss</div><div className="ai-metric-val sl">{aiResult.sl ?? '—'}</div></div>
-                    <div className="ai-metric-card"><div className="ai-metric-label">Take Profit</div><div className="ai-metric-val tp">{aiResult.tp ?? '—'}</div></div>
-                    <div className="ai-metric-card"><div className="ai-metric-label">R : R</div><div className="ai-metric-val rr">{aiResult.rr || '—'}</div></div>
-                  </div>
-                  {posCard && (
-                    <div className="pos-calc-card">
-                      <div className="pos-calc-title">Position Sizing · {posCard.isSpot ? 'Spot' : `${posCard.leverage}x`} Leverage</div>
-                      <div className="pos-calc-grid">
-                        <div className="pos-calc-item highlight full">
-                          <div className="pos-calc-label">Position Size (enter this much)</div>
-                          <div className="pos-calc-val gold">{posCard.fmtP(posCard.posValue)}</div>
-                        </div>
-                        <div className="pos-calc-item highlight">
-                          <div className="pos-calc-label">Required Margin</div>
-                          <div className="pos-calc-val blue">{posCard.fmtP(posCard.margin)}</div>
-                        </div>
-                        <div className="pos-calc-item highlight">
-                          <div className="pos-calc-label">Max Loss</div>
-                          <div className="pos-calc-val red">-{posCard.fmtP(posCard.netRisk)}</div>
-                        </div>
-                        {posCard.profitRaw != null && (
-                          <>
-                            <div className="pos-calc-item">
-                              <div className="pos-calc-label">Est. Profit (at TP)</div>
-                              <div className="pos-calc-val green">+{posCard.fmtP(posCard.profitRaw)}</div>
-                            </div>
-                            <div className="pos-calc-item">
-                              <div className="pos-calc-label">Real R:R</div>
-                              <div className="pos-calc-val blue">1 : {posCard.rrActual}</div>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                      <div className="pos-calc-warn">${posCard.capital.toLocaleString()} capital · {posCard.riskPct}% risk per trade</div>
-                    </div>
-                  )}
-                  <div className="ai-reasoning">{aiResult.reasoning}</div>
-                  {aiResult.direction !== 'NEUTRAL' && aiResult.entry && aiResult.sl && (
-                    <button
-                      type="button"
-                      onClick={() => tradeOnBybit(aiResult.direction, parseFloat(aiResult.entry) || 0, parseFloat(aiResult.sl) || 0, parseFloat(aiResult.tp) || 0, coinMaxLev)}
-                      style={{ width: '100%', padding: '0.65rem', background: 'linear-gradient(135deg,#92400e,var(--accent-amber))', color: '#0f0700', border: 'none', borderRadius: 9, fontWeight: 800, fontSize: 13, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}
-                    ><i className="fa-solid fa-rocket" /> Trade on Bybit · {coinMaxLev}x Max Lev</button>
-                  )}
-                </div>
-              )}
+            <div className="infobar-item">RSI ({rsiLen})<b className="mono" style={{ color: rsiColor }}>{rsiLast != null ? rsiLast.toFixed(2) : '—'}</b></div>
+            <div className="infobar-item">MACD<b className="mono">{macdLast != null ? macdLast.toFixed(dp) : '—'}</b></div>
+            <div className="infobar-item">Signal<b className="mono">{signalLast != null ? signalLast.toFixed(dp) : '—'}</b></div>
+            <div className="infobar-item">
+              Histogram
+              <b className="mono" style={{ color: histLast != null ? (histLast >= 0 ? colors.bull : colors.bear) : undefined }}>
+                {histLast != null ? histLast.toFixed(dp) : '—'}
+              </b>
+            </div>
+            {posSizeStr && <div className="infobar-item">Position Size<b className="mono text-warn">{posSizeStr}</b></div>}
+          </div>
+
+          <div className="coin-modal-toolbar">
+            <div className="toolbar-group">
+              {TOOLS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`toolbar-btn${tool === item.id ? ' active' : ''}`}
+                  title={item.title}
+                  onClick={() => setTool(item.id)}
+                >
+                  <i className={`fa-solid ${item.icon}`} />
+                </button>
+              ))}
+            </div>
+            <div className="divider-v" />
+            <label className="toolbar-inline" title="Brush size">
+              <span>Size</span>
+              <input type="range" min="1" max="20" value={size} onChange={(event) => setSize(+event.target.value)} />
+              <b className="mono">{size}</b>
+            </label>
+            <input
+              type="color"
+              className="toolbar-color"
+              value={color}
+              onChange={(event) => setColor(event.target.value)}
+              title="Drawing color"
+              aria-label="Drawing color"
+            />
+            <div className="divider-v" />
+            <select
+              className="select scn-modal-tf"
+              value={timeframe}
+              aria-label="Chart timeframe"
+              onChange={(event) => onTimeframeChange?.(event.target.value)}
+            >
+              {(timeframeOptions || []).map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+            <div className="coin-modal-toolbar-right">
+              <button type="button" className="toolbar-btn" title="Undo (Ctrl+Z)" disabled={histIdx <= 0} onClick={undo}>
+                <i className="fa-solid fa-rotate-left" />
+              </button>
+              <button type="button" className="toolbar-btn" title="Redo (Ctrl+Y)" disabled={histIdx >= historyRef.current.length - 1} onClick={redo}>
+                <i className="fa-solid fa-rotate-right" />
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={clearDraws}>Clear</button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={exportBoth}>Export</button>
+              <button type="button" className="btn btn-secondary btn-sm" disabled={usageDisabled} onClick={runAiAnalysis}>
+                <i className="fa-solid fa-wand-magic-sparkles" /> Analyze with AI
+                {usageLabel && <span className="badge badge-neutral">{usageLabel}</span>}
+              </button>
+              <button type="button" className="btn btn-primary btn-sm" onClick={openTerminal}>
+                Trade {sym.replace('USDT', '')}USDT →
+              </button>
             </div>
           </div>
-          <div className="modal-charts">
-            <div className="chart-pane price-pane">
+
+          <div className="coin-modal-charts">
+            <div className="coin-chart-pane price">
               <span className="pane-label">Price</span>
               <canvas ref={priceRef} {...canvasHandlers('price')} />
             </div>
-            <div className="divider" />
-            <div className="chart-pane rsi-pane">
-              <span className="pane-label">RSI</span>
+            <div className="coin-chart-pane rsi">
+              <span className="pane-label">RSI ({rsiLen}){rsiLast != null ? ` · ${rsiLast.toFixed(1)}` : ''}</span>
               <canvas ref={rsiRef} {...canvasHandlers('rsi')} />
             </div>
-            <div className="divider" />
-            <div className="chart-pane macd-pane">
-              <span className="pane-label">MACD</span>
+            <div className="coin-chart-pane macd">
+              <span className="pane-label">MACD ({fastLen}, {slowLen}, {signalLen})</span>
               <canvas ref={macdRef} {...canvasHandlers('macd')} />
             </div>
           </div>
+
+          {(aiOpen || aiLoading || aiError || aiResult) && (
+            <div className="ai-panel-box">
+              <div className="ai-panel-head">
+                <span className="label"><i className="fa-solid fa-wand-magic-sparkles" /> AI Analysis</span>
+                <div className="flex gap-2 items-center">
+                  {aiResult?.confidence && <span className="badge badge-ai">{aiResult.confidence} confidence</span>}
+                  <button type="button" className="ai-close-panel" onClick={closeAiPanel} aria-label="Close AI panel">
+                    <i className="fa-solid fa-xmark" />
+                  </button>
+                </div>
+              </div>
+
+              {aiLoading && <div className="ai-loading"><div className="ai-spinner" />AI is analyzing {sym} with full candle data…</div>}
+              {!aiLoading && aiError && <div className="ai-error">⚠ {aiError}</div>}
+
+              {!aiLoading && !aiError && aiResult && (
+                <>
+                  <div className="ai-metrics-row">
+                    <div className="metric">
+                      <div className="metric-label">Direction</div>
+                      <div className={`metric-value ${aiResult.direction === 'LONG' ? 'bull' : aiResult.direction === 'SHORT' ? 'bear' : ''}`}>
+                        {aiResult.direction}
+                      </div>
+                    </div>
+                    <div className="metric"><div className="metric-label">Entry</div><div className="metric-value">{aiResult.entry ?? '—'}</div></div>
+                    <div className="metric"><div className="metric-label">Stop Loss</div><div className="metric-value bear">{aiResult.sl ?? '—'}</div></div>
+                    <div className="metric"><div className="metric-label">Take Profit</div><div className="metric-value bull">{aiResult.tp ?? '—'}</div></div>
+                    <div className="metric"><div className="metric-label">R : R</div><div className="metric-value">{aiResult.rr || '—'}</div></div>
+                  </div>
+
+                  <p className="ai-reasoning-text">{aiResult.reasoning}</p>
+
+                  {posCard && (
+                    <div className="ai-position-card">
+                      <div className="ai-position-head">
+                        Position Sizing · {posCard.isSpot ? 'Spot' : `${posCard.leverage}x`} Leverage
+                      </div>
+                      <div className="ai-metrics-row">
+                        <div className="metric"><div className="metric-label">Position Size</div><div className="metric-value bull">{posCard.fmtP(posCard.posValue)}</div></div>
+                        <div className="metric"><div className="metric-label">Required Margin</div><div className="metric-value">{posCard.fmtP(posCard.margin)}</div></div>
+                        <div className="metric"><div className="metric-label">Max Loss</div><div className="metric-value bear">-{posCard.fmtP(posCard.netRisk)}</div></div>
+                        {posCard.profitRaw != null && (
+                          <div className="metric"><div className="metric-label">Est. Profit</div><div className="metric-value bull">+{posCard.fmtP(posCard.profitRaw)}</div></div>
+                        )}
+                        <div className="metric"><div className="metric-label">Real R:R</div><div className="metric-value">1 : {posCard.rrActual}</div></div>
+                      </div>
+                      <div className="ai-note">${posCard.capital.toLocaleString()} capital · {posCard.riskPct}% risk per trade</div>
+                    </div>
+                  )}
+
+                  {aiResult.direction !== 'NEUTRAL' && aiResult.entry && aiResult.sl && (
+                    <button
+                      type="button"
+                      className="btn btn-primary ai-trade-btn"
+                      onClick={() => tradeOnBybit(
+                        aiResult.direction,
+                        parseFloat(aiResult.entry) || 0,
+                        parseFloat(aiResult.sl) || 0,
+                        parseFloat(aiResult.tp) || 0,
+                        coinMaxLev,
+                      )}
+                    >
+                      <i className="fa-solid fa-rocket" /> Trade on Bybit · {coinMaxLev}x Max Lev
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {aiLimitOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', zIndex: 3200, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }} onClick={() => setAiLimitOpen(false)}>
-          <div style={{ width: 'min(420px,95vw)', background: '#121826', border: '1px solid #2b3242', borderRadius: 12, padding: '18px 16px', color: '#dde4f0' }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 10 }}><i className="fa-solid fa-robot" /> Daily Limit Reached</div>
-            <div style={{ fontSize: 13, color: '#9aa3b5', lineHeight: 1.65, marginBottom: 14 }}>
-              Free users get 3 AI analyses per day.<br /><br />Your limit resets at midnight (your timezone).<br /><br />Upgrade to Premium for unlimited AI analysis 🚀
+        <div className="modal-scrim ai-limit-scrim" onClick={() => setAiLimitOpen(false)}>
+          <div className="ai-limit-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="ai-limit-head">
+              <h3>Daily limit reached</h3>
+              <button type="button" className="modal-close" onClick={() => setAiLimitOpen(false)} aria-label="Close">
+                <i className="fa-solid fa-xmark" />
+              </button>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 8 }}>
-              <button type="button" onClick={() => navigate('/pricing')} style={{ padding: '11px 12px', background: '#00e5a0', color: '#041017', border: 'none', borderRadius: 8, fontWeight: 800, cursor: 'pointer' }}><i className="fa-solid fa-rocket" /> Upgrade to Premium</button>
-              <button type="button" onClick={() => setAiLimitOpen(false)} style={{ padding: '10px 12px', background: '#1b2433', color: '#c9d1e2', border: '1px solid #2f3a4d', borderRadius: 8, fontWeight: 700, cursor: 'pointer' }}>Maybe Later</button>
+            <div className="ai-limit-body">
+              <p className="ai-limit-copy">
+                Free users get 3 AI analyses per day.<br /><br />
+                Your limit resets at midnight (your timezone).<br /><br />
+                Upgrade to Premium for unlimited AI analysis.
+              </p>
+            </div>
+            <div className="ai-limit-foot">
+              <button type="button" className="btn btn-secondary" onClick={() => setAiLimitOpen(false)}>Maybe later</button>
+              <button type="button" className="btn btn-primary" onClick={() => navigate('/pricing')}>
+                <i className="fa-solid fa-rocket" /> Upgrade to Premium
+              </button>
             </div>
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

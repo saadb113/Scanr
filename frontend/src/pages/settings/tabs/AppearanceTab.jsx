@@ -1,14 +1,11 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../../api/client';
 
-const DEFAULT_COLORS = { rsi: '#29ffb8', rsiOB: '#f56565', rsiOS: '#48bb78', macd: '#63b3ed', signal: '#f6ad55', bull: '#48bb78', bear: '#f56565', price: '#e5e9f2', lw: 2 };
-const DEFAULT_VISIBILITY = { price: true, rsi: true, macd: true };
+const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', volume: '#4a86f0', price: '#e5e9f2', lw: 2 };
 
 export default function AppearanceTab() {
   const [colors, setColors] = useState(DEFAULT_COLORS);
-  const [visibility, setVisibility] = useState(DEFAULT_VISIBILITY);
-  const [priceType, setPriceType] = useState('candle');
-  const [cellSize, setCellSize] = useState(160);
+  const [priceType, setPriceType] = useState('line');
   const [accent, setAccent] = useState('#00e5a0');
   const [savedMsg, setSavedMsg] = useState(false);
   const [accentMsg, setAccentMsg] = useState(false);
@@ -16,9 +13,7 @@ export default function AppearanceTab() {
   useEffect(() => {
     api.get('/api/settings').then((s) => {
       if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
-      if (s.visibility) setVisibility((v) => ({ ...v, ...s.visibility }));
       if (s.priceType) setPriceType(s.priceType);
-      if (s.cellSize) setCellSize(s.cellSize);
       if (s.accentColor) setAccent(s.accentColor);
     }).catch(() => {});
   }, []);
@@ -28,7 +23,7 @@ export default function AppearanceTab() {
   }
 
   async function save() {
-    await api.post('/api/settings', { cellSize, colors, visibility, priceType });
+    await api.post('/api/settings', { colors, priceType });
     setSavedMsg(true);
     setTimeout(() => setSavedMsg(false), 2500);
   }
@@ -66,8 +61,8 @@ export default function AppearanceTab() {
       </div>
 
       <div className="sp-card">
-        <div className="sp-card-title">Price Chart</div>
-        <div className="s-row"><label>Price Line Color</label><input type="color" value={colors.price} onChange={(e) => setColor('price', e.target.value)} /></div>
+        <div className="sp-card-title">Scanner Cards</div>
+        <div className="s-row"><label>Volume Color</label><input type="color" value={colors.volume} onChange={(e) => setColor('volume', e.target.value)} /></div>
         <div className="s-row">
           <label>Chart Type</label>
           <select className="s-input-full" value={priceType} onChange={(e) => setPriceType(e.target.value)}>
@@ -79,17 +74,9 @@ export default function AppearanceTab() {
           <label>Line Width &nbsp;<span className="rval">{colors.lw}</span></label>
           <input type="range" min="1" max="8" value={colors.lw} onChange={(e) => setColor('lw', +e.target.value)} />
         </div>
-        <div className="s-row">
-          <label>Card Size &nbsp;<span className="rval">{cellSize}</span></label>
-          <input type="range" min="80" max="280" value={cellSize} onChange={(e) => setCellSize(+e.target.value)} />
-        </div>
-      </div>
-
-      <div className="sp-card">
-        <div className="sp-card-title">Chart Visibility</div>
-        <div className="filter-toggle-row"><span className="filter-toggle-label"><span className="fdot" style={{ background: '#e5e9f2' }} />Show Price Chart</span><label className="toggle-switch"><input type="checkbox" checked={visibility.price} onChange={(e) => setVisibility((v) => ({ ...v, price: e.target.checked }))} /><span className="slider" /></label></div>
-        <div className="filter-toggle-row"><span className="filter-toggle-label"><span className="fdot" style={{ background: '#29ffb8' }} />Show RSI</span><label className="toggle-switch"><input type="checkbox" checked={visibility.rsi} onChange={(e) => setVisibility((v) => ({ ...v, rsi: e.target.checked }))} /><span className="slider" /></label></div>
-        <div className="filter-toggle-row"><span className="filter-toggle-label"><span className="fdot" style={{ background: '#63b3ed' }} />Show MACD</span><label className="toggle-switch"><input type="checkbox" checked={visibility.macd} onChange={(e) => setVisibility((v) => ({ ...v, macd: e.target.checked }))} /><span className="slider" /></label></div>
+        <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: '0.5rem' }}>
+          Scanner cards show price + volume. RSI and MACD remain available in the expanded coin chart.
+        </p>
       </div>
 
       <div className="sp-card">
@@ -114,7 +101,7 @@ export default function AppearanceTab() {
 
       <div className="sp-card">
         <div className="sp-card-title">Save Appearance</div>
-        <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: '0.6rem' }}>Colors, chart type, line width and card size above.</p>
+        <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: '0.6rem' }}>Colors, volume, chart type and line width above.</p>
         <button onClick={save} style={{ background: 'linear-gradient(135deg,#065f46,#00c896)', color: '#000', border: 'none', borderRadius: 8, padding: '0.5rem 1.2rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
         {savedMsg && <div style={{ fontSize: 13, color: 'var(--accent-green,#00e5a0)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
       </div>

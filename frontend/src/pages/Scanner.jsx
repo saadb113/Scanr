@@ -6,7 +6,6 @@ import { fetchBinanceKlines } from '../utils/bybit';
 import { calcRSI, calcMACD, detectSignals } from '../utils/scannerIndicators';
 import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
-import CoinRow from '../components/scanner/CoinRow';
 import CoinModal from '../components/scanner/CoinModal';
 import './Scanner.css';
 
@@ -36,14 +35,11 @@ import './Scanner.css';
 //     fetch 404s, aiUsage stays null, and the "N/3" counter / limit block
 //     never activate — same as production today.
 //
-// Known pre-existing dead control, preserved rather than "fixed": the
-// Appearance "Card Size" slider (Settings page) has no visible effect
-// anywhere — .cell and .grid-container in scanrApp.css fix height/columns
-// with `!important` at every breakpoint (confirmed identical in
-// public/css/styles.css), which always wins over the slider's inline style.
-// Grid column/size layout is therefore left entirely to CSS; the dynamic
-// updateGrid()/ResizeObserver column-count math from app.js was not ported
-// since it would have zero visible effect.
+// Scanner v2 layout: design-v2/scanner.html mirrored with the real data flow —
+// `scn-toolbar`, `scn-filters`, a responsive `scn-grid`, and `.coin-cell`
+// cards. Cards are candlestick/line price + volume only; RSI/MACD live in the
+// expanded coin modal, matching the v2 direction. Per-card timeframes, search
+// add/remove, drag reorder and watchlist are all preserved.
 
 const SCANNER_TF_OPTIONS = [
   { value: '1m', label: '1m' }, { value: '3m', label: '3m' }, { value: '5m', label: '5m' },
@@ -57,20 +53,18 @@ const DEFAULT_SCANNER_CARDS = MAIN_SCANNER_SYMBOLS.map((symbol, index) => ({
   symbol,
   timeframe: DEFAULT_ADD_TF,
 }));
-const DEFAULT_COLORS = { rsi: '#a600ff', rsiOB: '#f56565', rsiOS: '#48bb78', macd: '#63b3ed', signal: '#f6ad55', bull: '#48bb78', bear: '#f56565', lw: 2, price: '#e5e9f2' };
+const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', volume: '#4a86f0', lw: 2, price: '#e5e9f2' };
 const cardKey = (card) => `${card.symbol}:${card.timeframe}`;
 const newCardId = () => `card_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-const FILTERS = [
-  { filter: 'all', fid: 'fAll', label: 'All' },
-  { filter: 'ob', fid: 'fOB', label: 'RSI OB' },
-  { filter: 'os', fid: 'fOS', label: 'RSI OS' },
-  { filter: 'rdiv', fid: 'fRDiv', label: 'RSI Div' },
-  { filter: 'mdiv', fid: 'fMDiv', label: 'MACD Div' },
-  { filter: 'mxbull', fid: 'fMXBull', label: 'MACD Bull✕' },
-  { filter: 'mxbear', fid: 'fMXBear', label: 'MACD Bear✕' },
-  { filter: 'rsigolden', fid: 'fRsiGolden', label: 'RSI Golden✦' },
-  { filter: 'rsideath', fid: 'fRsiDeath', label: 'RSI Death✦' },
+const QUICK_TFS = ['5m', '15m', '1h', '4h'];
+const SCANNER_FILTERS = [
+  { id: 'all', label: 'All' },
+  { id: 'ob', label: 'Overbought' },
+  { id: 'os', label: 'Oversold' },
+  { id: 'div', label: 'Divergence' },
+  { id: 'gold', label: 'Golden Cross' },
+  { id: 'watchlist', label: 'Watchlist', star: true },
 ];
 
 const SORTS = [
@@ -98,12 +92,8 @@ function matchesFilter(card, activeFilter, dataMap, watchlist) {
   switch (activeFilter) {
     case 'ob': return f.ob;
     case 'os': return f.os;
-    case 'rdiv': return f.rdivBull || f.rdivBear;
-    case 'mxbull': return f.mxBull;
-    case 'mxbear': return f.mxBear;
-    case 'mdiv': return f.mdivBull || f.mdivBear;
-    case 'rsigolden': return f.rsiGolden;
-    case 'rsideath': return f.rsiDeath;
+    case 'div': return f.rdivBull || f.rdivBear || f.mdivBull || f.mdivBear;
+    case 'gold': return f.rsiGolden;
     default: return true;
   }
 }
@@ -137,11 +127,8 @@ export default function Scanner() {
 
   const [cards, setCards] = useState([]);
   const [dataMap, setDataMap] = useState({});
-  const [layout, setLayoutMode] = useState(() => { try { return localStorage.getItem('SCANR_layout') || 'grid'; } catch { return 'grid'; } });
-  const [cellSize, setCellSize] = useState(160);
   const [colors, setColors] = useState(DEFAULT_COLORS);
-  const [visibility, setVisibility] = useState({ price: true, rsi: true, macd: true });
-  const [priceType, setPriceType] = useState('candle');
+  const [priceType, setPriceType] = useState('line');
   const [rsiLen, setRsiLen] = useState(14);
   const [fastLen, setFastLen] = useState(12);
   const [slowLen, setSlowLen] = useState(26);
@@ -149,7 +136,6 @@ export default function Scanner() {
   const [activeFilter, setActiveFilter] = useState('all');
   const [activeSort, setActiveSort] = useState('default');
   const [watchlist, setWatchlist] = useState([]);
-  const [filterVis, setFilterVis] = useState({});
   const [posSettings, setPosSettings] = useState({});
   const [drawings, setDrawings] = useState({});
   const [kimiCache, setKimiCache] = useState({});
@@ -160,7 +146,6 @@ export default function Scanner() {
   const [addTf, setAddTf] = useState(DEFAULT_ADD_TF);
   const [searchUniverse, setSearchUniverse] = useState(UNIVERSE);
   const [notice, setNotice] = useState(null);
-  const [sortDropdownOpen, setSortDropdownOpen] = useState(false);
   const [dragState, setDragState] = useState({ src: null, over: null });
   const [resizeTick, setResizeTick] = useState(0);
   const [loaded, setLoaded] = useState(false);
@@ -168,6 +153,7 @@ export default function Scanner() {
   const cardsRef = useRef(cards);
   const settingsLoadedRef = useRef(false);
   const noticeTimerRef = useRef(null);
+  const searchInputRef = useRef(null);
 
   useEffect(() => { cardsRef.current = cards; }, [cards]);
   useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
@@ -182,18 +168,15 @@ export default function Scanner() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [s, wl, fv, ps, dr, kc] = await Promise.all([
+      const [s, wl, ps, dr, kc] = await Promise.all([
         api.get('/api/settings').catch(() => ({})),
         api.get('/api/watchlist').catch(() => []),
-        api.get('/api/filter-vis').catch(() => ({})),
         api.get('/api/pos-settings').catch(() => ({})),
         api.get('/api/drawings').catch(() => ({})),
         api.get('/api/kimi-cache').catch(() => ({})),
       ]);
       if (cancelled) return;
-      if (s.cellSize) setCellSize(s.cellSize);
       if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
-      if (s.visibility) setVisibility((v) => ({ ...v, ...s.visibility }));
       if (s.priceType) setPriceType(s.priceType);
       if (s.rsiLen) setRsiLen(s.rsiLen);
       if (s.fastLen) setFastLen(s.fastLen);
@@ -206,7 +189,6 @@ export default function Scanner() {
         : [];
       setCards(hasSavedCards ? savedCards : DEFAULT_SCANNER_CARDS.map((card) => ({ ...card })));
       if (Array.isArray(wl)) setWatchlist(wl);
-      if (fv && typeof fv === 'object') setFilterVis(fv);
       if (ps && typeof ps === 'object') setPosSettings(ps);
       if (dr && typeof dr === 'object') setDrawings(dr);
       if (kc && typeof kc === 'object') setKimiCache(kc);
@@ -247,14 +229,14 @@ export default function Scanner() {
     if (!settingsLoadedRef.current) return;
     const uniqueSymbols = [...new Set(cards.map((card) => card.symbol))];
     api.post('/api/settings', {
-      rsiLen, fastLen, slowLen, signalLen, cellSize,
+      rsiLen, fastLen, slowLen, signalLen,
       symbols: uniqueSymbols,
       activeSymbols: uniqueSymbols,
       scannerCards: cards,
-      colors, visibility, priceType, activeSort,
+      colors, priceType, activeSort,
     }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, colors, visibility, priceType, cellSize, rsiLen, fastLen, slowLen, signalLen, activeSort]);
+  }, [cards, colors, priceType, rsiLen, fastLen, slowLen, signalLen, activeSort]);
 
   // ── Data fetch loop ──────────────────────────────────────────────
   const fetchAndDraw = useCallback(async (sym, tf, rl, fa, slw, sig) => {
@@ -265,6 +247,7 @@ export default function Scanner() {
       const highs = klines.map((k) => parseFloat(k[2]));
       const lows = klines.map((k) => parseFloat(k[3]));
       const closes = klines.map((k) => parseFloat(k[4]));
+      const volumes = klines.map((k) => parseFloat(k[5]));
       const price = closes[closes.length - 1];
       const rsiArr = calcRSI(closes, rl);
       const { ml, sl2, hl } = calcMACD(closes, fa, slw, sig);
@@ -272,7 +255,7 @@ export default function Scanner() {
       const ohlcFull = klines.map((k) => [parseFloat(k[1]), parseFloat(k[2]), parseFloat(k[3]), parseFloat(k[4])]);
       const flags = detectSignals(highs, lows, closes, rsiArr, ml, sl2, hl);
       const entry = {
-        price, ohlc: ohlcFull.slice(-N),
+        price, ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N),
         rsi: rsiArr.slice(-N), macd: ml.slice(-N), signal: sl2.slice(-N), hist: hl.slice(-N),
         rsiFullLen: rsiArr.length, macdFullLen: ml.length, flags,
         ohlcFull, rsiArr, macdArr: ml, signalArr: sl2, histArr: hl,
@@ -327,6 +310,7 @@ export default function Scanner() {
     const card = cardsRef.current.find((item) => item.id === cardId);
     if (!card || card.timeframe === timeframe) return;
     setCards((prev) => prev.map((item) => (item.id === cardId ? { ...item, timeframe } : item)));
+    setOpenCard((current) => (current?.id === cardId ? { ...current, timeframe } : current));
     fetchAndDraw(card.symbol, timeframe, rsiLen, fastLen, slowLen, signalLen);
   }
 
@@ -389,7 +373,7 @@ export default function Scanner() {
 
   // ── Derived: filtered + sorted card list, counts ────────────────
   const counts = useMemo(() => {
-    const c = { all: 0, ob: 0, os: 0, rdiv: 0, mxbull: 0, mxbear: 0, mdiv: 0, rsigolden: 0, rsideath: 0, watchlist: 0 };
+    const c = { all: 0, ob: 0, os: 0, div: 0, gold: 0, watchlist: 0 };
     cards.forEach((card) => {
       if (watchlist.includes(card.symbol)) c.watchlist++;
       const d = dataMap[cardKey(card)];
@@ -398,24 +382,19 @@ export default function Scanner() {
       const f = d.flags;
       if (f.ob) c.ob++;
       if (f.os) c.os++;
-      if (f.rdivBull || f.rdivBear) c.rdiv++;
-      if (f.mxBull) c.mxbull++;
-      if (f.mxBear) c.mxbear++;
-      if (f.mdivBull || f.mdivBear) c.mdiv++;
-      if (f.rsiGolden) c.rsigolden++;
-      if (f.rsiDeath) c.rsideath++;
+      if (f.rdivBull || f.rdivBear || f.mdivBull || f.mdivBear) c.div++;
+      if (f.rsiGolden) c.gold++;
     });
     return c;
   }, [cards, dataMap, watchlist]);
 
   const visibleCards = useMemo(() => {
     const matching = cards.filter((card) => matchesFilter(card, activeFilter, dataMap, watchlist));
-    const isDivFilter = activeFilter === 'rdiv' || activeFilter === 'mdiv';
     if (activeSort !== 'default') return sortedCards(matching, activeSort, dataMap);
-    if (isDivFilter) {
+    if (activeFilter === 'div') {
       const getAge = (card) => {
         const d = dataMap[cardKey(card)]; if (!d || !d.flags) return Infinity;
-        return activeFilter === 'rdiv' ? (d.flags.rdivAge ?? Infinity) : (d.flags.mdivAge ?? Infinity);
+        return Math.min(d.flags.rdivAge ?? Infinity, d.flags.mdivAge ?? Infinity);
       };
       return [...matching].sort((a, b) => getAge(a) - getAge(b));
     }
@@ -448,124 +427,148 @@ export default function Scanner() {
     }
   }
 
-  const layoutRows = layout === 'list';
-
-  function setLayout(mode) {
-    setLayoutMode(mode);
-    try { localStorage.setItem('SCANR_layout', mode); } catch { /* ignore */ }
-  }
-
   const modalData = openCard ? dataMap[cardKey(openCard)] : null;
   const modalInitialDrawObjs = openCard ? (drawings[openCard.symbol]?.[openCard.timeframe] || []) : [];
   const modalAiCached = openCard ? (kimiCache[aiCacheKey(openCard.symbol, openCard.timeframe)] || null) : null;
 
   return (
-    <div className="wrap" onClick={() => { setSearchOpen(false); setSortDropdownOpen(false); }}>
-      <div className="header-row" style={{ padding: '0.65rem 1rem', display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-        <div className="search-wrap scanner-search-wrap" onClick={(e) => e.stopPropagation()}>
-          <svg className="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
+    <div className="page-shell page-shell-wide scn-page" onClick={() => setSearchOpen(false)}>
+      <div className="scn-toolbar">
+        <div className="scn-search" onClick={(event) => event.stopPropagation()}>
+          <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
           <input
-            className="search-input" placeholder="Search coin to add…" autoComplete="off" spellCheck="false"
+            ref={searchInputRef}
+            className="input"
+            placeholder="Search symbol…"
+            autoComplete="off"
+            spellCheck="false"
             value={search}
-            onChange={(e) => { setSearch(e.target.value); setSearchOpen(true); }}
+            onChange={(event) => { setSearch(event.target.value); setSearchOpen(true); }}
             onFocus={() => setSearchOpen(true)}
             onKeyDown={onSearchKeyDown}
           />
           {searchOpen && search.trim() && (
-            <div className="search-dropdown scanner-search-dropdown open">
-              <div className="scanner-add-tf">
+            <div className="scn-search-results">
+              <div className="scn-add-tf">
                 <span>Add at</span>
-                {SCANNER_TF_OPTIONS.map((opt) => (
+                {SCANNER_TF_OPTIONS.map((option) => (
                   <button
-                    key={opt.value} type="button"
-                    className={`scanner-add-tf-btn${addTf === opt.value ? ' active' : ''}`}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => setAddTf(opt.value)}
+                    key={option.value}
+                    type="button"
+                    className={`scn-tf-chip${addTf === option.value ? ' active' : ''}`}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => setAddTf(option.value)}
                   >
-                    {opt.label}
+                    {option.label}
                   </button>
                 ))}
               </div>
-              {searchResults.length === 0 && <div className="sd-empty">No results for &quot;{search}&quot;</div>}
-              {searchResults.map((sym) => (
-                <div
-                  key={sym} className="sd-item scanner-sd-item"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    addCard(sym, addTf);
+              {searchResults.length === 0 && <div className="scn-search-empty">No results for &quot;{search}&quot;</div>}
+              {searchResults.map((symbol) => (
+                <button
+                  key={symbol}
+                  type="button"
+                  className="scn-result"
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    addCard(symbol, addTf);
                     setSearch('');
                     setSearchOpen(false);
                   }}
                 >
-                  <span className="sd-sym">{sym.replace('USDT', '')}<span className="sd-sub">/USDT</span></span>
-                  <span className="scanner-sd-add">+ Add {getTimeframeLabel(addTf)}</span>
-                </div>
+                  <span className="scn-result-sym">{symbol.replace('USDT', '')}<small>/USDT</small></span>
+                  <span className="scn-result-add">+ Add {getTimeframeLabel(addTf)}</span>
+                </button>
               ))}
             </div>
           )}
         </div>
 
-        <div className="scanner-board-meta">
-          <strong>{cards.length}</strong> chart{cards.length === 1 ? '' : 's'}
-          <span>each card has its own timeframe</span>
-        </div>
+        <div className="divider-v" />
 
-        <div className="legend">
-          <div className="legend-item"><div className="leg-line" style={{ background: '#29ffb8' }} />RSI</div>
-          <div className="legend-item"><div className="leg-line" style={{ background: '#63b3ed' }} />MACD</div>
-          <div className="legend-item"><div className="leg-line" style={{ background: '#f6ad55' }} />Signal</div>
-          <div className="legend-item"><div className="leg-dot" style={{ background: '#48bb78' }} />Bull</div>
-          <div className="legend-item"><div className="leg-dot" style={{ background: '#f56565' }} />Bear</div>
-        </div>
-      </div>
-
-      <div className="filter-bar">
-        <span style={{ fontSize: '0.82rem', color: '#3a4560', textTransform: 'uppercase', letterSpacing: '.5px', marginRight: '.2rem' }}>Filter</span>
-        {FILTERS.filter((f) => filterVis[f.fid] !== false).map((f) => (
-          <button
-            key={f.filter} type="button"
-            className={`filter-btn f-${f.filter}${activeFilter === f.filter ? ' active' : ''}`}
-            onClick={(e) => { e.stopPropagation(); setActiveFilter(f.filter); }}
-          >{f.label} <span className="filter-count">{counts[f.filter]}</span></button>
-        ))}
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
-          <button
-            type="button" className="filter-btn f-watchlist" title="Show Watchlist only"
-            onClick={(e) => { e.stopPropagation(); setActiveFilter((f) => (f === 'watchlist' ? 'all' : 'watchlist')); }}
-          >★ Watchlist <span className="filter-count">{counts.watchlist}</span></button>
-          <button type="button" className="sort-btn" title="Toggle grid/list layout" onClick={(e) => { e.stopPropagation(); setLayout(layout === 'grid' ? 'list' : 'grid'); }}>
-            {layout === 'list' ? '☰ List' : '⊞ Grid'}
-          </button>
-          <div className="sort-wrap" onClick={(e) => e.stopPropagation()}>
-            <button type="button" className={`sort-btn${sortDropdownOpen ? ' active' : ''}`} onClick={() => setSortDropdownOpen((v) => !v)}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M3 6h18M7 12h10M11 18h2" /></svg>
-              Sort <span>{SORTS.find((s) => s.id === activeSort)?.short}</span>
+        <div className="scn-tf-group" aria-label="Timeframe for newly added cards">
+          {QUICK_TFS.map((timeframe) => (
+            <button
+              key={timeframe}
+              type="button"
+              className={`pill${addTf === timeframe ? ' active' : ''}`}
+              title={`Add new cards at ${timeframe}`}
+              onClick={() => setAddTf(timeframe)}
+            >
+              {timeframe}
             </button>
-            <div className={`sort-dropdown${sortDropdownOpen ? ' open' : ''}`}>
-              {SORTS.map((s) => (
-                <div key={s.id} className={`sort-item${activeSort === s.id ? ' active' : ''}`} onClick={() => { setActiveSort(s.id); setSortDropdownOpen(false); }}>{s.label}</div>
-              ))}
-            </div>
-          </div>
+          ))}
+          <button type="button" className="pill" style={{ borderStyle: 'dashed' }} onClick={() => searchInputRef.current?.focus()}>
+            + Add
+          </button>
+        </div>
+
+        <div className="divider-v" />
+
+        <select
+          className="select scn-sort"
+          value={activeSort}
+          aria-label="Sort scanner cards"
+          onClick={(event) => event.stopPropagation()}
+          onChange={(event) => setActiveSort(event.target.value)}
+        >
+          {SORTS.map((sort) => (
+            <option key={sort.id} value={sort.id}>Sort: {sort.label}</option>
+          ))}
+        </select>
+
+        <div className="scn-chart-mode" role="group" aria-label="Chart style">
+          <button
+            type="button"
+            className={`scn-chart-mode-btn${priceType === 'line' ? ' active' : ''}`}
+            data-chart-mode="line"
+            aria-label="Line chart"
+            aria-pressed={priceType === 'line'}
+            title="Line chart"
+            onClick={() => setPriceType('line')}
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 14.5 7 10l3 2.5 6.5-7" /><path d="M12.5 5.5h4v4" /></svg>
+          </button>
+          <button
+            type="button"
+            className={`scn-chart-mode-btn${priceType === 'candle' ? ' active' : ''}`}
+            data-chart-mode="candlestick"
+            aria-label="Candlestick chart"
+            aria-pressed={priceType === 'candle'}
+            title="Candlestick chart"
+            onClick={() => setPriceType('candle')}
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.5v15M10 2.5v15M15 2.5v15" /><path d="M3.5 6h3v5h-3zM8.5 9h3v5h-3zM13.5 4h3v6h-3z" /></svg>
+          </button>
+        </div>
+
+        <div className="scn-legend">
+          <span><span className="dot" style={{ background: 'var(--bull-500)' }} />Bullish</span>
+          <span><span className="dot" style={{ background: 'var(--bear-500)' }} />Bearish</span>
+          <span><span className="dot" style={{ background: 'var(--signal-500)' }} />Volume</span>
         </div>
       </div>
 
-      <div className={`grid-container${layoutRows ? ' list-mode' : ''}`}>
-        {visibleCards.map((card) => (layoutRows ? (
-          <CoinRow
-            key={card.id}
-            cardId={card.id}
-            sym={card.symbol}
-            timeframe={card.timeframe}
-            timeframeOptions={SCANNER_TF_OPTIONS}
-            data={dataMap[cardKey(card)]}
-            starred={watchlist.includes(card.symbol)}
-            onOpen={openModal}
-            onToggleWatchlist={toggleWatchlist}
-            onTimeframeChange={updateCardTimeframe}
-            onRemove={removeCard}
-          />
-        ) : (
+      <div className="scn-filters">
+        {SCANNER_FILTERS.map((filter) => {
+          const modifier = filter.id === 'all' ? ' all' : filter.id === 'watchlist' ? ' wl' : ` ${filter.id}`;
+          return (
+            <button
+              key={filter.id}
+              type="button"
+              className={`pill${modifier}${activeFilter === filter.id ? ' active' : ''}`}
+              onClick={() => setActiveFilter(filter.id)}
+            >
+              {filter.star && <i className="fa-regular fa-star" aria-hidden="true" />}
+              {filter.label} <span className="filter-count">{counts[filter.id]}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="scn-grid" data-chart-mode={priceType}>
+        {visibleCards.map((card) => (
           <CoinCell
             key={card.id}
             cardId={card.id}
@@ -573,17 +576,15 @@ export default function Scanner() {
             timeframe={card.timeframe}
             timeframeOptions={SCANNER_TF_OPTIONS}
             data={dataMap[cardKey(card)]}
-            cellSize={cellSize}
             colors={colors}
-            visibility={visibility}
             priceType={priceType}
-            tfLabel={getTimeframeLabel(card.timeframe)}
             starred={watchlist.includes(card.symbol)}
             resizeTick={resizeTick}
             onOpen={openModal}
             onToggleWatchlist={toggleWatchlist}
             onTimeframeChange={updateCardTimeframe}
             onRemove={removeCard}
+            onOpenTerminal={(symbol) => navigate(`/terminal?symbol=${encodeURIComponent(symbol)}`)}
             onDragStart={(id) => setDragState({ src: id, over: null })}
             onDragOver={(id) => setDragState((prev) => (prev.src && prev.src !== id ? { ...prev, over: id } : prev))}
             onDragLeave={(id) => setDragState((prev) => (prev.over === id ? { ...prev, over: null } : prev))}
@@ -591,15 +592,19 @@ export default function Scanner() {
             onDragEnd={() => setDragState({ src: null, over: null })}
             dragState={dragState}
           />
-        )))}
+        ))}
         {!cards.length && (
-          <div style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
-            No charts on the board — search for a coin above and add it.
+          <div className="scn-empty">
+            <i className="fa-regular fa-chart-bar" aria-hidden="true" />
+            <strong>No charts on the board</strong>
+            <span>Search for a coin above and add it.</span>
           </div>
         )}
         {cards.length > 0 && visibleCards.length === 0 && (
-          <div style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
-            No cards match this filter.
+          <div className="scn-empty">
+            <i className="fa-solid fa-filter" aria-hidden="true" />
+            <strong>No cards match this filter</strong>
+            <span>Try another filter or add more charts.</span>
           </div>
         )}
       </div>
@@ -611,6 +616,8 @@ export default function Scanner() {
           data={modalData}
           timeframe={openCard.timeframe}
           tfLabel={getTimeframeLabel(openCard.timeframe)}
+          timeframeOptions={SCANNER_TF_OPTIONS}
+          onTimeframeChange={(timeframe) => updateCardTimeframe(openCard.id, timeframe)}
           colors={colors}
           priceType={priceType}
           rsiLen={rsiLen} fastLen={fastLen} slowLen={slowLen} signalLen={signalLen}
@@ -630,7 +637,7 @@ export default function Scanner() {
         />
       )}
 
-      {notice && <div className="scanner-notice">{notice}</div>}
+      {notice && <div className="scn-toast">{notice}</div>}
     </div>
   );
 }
