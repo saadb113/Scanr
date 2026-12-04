@@ -1,21 +1,11 @@
 import { useEffect, useRef } from 'react';
 import {
-  createChart, CandlestickSeries, HistogramSeries, LineSeries,
+  createChart, CandlestickSeries, HistogramSeries,
   ColorType, CrosshairMode, LineStyle,
 } from 'lightweight-charts';
 
 const MAX_CANDLES = 200;
 const TF_SECONDS = { '1m': 60, '3m': 180, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400, '1w': 604800 };
-
-function emaData(candles, period) {
-  if (!candles.length) return [];
-  const k = 2 / (period + 1);
-  let value = candles[0].close;
-  return candles.map((candle, index) => {
-    value = index === 0 ? candle.close : candle.close * k + value * (1 - k);
-    return { time: candle.time, value };
-  });
-}
 
 function buildChartData(data, timeframe) {
   const ohlc = data?.ohlcFull || data?.ohlc || [];
@@ -51,7 +41,7 @@ function buildChartData(data, timeframe) {
     };
   });
 
-  return { candles, volume, ema9: emaData(candles, 9), ema21: emaData(candles, 21) };
+  return { candles, volume };
 }
 
 export default function CoinChartModal({ sym, data, timeframe, timeframeOptions = [], onTimeframeChange, onClose }) {
@@ -59,8 +49,6 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
   const chartRef = useRef(null);
   const candlesRef = useRef(null);
   const volumeRef = useRef(null);
-  const ema9Ref = useRef(null);
-  const ema21Ref = useRef(null);
   const fittedRef = useRef(false);
 
   const base = sym.replace('USDT', '');
@@ -112,29 +100,12 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
     });
     volumeRef.current.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
 
-    ema9Ref.current = chart.addSeries(LineSeries, {
-      color: '#f6ad55',
-      lineWidth: 1,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-    });
-    ema21Ref.current = chart.addSeries(LineSeries, {
-      color: '#a78bfa',
-      lineWidth: 1,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-    });
-
     chartRef.current = chart;
     return () => {
       chart.remove();
       chartRef.current = null;
       candlesRef.current = null;
       volumeRef.current = null;
-      ema9Ref.current = null;
-      ema21Ref.current = null;
       fittedRef.current = false;
     };
   }, []);
@@ -146,15 +117,11 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
     if (!chartData) {
       candlesRef.current.setData([]);
       volumeRef.current?.setData([]);
-      ema9Ref.current?.setData([]);
-      ema21Ref.current?.setData([]);
       return;
     }
 
     candlesRef.current.setData(chartData.candles);
     volumeRef.current?.setData(chartData.volume);
-    ema9Ref.current?.setData(chartData.ema9);
-    ema21Ref.current?.setData(chartData.ema21);
     if (!fittedRef.current) {
       fittedRef.current = true;
       chart.timeScale().fitContent();

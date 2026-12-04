@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { fetchBinanceKlines } from '../utils/bybit';
-import { calcRSI, calcMACD, detectSignals } from '../utils/scannerIndicators';
 import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
 import CoinChartModal from '../components/scanner/CoinChartModal';
@@ -93,10 +92,6 @@ export default function Scanner() {
   const [dataMap, setDataMap] = useState({});
   const [colors, setColors] = useState(DEFAULT_COLORS);
   const [priceType, setPriceType] = useState('line');
-  const [rsiLen, setRsiLen] = useState(14);
-  const [fastLen, setFastLen] = useState(12);
-  const [slowLen, setSlowLen] = useState(26);
-  const [signalLen, setSignalLen] = useState(9);
   const [activeFilter, setActiveFilter] = useState('all');
   const [activeSort, setActiveSort] = useState('default');
   const [watchlist, setWatchlist] = useState([]);
@@ -136,10 +131,6 @@ export default function Scanner() {
       if (cancelled) return;
       if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
       if (s.priceType) setPriceType(s.priceType);
-      if (s.rsiLen) setRsiLen(s.rsiLen);
-      if (s.fastLen) setFastLen(s.fastLen);
-      if (s.slowLen) setSlowLen(s.slowLen);
-      if (s.signalLen) setSignalLen(s.signalLen);
       if (s.activeSort) setActiveSort(s.activeSort);
       const hasSavedCards = Array.isArray(s.scannerCards);
       const savedCards = hasSavedCards
@@ -178,38 +169,29 @@ export default function Scanner() {
     if (!settingsLoadedRef.current) return;
     const uniqueSymbols = [...new Set(cards.map((card) => card.symbol))];
     api.post('/api/settings', {
-      rsiLen, fastLen, slowLen, signalLen,
       symbols: uniqueSymbols,
       activeSymbols: uniqueSymbols,
       scannerCards: cards,
       colors, priceType, activeSort,
     }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, colors, priceType, rsiLen, fastLen, slowLen, signalLen, activeSort]);
+  }, [cards, colors, priceType, activeSort]);
 
   // ── Data fetch loop ──────────────────────────────────────────────
-  const fetchAndDraw = useCallback(async (sym, tf, rl, fa, slw, sig) => {
+  const fetchAndDraw = useCallback(async (sym, tf) => {
     try {
-      const limit = Math.max(slw + sig + rl + 150, 200);
-      const klines = await fetchBinanceKlines(sym, tf, limit);
+      const klines = await fetchBinanceKlines(sym, tf, 200);
       if (!Array.isArray(klines) || klines.length < 10) return;
-      const highs = klines.map((k) => parseFloat(k[2]));
-      const lows = klines.map((k) => parseFloat(k[3]));
       const closes = klines.map((k) => parseFloat(k[4]));
       const volumes = klines.map((k) => parseFloat(k[5]));
       const times = klines.map((k) => Math.floor(Number(k[0]) / 1000));
       const price = closes[closes.length - 1];
-      const rsiArr = calcRSI(closes, rl);
-      const { ml, sl2, hl } = calcMACD(closes, fa, slw, sig);
       const N = 50;
       const ohlcFull = klines.map((k) => [parseFloat(k[1]), parseFloat(k[2]), parseFloat(k[3]), parseFloat(k[4])]);
-      const flags = detectSignals(highs, lows, closes, rsiArr, ml, sl2, hl);
       const entry = {
-        price, ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N), times: times.slice(-N),
-        rsi: rsiArr.slice(-N), macd: ml.slice(-N), signal: sl2.slice(-N), hist: hl.slice(-N),
-        rsiFullLen: rsiArr.length, macdFullLen: ml.length, flags,
+        price,
+        ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N), times: times.slice(-N),
         ohlcFull, volumeFull: volumes, timesFull: times,
-        rsiArr, macdArr: ml, signalArr: sl2, histArr: hl,
       };
       setDataMap((prev) => ({ ...prev, [`${sym}:${tf}`]: entry }));
     } catch { /* silent — matches legacy fetchAndDraw's catch-all */ }
@@ -223,13 +205,13 @@ export default function Scanner() {
         const key = `${card.symbol}:${card.timeframe}`;
         if (seen.has(key)) return;
         seen.add(key);
-        fetchAndDraw(card.symbol, card.timeframe, rsiLen, fastLen, slowLen, signalLen);
+        fetchAndDraw(card.symbol, card.timeframe);
       });
     };
     run();
     const id = setInterval(run, 20000);
     return () => clearInterval(id);
-  }, [loaded, rsiLen, fastLen, slowLen, signalLen, fetchAndDraw]);
+  }, [loaded, fetchAndDraw]);
 
   // Redraw cells on container resize (cell canvases read their own
   // offsetWidth/Height, which CSS — not this component — governs).
@@ -248,7 +230,7 @@ export default function Scanner() {
     }
     const card = { id: newCardId(), symbol, timeframe: tf };
     setCards((prev) => [card, ...prev]);
-    fetchAndDraw(symbol, tf, rsiLen, fastLen, slowLen, signalLen);
+    fetchAndDraw(symbol, tf);
     showNotice(`Added ${symbol.replace('USDT', '')} · ${getTimeframeLabel(tf)}`);
   }
 
@@ -262,14 +244,14 @@ export default function Scanner() {
     if (!card || card.timeframe === timeframe) return;
     setCards((prev) => prev.map((item) => (item.id === cardId ? { ...item, timeframe } : item)));
     setOpenCard((current) => (current?.id === cardId ? { ...current, timeframe } : current));
-    fetchAndDraw(card.symbol, timeframe, rsiLen, fastLen, slowLen, signalLen);
+    fetchAndDraw(card.symbol, timeframe);
   }
 
   function openModal(cardId) {
     const card = cardsRef.current.find((item) => item.id === cardId);
     if (!card) return;
     setOpenCard(card);
-    if (!dataMap[cardKey(card)]) fetchAndDraw(card.symbol, card.timeframe, rsiLen, fastLen, slowLen, signalLen);
+    if (!dataMap[cardKey(card)]) fetchAndDraw(card.symbol, card.timeframe);
   }
 
   function toggleWatchlist(sym) {

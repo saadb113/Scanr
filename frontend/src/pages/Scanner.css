@@ -107,8 +107,6 @@
 .scn-result-sym small { margin-left: 2px; color: var(--text-tertiary); font-weight: 500; }
 .scn-result-add { color: var(--signal-300); font-size: 10px; font-weight: 700; white-space: nowrap; }
 
-.scn-tf-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.scn-toolbar .pill.active { background: var(--scn-blue); color: #fff; border-color: transparent; }
 .scn-sort { width: 195px; height: 34px; font-size: var(--text-sm); }
 
 .scn-chart-mode {
@@ -166,10 +164,6 @@
   font-size: 10px;
 }
 .scn-filters .pill.all.active { background: var(--scn-blue); color: #fff; }
-.pill.ob.active { background: var(--bear-500); color: #fff; }
-.pill.os.active { background: var(--bull-500); color: #052c1c; }
-.pill.div.active { background: var(--signal-500); color: #fff; }
-.pill.gold.active { background: var(--warn-500); color: #241300; }
 .pill.wl.active { background: var(--warn-500); color: #241300; }
 
 /* ---------------------------------- Grid ---------------------------------- */
@@ -187,6 +181,7 @@
   position: relative;
   overflow: visible;
   cursor: pointer;
+  padding-bottom: 44px;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   background: var(--bg-surface);
@@ -199,7 +194,6 @@
   transform: translateY(-1px);
   box-shadow: var(--shadow-md);
 }
-.coin-cell.flagged { border-color: var(--warn-border); }
 .coin-cell.is-dragging { opacity: 0.35; cursor: grabbing; }
 .coin-cell.drag-over { border-color: var(--accent-500); box-shadow: 0 0 0 1px var(--accent-700); }
 .coin-cell:focus-visible { outline: 2px solid var(--accent-500); outline-offset: 2px; }
@@ -242,37 +236,16 @@
 .cell-price-row {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
   gap: 8px;
   padding: 2px var(--space-3) 0;
 }
 .cell-price { font-family: var(--font-mono); font-size: var(--text-md); font-weight: 700; }
-.cell-rsi-tag {
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-.cell-rsi-tag.low { background: var(--bull-bg); color: var(--bull-300); }
-.cell-rsi-tag.high { background: var(--bear-bg); color: var(--bear-300); }
-.cell-rsi-tag.mid { background: var(--bg-elevated); color: var(--text-tertiary); }
 
 .coin-cell canvas {
   display: block;
   width: 100%;
   height: 118px;
   margin-top: 6px;
-}
-
-.cell-flags {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-  min-height: 38px;
-  padding: 4px 148px 10px var(--space-3);
 }
 
 .cell-actions {
@@ -317,7 +290,6 @@
 .cell-action:focus-visible { outline: 2px solid var(--accent-500); outline-offset: 2px; }
 @media (hover: none) {
   .cell-actions { opacity: 1; visibility: visible; transform: none; }
-  .cell-flags { padding-right: var(--space-3); padding-bottom: 48px; }
 }
 
 /* ---------------------------------- Empty / toast ---------------------------------- */
@@ -528,7 +500,6 @@
   .scn-filters .pill { font-size: 11px; padding: 3px 9px; }
   .coin-modal-title .sym { font-size: var(--text-md); }
   .coin-modal-head .btn-sm span { display: none; }
-  .cell-flags { min-height: 34px; }
   .coin-chart-pane.price canvas { height: 220px; }
 }
 

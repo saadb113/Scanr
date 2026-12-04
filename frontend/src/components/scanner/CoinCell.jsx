@@ -8,8 +8,8 @@ function formatPrice(value) {
   return value.toFixed(5);
 }
 
-// Scanner grid card — design-v2 `.coin-cell`: symbol/timeframe, change, price,
-// RSI tag, price + volume canvas, signal badges, and hover actions.
+// Scanner grid card — design-v2 `.coin-cell`: symbol/timeframe, change,
+// price, price + volume canvas, and hover actions. No indicator UI.
 export default function CoinCell({
   cardId, sym, timeframe, timeframeOptions, data, colors, priceType, resizeTick, starred,
   onOpen, onToggleWatchlist, onTimeframeChange, onRemove, onOpenTerminal,
@@ -29,21 +29,6 @@ export default function CoinCell({
   const price = data?.price ?? closes[closes.length - 1] ?? null;
   const prev = closes.length > 1 ? closes[closes.length - 2] : null;
   const pct = price != null && prev ? ((price - prev) / prev) * 100 : null;
-  const rsi = data?.rsi?.length ? data.rsi[data.rsi.length - 1] : null;
-  const rsiClass = rsi == null ? 'mid' : rsi >= 70 ? 'high' : rsi <= 30 ? 'low' : 'mid';
-  const flags = data?.flags || {};
-
-  const badges = [];
-  if (flags.ob) badges.push({ label: 'Overbought', cls: 'badge-bear' });
-  if (flags.os) badges.push({ label: 'Oversold', cls: 'badge-bull' });
-  if (flags.rdivBull || flags.mdivBull) badges.push({ label: 'Bull Div', cls: 'badge-warn' });
-  else if (flags.rdivBear || flags.mdivBear) badges.push({ label: 'Bear Div', cls: 'badge-warn' });
-  if (flags.rsiGolden) badges.push({ label: 'Golden Cross', cls: 'badge-warn' });
-  if (flags.rsiDeath) badges.push({ label: 'Death Cross', cls: 'badge-bear' });
-  if (flags.mxBull) badges.push({ label: 'MACD ▲', cls: 'badge-info' });
-  if (flags.mxBear) badges.push({ label: 'MACD ▼', cls: 'badge-bear' });
-  const visibleBadges = badges.slice(0, 3);
-  const isFlagged = Boolean(flags.ob || flags.os);
 
   const isDragSrc = dragState?.src === cardId;
   const isDragOver = dragState?.over === cardId;
@@ -76,7 +61,7 @@ export default function CoinCell({
 
   return (
     <div
-      className={`coin-cell${isFlagged ? ' flagged' : ''}${isDragSrc ? ' is-dragging' : ''}${isDragOver ? ' drag-over' : ''}`}
+      className={`coin-cell${isDragSrc ? ' is-dragging' : ''}${isDragOver ? ' drag-over' : ''}`}
       data-symbol={sym}
       data-card-id={cardId}
       role="button"
@@ -119,16 +104,9 @@ export default function CoinCell({
 
       <div className="cell-price-row">
         <span className="cell-price mono">{formatPrice(price)}</span>
-        <span className={`cell-rsi-tag ${rsiClass}`}>RSI {rsi == null ? '—' : Math.round(rsi)}</span>
       </div>
 
       <canvas ref={canvasRef} data-symbol={sym} data-card-id={cardId} />
-
-      <div className="cell-flags">
-        {visibleBadges.map((badge) => (
-          <span key={badge.label} className={`badge ${badge.cls}`}>{badge.label}</span>
-        ))}
-      </div>
 
       <div className="cell-actions" aria-label={`${sym.replace('USDT', '')} actions`} onDragStart={(event) => event.stopPropagation()}>
         <button
