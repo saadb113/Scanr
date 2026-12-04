@@ -1,5 +1,12 @@
 const mongoose = require('mongoose');
 
+// ── Scanner card (one chart tile: symbol + its own timeframe) ──
+const ScannerCardSchema = new mongoose.Schema({
+    id:        { type: String, required: true },
+    symbol:    { type: String, required: true },
+    timeframe: { type: String, default: '15m' },
+}, { _id: false });
+
 // ── Scanner settings (timeframe, RSI/MACD params, colors, symbol list, etc.) ──
 const SettingsSchema = new mongoose.Schema({
     userId:         { type: String, default: 'default' },
@@ -10,6 +17,7 @@ const SettingsSchema = new mongoose.Schema({
     signalLen:      Number,
     cellSize:       Number,
     symbols:        [String],
+    scannerCards:   { type: [ScannerCardSchema], default: [] },
     activeSort:     String,
     colors:         mongoose.Schema.Types.Mixed,
     visibility:     mongoose.Schema.Types.Mixed,

@@ -1,0 +1,145 @@
+/* Scanner per-card timeframe / add-coin board controls. Scoped to the scanner
+   page; legacy grid/cell styles live in scanrApp.css. */
+
+.scanner-search-wrap .search-input {
+  width: 280px;
+}
+.scanner-search-dropdown {
+  width: 330px;
+  max-height: 380px;
+}
+.scanner-add-tf {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 0.55rem 0.7rem;
+  border-bottom: 1px solid var(--border-dim);
+  background: var(--bg-elevated);
+}
+.scanner-add-tf > span {
+  margin-right: 2px;
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.scanner-add-tf-btn {
+  padding: 0.18rem 0.42rem;
+  border: 1px solid var(--border-dim);
+  border-radius: 4px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font: 700 0.7rem var(--font-ui);
+  cursor: pointer;
+}
+.scanner-add-tf-btn:hover { border-color: var(--accent-green); color: var(--accent-green); }
+.scanner-add-tf-btn.active { border-color: var(--accent-green); background: rgba(0, 229, 160, 0.12); color: var(--accent-green); }
+.scanner-sd-item { gap: 0.6rem; }
+.scanner-sd-add {
+  margin-left: auto;
+  color: var(--accent-green);
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.scanner-board-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+.scanner-board-meta strong { color: var(--text-primary); font-family: var(--font-mono); }
+.scanner-board-meta span { color: var(--text-disabled); }
+
+.scanner-card-footer {
+  position: absolute;
+  left: 5px;
+  right: 5px;
+  bottom: 5px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  pointer-events: auto;
+}
+.scanner-card-tf,
+.scanner-row-tf {
+  height: 22px;
+  padding: 0 3px;
+  border: 1px solid rgba(120, 140, 170, 0.32);
+  border-radius: 4px;
+  background: rgba(7, 12, 20, 0.9);
+  color: #d6e2f2;
+  font: 700 10px var(--font-mono);
+  outline: none;
+  cursor: pointer;
+}
+.scanner-card-tf:focus,
+.scanner-row-tf:focus { border-color: var(--accent-green); }
+.scanner-card-tf option,
+.scanner-row-tf option { background: #111722; color: #d6e2f2; }
+.scanner-card-remove,
+.scanner-row-remove {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid rgba(120, 140, 170, 0.32);
+  border-radius: 4px;
+  background: rgba(7, 12, 20, 0.9);
+  color: #8a98ad;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.scanner-card-remove:hover,
+.scanner-row-remove:hover { border-color: #f56565; color: #f56565; }
+.scanner-row-tf { margin-right: 0.35rem; }
+.scanner-row-remove {
+  width: 24px;
+  height: 24px;
+  margin-left: 0.3rem;
+  border-color: var(--border-dim);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.scanner-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 1.4rem;
+  z-index: 9999;
+  transform: translateX(-50%);
+  padding: 0.55rem 0.95rem;
+  border: 1px solid rgba(0, 229, 160, 0.45);
+  border-radius: 8px;
+  background: #0f2a22;
+  color: #9ff5d5;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  font: 700 0.8rem var(--font-ui);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+@media (max-width: 1024px) {
+  .scanner-search-wrap .search-input { width: 220px; }
+  .scanner-search-dropdown { width: 300px; }
+}
+@media (max-width: 700px) {
+  .scanner-search-wrap .search-input { width: 150px; }
+  .scanner-search-dropdown { width: min(300px, calc(100vw - 40px)); }
+  .scanner-board-meta span { display: none; }
+}
+@media (max-width: 520px) {
+  .scanner-search-wrap .search-input { width: 100%; }
+  .scanner-search-wrap { flex: 1 1 100%; }
+  .scanner-card-tf { font-size: 9px; }
+}

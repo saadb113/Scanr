@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
-import { useAuth } from '../context/AuthContext';
 import { useBybitCreds } from '../hooks/useBybitCreds';
 import { fetchBinanceKlines } from '../utils/bybit';
 import { calcRSI, calcMACD, detectSignals } from '../utils/scannerIndicators';
-import { UNIVERSE, DEFAULT_SYMBOLS } from './settings/constants';
+import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
 import CoinRow from '../components/scanner/CoinRow';
 import CoinModal from '../components/scanner/CoinModal';
+import './Scanner.css';
 
 // Scanner — the core free+premium product page (not premium-gated, confirmed
 // by the absence of data-premium-page/enforcePremiumAccess in the legacy
@@ -50,8 +50,16 @@ const SCANNER_TF_OPTIONS = [
   { value: '15m', label: '15m' }, { value: '30m', label: '30m' }, { value: '1h', label: '1h' },
   { value: '2h', label: '2h' }, { value: '4h', label: '4h' }, { value: '1d', label: '1D' }, { value: '1w', label: '1W' },
 ];
-const FREE_TIMEFRAME_LIMIT = 3;
+const DEFAULT_ADD_TF = '15m';
+const MAIN_SCANNER_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'ADAUSDT', 'LINKUSDT'];
+const DEFAULT_SCANNER_CARDS = MAIN_SCANNER_SYMBOLS.map((symbol, index) => ({
+  id: `card_default_${symbol}_${index}`,
+  symbol,
+  timeframe: DEFAULT_ADD_TF,
+}));
 const DEFAULT_COLORS = { rsi: '#a600ff', rsiOB: '#f56565', rsiOS: '#48bb78', macd: '#63b3ed', signal: '#f6ad55', bull: '#48bb78', bear: '#f56565', lw: 2, price: '#e5e9f2' };
+const cardKey = (card) => `${card.symbol}:${card.timeframe}`;
+const newCardId = () => `card_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
 const FILTERS = [
   { filter: 'all', fid: 'fAll', label: 'All' },
@@ -82,10 +90,10 @@ function getTimeframeLabel(v) {
   return SCANNER_TF_OPTIONS.find((o) => o.value === v)?.label || v;
 }
 
-function matchesFilter(sym, activeFilter, dataMap, watchlist) {
+function matchesFilter(card, activeFilter, dataMap, watchlist) {
   if (activeFilter === 'all') return true;
-  if (activeFilter === 'watchlist') return watchlist.includes(sym);
-  const d = dataMap[sym]; if (!d || !d.flags) return false;
+  if (activeFilter === 'watchlist') return watchlist.includes(card.symbol);
+  const d = dataMap[cardKey(card)]; if (!d || !d.flags) return false;
   const f = d.flags;
   switch (activeFilter) {
     case 'ob': return f.ob;
@@ -100,13 +108,13 @@ function matchesFilter(sym, activeFilter, dataMap, watchlist) {
   }
 }
 
-function sortedSymbols(list, activeSort, dataMap) {
+function sortedCards(list, activeSort, dataMap) {
   if (activeSort === 'default') return list;
   return [...list].sort((a, b) => {
-    const da = dataMap[a], db = dataMap[b];
+    const da = dataMap[cardKey(a)], db = dataMap[cardKey(b)];
     switch (activeSort) {
-      case 'az': return a.localeCompare(b);
-      case 'za': return b.localeCompare(a);
+      case 'az': return a.symbol.localeCompare(b.symbol) || a.timeframe.localeCompare(b.timeframe);
+      case 'za': return b.symbol.localeCompare(a.symbol) || b.timeframe.localeCompare(a.timeframe);
       case 'price-hi': return (db?.price || 0) - (da?.price || 0);
       case 'price-lo': return (da?.price || 0) - (db?.price || 0);
       case 'rsi-hi': return (db?.rsi?.at(-1) ?? -1) - (da?.rsi?.at(-1) ?? -1);
@@ -124,13 +132,10 @@ function sortedSymbols(list, activeSort, dataMap) {
 }
 
 export default function Scanner() {
-  const { user } = useAuth();
   const navigate = useNavigate();
   const { hasCreds } = useBybitCreds();
-  const isPremium = user?.accountTier === 'premium';
-  const userKey = user?._id || user?.id || 'anon';
 
-  const [symbols, setSymbols] = useState([]);
+  const [cards, setCards] = useState([]);
   const [dataMap, setDataMap] = useState({});
   const [layout, setLayoutMode] = useState(() => { try { return localStorage.getItem('SCANR_layout') || 'grid'; } catch { return 'grid'; } });
   const [cellSize, setCellSize] = useState(160);
@@ -149,22 +154,29 @@ export default function Scanner() {
   const [drawings, setDrawings] = useState({});
   const [kimiCache, setKimiCache] = useState({});
   const [aiUsage, setAiUsage] = useState(null);
-  const [openSym, setOpenSym] = useState(null);
+  const [openCard, setOpenCard] = useState(null);
   const [search, setSearch] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
-  const [activeTimeframes, setActiveTimeframes] = useState([]);
-  const [activeTf, setActiveTf] = useState('1m');
-  const [tfDropdownOpen, setTfDropdownOpen] = useState(false);
-  const [tfLimitMsg, setTfLimitMsg] = useState(false);
+  const [addTf, setAddTf] = useState(DEFAULT_ADD_TF);
+  const [searchUniverse, setSearchUniverse] = useState(UNIVERSE);
+  const [notice, setNotice] = useState(null);
   const [sortDropdownOpen, setSortDropdownOpen] = useState(false);
   const [dragState, setDragState] = useState({ src: null, over: null });
   const [resizeTick, setResizeTick] = useState(0);
   const [loaded, setLoaded] = useState(false);
 
-  const symbolsRef = useRef(symbols);
+  const cardsRef = useRef(cards);
   const settingsLoadedRef = useRef(false);
+  const noticeTimerRef = useRef(null);
 
-  useEffect(() => { symbolsRef.current = symbols; }, [symbols]);
+  useEffect(() => { cardsRef.current = cards; }, [cards]);
+  useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
+
+  function showNotice(message) {
+    setNotice(message);
+    clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setNotice(null), 2600);
+  }
 
   // ── Boot: load every scanner-related settings doc once ─────────────
   useEffect(() => {
@@ -188,36 +200,41 @@ export default function Scanner() {
       if (s.slowLen) setSlowLen(s.slowLen);
       if (s.signalLen) setSignalLen(s.signalLen);
       if (s.activeSort) setActiveSort(s.activeSort);
-      setSymbols(s.symbols && s.symbols.length ? [...s.symbols] : [...DEFAULT_SYMBOLS]);
+      const hasSavedCards = Array.isArray(s.scannerCards);
+      const savedCards = hasSavedCards
+        ? s.scannerCards.filter((card) => card && card.id && card.symbol && SCANNER_TF_OPTIONS.some((opt) => opt.value === card.timeframe))
+        : [];
+      setCards(hasSavedCards ? savedCards : DEFAULT_SCANNER_CARDS.map((card) => ({ ...card })));
       if (Array.isArray(wl)) setWatchlist(wl);
       if (fv && typeof fv === 'object') setFilterVis(fv);
       if (ps && typeof ps === 'object') setPosSettings(ps);
       if (dr && typeof dr === 'object') setDrawings(dr);
       if (kc && typeof kc === 'object') setKimiCache(kc);
 
-      // Timeframe pills — scoped to this user, clipped to the free limit.
-      let tfs = null;
-      try {
-        const raw = localStorage.getItem(`scanner_timeframes:${userKey}`);
-        const parsed = raw ? JSON.parse(raw) : null;
-        if (Array.isArray(parsed)) tfs = parsed.filter((v) => SCANNER_TF_OPTIONS.some((o) => o.value === v));
-      } catch { /* ignore */ }
-      if (!tfs || !tfs.length) tfs = isPremium ? ['1h', '4h'] : ['1m', '3m', '15m'];
-      else if (!isPremium) tfs = tfs.slice(0, FREE_TIMEFRAME_LIMIT);
-      setActiveTimeframes(tfs);
-      setActiveTf(s.timeframe && tfs.includes(s.timeframe) ? s.timeframe : tfs[0]);
-
       settingsLoadedRef.current = true;
       setLoaded(true);
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPremium]);
+  }, []);
 
+  // Search the full Binance USD-M perpetual universe, not just the bundled list.
   useEffect(() => {
-    if (!activeTimeframes.length) return;
-    try { localStorage.setItem(`scanner_timeframes:${userKey}`, JSON.stringify(activeTimeframes)); } catch { /* ignore */ }
-  }, [activeTimeframes, userKey]);
+    let cancelled = false;
+    fetch('https://fapi.binance.com/fapi/v1/exchangeInfo')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.symbols) return;
+        const live = data.symbols
+          .filter((item) => item.status === 'TRADING' && item.contractType === 'PERPETUAL' && item.quoteAsset === 'USDT')
+          .map((item) => item.symbol);
+        if (live.length) {
+          setSearchUniverse([...new Set([...UNIVERSE, ...live])].sort());
+        }
+      })
+      .catch(() => { /* keep bundled universe */ });
+    return () => { cancelled = true; };
+  }, []);
 
   // AI daily-usage counter — dead endpoint upstream (see file header note);
   // fetch once and swallow the 404 so the button just never shows a counter.
@@ -228,13 +245,16 @@ export default function Scanner() {
   // ── Persist scanner settings whenever they change (post-boot) ──────
   useEffect(() => {
     if (!settingsLoadedRef.current) return;
+    const uniqueSymbols = [...new Set(cards.map((card) => card.symbol))];
     api.post('/api/settings', {
       rsiLen, fastLen, slowLen, signalLen, cellSize,
-      symbols, activeSymbols: symbols,
-      colors, visibility, priceType, activeSort, timeframe: activeTf,
+      symbols: uniqueSymbols,
+      activeSymbols: uniqueSymbols,
+      scannerCards: cards,
+      colors, visibility, priceType, activeSort,
     }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbols, colors, visibility, priceType, cellSize, rsiLen, fastLen, slowLen, signalLen, activeSort, activeTf]);
+  }, [cards, colors, visibility, priceType, cellSize, rsiLen, fastLen, slowLen, signalLen, activeSort]);
 
   // ── Data fetch loop ──────────────────────────────────────────────
   const fetchAndDraw = useCallback(async (sym, tf, rl, fa, slw, sig) => {
@@ -257,17 +277,25 @@ export default function Scanner() {
         rsiFullLen: rsiArr.length, macdFullLen: ml.length, flags,
         ohlcFull, rsiArr, macdArr: ml, signalArr: sl2, histArr: hl,
       };
-      setDataMap((prev) => ({ ...prev, [sym]: entry }));
+      setDataMap((prev) => ({ ...prev, [`${sym}:${tf}`]: entry }));
     } catch { /* silent — matches legacy fetchAndDraw's catch-all */ }
   }, []);
 
   useEffect(() => {
     if (!loaded) return;
-    const run = () => symbolsRef.current.forEach((sym) => fetchAndDraw(sym, activeTf, rsiLen, fastLen, slowLen, signalLen));
+    const run = () => {
+      const seen = new Set();
+      cardsRef.current.forEach((card) => {
+        const key = `${card.symbol}:${card.timeframe}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        fetchAndDraw(card.symbol, card.timeframe, rsiLen, fastLen, slowLen, signalLen);
+      });
+    };
     run();
     const id = setInterval(run, 20000);
     return () => clearInterval(id);
-  }, [loaded, activeTf, rsiLen, fastLen, slowLen, signalLen, fetchAndDraw]);
+  }, [loaded, rsiLen, fastLen, slowLen, signalLen, fetchAndDraw]);
 
   // Redraw cells on container resize (cell canvases read their own
   // offsetWidth/Height, which CSS — not this component — governs).
@@ -277,18 +305,36 @@ export default function Scanner() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // ── Symbol add/remove (search box) ──────────────────────────────
-  function addOrRemoveSymbol(sym) {
-    setSymbols((prev) => {
-      if (prev.includes(sym)) return prev.filter((s) => s !== sym);
-      fetchAndDraw(sym, activeTf, rsiLen, fastLen, slowLen, signalLen);
-      return [sym, ...prev];
-    });
+  // ── Card add/remove/timeframe (search box + per-card controls) ──
+  function addCard(symbol, timeframe = addTf) {
+    const tf = SCANNER_TF_OPTIONS.some((opt) => opt.value === timeframe) ? timeframe : DEFAULT_ADD_TF;
+    if (cardsRef.current.some((item) => item.symbol === symbol && item.timeframe === tf)) {
+      showNotice(`${symbol.replace('USDT', '')} ${tf} is already on the board`);
+      return;
+    }
+    const card = { id: newCardId(), symbol, timeframe: tf };
+    setCards((prev) => [card, ...prev]);
+    fetchAndDraw(symbol, tf, rsiLen, fastLen, slowLen, signalLen);
+    showNotice(`Added ${symbol.replace('USDT', '')} · ${getTimeframeLabel(tf)}`);
   }
 
-  function openModal(sym) {
-    setOpenSym(sym);
-    if (!dataMap[sym]) fetchAndDraw(sym, activeTf, rsiLen, fastLen, slowLen, signalLen);
+  function removeCard(cardId) {
+    setCards((prev) => prev.filter((card) => card.id !== cardId));
+    setOpenCard((current) => (current?.id === cardId ? null : current));
+  }
+
+  function updateCardTimeframe(cardId, timeframe) {
+    const card = cardsRef.current.find((item) => item.id === cardId);
+    if (!card || card.timeframe === timeframe) return;
+    setCards((prev) => prev.map((item) => (item.id === cardId ? { ...item, timeframe } : item)));
+    fetchAndDraw(card.symbol, timeframe, rsiLen, fastLen, slowLen, signalLen);
+  }
+
+  function openModal(cardId) {
+    const card = cardsRef.current.find((item) => item.id === cardId);
+    if (!card) return;
+    setOpenCard(card);
+    if (!dataMap[cardKey(card)]) fetchAndDraw(card.symbol, card.timeframe, rsiLen, fastLen, slowLen, signalLen);
   }
 
   function toggleWatchlist(sym) {
@@ -300,13 +346,14 @@ export default function Scanner() {
   }
 
   // ── Drag reorder (grid mode) ────────────────────────────────────
-  function handleDrop(dstSym) {
+  function handleDrop(dstId) {
     const src = dragState.src;
     setDragState({ src: null, over: null });
-    if (!src || src === dstSym) return;
-    setSymbols((prev) => {
+    if (!src || src === dstId) return;
+    setCards((prev) => {
       const arr = [...prev];
-      const si = arr.indexOf(src), di = arr.indexOf(dstSym);
+      const si = arr.findIndex((card) => card.id === src);
+      const di = arr.findIndex((card) => card.id === dstId);
       if (si < 0 || di < 0) return prev;
       arr.splice(si, 1);
       arr.splice(di, 0, src);
@@ -340,12 +387,12 @@ export default function Scanner() {
     api.del('/api/kimi-cache', { key: aiCacheKey(sym, tf) }).catch(() => {});
   }
 
-  // ── Derived: filtered + sorted symbol list, counts ──────────────
+  // ── Derived: filtered + sorted card list, counts ────────────────
   const counts = useMemo(() => {
     const c = { all: 0, ob: 0, os: 0, rdiv: 0, mxbull: 0, mxbear: 0, mdiv: 0, rsigolden: 0, rsideath: 0, watchlist: 0 };
-    symbols.forEach((sym) => {
-      if (watchlist.includes(sym)) c.watchlist++;
-      const d = dataMap[sym];
+    cards.forEach((card) => {
+      if (watchlist.includes(card.symbol)) c.watchlist++;
+      const d = dataMap[cardKey(card)];
       c.all++;
       if (!d || !d.flags) return;
       const f = d.flags;
@@ -359,58 +406,46 @@ export default function Scanner() {
       if (f.rsiDeath) c.rsideath++;
     });
     return c;
-  }, [symbols, dataMap, watchlist]);
+  }, [cards, dataMap, watchlist]);
 
-  const visibleSymbols = useMemo(() => {
-    const matching = symbols.filter((s) => matchesFilter(s, activeFilter, dataMap, watchlist));
+  const visibleCards = useMemo(() => {
+    const matching = cards.filter((card) => matchesFilter(card, activeFilter, dataMap, watchlist));
     const isDivFilter = activeFilter === 'rdiv' || activeFilter === 'mdiv';
-    if (activeSort !== 'default') return sortedSymbols(matching, activeSort, dataMap);
+    if (activeSort !== 'default') return sortedCards(matching, activeSort, dataMap);
     if (isDivFilter) {
-      const getAge = (sym) => {
-        const d = dataMap[sym]; if (!d || !d.flags) return Infinity;
+      const getAge = (card) => {
+        const d = dataMap[cardKey(card)]; if (!d || !d.flags) return Infinity;
         return activeFilter === 'rdiv' ? (d.flags.rdivAge ?? Infinity) : (d.flags.mdivAge ?? Infinity);
       };
       return [...matching].sort((a, b) => getAge(a) - getAge(b));
     }
     return matching;
-  }, [symbols, activeFilter, activeSort, dataMap, watchlist]);
+  }, [cards, activeFilter, activeSort, dataMap, watchlist]);
 
   // ── Search dropdown ─────────────────────────────────────────────
   const searchResults = useMemo(() => {
     const q = search.toUpperCase().replace('USDT', '').trim();
     if (!q) return [];
-    const starts = UNIVERSE.filter((s) => s.replace('USDT', '').startsWith(q));
-    const contains = UNIVERSE.filter((s) => !s.replace('USDT', '').startsWith(q) && s.replace('USDT', '').includes(q));
-    return [...starts, ...contains].slice(0, 40);
-  }, [search]);
+    return searchUniverse
+      .map((symbol) => {
+        const base = symbol.replace('USDT', '');
+        const rank = base === q ? 0 : base.startsWith(q) ? 1 : base.includes(q) ? 2 : 99;
+        return { symbol, rank };
+      })
+      .filter((item) => item.rank < 99)
+      .sort((a, b) => a.rank - b.rank || a.symbol.localeCompare(b.symbol))
+      .slice(0, 40)
+      .map((item) => item.symbol);
+  }, [search, searchUniverse]);
 
   function onSearchKeyDown(e) {
     if (e.key === 'Escape') { setSearchOpen(false); e.target.blur(); return; }
     if (e.key === 'Enter') {
-      let q = search.trim().toUpperCase();
-      if (!q) return;
-      if (!q.endsWith('USDT')) q += 'USDT';
-      addOrRemoveSymbol(q);
-      setSearch(''); setSearchOpen(false);
+      if (searchResults.length) {
+        addCard(searchResults[0], addTf);
+        setSearch(''); setSearchOpen(false);
+      }
     }
-  }
-
-  // ── Timeframe pills ──────────────────────────────────────────────
-  function selectTf(tf) {
-    if (tf === activeTf) return;
-    setActiveTf(tf);
-  }
-  function removeTf(tf) {
-    if (activeTimeframes.length <= 1) return;
-    setActiveTimeframes((prev) => prev.filter((x) => x !== tf));
-    if (activeTf === tf) setActiveTf((prevTf) => { const rest = activeTimeframes.filter((x) => x !== tf); return rest[0] || prevTf; });
-  }
-  function toggleTfInDropdown(tfVal) {
-    const isActive = activeTimeframes.includes(tfVal);
-    if (isActive) { removeTf(tfVal); return; }
-    if (!isPremium && activeTimeframes.length >= FREE_TIMEFRAME_LIMIT) { setTfLimitMsg(true); return; }
-    setActiveTimeframes((prev) => [...prev, tfVal]);
-    setTfLimitMsg(false);
   }
 
   const layoutRows = layout === 'list';
@@ -420,69 +455,59 @@ export default function Scanner() {
     try { localStorage.setItem('SCANR_layout', mode); } catch { /* ignore */ }
   }
 
-  const modalData = openSym ? dataMap[openSym] : null;
-  const modalInitialDrawObjs = openSym ? (drawings[openSym]?.[activeTf] || []) : [];
-  const modalAiCached = openSym ? (kimiCache[aiCacheKey(openSym, activeTf)] || null) : null;
+  const modalData = openCard ? dataMap[cardKey(openCard)] : null;
+  const modalInitialDrawObjs = openCard ? (drawings[openCard.symbol]?.[openCard.timeframe] || []) : [];
+  const modalAiCached = openCard ? (kimiCache[aiCacheKey(openCard.symbol, openCard.timeframe)] || null) : null;
 
   return (
-    <div className="wrap" onClick={() => { setSearchOpen(false); setTfDropdownOpen(false); setSortDropdownOpen(false); }}>
+    <div className="wrap" onClick={() => { setSearchOpen(false); setSortDropdownOpen(false); }}>
       <div className="header-row" style={{ padding: '0.65rem 1rem', display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-        <div className="search-wrap" onClick={(e) => e.stopPropagation()}>
+        <div className="search-wrap scanner-search-wrap" onClick={(e) => e.stopPropagation()}>
           <svg className="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
           <input
-            className="search-input" placeholder="Search coin…" autoComplete="off" spellCheck="false"
+            className="search-input" placeholder="Search coin to add…" autoComplete="off" spellCheck="false"
             value={search}
             onChange={(e) => { setSearch(e.target.value); setSearchOpen(true); }}
             onFocus={() => setSearchOpen(true)}
             onKeyDown={onSearchKeyDown}
           />
           {searchOpen && search.trim() && (
-            <div className="search-dropdown open">
+            <div className="search-dropdown scanner-search-dropdown open">
+              <div className="scanner-add-tf">
+                <span>Add at</span>
+                {SCANNER_TF_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value} type="button"
+                    className={`scanner-add-tf-btn${addTf === opt.value ? ' active' : ''}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setAddTf(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
               {searchResults.length === 0 && <div className="sd-empty">No results for &quot;{search}&quot;</div>}
               {searchResults.map((sym) => (
-                <div key={sym} className="sd-item" onMouseDown={(e) => { e.preventDefault(); setSearch(''); setSearchOpen(false); openModal(sym); }}>
-                  <span className="sd-sym">{sym.replace('USDT', '')}</span><span className="sd-sub">/USDT</span>
+                <div
+                  key={sym} className="sd-item scanner-sd-item"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    addCard(sym, addTf);
+                    setSearch('');
+                    setSearchOpen(false);
+                  }}
+                >
+                  <span className="sd-sym">{sym.replace('USDT', '')}<span className="sd-sub">/USDT</span></span>
+                  <span className="scanner-sd-add">+ Add {getTimeframeLabel(addTf)}</span>
                 </div>
               ))}
             </div>
           )}
         </div>
 
-        <div className="ctrl-box" onClick={(e) => e.stopPropagation()}>
-          <label>TF</label>
-          <div className="tf-picker">
-            <div className="tf-pills">
-              {activeTimeframes.map((tf) => (
-                <button key={tf} type="button" className={`tf-pill${tf === activeTf ? ' active' : ''}`} onClick={() => selectTf(tf)}>
-                  <span>{getTimeframeLabel(tf)}</span>
-                  <span className="tf-pill-remove" role="button" title="Remove" onClick={(e) => { e.stopPropagation(); removeTf(tf); }}>×</span>
-                </button>
-              ))}
-            </div>
-            <button type="button" className="tf-plus-btn" onClick={() => { setTfDropdownOpen((v) => !v); setTfLimitMsg(false); }}>+▼</button>
-            <div className={`tf-dropdown${tfDropdownOpen ? ' open' : ''}`}>
-              {SCANNER_TF_OPTIONS.map((opt) => {
-                const isActive = activeTimeframes.includes(opt.value);
-                const canAddMore = isPremium || activeTimeframes.length < FREE_TIMEFRAME_LIMIT;
-                const locked = !isPremium && !isActive && !canAddMore;
-                return (
-                  <div key={opt.value} className={`tf-option${isActive ? ' active' : ''}${locked ? ' locked' : ''}`} onClick={() => toggleTfInDropdown(opt.value)}>
-                    <span>{opt.label}</span>
-                    <span className="tf-opt-right">
-                      <span className="tf-opt-check">{isActive ? '✓' : ''}</span>
-                      <span>{locked ? '🔒' : ''}</span>
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-            {tfLimitMsg && (
-              <div className="tf-limit-tooltip" style={{ display: 'block' }}>
-                Free users can add up to 3 timeframes.<br />Upgrade to Premium for unlimited timeframes.<br />
-                <button type="button" className="tf-limit-upgrade" onClick={() => navigate('/pricing')}>Upgrade ⚡</button>
-              </div>
-            )}
-          </div>
+        <div className="scanner-board-meta">
+          <strong>{cards.length}</strong> chart{cards.length === 1 ? '' : 's'}
+          <span>each card has its own timeframe</span>
         </div>
 
         <div className="legend">
@@ -526,53 +551,86 @@ export default function Scanner() {
       </div>
 
       <div className={`grid-container${layoutRows ? ' list-mode' : ''}`}>
-        {visibleSymbols.map((sym) => (layoutRows ? (
-          <CoinRow key={sym} sym={sym} data={dataMap[sym]} starred={watchlist.includes(sym)} onOpen={openModal} onToggleWatchlist={toggleWatchlist} />
+        {visibleCards.map((card) => (layoutRows ? (
+          <CoinRow
+            key={card.id}
+            cardId={card.id}
+            sym={card.symbol}
+            timeframe={card.timeframe}
+            timeframeOptions={SCANNER_TF_OPTIONS}
+            data={dataMap[cardKey(card)]}
+            starred={watchlist.includes(card.symbol)}
+            onOpen={openModal}
+            onToggleWatchlist={toggleWatchlist}
+            onTimeframeChange={updateCardTimeframe}
+            onRemove={removeCard}
+          />
         ) : (
           <CoinCell
-            key={sym} sym={sym} data={dataMap[sym]} cellSize={cellSize} colors={colors} visibility={visibility}
-            priceType={priceType} tfLabel={getTimeframeLabel(activeTf)} starred={watchlist.includes(sym)} resizeTick={resizeTick}
-            onOpen={openModal} onToggleWatchlist={toggleWatchlist}
-            onDragStart={(s) => setDragState({ src: s, over: null })}
-            onDragOver={(s) => setDragState((prev) => (prev.src && prev.src !== s ? { ...prev, over: s } : prev))}
-            onDragLeave={(s) => setDragState((prev) => (prev.over === s ? { ...prev, over: null } : prev))}
+            key={card.id}
+            cardId={card.id}
+            sym={card.symbol}
+            timeframe={card.timeframe}
+            timeframeOptions={SCANNER_TF_OPTIONS}
+            data={dataMap[cardKey(card)]}
+            cellSize={cellSize}
+            colors={colors}
+            visibility={visibility}
+            priceType={priceType}
+            tfLabel={getTimeframeLabel(card.timeframe)}
+            starred={watchlist.includes(card.symbol)}
+            resizeTick={resizeTick}
+            onOpen={openModal}
+            onToggleWatchlist={toggleWatchlist}
+            onTimeframeChange={updateCardTimeframe}
+            onRemove={removeCard}
+            onDragStart={(id) => setDragState({ src: id, over: null })}
+            onDragOver={(id) => setDragState((prev) => (prev.src && prev.src !== id ? { ...prev, over: id } : prev))}
+            onDragLeave={(id) => setDragState((prev) => (prev.over === id ? { ...prev, over: null } : prev))}
             onDrop={handleDrop}
             onDragEnd={() => setDragState({ src: null, over: null })}
             dragState={dragState}
           />
         )))}
-        {!symbols.length && (
+        {!cards.length && (
           <div style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
-            No coins selected — add some from the search box above, or in Settings → Coins.
+            No charts on the board — search for a coin above and add it.
+          </div>
+        )}
+        {cards.length > 0 && visibleCards.length === 0 && (
+          <div style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
+            No cards match this filter.
           </div>
         )}
       </div>
 
-      {openSym && (
+      {openCard && (
         <CoinModal
-          key={openSym}
-          sym={openSym}
+          key={`${openCard.symbol}:${openCard.timeframe}`}
+          sym={openCard.symbol}
           data={modalData}
-          timeframe={activeTf}
-          tfLabel={getTimeframeLabel(activeTf)}
+          timeframe={openCard.timeframe}
+          tfLabel={getTimeframeLabel(openCard.timeframe)}
           colors={colors}
           priceType={priceType}
           rsiLen={rsiLen} fastLen={fastLen} slowLen={slowLen} signalLen={signalLen}
           posSettings={posSettings}
-          starred={watchlist.includes(openSym)}
+          starred={watchlist.includes(openCard.symbol)}
           onToggleWatchlist={toggleWatchlist}
           initialDrawObjs={modalInitialDrawObjs}
-          onSaveDrawing={(objs) => saveDrawing(openSym, activeTf, objs)}
+          onSaveDrawing={(objs) => saveDrawing(openCard.symbol, openCard.timeframe, objs)}
           aiUsage={aiUsage}
           onAiUsageChange={setAiUsage}
           aiCached={modalAiCached}
-          onAiCacheSet={(value) => aiCacheSet(openSym, activeTf, value)}
-          onAiCacheClear={() => aiCacheClear(openSym, activeTf)}
+          onAiCacheSet={(value) => aiCacheSet(openCard.symbol, openCard.timeframe, value)}
+          onAiCacheClear={() => aiCacheClear(openCard.symbol, openCard.timeframe)}
           hasBybitCreds={hasCreds}
           navigate={navigate}
-          onClose={() => setOpenSym(null)}
+          onClose={() => setOpenCard(null)}
         />
       )}
+
+      {notice && <div className="scanner-notice">{notice}</div>}
     </div>
   );
 }

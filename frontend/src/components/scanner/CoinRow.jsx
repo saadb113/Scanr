@@ -1,5 +1,8 @@
 // List-mode coin row — ported from buildRowHtml()/makeRow() in public/js/app.js.
-export default function CoinRow({ sym, data, starred, onOpen, onToggleWatchlist }) {
+export default function CoinRow({
+  cardId, sym, timeframe, timeframeOptions, data, starred,
+  onOpen, onToggleWatchlist, onTimeframeChange, onRemove,
+}) {
   const ohlc = data?.ohlc || [];
   const closes = ohlc.map((c) => c[3]);
   const price = closes.length ? closes[closes.length - 1] : 0;
@@ -27,8 +30,22 @@ export default function CoinRow({ sym, data, starred, onOpen, onToggleWatchlist 
   if (f.rsiDeath) tags.push(['#c0392b', '#fff', 'D✦']);
 
   return (
-    <div className="list-row" data-symbol={sym} onClick={() => onOpen(sym)}>
+    <div
+      className="list-row"
+      data-symbol={sym}
+      data-card-id={cardId}
+      onClick={(e) => { if (!e.target.closest('.scanner-row-tf')) onOpen(cardId); }}
+    >
       <div className="lr-sym">{sym.replace('USDT', '')}</div>
+      <select
+        className="scanner-row-tf"
+        value={timeframe}
+        title="Timeframe for this card"
+        onClick={(e) => e.stopPropagation()}
+        onChange={(e) => onTimeframeChange(cardId, e.target.value)}
+      >
+        {timeframeOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+      </select>
       <div className="lr-price">{priceStr}</div>
       <div className="lr-pct" style={{ color: pctCol }}>{price ? `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%` : '—'}</div>
       <div className="lr-stat"><span className="lr-label">RSI</span><span className="lr-rsi">{rsi != null ? rsi.toFixed(1) : '—'}</span></div>
@@ -44,6 +61,15 @@ export default function CoinRow({ sym, data, starred, onOpen, onToggleWatchlist 
         title="Watchlist"
         onClick={(e) => { e.stopPropagation(); onToggleWatchlist(sym); }}
       >★</button>
+      <button
+        type="button"
+        className="scanner-row-remove"
+        title="Remove card"
+        aria-label={`Remove ${sym} ${timeframe} card`}
+        onClick={(e) => { e.stopPropagation(); onRemove(cardId); }}
+      >
+        ×
+      </button>
     </div>
   );
 }
