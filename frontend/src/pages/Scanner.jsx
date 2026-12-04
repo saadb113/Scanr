@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
-import { useBybitCreds } from '../hooks/useBybitCreds';
 import { fetchBinanceKlines } from '../utils/bybit';
 import { calcRSI, calcMACD, detectSignals } from '../utils/scannerIndicators';
 import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
-import CoinModal from '../components/scanner/CoinModal';
+import CoinChartModal from '../components/scanner/CoinChartModal';
 import './Scanner.css';
 
 // Scanner — the core free+premium product page (not premium-gated, confirmed
@@ -17,11 +16,9 @@ import './Scanner.css';
 //   - A full duplicate "Settings" panel overlay — dead weight now that
 //     Settings is its own React route (/settings).
 //   - A full duplicate Bybit Trading Terminal overlay — Terminal is its own
-//     React route (/terminal); this page links out to it instead (see
-//     CoinModal's "Trade on Bybit" and "More Details" buttons).
+//     React route (/terminal); the expanded chart links out to it instead.
 //
-// Backend-gap notes (see CoinModal.jsx / useAiAnalysis.js for the same gap
-// documented elsewhere in this migration):
+// Backend-gap notes:
 //   - GET /api/proxy/binance (klines/ticker/exchangeInfo proxy) does not
 //     exist in server.js. The legacy page's entire grid silently showed
 //     nothing but placeholders because every fetchAndDraw() call 404'd and
@@ -30,16 +27,12 @@ import './Scanner.css';
 //     fetchBinanceKlines), the same fix already applied for Terminal/
 //     Coin-Detail/Setups/Strategy — this actually RESTORES working data
 //     instead of reproducing the (fully broken) production behavior.
-//   - GET /api/analysis/usage (daily free-tier AI usage counter) does not
-//     exist either. We reproduce that exact (inert) behavior: the usage
-//     fetch 404s, aiUsage stays null, and the "N/3" counter / limit block
-//     never activate — same as production today.
 //
 // Scanner v2 layout: design-v2/scanner.html mirrored with the real data flow —
 // `scn-toolbar`, `scn-filters`, a responsive `scn-grid`, and `.coin-cell`
-// cards. Cards are candlestick/line price + volume only; RSI/MACD live in the
-// expanded coin modal, matching the v2 direction. Per-card timeframes, search
-// add/remove, drag reorder and watchlist are all preserved.
+// cards. Cards are candlestick/line price + volume only; the expanded coin
+// modal is a backtesting-style chart window with a link to Terminal. Per-card
+// timeframes, search add/remove, drag reorder and watchlist are all preserved.
 
 const SCANNER_TF_OPTIONS = [
   { value: '1m', label: '1m' }, { value: '3m', label: '3m' }, { value: '5m', label: '5m' },
@@ -57,13 +50,8 @@ const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', mac
 const cardKey = (card) => `${card.symbol}:${card.timeframe}`;
 const newCardId = () => `card_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-const QUICK_TFS = ['5m', '15m', '1h', '4h'];
 const SCANNER_FILTERS = [
   { id: 'all', label: 'All' },
-  { id: 'ob', label: 'Overbought' },
-  { id: 'os', label: 'Oversold' },
-  { id: 'div', label: 'Divergence' },
-  { id: 'gold', label: 'Golden Cross' },
   { id: 'watchlist', label: 'Watchlist', star: true },
 ];
 
@@ -73,29 +61,15 @@ const SORTS = [
   { id: 'za', label: 'Z → A', short: 'Z→A' },
   { id: 'price-hi', label: 'Price High → Low', short: 'Price↓' },
   { id: 'price-lo', label: 'Price Low → High', short: 'Price↑' },
-  { id: 'rsi-hi', label: 'RSI High → Low', short: 'RSI↓' },
-  { id: 'rsi-lo', label: 'RSI Low → High', short: 'RSI↑' },
-  { id: 'macd-hi', label: 'MACD High → Low', short: 'MACD↓' },
-  { id: 'macd-lo', label: 'MACD Low → High', short: 'MACD↑' },
-  { id: 'div-age', label: 'Div Age (freshest)', short: 'Div Fresh' },
 ];
 
 function getTimeframeLabel(v) {
   return SCANNER_TF_OPTIONS.find((o) => o.value === v)?.label || v;
 }
 
-function matchesFilter(card, activeFilter, dataMap, watchlist) {
-  if (activeFilter === 'all') return true;
+function matchesFilter(card, activeFilter, watchlist) {
   if (activeFilter === 'watchlist') return watchlist.includes(card.symbol);
-  const d = dataMap[cardKey(card)]; if (!d || !d.flags) return false;
-  const f = d.flags;
-  switch (activeFilter) {
-    case 'ob': return f.ob;
-    case 'os': return f.os;
-    case 'div': return f.rdivBull || f.rdivBear || f.mdivBull || f.mdivBear;
-    case 'gold': return f.rsiGolden;
-    default: return true;
-  }
+  return true;
 }
 
 function sortedCards(list, activeSort, dataMap) {
@@ -107,15 +81,6 @@ function sortedCards(list, activeSort, dataMap) {
       case 'za': return b.symbol.localeCompare(a.symbol) || b.timeframe.localeCompare(a.timeframe);
       case 'price-hi': return (db?.price || 0) - (da?.price || 0);
       case 'price-lo': return (da?.price || 0) - (db?.price || 0);
-      case 'rsi-hi': return (db?.rsi?.at(-1) ?? -1) - (da?.rsi?.at(-1) ?? -1);
-      case 'rsi-lo': return (da?.rsi?.at(-1) ?? 999) - (db?.rsi?.at(-1) ?? 999);
-      case 'macd-hi': return (db?.macd?.at(-1) ?? -Infinity) - (da?.macd?.at(-1) ?? -Infinity);
-      case 'macd-lo': return (da?.macd?.at(-1) ?? Infinity) - (db?.macd?.at(-1) ?? Infinity);
-      case 'div-age': {
-        const ageA = Math.min(da?.flags?.rdivAge ?? Infinity, da?.flags?.mdivAge ?? Infinity);
-        const ageB = Math.min(db?.flags?.rdivAge ?? Infinity, db?.flags?.mdivAge ?? Infinity);
-        return ageA - ageB;
-      }
       default: return 0;
     }
   });
@@ -123,7 +88,6 @@ function sortedCards(list, activeSort, dataMap) {
 
 export default function Scanner() {
   const navigate = useNavigate();
-  const { hasCreds } = useBybitCreds();
 
   const [cards, setCards] = useState([]);
   const [dataMap, setDataMap] = useState({});
@@ -136,10 +100,6 @@ export default function Scanner() {
   const [activeFilter, setActiveFilter] = useState('all');
   const [activeSort, setActiveSort] = useState('default');
   const [watchlist, setWatchlist] = useState([]);
-  const [posSettings, setPosSettings] = useState({});
-  const [drawings, setDrawings] = useState({});
-  const [kimiCache, setKimiCache] = useState({});
-  const [aiUsage, setAiUsage] = useState(null);
   const [openCard, setOpenCard] = useState(null);
   const [search, setSearch] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -169,12 +129,9 @@ export default function Scanner() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [s, wl, ps, dr, kc] = await Promise.all([
+      const [s, wl] = await Promise.all([
         api.get('/api/settings').catch(() => ({})),
         api.get('/api/watchlist').catch(() => []),
-        api.get('/api/pos-settings').catch(() => ({})),
-        api.get('/api/drawings').catch(() => ({})),
-        api.get('/api/kimi-cache').catch(() => ({})),
       ]);
       if (cancelled) return;
       if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
@@ -190,9 +147,6 @@ export default function Scanner() {
         : [];
       setCards(hasSavedCards ? savedCards : DEFAULT_SCANNER_CARDS.map((card) => ({ ...card })));
       if (Array.isArray(wl)) setWatchlist(wl);
-      if (ps && typeof ps === 'object') setPosSettings(ps);
-      if (dr && typeof dr === 'object') setDrawings(dr);
-      if (kc && typeof kc === 'object') setKimiCache(kc);
 
       settingsLoadedRef.current = true;
       setLoaded(true);
@@ -219,12 +173,6 @@ export default function Scanner() {
     return () => { cancelled = true; };
   }, []);
 
-  // AI daily-usage counter — dead endpoint upstream (see file header note);
-  // fetch once and swallow the 404 so the button just never shows a counter.
-  useEffect(() => {
-    api.get('/api/analysis/usage').then(setAiUsage).catch(() => setAiUsage(null));
-  }, []);
-
   // ── Persist scanner settings whenever they change (post-boot) ──────
   useEffect(() => {
     if (!settingsLoadedRef.current) return;
@@ -249,6 +197,7 @@ export default function Scanner() {
       const lows = klines.map((k) => parseFloat(k[3]));
       const closes = klines.map((k) => parseFloat(k[4]));
       const volumes = klines.map((k) => parseFloat(k[5]));
+      const times = klines.map((k) => Math.floor(Number(k[0]) / 1000));
       const price = closes[closes.length - 1];
       const rsiArr = calcRSI(closes, rl);
       const { ml, sl2, hl } = calcMACD(closes, fa, slw, sig);
@@ -256,10 +205,11 @@ export default function Scanner() {
       const ohlcFull = klines.map((k) => [parseFloat(k[1]), parseFloat(k[2]), parseFloat(k[3]), parseFloat(k[4])]);
       const flags = detectSignals(highs, lows, closes, rsiArr, ml, sl2, hl);
       const entry = {
-        price, ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N),
+        price, ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N), times: times.slice(-N),
         rsi: rsiArr.slice(-N), macd: ml.slice(-N), signal: sl2.slice(-N), hist: hl.slice(-N),
         rsiFullLen: rsiArr.length, macdFullLen: ml.length, flags,
-        ohlcFull, rsiArr, macdArr: ml, signalArr: sl2, histArr: hl,
+        ohlcFull, volumeFull: volumes, timesFull: times,
+        rsiArr, macdArr: ml, signalArr: sl2, histArr: hl,
       };
       setDataMap((prev) => ({ ...prev, [`${sym}:${tf}`]: entry }));
     } catch { /* silent — matches legacy fetchAndDraw's catch-all */ }
@@ -380,60 +330,19 @@ export default function Scanner() {
     setDragState({ src: null, over: null });
   }
 
-  // ── Drawings persistence ─────────────────────────────────────────
-  function saveDrawing(sym, tf, objs) {
-    setDrawings((prev) => {
-      const next = { ...prev };
-      if (objs && objs.length) next[sym] = { ...(next[sym] || {}), [tf]: objs };
-      else if (next[sym]) {
-        const symDrawings = { ...next[sym] };
-        delete symDrawings[tf];
-        if (Object.keys(symDrawings).length) next[sym] = symDrawings; else delete next[sym];
-      }
-      return next;
-    });
-    api.post(`/api/drawings/${sym}/${tf}`, { objs: objs || [] }).catch(() => {});
-  }
-
-  // ── AI result cache ──────────────────────────────────────────────
-  function aiCacheKey(sym, tf) { return `${sym}:${tf}`; }
-  function aiCacheSet(sym, tf, value) {
-    setKimiCache((prev) => ({ ...prev, [aiCacheKey(sym, tf)]: value }));
-    api.post('/api/kimi-cache', { key: aiCacheKey(sym, tf), value }).catch(() => {});
-  }
-  function aiCacheClear(sym, tf) {
-    setKimiCache((prev) => { const next = { ...prev }; delete next[aiCacheKey(sym, tf)]; return next; });
-    api.del('/api/kimi-cache', { key: aiCacheKey(sym, tf) }).catch(() => {});
-  }
-
   // ── Derived: filtered + sorted card list, counts ────────────────
   const counts = useMemo(() => {
-    const c = { all: 0, ob: 0, os: 0, div: 0, gold: 0, watchlist: 0 };
+    const c = { all: 0, watchlist: 0 };
     cards.forEach((card) => {
       if (watchlist.includes(card.symbol)) c.watchlist++;
-      const d = dataMap[cardKey(card)];
       c.all++;
-      if (!d || !d.flags) return;
-      const f = d.flags;
-      if (f.ob) c.ob++;
-      if (f.os) c.os++;
-      if (f.rdivBull || f.rdivBear || f.mdivBull || f.mdivBear) c.div++;
-      if (f.rsiGolden) c.gold++;
     });
     return c;
-  }, [cards, dataMap, watchlist]);
+  }, [cards, watchlist]);
 
   const visibleCards = useMemo(() => {
-    const matching = cards.filter((card) => matchesFilter(card, activeFilter, dataMap, watchlist));
-    if (activeSort !== 'default') return sortedCards(matching, activeSort, dataMap);
-    if (activeFilter === 'div') {
-      const getAge = (card) => {
-        const d = dataMap[cardKey(card)]; if (!d || !d.flags) return Infinity;
-        return Math.min(d.flags.rdivAge ?? Infinity, d.flags.mdivAge ?? Infinity);
-      };
-      return [...matching].sort((a, b) => getAge(a) - getAge(b));
-    }
-    return matching;
+    const matching = cards.filter((card) => matchesFilter(card, activeFilter, watchlist));
+    return activeSort === 'default' ? matching : sortedCards(matching, activeSort, dataMap);
   }, [cards, activeFilter, activeSort, dataMap, watchlist]);
 
   // ── Search dropdown ─────────────────────────────────────────────
@@ -463,8 +372,6 @@ export default function Scanner() {
   }
 
   const modalData = openCard ? dataMap[cardKey(openCard)] : null;
-  const modalInitialDrawObjs = openCard ? (drawings[openCard.symbol]?.[openCard.timeframe] || []) : [];
-  const modalAiCached = openCard ? (kimiCache[aiCacheKey(openCard.symbol, openCard.timeframe)] || null) : null;
 
   return (
     <div className="page-shell page-shell-wide scn-page" onClick={() => setSearchOpen(false)}>
@@ -518,25 +425,6 @@ export default function Scanner() {
               ))}
             </div>
           )}
-        </div>
-
-        <div className="divider-v" />
-
-        <div className="scn-tf-group" aria-label="Timeframe for newly added cards">
-          {QUICK_TFS.map((timeframe) => (
-            <button
-              key={timeframe}
-              type="button"
-              className={`pill${addTf === timeframe ? ' active' : ''}`}
-              title={`Add new cards at ${timeframe}`}
-              onClick={() => setAddTf(timeframe)}
-            >
-              {timeframe}
-            </button>
-          ))}
-          <button type="button" className="pill" style={{ borderStyle: 'dashed' }} onClick={() => searchInputRef.current?.focus()}>
-            + Add
-          </button>
         </div>
 
         <div className="divider-v" />
@@ -645,29 +533,13 @@ export default function Scanner() {
       </div>
 
       {openCard && (
-        <CoinModal
+        <CoinChartModal
           key={`${openCard.symbol}:${openCard.timeframe}`}
           sym={openCard.symbol}
           data={modalData}
           timeframe={openCard.timeframe}
-          tfLabel={getTimeframeLabel(openCard.timeframe)}
           timeframeOptions={SCANNER_TF_OPTIONS}
           onTimeframeChange={(timeframe) => updateCardTimeframe(openCard.id, timeframe)}
-          colors={colors}
-          priceType={priceType}
-          rsiLen={rsiLen} fastLen={fastLen} slowLen={slowLen} signalLen={signalLen}
-          posSettings={posSettings}
-          starred={watchlist.includes(openCard.symbol)}
-          onToggleWatchlist={toggleWatchlist}
-          initialDrawObjs={modalInitialDrawObjs}
-          onSaveDrawing={(objs) => saveDrawing(openCard.symbol, openCard.timeframe, objs)}
-          aiUsage={aiUsage}
-          onAiUsageChange={setAiUsage}
-          aiCached={modalAiCached}
-          onAiCacheSet={(value) => aiCacheSet(openCard.symbol, openCard.timeframe, value)}
-          onAiCacheClear={() => aiCacheClear(openCard.symbol, openCard.timeframe)}
-          hasBybitCreds={hasCreds}
-          navigate={navigate}
           onClose={() => setOpenCard(null)}
         />
       )}
