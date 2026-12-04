@@ -154,6 +154,7 @@ export default function Scanner() {
   const settingsLoadedRef = useRef(false);
   const noticeTimerRef = useRef(null);
   const searchInputRef = useRef(null);
+  const dragOriginRef = useRef(null);
 
   useEffect(() => { cardsRef.current = cards; }, [cards]);
   useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
@@ -330,20 +331,53 @@ export default function Scanner() {
   }
 
   // ── Drag reorder (grid mode) ────────────────────────────────────
-  function handleDrop(dstId) {
+  // Reorder while the pointer is over a card so the dragged card visibly
+  // takes that slot and the card that was there shifts to the next slot.
+  function handleDragOver(dstId) {
     const src = dragState.src;
-    setDragState({ src: null, over: null });
-    if (!src || src === dstId) return;
+    if (!src) return;
+    if (src === dstId) {
+      setDragState((prev) => (prev.over === dstId ? prev : { ...prev, over: dstId }));
+      return;
+    }
+    if (dragState.over === dstId) return;
+    setDragState((prev) => ({ ...prev, over: dstId }));
     setCards((prev) => {
+      const si = prev.findIndex((card) => card.id === src);
+      const di = prev.findIndex((card) => card.id === dstId);
+      if (si < 0 || di < 0 || si === di) return prev;
+      const forward = si < di;
       const arr = [...prev];
-      const si = arr.findIndex((card) => card.id === src);
-      if (si < 0) return prev;
       const [moved] = arr.splice(si, 1);
-      const di = arr.findIndex((card) => card.id === dstId);
-      if (di < 0) return prev;
-      arr.splice(di, 0, moved);
+      const targetIndex = arr.findIndex((card) => card.id === dstId);
+      if (targetIndex < 0) return prev;
+      // Forward drags land the card at the hovered card's slot; backward
+      // drags land it before the hovered card. Either way the hovered card
+      // shifts one place to make room instead of the dragged card jumping
+      // to the far side of it.
+      arr.splice(forward ? targetIndex + 1 : targetIndex, 0, moved);
       return arr;
     });
+  }
+
+  function handleDrop() {
+    // The grid has already been reordered during drag-over.
+    dragOriginRef.current = null;
+    setDragState({ src: null, over: null });
+  }
+
+  function handleDragStart(id) {
+    dragOriginRef.current = cardsRef.current.map((card) => ({ ...card }));
+    setDragState({ src: id, over: null });
+  }
+
+  function handleDragEnd() {
+    // Dropping outside a card (or pressing Escape) restores the prior order.
+    if (dragOriginRef.current) {
+      setCards(dragOriginRef.current);
+      dragOriginRef.current = null;
+    }
+    setDragState({ src: null, over: null });
   }
 
   // ── Drawings persistence ─────────────────────────────────────────
@@ -586,11 +620,11 @@ export default function Scanner() {
             onTimeframeChange={updateCardTimeframe}
             onRemove={removeCard}
             onOpenTerminal={(symbol) => navigate(`/terminal?symbol=${encodeURIComponent(symbol)}`)}
-            onDragStart={(id) => setDragState({ src: id, over: null })}
-            onDragOver={(id) => setDragState((prev) => (prev.src && prev.src !== id ? { ...prev, over: id } : prev))}
+            onDragStart={handleDragStart}
+            onDragOver={handleDragOver}
             onDragLeave={(id) => setDragState((prev) => (prev.over === id ? { ...prev, over: null } : prev))}
             onDrop={handleDrop}
-            onDragEnd={() => setDragState({ src: null, over: null })}
+            onDragEnd={handleDragEnd}
             dragState={dragState}
           />
         ))}
