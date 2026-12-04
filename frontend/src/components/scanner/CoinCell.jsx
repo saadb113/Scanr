@@ -16,7 +16,6 @@ export default function CoinCell({
   onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState,
 }) {
   const canvasRef = useRef(null);
-  const dragGhostRef = useRef(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -57,32 +56,21 @@ export default function CoinCell({
     event.stopPropagation();
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData('text/plain', cardId);
-    dragGhostRef.current?.remove();
-    dragGhostRef.current = null;
 
-    // Never let the browser capture the card's canvas as the drag image —
-    // Chrome renders that ghost as a large black rectangle. Use a small chip.
+    // Use the card header as the drag image. Using the whole card captures the
+    // canvas and Chrome paints it as a large black rectangle; using the header
+    // keeps the preview small, visible and attached to the cursor.
     if (typeof event.dataTransfer.setDragImage === 'function') {
-      const ghost = document.createElement('div');
-      ghost.textContent = `${sym.replace('USDT', '')} · ${timeframe}`;
-      ghost.style.cssText = [
-        'position:fixed', 'top:-1000px', 'left:-1000px', 'z-index:-1',
-        'padding:7px 11px', 'border:1px solid rgba(255,255,255,0.14)',
-        'border-radius:8px', 'background:#14171f', 'color:#f4f7fc',
-        'font:700 12px Inter,sans-serif', 'pointer-events:none',
-        'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
-      ].join(';');
-      document.body.appendChild(ghost);
-      dragGhostRef.current = ghost;
-      event.dataTransfer.setDragImage(ghost, 14, 14);
+      const dragImage = event.currentTarget.querySelector('.cell-head')
+        || event.currentTarget.querySelector('.cell-sym')
+        || event.currentTarget;
+      event.dataTransfer.setDragImage(dragImage, 12, 10);
     }
 
     onDragStart(cardId);
   }
 
   function handleDragEnd() {
-    dragGhostRef.current?.remove();
-    dragGhostRef.current = null;
     onDragEnd();
   }
 
