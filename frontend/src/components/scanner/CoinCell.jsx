@@ -16,6 +16,7 @@ export default function CoinCell({
   onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState,
 }) {
   const canvasRef = useRef(null);
+  const dragGhostRef = useRef(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -52,6 +53,39 @@ export default function CoinCell({
     onOpen(cardId);
   }
 
+  function handleDragStart(event) {
+    event.stopPropagation();
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', cardId);
+    dragGhostRef.current?.remove();
+    dragGhostRef.current = null;
+
+    // Never let the browser capture the card's canvas as the drag image —
+    // Chrome renders that ghost as a large black rectangle. Use a small chip.
+    if (typeof event.dataTransfer.setDragImage === 'function') {
+      const ghost = document.createElement('div');
+      ghost.textContent = `${sym.replace('USDT', '')} · ${timeframe}`;
+      ghost.style.cssText = [
+        'position:fixed', 'top:-1000px', 'left:-1000px', 'z-index:-1',
+        'padding:7px 11px', 'border:1px solid rgba(255,255,255,0.14)',
+        'border-radius:8px', 'background:#14171f', 'color:#f4f7fc',
+        'font:700 12px Inter,sans-serif', 'pointer-events:none',
+        'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
+      ].join(';');
+      document.body.appendChild(ghost);
+      dragGhostRef.current = ghost;
+      event.dataTransfer.setDragImage(ghost, 14, 14);
+    }
+
+    onDragStart(cardId);
+  }
+
+  function handleDragEnd() {
+    dragGhostRef.current?.remove();
+    dragGhostRef.current = null;
+    onDragEnd();
+  }
+
   return (
     <div
       className={`coin-cell${isFlagged ? ' flagged' : ''}${isDragSrc ? ' is-dragging' : ''}${isDragOver ? ' drag-over' : ''}`}
@@ -66,15 +100,11 @@ export default function CoinCell({
         if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openCard(); }
       }}
-      onDragStart={(event) => {
-        event.dataTransfer.effectAllowed = 'move';
-        event.dataTransfer.setData('text/plain', cardId);
-        onDragStart(cardId);
-      }}
+      onDragStart={handleDragStart}
       onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; onDragOver(cardId); }}
       onDragLeave={() => onDragLeave(cardId)}
       onDrop={(event) => { event.preventDefault(); onDrop(cardId); }}
-      onDragEnd={onDragEnd}
+      onDragEnd={handleDragEnd}
     >
       <div className="cell-head">
         <span className="cell-sym">
@@ -112,7 +142,7 @@ export default function CoinCell({
         ))}
       </div>
 
-      <div className="cell-actions" aria-label={`${sym.replace('USDT', '')} actions`}>
+      <div className="cell-actions" aria-label={`${sym.replace('USDT', '')} actions`} onDragStart={(event) => event.stopPropagation()}>
         <button
           type="button"
           className={`cell-action watchlist${starred ? ' active' : ''}`}

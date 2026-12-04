@@ -337,10 +337,11 @@ export default function Scanner() {
     setCards((prev) => {
       const arr = [...prev];
       const si = arr.findIndex((card) => card.id === src);
+      if (si < 0) return prev;
+      const [moved] = arr.splice(si, 1);
       const di = arr.findIndex((card) => card.id === dstId);
-      if (si < 0 || di < 0) return prev;
-      arr.splice(si, 1);
-      arr.splice(di, 0, src);
+      if (di < 0) return prev;
+      arr.splice(di, 0, moved);
       return arr;
     });
   }
