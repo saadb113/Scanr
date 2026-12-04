@@ -103,6 +103,8 @@
   cursor: pointer;
 }
 .scn-result:hover { background: var(--bg-elevated); border-color: var(--border-default); }
+.scn-result:disabled { opacity: 0.55; cursor: not-allowed; }
+.scn-result:disabled:hover { background: transparent; border-color: transparent; }
 .scn-result-sym { font: 700 var(--text-sm) var(--font-mono); }
 .scn-result-sym small { margin-left: 2px; color: var(--text-tertiary); font-weight: 500; }
 .scn-result-add { color: var(--signal-300); font-size: 10px; font-weight: 700; white-space: nowrap; }
@@ -163,6 +165,13 @@
   background: rgba(255, 255, 255, 0.14);
   font-size: 10px;
 }
+.scn-board-count {
+  margin-left: auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.scn-board-count strong { color: var(--text-secondary); font-family: var(--font-mono); }
 .scn-filters .pill.all.active { background: var(--scn-blue); color: #fff; }
 .pill.wl.active { background: var(--warn-500); color: #241300; }
 
@@ -545,6 +554,16 @@
   color: var(--text-tertiary);
   font-size: var(--text-sm);
   pointer-events: none;
+}
+.coin-chart-loading {
+  width: min(420px, 90vw);
+  padding: var(--space-8);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  text-align: center;
+  font-size: var(--text-sm);
 }
 @media (max-width: 900px) {
   .coin-chart-modal { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border: none; border-radius: 0; }

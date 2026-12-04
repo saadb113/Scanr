@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { fetchBinanceKlines } from '../utils/bybit';
 import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
-import CoinChartModal from '../components/scanner/CoinChartModal';
 import './Scanner.css';
+
+const CoinChartModal = lazy(() => import('../components/scanner/CoinChartModal'));
 
 // Scanner — the core free+premium product page (not premium-gated, confirmed
 // by the absence of data-premium-page/enforcePremiumAccess in the legacy
@@ -39,6 +40,7 @@ const SCANNER_TF_OPTIONS = [
   { value: '2h', label: '2h' }, { value: '4h', label: '4h' }, { value: '1d', label: '1D' }, { value: '1w', label: '1W' },
 ];
 const DEFAULT_ADD_TF = '15m';
+const MAX_SCANNER_CARDS = 35;
 const MAIN_SCANNER_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'ADAUSDT', 'LINKUSDT'];
 const DEFAULT_SCANNER_CARDS = MAIN_SCANNER_SYMBOLS.map((symbol, index) => ({
   id: `card_default_${symbol}_${index}`,
@@ -111,6 +113,8 @@ export default function Scanner() {
   const noticeTimerRef = useRef(null);
   const searchInputRef = useRef(null);
   const dragOriginRef = useRef(null);
+  const inflightRef = useRef(new Set());
+  const refreshRunningRef = useRef(false);
 
   useEffect(() => { cardsRef.current = cards; }, [cards]);
   useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
@@ -137,7 +141,7 @@ export default function Scanner() {
       const savedCards = hasSavedCards
         ? s.scannerCards.filter((card) => card && card.id && card.symbol && SCANNER_TF_OPTIONS.some((opt) => opt.value === card.timeframe))
         : [];
-      setCards(hasSavedCards ? savedCards : DEFAULT_SCANNER_CARDS.map((card) => ({ ...card })));
+      setCards(hasSavedCards ? savedCards.slice(0, MAX_SCANNER_CARDS) : DEFAULT_SCANNER_CARDS.map((card) => ({ ...card })));
       if (Array.isArray(wl)) setWatchlist(wl);
 
       settingsLoadedRef.current = true;
@@ -222,7 +226,10 @@ export default function Scanner() {
           .filter((item) => item.status === 'TRADING' && item.contractType === 'PERPETUAL' && item.quoteAsset === 'USDT')
           .map((item) => item.symbol);
         if (live.length) {
-          setSearchUniverse([...new Set([...UNIVERSE, ...live])].sort());
+          // Once exchangeInfo is available, use the real USD-M perpetual
+          // universe only. The bundled UNIVERSE includes spot symbols that
+          // would 400 on the futures kline endpoint.
+          setSearchUniverse([...new Set(live)].sort());
         }
       })
       .catch(() => { /* keep bundled universe */ });
@@ -244,6 +251,9 @@ export default function Scanner() {
 
   // ── Data fetch loop ──────────────────────────────────────────────
   const fetchAndDraw = useCallback(async (sym, tf) => {
+    const key = `${sym}:${tf}`;
+    if (inflightRef.current.has(key)) return;
+    inflightRef.current.add(key);
     try {
       const klines = await fetchBinanceKlines(sym, tf, 200);
       if (!Array.isArray(klines) || klines.length < 10) return;
@@ -258,24 +268,46 @@ export default function Scanner() {
         ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N), times: times.slice(-N),
         ohlcFull, volumeFull: volumes, timesFull: times,
       };
-      setDataMap((prev) => ({ ...prev, [`${sym}:${tf}`]: entry }));
+      setDataMap((prev) => ({ ...prev, [key]: entry }));
     } catch { /* silent — matches legacy fetchAndDraw's catch-all */ }
+    finally { inflightRef.current.delete(key); }
   }, []);
 
   useEffect(() => {
     if (!loaded) return;
-    const run = () => {
-      const seen = new Set();
-      cardsRef.current.forEach((card) => {
-        const key = `${card.symbol}:${card.timeframe}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        fetchAndDraw(card.symbol, card.timeframe);
-      });
+    const run = async () => {
+      if (document.hidden || refreshRunningRef.current) return;
+      refreshRunningRef.current = true;
+      try {
+        const unique = [];
+        const seen = new Set();
+        cardsRef.current.forEach((card) => {
+          const key = `${card.symbol}:${card.timeframe}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          unique.push(card);
+        });
+        let index = 0;
+        const worker = async () => {
+          while (index < unique.length) {
+            const card = unique[index];
+            index += 1;
+            await fetchAndDraw(card.symbol, card.timeframe);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, unique.length) }, worker));
+      } finally {
+        refreshRunningRef.current = false;
+      }
     };
     run();
     const id = setInterval(run, 20000);
-    return () => clearInterval(id);
+    const onVisibility = () => { if (!document.hidden) run(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loaded, fetchAndDraw]);
 
   // Redraw cells on container resize (cell canvases read their own
@@ -293,6 +325,10 @@ export default function Scanner() {
       showNotice(`${symbol.replace('USDT', '')} ${tf} is already on the board`);
       return;
     }
+    if (cardsRef.current.length >= MAX_SCANNER_CARDS) {
+      showNotice(`Board limit reached · ${MAX_SCANNER_CARDS} cards max`);
+      return;
+    }
     const card = { id: newCardId(), symbol, timeframe: tf };
     setCards((prev) => [card, ...prev]);
     fetchAndDraw(symbol, tf);
@@ -307,6 +343,10 @@ export default function Scanner() {
   function updateCardTimeframe(cardId, timeframe) {
     const card = cardsRef.current.find((item) => item.id === cardId);
     if (!card || card.timeframe === timeframe) return;
+    if (cardsRef.current.some((item) => item.id !== cardId && item.symbol === card.symbol && item.timeframe === timeframe)) {
+      showNotice(`${card.symbol.replace('USDT', '')} ${timeframe} is already on the board`);
+      return;
+    }
     setCards((prev) => prev.map((item) => (item.id === cardId ? { ...item, timeframe } : item)));
     setOpenCard((current) => (current?.id === cardId ? { ...current, timeframe } : current));
     fetchAndDraw(card.symbol, timeframe);
@@ -419,6 +459,7 @@ export default function Scanner() {
   }
 
   const modalData = openCard ? dataMap[cardKey(openCard)] : null;
+  const atCardLimit = cards.length >= MAX_SCANNER_CARDS;
 
   return (
     <div className="page-shell page-shell-wide scn-page" onClick={() => setSearchOpen(false)}>
@@ -458,6 +499,8 @@ export default function Scanner() {
                   key={symbol}
                   type="button"
                   className="scn-result"
+                  disabled={atCardLimit}
+                  title={atCardLimit ? `Board full · ${MAX_SCANNER_CARDS} cards max` : `Add ${symbol.replace('USDT', '')} at ${getTimeframeLabel(addTf)}`}
                   onMouseDown={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
@@ -467,7 +510,7 @@ export default function Scanner() {
                   }}
                 >
                   <span className="scn-result-sym">{symbol.replace('USDT', '')}<small>/USDT</small></span>
-                  <span className="scn-result-add">+ Add {getTimeframeLabel(addTf)}</span>
+                  <span className="scn-result-add">{atCardLimit ? 'Board full' : `+ Add ${getTimeframeLabel(addTf)}`}</span>
                 </button>
               ))}
             </div>
@@ -534,6 +577,9 @@ export default function Scanner() {
             </button>
           );
         })}
+        <span className="scn-board-count">
+          <strong>{cards.length}</strong> / {MAX_SCANNER_CARDS} cards
+        </span>
       </div>
 
       <div className="scn-grid" data-chart-mode={priceType}>
@@ -580,15 +626,22 @@ export default function Scanner() {
       </div>
 
       {openCard && (
-        <CoinChartModal
-          key={`${openCard.symbol}:${openCard.timeframe}`}
-          sym={openCard.symbol}
-          data={modalData}
-          timeframe={openCard.timeframe}
-          timeframeOptions={SCANNER_TF_OPTIONS}
-          onTimeframeChange={(timeframe) => updateCardTimeframe(openCard.id, timeframe)}
-          onClose={() => setOpenCard(null)}
-        />
+        <Suspense fallback={(
+          <div className="modal-scrim">
+            <div className="coin-chart-loading">Loading chart…</div>
+          </div>
+        )}
+        >
+          <CoinChartModal
+            key={`${openCard.symbol}:${openCard.timeframe}`}
+            sym={openCard.symbol}
+            data={modalData}
+            timeframe={openCard.timeframe}
+            timeframeOptions={SCANNER_TF_OPTIONS}
+            onTimeframeChange={(timeframe) => updateCardTimeframe(openCard.id, timeframe)}
+            onClose={() => setOpenCard(null)}
+          />
+        </Suspense>
       )}
 
       {notice && <div className="scn-toast">{notice}</div>}
