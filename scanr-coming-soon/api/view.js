@@ -3,8 +3,7 @@
 const { readJson, methodNotAllowed } = require('../lib/http');
 const { getSql } = require('../lib/db');
 const { countryFromRequest } = require('../lib/geo');
-
-const PAGES = new Set(['/', '/features', '/about', '/privacy']);
+const { buildView } = require('../lib/analytics');
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
@@ -18,8 +17,8 @@ module.exports = async (req, res) => {
     return;
   }
 
-  const page = typeof body.page === 'string' ? body.page : '';
-  if (!PAGES.has(page)) {
+  const view = buildView(req, body, { country: countryFromRequest(req) });
+  if (!view) {
     res.statusCode = 204;
     res.end();
     return;
@@ -28,8 +27,16 @@ module.exports = async (req, res) => {
   try {
     const sql = getSql();
     await sql`
-      insert into page_views (page, country)
-      values (${page}, ${countryFromRequest(req)})
+      insert into page_views (
+        page, country, visitor_id, session_id, is_bot, user_agent,
+        referrer, device, browser, timezone_name, local_hour, local_date, language
+      )
+      values (
+        ${view.page}, ${view.country}, ${view.visitorId || null}, ${view.sessionId || null},
+        ${view.isBot}, ${view.userAgent || null}, ${view.referrer || null}, ${view.device},
+        ${view.browser}, ${view.timezone || null}, ${view.localHour}, ${view.localDate},
+        ${view.language || null}
+      )
     `;
   } catch (error) {
     // Analytics must never break the page for a visitor.

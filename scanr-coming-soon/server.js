@@ -4,6 +4,9 @@ const fsSync = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+const { buildView } = require('./lib/analytics');
+const { summarizeViews } = require('./lib/summarize');
+
 const ROOT = __dirname;
 try {
   const envText = fsSync.readFileSync(path.join(ROOT, '.env'), 'utf8');
@@ -135,8 +138,6 @@ async function trackView(req, res) {
   if (!allowRequest(req, res)) return;
   let body;
   try { body = await readJson(req); } catch { res.writeHead(204); return res.end(); }
-  const page = typeof body.page === 'string' ? body.page : '';
-  if (!['/', '/features', '/about', '/privacy'].includes(page)) { res.writeHead(204); return res.end(); }
 
   const ip = getClientIp(req);
   let country = getCountry(req);
@@ -144,7 +145,10 @@ async function trackView(req, res) {
     country = isPrivateIp(ip) ? 'Development' : await resolveCountry(ip);
   }
 
-  const event = { id: crypto.randomUUID(), page, country, viewedAt: new Date().toISOString() };
+  const view = buildView(req, body, { country });
+  if (!view) { res.writeHead(204); return res.end(); }
+
+  const event = { id: crypto.randomUUID(), ...view, viewedAt: new Date().toISOString() };
   try {
     await appendView(event);
   } catch (error) { console.error('Could not store page view:', error.message); res.writeHead(204); return res.end(); }
@@ -187,28 +191,10 @@ async function adminData(req, res) {
   if (!hasAdminSession(req)) return json(res, 401, { error: 'Sign in to view the admin dashboard.' });
   try {
     const [subscribers, views] = await Promise.all([readDataFile(SUBSCRIBERS, []), readDataFile(ANALYTICS, [])]);
-    const displayNames = new Intl.DisplayNames(['en'], { type: 'region' });
-    const countryNames = new Map();
-    const pages = new Map();
-    const countries = new Map();
-    const days = new Map();
-    for (const event of views) {
-      const date = new Date(event.viewedAt);
-      if (Number.isNaN(date.valueOf())) continue;
-      const page = event.page || '/'; pages.set(page, (pages.get(page) || 0) + 1);
-      const code = event.country || 'Unknown';
-      const countryName = code === 'Development' || code === 'Unknown' ? code : (countryNames.get(code) || displayNames.of(code) || code);
-      countryNames.set(code, countryName); countries.set(countryName, (countries.get(countryName) || 0) + 1);
-      const day = date.toISOString().slice(0, 10); days.set(day, (days.get(day) || 0) + 1);
-    }
-    const now = new Date();
-    const daily = Array.from({ length: 30 }, (_, index) => {
-      const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 29 + index));
-      const day = date.toISOString().slice(0, 10); return { date: day, views: days.get(day) || 0 };
+    return json(res, 200, {
+      subscribers: subscribers.sort((a, b) => new Date(b.subscribedAt) - new Date(a.subscribedAt)),
+      views: summarizeViews(views),
     });
-    const last30Days = views.filter((event) => event.viewedAt >= daily[0].date);
-    const last7Days = views.filter((event) => event.viewedAt >= daily[23].date);
-    return json(res, 200, { subscribers: subscribers.sort((a, b) => new Date(b.subscribedAt) - new Date(a.subscribedAt)), views: { total: views.length, last30Days: last30Days.length, last7Days: last7Days.length, pages: [...pages].map(([page, count]) => ({ page, count })).sort((a, b) => b.count - a.count), countries: [...countries].map(([country, count]) => ({ country, count })).sort((a, b) => b.count - a.count), daily } });
   } catch (error) { console.error('Could not read admin data:', error.message); return json(res, 500, { error: 'Could not load the dashboard data.' }); }
 }
 

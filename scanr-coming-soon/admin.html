@@ -16,22 +16,27 @@
       </form>
     </section>
     <section id="dashboard" hidden>
-      <div class="dashboard-title"><div><span class="eyebrow">SCANR LAUNCH SITE</span><h1>Overview</h1><p>Subscriber signups and page visits recorded by the website.</p></div><button id="refresh" class="button button-secondary">↻ Refresh</button></div>
+      <div class="dashboard-title"><div><span class="eyebrow">SCANR LAUNCH SITE</span><h1>Overview</h1><p>Unique visitors, page views, timing and subscriber signups recorded by the website.</p></div><button id="refresh" class="button button-secondary">↻ Refresh</button></div>
       <div class="stat-grid">
+        <article class="stat-card"><span>UNIQUE VISITORS</span><strong id="unique-total">—</strong><small id="unique-note">Humans only</small></article>
+        <article class="stat-card"><span>HUMAN PAGE VIEWS</span><strong id="views-total">—</strong><small id="views-note">Bots and previews filtered</small></article>
+        <article class="stat-card"><span>VIEWS TODAY</span><strong id="views-today">—</strong><small id="views-week">— in the last 7 days</small></article>
         <article class="stat-card"><span>NEWSLETTER SUBSCRIBERS</span><strong id="subscriber-total">—</strong><small>Saved launch emails</small></article>
-        <article class="stat-card"><span>ALL-TIME PAGE VIEWS</span><strong id="views-total">—</strong><small>Since tracking was enabled</small></article>
-        <article class="stat-card"><span>LAST 30 DAYS</span><strong id="views-month">—</strong><small>Page visits</small></article>
-        <article class="stat-card"><span>COUNTRIES</span><strong id="country-total">—</strong><small>Identified visitor countries</small></article>
       </div>
       <div class="analytics-grid">
-        <article class="panel chart-panel"><div class="panel-heading"><div><span class="eyebrow plain">TRAFFIC</span><h2>Page views</h2></div><span class="range-label">Last 30 days</span></div><div class="chart-wrap"><svg id="views-chart" viewBox="0 0 720 210" preserveAspectRatio="none" role="img" aria-label="Page views by day"></svg></div><div class="chart-legend"><span><i></i> Page views per day</span><span id="views-week">— in the last 7 days</span></div></article>
-        <article class="panel table-panel"><div class="panel-heading"><div><span class="eyebrow plain">CONTENT</span><h2>Views by page</h2></div></div><div class="data-table" id="page-table"></div></article>
+        <article class="panel chart-panel"><div class="panel-heading"><div><span class="eyebrow plain">TRAFFIC</span><h2>Page views</h2></div><span class="range-label">Last 30 days</span></div><div class="chart-wrap"><svg id="views-chart" viewBox="0 0 720 210" preserveAspectRatio="none" role="img" aria-label="Human page views and unique visitors by day"></svg></div><div class="chart-legend"><span><i></i> Human page views</span><span><i class="unique-dot"></i> Unique visitors</span></div></article>
+        <article class="panel table-panel"><div class="panel-heading"><div><span class="eyebrow plain">CONTENT</span><h2>Views by page</h2></div><small>Views · unique</small></div><div class="data-table" id="page-table"></div></article>
         <article class="panel table-panel"><div class="panel-heading"><div><span class="eyebrow plain">AUDIENCE</span><h2>Visitors by country</h2></div><small>Country is approximate</small></div><div class="data-table" id="country-table"></div></article>
       </div>
-      <article class="panel subscribers-panel"><div class="panel-heading subscriber-heading"><div><span class="eyebrow plain">LAUNCH UPDATES</span><h2>Email subscribers</h2><p>Emails submitted through the newsletter form.</p></div><div class="subscriber-tools"><input id="subscriber-search" type="search" placeholder="Search email…" aria-label="Search subscribers"><button id="export-csv" class="button button-secondary">Export CSV</button></div></div><div class="data-table subscriber-table" id="subscriber-table"></div><p id="admin-message" class="admin-message" aria-live="polite"></p></article>
+      <div class="insight-grid">
+        <article class="panel hour-panel"><div class="panel-heading"><div><span class="eyebrow plain">TIMING</span><h2>Views by hour</h2></div><small>Visitor local time · last 30 days</small></div><div class="hour-chart" id="hourly-chart"></div><div class="hour-axis"><span>12am</span><span>6am</span><span>12pm</span><span>6pm</span><span>11pm</span></div></article>
+        <article class="panel referrer-panel"><div class="panel-heading"><div><span class="eyebrow plain">SOURCE</span><h2>Where views came from</h2></div><small>Human views</small></div><div class="data-table" id="referrer-table"></div></article>
+      </div>
+      <article class="panel activity-panel"><div class="panel-heading activity-heading"><div><span class="eyebrow plain">LIVE FEED</span><h2>Recent views</h2><p>Exact date and time for each view, shown in the visitor's local timezone when available.</p></div><small id="activity-count">—</small></div><div class="activity-table" id="recent-views"></div></article>
+      <article class="panel subscribers-panel"><div class="panel-heading subscriber-heading"><div><span class="eyebrow plain">LAUNCH UPDATES</span><h2>Email subscribers</h2><p>Emails submitted through the newsletter form and popup.</p></div><div class="subscriber-tools"><input id="subscriber-search" type="search" placeholder="Search email…" aria-label="Search subscribers"><button id="export-csv" class="button button-secondary">Export CSV</button></div></div><div class="data-table subscriber-table" id="subscriber-table"></div><p id="admin-message" class="admin-message" aria-live="polite"></p></article>
       <footer class="admin-foot"><span>Subscriber and analytics data is private to this dashboard.</span><a href="/privacy">Privacy notice</a></footer>
     </section>
   </main>
-  <script src="/admin.js?v=2"></script>
+  <script src="/admin.js?v=3"></script>
 </body>
 </html>

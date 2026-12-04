@@ -65,3 +65,19 @@
   .social-follow-person>img{width:56px;height:56px}
   .social-follow-card{padding:15px}
 }
+
+.newsletter-popup{position:fixed;inset:0;z-index:120;display:grid;place-items:end center;padding:22px;opacity:0;transition:opacity .22s ease}
+.newsletter-popup[hidden]{display:none!important}
+.newsletter-popup.visible{opacity:1}
+.newsletter-backdrop{position:absolute;inset:0;background:rgba(4,6,10,.66);backdrop-filter:blur(6px)}
+.newsletter-dialog{position:relative;width:min(470px,100%);margin-bottom:6px;padding:31px;border:1px solid rgba(94,155,255,.28);border-radius:20px;background:radial-gradient(ellipse 60% 110% at 0% 0%,rgba(43,127,255,.2),transparent 70%),linear-gradient(145deg,#111723,#0b0e15);box-shadow:0 28px 90px rgba(0,0,0,.55);transform:translateY(18px) scale(.98);transition:transform .26s var(--ease)}
+.newsletter-popup.visible .newsletter-dialog{transform:none}
+.newsletter-dialog h2{margin:15px 0 8px;font:600 31px/1.1 var(--display);letter-spacing:-.05em}
+.newsletter-dialog h2 span{background:linear-gradient(95deg,#dbeaff 1%,#78adff 46%,#3987ff 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.newsletter-dialog>p{margin:0;color:var(--secondary);font-size:12px;line-height:1.7}
+.newsletter-form{margin-top:18px}
+.newsletter-close{position:absolute;top:12px;right:12px;width:34px;height:34px;display:grid;place-items:center;border:1px solid var(--line);border-radius:50%;background:rgba(255,255,255,.04);color:var(--secondary);font-size:19px;line-height:1;cursor:pointer;transition:color .18s,border-color .18s,background .18s}
+.newsletter-close:hover{color:white;border-color:var(--line-strong);background:rgba(255,255,255,.08)}
+.newsletter-dialog .privacy-note a{color:#9bc1ff;text-decoration:none}
+body.newsletter-open{overflow:hidden}
+@media(max-width:600px){.newsletter-popup{padding:14px}.newsletter-dialog{padding:24px 21px;margin-bottom:0}.newsletter-dialog h2{font-size:27px}.newsletter-form{flex-direction:column}.newsletter-form .button{width:100%}}

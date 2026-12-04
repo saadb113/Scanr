@@ -19,8 +19,15 @@ function isPrivateIp(ip) {
 }
 
 function countryFromRequest(req) {
-  const header = String(req.headers['x-vercel-ip-country'] || '').trim().toUpperCase();
-  if (/^[A-Z]{2}$/.test(header) && header !== 'XX') return header;
+  const candidates = [
+    req.headers['x-vercel-ip-country'],
+    req.headers['cf-ipcountry'],
+    req.headers['cloudfront-viewer-country'],
+  ];
+  for (const value of candidates) {
+    const header = String(value || '').trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(header) && header !== 'XX') return header;
+  }
 
   const ip = getClientIp(req);
   if (isPrivateIp(ip)) return 'Development';
