@@ -181,7 +181,6 @@
   position: relative;
   overflow: visible;
   cursor: pointer;
-  padding-bottom: 44px;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   background: var(--bg-surface);

@@ -11,7 +11,7 @@ function formatPrice(value) {
 // Scanner grid card — design-v2 `.coin-cell`: symbol/timeframe, change,
 // price, price + volume canvas, and hover actions. No indicator UI.
 export default function CoinCell({
-  cardId, sym, timeframe, timeframeOptions, data, colors, priceType, resizeTick, starred,
+  cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred,
   onOpen, onToggleWatchlist, onTimeframeChange, onRemove, onOpenTerminal,
   onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState,
 }) {
@@ -26,9 +26,11 @@ export default function CoinCell({
   }, [data, colors, priceType, resizeTick]);
 
   const closes = data?.ohlc?.map((candle) => candle[3]) || [];
-  const price = data?.price ?? closes[closes.length - 1] ?? null;
+  const price = liveQuote?.price ?? data?.price ?? closes[closes.length - 1] ?? null;
   const prev = closes.length > 1 ? closes[closes.length - 2] : null;
-  const pct = price != null && prev ? ((price - prev) / prev) * 100 : null;
+  const pct = Number.isFinite(liveQuote?.change24h)
+    ? liveQuote.change24h
+    : (price != null && prev ? ((price - prev) / prev) * 100 : null);
 
   const isDragSrc = dragState?.src === cardId;
   const isDragOver = dragState?.over === cardId;

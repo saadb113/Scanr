@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../../api/client';
 
-const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', volume: '#4a86f0', price: '#e5e9f2', lw: 2 };
+const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', price: '#e5e9f2', lw: 2 };
 
 export default function AppearanceTab() {
   const [colors, setColors] = useState(DEFAULT_COLORS);
@@ -62,7 +62,6 @@ export default function AppearanceTab() {
 
       <div className="sp-card">
         <div className="sp-card-title">Scanner Cards</div>
-        <div className="s-row"><label>Volume Color</label><input type="color" value={colors.volume} onChange={(e) => setColor('volume', e.target.value)} /></div>
         <div className="s-row">
           <label>Chart Type</label>
           <select className="s-input-full" value={priceType} onChange={(e) => setPriceType(e.target.value)}>
@@ -75,7 +74,7 @@ export default function AppearanceTab() {
           <input type="range" min="1" max="8" value={colors.lw} onChange={(e) => setColor('lw', +e.target.value)} />
         </div>
         <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: '0.5rem' }}>
-          Scanner cards show price + volume. RSI and MACD remain available in the expanded coin chart.
+          Scanner cards show price + volume. Volume bars follow the candle direction. RSI and MACD are not shown on cards.
         </p>
       </div>
 

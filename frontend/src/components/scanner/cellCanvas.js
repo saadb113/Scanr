@@ -153,12 +153,11 @@ export function drawCell(canvas, data, colors = {}, priceType = 'candle') {
 
     const maxVol = Math.max(...volumes) || 1;
     const barW = Math.max(1, step * 0.6);
-    const volumeColor = colors.volume || '#4a86f0';
     for (let i = 0; i < n; i++) {
       const height = Math.max(1, (volumes[i] / maxVol) * (volH - 2));
       const x = (i + 0.5) * step - barW / 2;
-      ctx.globalAlpha = i === n - 1 ? 0.6 : 0.28;
-      ctx.fillStyle = volumeColor;
+      ctx.globalAlpha = i === n - 1 ? 0.75 : 0.42;
+      ctx.fillStyle = ohlc[i][3] >= ohlc[i][0] ? bull : bear;
       ctx.fillRect(x, H - height, barW, height);
     }
     ctx.globalAlpha = 1;

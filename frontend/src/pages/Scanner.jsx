@@ -45,7 +45,7 @@ const DEFAULT_SCANNER_CARDS = MAIN_SCANNER_SYMBOLS.map((symbol, index) => ({
   symbol,
   timeframe: DEFAULT_ADD_TF,
 }));
-const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', volume: '#4a86f0', lw: 2, price: '#e5e9f2' };
+const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', lw: 2, price: '#e5e9f2' };
 const cardKey = (card) => `${card.symbol}:${card.timeframe}`;
 const newCardId = () => `card_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -90,6 +90,7 @@ export default function Scanner() {
 
   const [cards, setCards] = useState([]);
   const [dataMap, setDataMap] = useState({});
+  const [liveQuotes, setLiveQuotes] = useState({});
   const [colors, setColors] = useState(DEFAULT_COLORS);
   const [priceType, setPriceType] = useState('line');
   const [activeFilter, setActiveFilter] = useState('all');
@@ -145,6 +146,70 @@ export default function Scanner() {
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ── Live prices ───────────────────────────────────────────────────
+  // One lightweight 24h-ticker request every 3s, filtered to the symbols on
+  // the board. Updating a small quote map does not redraw the card canvases,
+  // so this stays cheap even with a full grid.
+  const liveSymbolsKey = useMemo(
+    () => [...new Set(cards.map((card) => card.symbol))].sort().join(','),
+    [cards],
+  );
+
+  useEffect(() => {
+    if (!liveSymbolsKey) return undefined;
+    const symbols = liveSymbolsKey.split(',').filter(Boolean);
+    if (!symbols.length) return undefined;
+    const wanted = new Set(symbols);
+    let cancelled = false;
+    let timer = null;
+    let controller = null;
+
+    const tick = async () => {
+      if (cancelled || document.hidden) return;
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        const response = await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr', {
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const rows = await response.json();
+        if (cancelled || !Array.isArray(rows)) return;
+        setLiveQuotes((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          rows.forEach((row) => {
+            if (!wanted.has(row.symbol)) return;
+            const price = Number(row.lastPrice);
+            const change24h = Number(row.priceChangePercent);
+            if (!Number.isFinite(price)) return;
+            const old = prev[row.symbol];
+            if (old?.price !== price || old?.change24h !== change24h) {
+              next[row.symbol] = {
+                price,
+                change24h: Number.isFinite(change24h) ? change24h : undefined,
+              };
+              changed = true;
+            }
+          });
+          return changed ? next : prev;
+        });
+      } catch { /* the 20s kline poll still keeps the cards usable */ }
+    };
+
+    tick();
+    timer = setInterval(tick, 3000);
+    const onVisibility = () => { if (!document.hidden) tick(); };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      controller?.abort();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [liveSymbolsKey]);
 
   // Search the full Binance USD-M perpetual universe, not just the bundled list.
   useEffect(() => {
@@ -451,7 +516,6 @@ export default function Scanner() {
         <div className="scn-legend">
           <span><span className="dot" style={{ background: 'var(--bull-500)' }} />Bullish</span>
           <span><span className="dot" style={{ background: 'var(--bear-500)' }} />Bearish</span>
-          <span><span className="dot" style={{ background: 'var(--signal-500)' }} />Volume</span>
         </div>
       </div>
 
@@ -481,6 +545,7 @@ export default function Scanner() {
             timeframe={card.timeframe}
             timeframeOptions={SCANNER_TF_OPTIONS}
             data={dataMap[cardKey(card)]}
+            liveQuote={liveQuotes[card.symbol]}
             colors={colors}
             priceType={priceType}
             starred={watchlist.includes(card.symbol)}
