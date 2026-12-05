@@ -277,7 +277,7 @@ function TerminalContent() {
           autopilotMode="inline"
           notifyDiscordOnOrder
           onAutopilotStarted={(snapshot) => { autopilot.start(snapshot); setActiveTab('autopilot'); }}
-          onPlaceOrder={() => setActiveTab('orders')}
+          onPlaceOrder={(result) => setActiveTab(result?.orderType === 'Limit' ? 'orders' : 'positions')}
           applySignal={applySignal}
         />
 

@@ -148,8 +148,9 @@ export default function OrderForm({
 
   function getEffectiveEntry() {
     const typed = parseFloat(entry);
-    if (typed > 0) return typed;
-    return livePrice > 0 ? livePrice : 0;
+    if (orderType === 'Limit' && typed > 0) return typed;
+    if (livePrice > 0) return livePrice;
+    return typed > 0 ? typed : 0;
   }
 
   function getQty() {
@@ -242,6 +243,9 @@ export default function OrderForm({
   async function placeOrder() {
     const rawSymbol = enableSymbolSearch ? (toFullSymbol(symbolText)) : symbol;
     if (!rawSymbol) return showMsg('✗ Enter a symbol', RED);
+    if (!creds?.apiKey || !creds?.apiSecret) {
+      return showMsg('✗ Add Bybit API credentials in Settings → Bybit', RED);
+    }
 
     let q = getQty();
     if (!q || q <= 0) return showMsg('✗ Enter an amount', RED);
@@ -251,6 +255,22 @@ export default function OrderForm({
 
     let slFinal = parseFloat(slPrice) || 0;
     let tpFinal = parseFloat(tpPrice) || 0;
+
+    // Client-side bracket sanity check. Bybit rejects these anyway, but a
+    // clear message here is faster and avoids a pointless signed request.
+    if (category !== 'spot') {
+      const refEntry = orderType === 'Limit' ? limitEntry : (livePrice || effEntry);
+      if (refEntry > 0) {
+        if (slFinal > 0) {
+          if (dir === 'Buy' && slFinal >= refEntry) return showMsg('✗ Stop loss must be below entry for a long', RED);
+          if (dir === 'Sell' && slFinal <= refEntry) return showMsg('✗ Stop loss must be above entry for a short', RED);
+        }
+        if (tpFinal > 0) {
+          if (dir === 'Buy' && tpFinal <= refEntry) return showMsg('✗ Take profit must be above entry for a long', RED);
+          if (dir === 'Sell' && tpFinal >= refEntry) return showMsg('✗ Take profit must be below entry for a short', RED);
+        }
+      }
+    }
 
     setPlacing(true);
     try {
@@ -275,9 +295,14 @@ export default function OrderForm({
       }
 
       if (category === 'linear') {
-        await bybitRequest(creds, 'POST', '/v5/position/set-leverage', null, {
+        const levRes = await bybitRequest(creds, 'POST', '/v5/position/set-leverage', null, {
           category: 'linear', symbol: rawSymbol, buyLeverage: String(lev), sellLeverage: String(lev),
         }, offset);
+        if (levRes.retCode !== 0) {
+          showMsg(`✗ Leverage: ${levRes.retMsg || 'could not be set'}`, RED);
+          setPlacing(false);
+          return;
+        }
         try {
           await bybitRequest(creds, 'POST', '/v5/position/switch-isolated', null, {
             category: 'linear', symbol: rawSymbol, tradeMode: marginMode === 'ISOLATED' ? 1 : 0,
@@ -348,7 +373,7 @@ export default function OrderForm({
         }
       }
 
-      onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal });
+      onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType });
     } catch (e) {
       showMsg(`✗ ${e.message}`, RED);
     } finally {
