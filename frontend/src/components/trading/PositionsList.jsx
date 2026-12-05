@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { api } from '../../api/client';
 import { bybitRequest } from '../../utils/bybit';
 
 // Renders live Bybit futures positions (or, in spot category, wallet coin
@@ -11,6 +12,7 @@ import { bybitRequest } from '../../utils/bybit';
 // visible tab).
 export default function PositionsList({
   creds,
+  exchange = 'bybit',
   clockOffset,
   category,
   showAutopilotButton = false,
@@ -24,6 +26,17 @@ export default function PositionsList({
   const [state, setState] = useState({ loading: true, error: null, positions: [], spotCoins: [] });
 
   const load = useCallback(async () => {
+    if (exchange === 'binance') {
+      try {
+        const data = await api.get('/api/binance/terminal/positions');
+        const positions = data?.positions || [];
+        setState({ loading: false, error: null, positions, spotCoins: [] });
+        onCountChange?.(positions.length);
+      } catch (e) {
+        setState({ loading: false, error: e.message, positions: [], spotCoins: [] });
+      }
+      return;
+    }
     if (!creds?.apiKey) {
       setState({ loading: false, error: null, positions: [], spotCoins: [] });
       onCountChange?.(0);
@@ -47,7 +60,7 @@ export default function PositionsList({
       setState({ loading: false, error: e.message, positions: [], spotCoins: [] });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset, exchange]);
 
   useEffect(() => {
     load();
@@ -57,6 +70,14 @@ export default function PositionsList({
 
   async function closePosition(sym, side, qty, label) {
     if (!window.confirm(`Close ${label === 'all' ? 'entire' : '50% of'} ${sym} position?`)) return;
+    if (exchange === 'binance') {
+      try {
+        const res = await api.post('/api/binance/terminal/close', { symbol: sym });
+        if (res?.ok) { onClosed?.('Close order placed'); setTimeout(load, 1200); }
+        else onClosed?.(res?.error || 'Close failed', true);
+      } catch (e) { onClosed?.(e.message, true); }
+      return;
+    }
     try {
       const closeSide = side === 'Buy' ? 'Sell' : 'Buy';
       const res = await bybitRequest(creds, 'POST', '/v5/order/create', null, {
@@ -67,7 +88,7 @@ export default function PositionsList({
     } catch (e) { onClosed?.(e.message, true); }
   }
 
-  if (!creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
+  if (exchange !== 'binance' && !creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
   if (state.loading) return <div className="trd-empty">Loading…</div>;
   if (state.error) return <div className="trd-empty trd-error">✗ {state.error}</div>;
 
@@ -136,7 +157,7 @@ export default function PositionsList({
             </div>
             <div className="trd-pos-actions">
               <button type="button" className="trd-act-btn modify" onClick={() => onModify?.(p)}>Modify SL/TP</button>
-              {showAutopilotButton && (
+              {showAutopilotButton && exchange === 'bybit' && (
                 underAutopilot ? (
                   <button type="button" className="trd-act-btn ap-stop" onClick={() => onStopAutopilot?.()}>Stop Autopilot</button>
                 ) : (
@@ -153,7 +174,9 @@ export default function PositionsList({
                   </button>
                 )
               )}
-              <button type="button" className="trd-act-btn half" onClick={() => closePosition(p.symbol, p.side, size / 2, 'half')}>Close 50%</button>
+              {exchange !== 'binance' && (
+                <button type="button" className="trd-act-btn half" onClick={() => closePosition(p.symbol, p.side, size / 2, 'half')}>Close 50%</button>
+              )}
               <button type="button" className="trd-act-btn close" onClick={() => closePosition(p.symbol, p.side, size, 'all')}>Close All</button>
             </div>
           </div>

@@ -8,7 +8,7 @@ import AssetsList from '../components/trading/AssetsList';
 import AutopilotPanel from '../components/trading/AutopilotPanel';
 import ModifyPositionModal from '../components/trading/ModifyPositionModal';
 import ModifyOrderModal from '../components/trading/ModifyOrderModal';
-import { useBybitCreds } from '../hooks/useBybitCreds';
+import { useExchangeAccounts } from '../hooks/useExchangeAccounts';
 import { useAutopilot } from '../hooks/useAutopilot';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
 import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
@@ -29,7 +29,11 @@ const AI_TF_OPTIONS = ['1', '3', '5', '15', '30', '45', '60', '240', 'D', 'W', '
 
 function TerminalContent() {
   const [searchParams] = useSearchParams();
-  const { creds, hasCreds, clockOffset } = useBybitCreds();
+  const exchangeAccounts = useExchangeAccounts();
+  const {
+    exchange, accounts, selectedAccountId, selectAccount,
+    bybitCreds: creds, binanceConnected, binanceTestnet, clockOffset,
+  } = exchangeAccounts;
   const autopilot = useAutopilot();
   const ai = useAiAnalysis();
 
@@ -76,6 +80,19 @@ function TerminalContent() {
   function showToast(text) {
     setToast(text);
     setTimeout(() => setToast((t) => (t === text ? null : t)), 5000);
+  }
+
+  async function changeAccount(id) {
+    const account = accounts.find((item) => item.id === id);
+    if (!account) return;
+    await selectAccount(id);
+    if (account.exchange === 'binance') setCategory('linear');
+    setActiveTab('positions');
+  }
+
+  function changeCategory(next) {
+    if (exchange === 'binance' && next === 'spot') return;
+    setCategory(next);
   }
 
   // Resume autopilot display if it was already running server-side, and
@@ -179,7 +196,7 @@ function TerminalContent() {
             <button type="button" className={`trd-tab ${activeTab === 'positions' ? 'active' : ''}`} onClick={() => setActiveTab('positions')}>Positions <span className="trd-tab-badge">{posCount}</span></button>
             <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => setActiveTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount}</span></button>
             <button type="button" className={`trd-tab ${activeTab === 'assets' ? 'active' : ''}`} onClick={() => setActiveTab('assets')}>Assets</button>
-            {category === 'linear' && (
+            {category === 'linear' && exchange === 'bybit' && (
               <button type="button" className={`trd-tab ${activeTab === 'autopilot' ? 'active' : ''}`} onClick={() => setActiveTab('autopilot')}>
                 Autopilot <span className="trd-tab-badge" style={{ background: '#3b0764', color: '#a855f7' }}>{autopilot.running ? 'ON' : 'OFF'}</span>
               </button>
@@ -191,8 +208,10 @@ function TerminalContent() {
             <div className="trd-page">
               <div className="term-page-head"><span>Live positions · auto-refreshes every 5s</span></div>
               <PositionsList
+                key={`${exchange}-${category}-positions`}
+                exchange={exchange}
                 creds={creds} clockOffset={clockOffset} category={category}
-                showAutopilotButton
+                showAutopilotButton={exchange === 'bybit'}
                 autopilotActiveSymbol={autopilot.running ? (autopilot.position?.sym || autopilot.position?.symbol) : null}
                 onStartAutopilot={(pos) => autopilot.start(pos)}
                 onStopAutopilot={() => autopilot.stop()}
@@ -206,7 +225,9 @@ function TerminalContent() {
             <div className="trd-page">
               <div className="term-page-head"><span>Pending limit orders</span></div>
               <OrdersList
-                creds={creds} clockOffset={clockOffset} category={category} allowModify
+                key={`${exchange}-${category}-orders`}
+                exchange={exchange}
+                creds={creds} clockOffset={clockOffset} category={category} allowModify={exchange === 'bybit'}
                 onModify={(o) => setModifyOrder(o)}
                 onCountChange={setOrdCount}
                 onCancelled={(text, isErr) => showToast((isErr ? '✗ ' : '✓ ') + text)}
@@ -216,7 +237,7 @@ function TerminalContent() {
           {activeTab === 'assets' && (
             <div className="trd-page">
               <div className="term-page-head"><span>Bybit wallet balances</span></div>
-              <AssetsList creds={creds} clockOffset={clockOffset} />
+              <AssetsList key={`${exchange}-assets`} exchange={exchange} creds={creds} clockOffset={clockOffset} />
             </div>
           )}
           {activeTab === 'autopilot' && category === 'linear' && (
@@ -264,16 +285,45 @@ function TerminalContent() {
       </div>
 
       <div className="term-order-sidebar">
+        <div className="term-account-switch">
+          <div className="term-account-switch-head">
+            <span>Trading account</span>
+            <a href="/settings">Manage</a>
+          </div>
+          {accounts.length ? (
+            <select
+              className="trd-input"
+              value={selectedAccountId || accounts[0].id}
+              onChange={(event) => changeAccount(event.target.value)}
+              aria-label="Trading account"
+            >
+              {accounts.map((account) => (
+                <option key={account.id} value={account.id}>{account.label}</option>
+              ))}
+            </select>
+          ) : (
+            <a className="term-account-connect" href="/settings">Connect Bybit or Binance →</a>
+          )}
+          <small>
+            {exchange === 'binance'
+              ? 'Binance Futures · market, limit, SL/TP, leverage'
+              : 'Bybit · spot and futures'}
+          </small>
+        </div>
+
         <OrderForm
           symbol={symbol}
           onSymbolChange={setSymbol}
           enableSymbolSearch
           category={category}
-          onCategoryChange={setCategory}
+          onCategoryChange={changeCategory}
           creds={creds}
+          exchange={exchange}
+          binanceConnected={binanceConnected}
+          binanceTestnet={binanceTestnet}
           clockOffset={clockOffset}
           qtyModes={['cost']}
-          showAutopilotToggle
+          showAutopilotToggle={exchange === 'bybit'}
           autopilotMode="inline"
           notifyDiscordOnOrder
           onAutopilotStarted={(snapshot) => { autopilot.start(snapshot); setActiveTab('autopilot'); }}
@@ -319,11 +369,11 @@ function TerminalContent() {
       </div>
 
       <ModifyPositionModal
-        open={!!modifyPosition} position={modifyPosition} category={category} creds={creds} clockOffset={clockOffset}
+        open={!!modifyPosition} position={modifyPosition} category={category} exchange={exchange} creds={creds} clockOffset={clockOffset}
         onClose={() => setModifyPosition(null)} onSaved={() => {}}
       />
       <ModifyOrderModal
-        open={!!modifyOrder} order={modifyOrder} category={category} creds={creds} clockOffset={clockOffset}
+        open={!!modifyOrder} order={modifyOrder} category={category} exchange={exchange} creds={creds} clockOffset={clockOffset}
         onClose={() => setModifyOrder(null)} onSaved={() => {}}
       />
 
@@ -340,9 +390,9 @@ function TerminalContent() {
         </div>
       )}
 
-      {!hasCreds && (
+      {!accounts.length && (
         <div className="term-no-creds-hint">
-          No Bybit API credentials saved — positions/orders/assets will stay empty. Add them in Settings → Bybit.
+          No exchange connected — add Bybit or Binance credentials in Settings → Integrations.
         </div>
       )}
     </div>

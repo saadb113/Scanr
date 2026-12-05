@@ -1,14 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
+import { api } from '../../api/client';
 import { bybitRequest } from '../../utils/bybit';
 
 // Open (pending) Bybit orders tab. Ported from bytLoadOrders()/cdLoadOrders().
 // Coin-Detail's version never offered a "modify order" action in its markup
 // (only Cancel) — `allowModify` lets Terminal show Edit while Coin-Detail
 // doesn't, so each page faithfully matches its own prior behavior.
-export default function OrdersList({ creds, clockOffset, category, allowModify = false, onModify, onCountChange, onCancelled }) {
+export default function OrdersList({ creds, exchange = 'bybit', clockOffset, category, allowModify = false, onModify, onCountChange, onCancelled }) {
   const [state, setState] = useState({ loading: true, error: null, orders: [] });
 
   const load = useCallback(async () => {
+    if (exchange === 'binance') {
+      try {
+        const data = await api.get('/api/binance/terminal/orders');
+        const orders = data?.orders || [];
+        setState({ loading: false, error: null, orders });
+        onCountChange?.(orders.length);
+      } catch (e) {
+        setState({ loading: false, error: e.message, orders: [] });
+      }
+      return;
+    }
     if (!creds?.apiKey) {
       setState({ loading: false, error: null, orders: [] });
       onCountChange?.(0);
@@ -25,7 +37,7 @@ export default function OrdersList({ creds, clockOffset, category, allowModify =
       setState({ loading: false, error: e.message, orders: [] });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset, exchange]);
 
   useEffect(() => {
     load();
@@ -35,6 +47,14 @@ export default function OrdersList({ creds, clockOffset, category, allowModify =
 
   async function cancelOrder(orderId, sym) {
     if (!window.confirm(`Cancel order ${orderId.slice(0, 8)}…?`)) return;
+    if (exchange === 'binance') {
+      try {
+        const res = await api.post('/api/binance/terminal/cancel', { symbol: sym, orderId });
+        if (res?.ok) { onCancelled?.('Order cancelled'); setTimeout(load, 800); }
+        else onCancelled?.(res?.error || 'Cancel failed', true);
+      } catch (e) { onCancelled?.(e.message, true); }
+      return;
+    }
     try {
       const res = await bybitRequest(creds, 'POST', '/v5/order/cancel', null, { category, symbol: sym, orderId }, clockOffset);
       if (res.retCode === 0) { onCancelled?.('Order cancelled'); setTimeout(load, 800); }
@@ -42,7 +62,7 @@ export default function OrdersList({ creds, clockOffset, category, allowModify =
     } catch (e) { onCancelled?.(e.message, true); }
   }
 
-  if (!creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
+  if (exchange !== 'binance' && !creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
   if (state.loading) return <div className="trd-empty">Loading…</div>;
   if (state.error) return <div className="trd-empty trd-error">✗ {state.error}</div>;
   if (!state.orders.length) return <div className="trd-empty">No open orders</div>;

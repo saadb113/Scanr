@@ -35,6 +35,9 @@ export default function OrderForm({
   category,
   onCategoryChange,
   creds,
+  exchange = 'bybit',
+  binanceConnected = false,
+  binanceTestnet = true,
   clockOffset,
   qtyModes = ['cost'],
   showAutopilotToggle = true,
@@ -73,6 +76,11 @@ export default function OrderForm({
   const [dropdownOpen, setDropdownOpen] = useState(false);
 
   const qtyRef = useRef(0);
+  const isBinance = exchange === 'binance';
+
+  useEffect(() => {
+    if (isBinance && category === 'spot') onCategoryChange?.('linear');
+  }, [isBinance, category, onCategoryChange]);
 
   // "Apply to Order Form" from an AI analysis result — re-applied every time
   // applySignal.nonce changes, even if the values themselves repeat.
@@ -126,7 +134,24 @@ export default function OrderForm({
 
   // ── Wallet balance (for display + risk-mode sizing) ─────────────────────
   useEffect(() => {
-    if (!creds?.apiKey) return;
+    if (isBinance) {
+      if (!binanceConnected) return undefined;
+      let cancelled = false;
+      async function loadBinanceBalance() {
+        try {
+          const data = await api.get('/api/binance/terminal/assets');
+          if (cancelled) return;
+          setBalance({
+            equity: Number(data?.equity) || 0,
+            available: Number(data?.available) || 0,
+          });
+        } catch { /* the terminal still shows the form */ }
+      }
+      loadBinanceBalance();
+      const id = setInterval(loadBinanceBalance, 15000);
+      return () => { cancelled = true; clearInterval(id); };
+    }
+    if (!creds?.apiKey) return undefined;
     let cancelled = false;
     async function loadBalance() {
       try {
@@ -144,7 +169,7 @@ export default function OrderForm({
     const id = setInterval(loadBalance, 15000);
     return () => { cancelled = true; clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, isBinance, binanceConnected]);
 
   function getEffectiveEntry() {
     const typed = parseFloat(entry);
@@ -243,7 +268,9 @@ export default function OrderForm({
   async function placeOrder() {
     const rawSymbol = enableSymbolSearch ? (toFullSymbol(symbolText)) : symbol;
     if (!rawSymbol) return showMsg('✗ Enter a symbol', RED);
-    if (!creds?.apiKey || !creds?.apiSecret) {
+    if (isBinance) {
+      if (!binanceConnected) return showMsg('✗ Connect Binance Futures in Settings → Integrations', RED);
+    } else if (!creds?.apiKey || !creds?.apiSecret) {
       return showMsg('✗ Add Bybit API credentials in Settings → Bybit', RED);
     }
 
@@ -274,6 +301,44 @@ export default function OrderForm({
 
     setPlacing(true);
     try {
+      if (isBinance) {
+        if (category === 'spot') {
+          showMsg('✗ Binance spot is not available in this terminal yet.', RED);
+          setPlacing(false);
+          return;
+        }
+        const qtyStr = roundQtyStr(q, symInfo.qtyStep);
+        const finalQty = parseFloat(qtyStr);
+        if (!finalQty || finalQty < symInfo.minQty) {
+          const hint = symInfo.minQty > 0 ? ` (min: ${symInfo.minQty})` : '';
+          showMsg(`✗ Qty too small after rounding${hint}`, RED);
+          setPlacing(false);
+          return;
+        }
+        const result = await api.post('/api/binance/terminal/order', {
+          symbol: rawSymbol,
+          side: dir,
+          orderType,
+          qty: finalQty,
+          price: orderType === 'Limit' ? limitEntry : undefined,
+          sl: slFinal,
+          tp: tpFinal,
+          leverage: lev,
+          marginMode,
+        });
+        if (!result?.ok) throw new Error(result?.error || 'Binance order failed');
+        showMsg(`✓ Order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
+        if (notifyDiscordOnOrder) {
+          api.post('/api/discord/notify/order', {
+            symbol: rawSymbol, side: dir, orderType,
+            price: orderType === 'Limit' ? limitEntry : null,
+            qty: finalQty, sl: slFinal, tp: tpFinal,
+          }).catch(() => {});
+        }
+        onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType });
+        return;
+      }
+
       const offset = await syncBybitClock();
 
       // Market orders with PnL-mode SL/TP: recompute against the live mark
@@ -392,7 +457,9 @@ export default function OrderForm({
     <div className="trd-order-form">
       <div className="trd-cat-toggle">
         <button type="button" className={`trd-cat-btn ${category === 'linear' ? 'active' : ''}`} onClick={() => onCategoryChange?.('linear')}>Futures</button>
-        <button type="button" className={`trd-cat-btn ${isSpot ? 'active' : ''}`} onClick={() => onCategoryChange?.('spot')}>Spot</button>
+        {!isBinance && (
+          <button type="button" className={`trd-cat-btn ${isSpot ? 'active' : ''}`} onClick={() => onCategoryChange?.('spot')}>Spot</button>
+        )}
       </div>
 
       {enableSymbolSearch && (
@@ -425,7 +492,7 @@ export default function OrderForm({
       </div>
 
       <div className="trd-avail-row">
-        <span>Available {creds?.apiKey && <span className="trd-live-badge">● {creds.env === 'testnet' ? 'DEMO' : 'LIVE'}</span>}</span>
+        <span>Available {(isBinance ? binanceConnected : creds?.apiKey) && <span className="trd-live-badge">● {isBinance ? (binanceTestnet ? 'DEMO' : 'LIVE') : (creds.env === 'testnet' ? 'DEMO' : 'LIVE')}</span>}</span>
         <span>{balance.available != null ? `$${balance.available.toFixed(2)}` : '—'} USDT</span>
       </div>
 

@@ -1,13 +1,25 @@
 import { useCallback, useEffect, useState } from 'react';
+import { api } from '../../api/client';
 import { bybitRequest } from '../../utils/bybit';
 
 // Wallet balances tab. Ported from bytLoadAssets()/cdLoadAssets() — Terminal
 // shows every non-zero coin; Coin-Detail (via `filterToSymbols`) narrows the
 // table to just the current pair's base asset + USDT and adds sell buttons.
-export default function AssetsList({ creds, clockOffset, filterToSymbols = null, onSell, onCountChange }) {
+export default function AssetsList({ creds, exchange = 'bybit', clockOffset, filterToSymbols = null, onSell, onCountChange }) {
   const [state, setState] = useState({ loading: true, error: null, coins: [] });
 
   const load = useCallback(async () => {
+    if (exchange === 'binance') {
+      try {
+        const data = await api.get('/api/binance/terminal/assets');
+        const coins = data?.coins || [];
+        setState({ loading: false, error: null, coins });
+        onCountChange?.(coins.length);
+      } catch (e) {
+        setState({ loading: false, error: e.message, coins: [] });
+      }
+      return;
+    }
     if (!creds?.apiKey) {
       setState({ loading: false, error: null, coins: [] });
       onCountChange?.(0);
@@ -27,7 +39,7 @@ export default function AssetsList({ creds, clockOffset, filterToSymbols = null,
       setState({ loading: false, error: e.message, coins: [] });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, filterToSymbols?.join(',')]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, filterToSymbols?.join(','), exchange]);
 
   useEffect(() => {
     load();
@@ -35,7 +47,7 @@ export default function AssetsList({ creds, clockOffset, filterToSymbols = null,
     return () => clearInterval(id);
   }, [load]);
 
-  if (!creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
+  if (exchange !== 'binance' && !creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
   if (state.loading) return <div className="trd-empty">Loading…</div>;
   if (state.error) return <div className="trd-empty trd-error">✗ {state.error}</div>;
   if (!state.coins.length) return <div className="trd-empty">No assets found</div>;

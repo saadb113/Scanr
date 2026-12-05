@@ -1017,6 +1017,313 @@ app.delete('/api/binance-store', async (req, res) => {
     }
 });
 
+// ── Binance Futures terminal ────────────────────────────────────────────────
+// Bybit requests are signed in the browser; Binance credentials are encrypted
+// at rest, so these routes are the server-side proxy for the terminal. They
+// normalize Binance data into the same shapes the existing UI uses for Bybit.
+
+async function getBinanceTerminalStore(userId) {
+    const doc = await BinanceStore.findOne({ userId });
+    if (!doc?.connected || !doc.apiKey || !doc.apiSecret) {
+        throw new Error('Binance is not connected. Add Binance Futures credentials in Settings → Integrations.');
+    }
+    const apiKey = credentials.decrypt(doc.apiKey);
+    const apiSecret = credentials.decrypt(doc.apiSecret);
+    if (!apiKey || !apiSecret) throw new Error('Saved Binance credentials could not be decrypted. Re-save them.');
+    return { apiKey, apiSecret, testnet: doc.testnet !== false };
+}
+
+async function binanceTerminalRequest(store, method, path, params = {}) {
+    const result = await binanceApi.signedRequest({
+        apiKey: store.apiKey,
+        apiSecret: store.apiSecret,
+        testnet: store.testnet !== false,
+        market: 'futures',
+        method,
+        path,
+        params,
+    });
+    if (!result.ok || result.data?.code !== undefined) {
+        throw new Error(binanceApi.binanceErrorMessage(result.data, result.status));
+    }
+    return result.data;
+}
+
+async function binanceTerminalDual(store) {
+    const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/positionSide/dual');
+    return data.dualSidePosition === true;
+}
+
+async function binanceTerminalAlgoOrders(store, symbol = null) {
+    try {
+        const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/openAlgoOrders', symbol ? { symbol } : {});
+        return Array.isArray(data) ? data : (data?.orders || []);
+    } catch (_) {
+        return [];
+    }
+}
+
+async function binanceTerminalPositions(store) {
+    const [risk, algos] = await Promise.all([
+        binanceTerminalRequest(store, 'GET', '/fapi/v2/positionRisk'),
+        binanceTerminalAlgoOrders(store),
+    ]);
+    return (Array.isArray(risk) ? risk : [])
+        .filter((p) => Number(p.positionAmt) !== 0)
+        .map((p) => {
+            const amount = Number(p.positionAmt) || 0;
+            const mark = Number(p.markPrice) || 0;
+            const related = algos.filter((a) => a.symbol === p.symbol);
+            const sl = related.find((a) => String(a.type || a.orderType || '').includes('STOP'));
+            const tp = related.find((a) => String(a.type || a.orderType || '').includes('TAKE_PROFIT'));
+            return {
+                symbol: p.symbol,
+                side: amount > 0 ? 'Buy' : 'Sell',
+                size: Math.abs(amount),
+                avgPrice: Number(p.entryPrice) || 0,
+                markPrice: mark,
+                leverage: Number(p.leverage) || 1,
+                unrealisedPnl: Number(p.unRealizedProfit) || 0,
+                positionValue: Math.abs(amount) * mark,
+                positionIM: Number(p.positionInitialMargin) || 0,
+                stopLoss: Number(sl?.triggerPrice || sl?.stopPrice) || 0,
+                takeProfit: Number(tp?.triggerPrice || tp?.stopPrice) || 0,
+            };
+        });
+}
+
+async function binanceTerminalClose(store, symbol) {
+    const protection = await binanceTerminalAlgoOrders(store, symbol);
+    for (const order of protection) {
+        if (!order.algoId) continue;
+        await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/algoOrder', { symbol, algoId: order.algoId }).catch(() => {});
+    }
+    const positions = await binanceTerminalPositions(store);
+    const position = positions.find((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
+    if (!position) throw new Error(`No open Binance position for ${symbol}.`);
+    const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+    const dual = await binanceTerminalDual(store);
+    const params = {
+        symbol,
+        side: position.side === 'Buy' ? 'SELL' : 'BUY',
+        type: 'MARKET',
+        quantity: binanceApi.roundDownToStep(position.size, filters.stepSize),
+        newOrderRespType: 'RESULT',
+    };
+    if (dual) params.positionSide = position.side === 'Buy' ? 'LONG' : 'SHORT';
+    else params.reduceOnly = 'true';
+    return binanceTerminalRequest(store, 'POST', '/fapi/v1/order', params);
+}
+
+async function binanceTerminalPlaceProtection(store, position, sl, tp) {
+    const filters = await binanceApi.getExchangeFilters(position.symbol, store.testnet !== false);
+    const dual = await binanceTerminalDual(store);
+    const positionSide = dual ? (position.side === 'Buy' ? 'LONG' : 'SHORT') : undefined;
+    const place = (type, trigger) => {
+        const params = {
+            algoType: 'CONDITIONAL',
+            symbol: position.symbol,
+            side: position.side === 'Buy' ? 'SELL' : 'BUY',
+            type,
+            triggerPrice: binanceApi.roundToTick(trigger, filters.tickSize),
+            closePosition: 'true',
+            workingType: 'MARK_PRICE',
+        };
+        if (positionSide) params.positionSide = positionSide;
+        return binanceTerminalRequest(store, 'POST', '/fapi/v1/algoOrder', params);
+    };
+    const created = [];
+    if (sl > 0) created.push(await place('STOP_MARKET', sl));
+    if (tp > 0) created.push(await place('TAKE_PROFIT_MARKET', tp));
+    return created;
+}
+
+app.get('/api/binance/terminal/positions', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        res.json({ ok: true, positions: await binanceTerminalPositions(store) });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.get('/api/binance/terminal/orders', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/openOrders');
+        const orders = (Array.isArray(data) ? data : []).map((o) => ({
+            orderId: String(o.orderId),
+            symbol: o.symbol,
+            side: o.side === 'BUY' ? 'Buy' : 'Sell',
+            orderType: o.type === 'LIMIT' ? 'Limit' : o.type === 'MARKET' ? 'Market' : o.type,
+            price: o.price,
+            qty: o.origQty,
+            stopLoss: 0,
+            takeProfit: 0,
+            orderStatus: o.status,
+            createdTime: o.time,
+        }));
+        res.json({ ok: true, orders });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.get('/api/binance/terminal/assets', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const account = await binanceTerminalRequest(store, 'GET', '/fapi/v2/account');
+        const rawAssets = (account.assets || []).filter((asset) => Number(asset.walletBalance) > 0);
+        const coins = await Promise.all(rawAssets.map(async (asset) => {
+            let usdValue = 0;
+            if (asset.asset === 'USDT') usdValue = Number(asset.walletBalance);
+            else if (asset.asset === 'USDC') usdValue = Number(asset.walletBalance);
+            else {
+                try {
+                    const ticker = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${asset.asset}USDT`);
+                    const price = await ticker.json();
+                    usdValue = Number(asset.walletBalance) * (parseFloat(price.price) || 0);
+                } catch (_) { /* no direct USDT pair — leave at 0 */ }
+            }
+            return {
+                coin: asset.asset,
+                walletBalance: asset.walletBalance,
+                availableToWithdraw: asset.availableBalance,
+                usdValue,
+            };
+        }));
+        res.json({
+            ok: true,
+            coins,
+            equity: Number(account.totalMarginBalance) || Number(account.totalWalletBalance) || 0,
+            available: Number(account.availableBalance) || 0,
+        });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/binance/terminal/order', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const body = req.body || {};
+        const symbol = String(body.symbol || '').trim().toUpperCase();
+        const side = body.side === 'Sell' ? 'SELL' : 'BUY';
+        const orderType = body.orderType === 'Limit' ? 'LIMIT' : 'MARKET';
+        const qty = Number(body.qty);
+        const price = Number(body.price) || 0;
+        const leverage = Math.max(1, Math.min(Number(body.leverage) || 1, 125));
+        const marginMode = body.marginMode === 'CROSS' ? 'CROSSED' : 'ISOLATED';
+        const sl = Number(body.sl) || 0;
+        const tp = Number(body.tp) || 0;
+        if (!symbol || !(qty > 0)) return res.status(400).json({ ok: false, error: 'Symbol and quantity are required.' });
+        if (orderType === 'LIMIT' && !(price > 0)) return res.status(400).json({ ok: false, error: 'Limit price is required.' });
+
+        const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+        const qtyStr = binanceApi.roundDownToStep(qty, filters.stepSize);
+        const finalQty = Number(qtyStr);
+        if (!(finalQty > 0) || finalQty < filters.minQty) {
+            return res.status(400).json({ ok: false, error: `Quantity is too small (min ${filters.minQty}).` });
+        }
+
+        try {
+            await binanceTerminalRequest(store, 'POST', '/fapi/v1/leverage', { symbol, leverage });
+        } catch (e) {
+            if (!/No need to change leverage/i.test(e.message)) throw e;
+        }
+        try {
+            await binanceTerminalRequest(store, 'POST', '/fapi/v1/marginType', { symbol, marginType: marginMode });
+        } catch (e) {
+            if (!/No need to change margin type/i.test(e.message)) throw e;
+        }
+
+        const dual = await binanceTerminalDual(store);
+        const positionSide = dual ? (side === 'BUY' ? 'LONG' : 'SHORT') : undefined;
+        const entryParams = {
+            symbol, side, type: orderType, quantity: qtyStr, newOrderRespType: 'RESULT',
+        };
+        if (orderType === 'LIMIT') {
+            entryParams.price = binanceApi.roundToTick(price, filters.tickSize);
+            entryParams.timeInForce = 'GTC';
+        }
+        if (positionSide) entryParams.positionSide = positionSide;
+
+        const entry = await binanceTerminalRequest(store, 'POST', '/fapi/v1/order', entryParams);
+        const entryPrice = orderType === 'LIMIT'
+            ? Number(entryParams.price)
+            : Number(entry.avgPrice) || Number(entry.price) || 0;
+
+        const protection = [];
+        try {
+            if (sl > 0 || tp > 0) {
+                protection.push(...(await binanceTerminalPlaceProtection(store, {
+                    symbol, side: side === 'BUY' ? 'Buy' : 'Sell',
+                }, sl, tp)));
+            }
+        } catch (error) {
+            if (orderType === 'LIMIT') {
+                await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/order', { symbol, orderId: entry.orderId }).catch(() => {});
+            } else {
+                await binanceTerminalClose(store, symbol).catch(() => {});
+            }
+            throw new Error(`Binance protection order failed: ${error.message}`);
+        }
+
+        res.json({ ok: true, orderId: entry.orderId, qty: finalQty, price: entryPrice, sl, tp, protection: protection.length });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/binance/terminal/close', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+        if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
+        const order = await binanceTerminalClose(store, symbol);
+        res.json({ ok: true, order });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/binance/terminal/cancel', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+        const orderId = String(req.body?.orderId || '').trim();
+        if (!symbol || !orderId) return res.status(400).json({ ok: false, error: 'Symbol and order ID are required.' });
+        await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/order', { symbol, orderId });
+        res.json({ ok: true });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/binance/terminal/protection', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+        const sl = Number(req.body?.sl) || 0;
+        const tp = Number(req.body?.tp) || 0;
+        if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
+        const positions = await binanceTerminalPositions(store);
+        const position = positions.find((p) => String(p.symbol).toUpperCase() === symbol);
+        if (!position) return res.status(400).json({ ok: false, error: `No open Binance position for ${symbol}.` });
+        const existing = await binanceTerminalAlgoOrders(store, symbol);
+        for (const order of existing) {
+            if (!order.algoId) continue;
+            await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/algoOrder', { symbol, algoId: order.algoId }).catch(() => {});
+        }
+        if (sl > 0 || tp > 0) await binanceTerminalPlaceProtection(store, position, sl, tp);
+        res.json({ ok: true });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/binance/terminal/amend', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+        const orderId = String(req.body?.orderId || '').trim();
+        const price = Number(req.body?.price) || 0;
+        const qty = Number(req.body?.qty) || 0;
+        if (!symbol || !orderId) return res.status(400).json({ ok: false, error: 'Symbol and order ID are required.' });
+        const params = { symbol, orderId };
+        if (price > 0) params.price = String(price);
+        if (qty > 0) params.quantity = String(qty);
+        await binanceTerminalRequest(store, 'PUT', '/fapi/v1/order', params);
+        res.json({ ok: true });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
 app.post('/api/bybit/proxy', async (req, res) => {
     try {
         const doc = await BybitStore.findOne({ userId: req.appUserId }).lean();
