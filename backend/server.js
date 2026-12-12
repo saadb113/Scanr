@@ -591,8 +591,8 @@ app.get('/api/public/whatsapp', async (req, res) => {
 app.get('/api/public/app-name', async (req, res) => {
     try {
         const doc = await AppSettings.findOne({ key: 'appName' }).lean();
-        res.json({ appName: doc?.value || '', build: '2026-12-12-bots-v1' });
-    } catch (e) { res.json({ appName: '', build: '2026-12-12-bots-v1' }); }
+        res.json({ appName: doc?.value || '' });
+    } catch (e) { res.json({ appName: '' }); }
 });
 
 app.post('/api/public/contact', async (req, res) => {
