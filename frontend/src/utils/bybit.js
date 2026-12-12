@@ -135,22 +135,80 @@ export async function bybitRequest(creds, method, path, params = null, body = nu
 
 // ── Public, unauthenticated Binance futures market data — see note above
 //    on why this replaces the dead /api/proxy/binance route. ─────────────
-export async function fetchBinanceTicker24hr(symbol) {
-  const r = await fetch(`${BINANCE_FAPI}/fapi/v1/ticker/24hr?symbol=${symbol}`);
+function binanceFapiBase(testnet = false) {
+  return testnet ? 'https://demo-fapi.binance.com' : BINANCE_FAPI;
+}
+
+export async function fetchBinanceTicker24hr(symbol, testnet = false) {
+  const r = await fetch(`${binanceFapiBase(testnet)}/fapi/v1/ticker/24hr?symbol=${symbol}`);
   if (!r.ok) throw new Error(`ticker fetch failed (${r.status})`);
   return r.json();
 }
 
-export async function fetchBinanceExchangeInfo(symbol) {
-  const r = await fetch(`${BINANCE_FAPI}/fapi/v1/exchangeInfo?symbol=${symbol}`);
+export async function fetchBinanceExchangeInfo(symbol, testnet = false) {
+  const r = await fetch(`${binanceFapiBase(testnet)}/fapi/v1/exchangeInfo?symbol=${symbol}`);
   if (!r.ok) throw new Error(`exchangeInfo fetch failed (${r.status})`);
   return r.json();
 }
 
-export async function fetchBinanceKlines(symbol, interval, limit = 100) {
-  const r = await fetch(`${BINANCE_FAPI}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+export async function fetchBinanceKlines(symbol, interval, limit = 100, testnet = false) {
+  const r = await fetch(`${binanceFapiBase(testnet)}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
   if (!r.ok) throw new Error(`klines fetch failed (${r.status})`);
   return r.json();
+}
+
+// Public Bybit ticker (mainnet or demo) for the selected account's market.
+export async function fetchBybitTicker(symbol, testnet = false) {
+  const base = testnet ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
+  const r = await fetch(`${base}/v5/market/tickers?category=linear&symbol=${symbol}`);
+  if (!r.ok) throw new Error(`Bybit ticker fetch failed (${r.status})`);
+  const data = await r.json();
+  if (data?.retCode !== 0) throw new Error(data?.retMsg || 'Bybit ticker failed');
+  return data.result?.list?.[0] || null;
+}
+
+// ── Backtest page: a real historical window, not just "the last N candles" ──
+// Binance's /fapi/v1/klines caps each response at 1000 rows, so pulling a
+// multi-week/month replay window means paginating with startTime/endTime and
+// concatenating. No API key needed — same public endpoint as fetchBinanceKlines
+// above, just walked forward in 1000-candle pages.
+//
+// Caps the walk at MAX_PAGES pages (20k candles) so a very old startDate on a
+// low timeframe can't turn into an unbounded fetch loop; onPage (optional) is
+// called after each page with the running candle count, for a progress UI.
+const MAX_BACKTEST_PAGES = 20;
+
+export async function fetchBinanceKlinesRange(symbol, interval, startTime, endTime = Date.now(), onPage) {
+  const out = [];
+  let cursor = Math.floor(startTime);
+  const end = Math.floor(endTime);
+  for (let page = 0; page < MAX_BACKTEST_PAGES && cursor < end; page++) {
+    const url = `${BINANCE_FAPI}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&startTime=${cursor}&endTime=${end}&limit=1000`;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`klines fetch failed (${r.status})`);
+    const batch = await r.json();
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    out.push(...batch);
+    onPage?.(out.length);
+    if (batch.length < 1000) break; // fewer than a full page — caught up to `end`
+    cursor = batch[batch.length - 1][0] + 1; // past the last candle's open time, no overlap
+  }
+  // Binance kline rows: [openTime, open, high, low, close, volume, closeTime, ...]
+  // Convert + dedupe defensively (paginated windows shouldn't overlap, but a
+  // retry/partial page could) and hand back lightweight-charts-ready candles.
+  const byTime = new Map();
+  for (const row of out) {
+    const time = Math.floor(row[0] / 1000);
+    byTime.set(time, {
+      time,
+      open: parseFloat(row[1]),
+      high: parseFloat(row[2]),
+      low: parseFloat(row[3]),
+      close: parseFloat(row[4]),
+      volume: parseFloat(row[5]),
+    });
+  }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
 
 // ── Qty/price rounding to instrument filters — ported from

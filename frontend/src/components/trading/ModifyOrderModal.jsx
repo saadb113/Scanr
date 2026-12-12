@@ -31,7 +31,7 @@ export default function ModifyOrderModal({ open, order, category, creds, clockOf
       if (tp) body.takeProfit = String(tp);
       const res = await bybitRequest(creds, 'POST', '/v5/order/amend', null, body, clockOffset);
       if (res.retCode === 0) {
-        setMsg({ text: '✓ Order updated!', color: 'var(--accent-green)' });
+        setMsg({ text: '✓ Order updated!', color: 'var(--accent-bull)' });
         setTimeout(() => { onSaved?.(); onClose(); }, 900);
       } else {
         setMsg({ text: `✗ ${res.retMsg}`, color: 'var(--accent-red)' });

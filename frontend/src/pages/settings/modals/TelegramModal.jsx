@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../../api/client';
 import { useAuth } from '../../../context/AuthContext';
+import { useConfirm } from '../../../components/ConfirmDialog';
 
 const DEFAULT_ALERTS = { priceAlert: true, orderSummary: true, autopilotMilestone: true, tpSlHit: true, strategyBotAlerts: true, aiAgentAlerts: true };
 const ALERT_ROWS = [
@@ -14,6 +15,7 @@ const ALERT_ROWS = [
 
 export default function TelegramModal({ open, onClose, onSaved }) {
   const { user } = useAuth();
+  const { confirm, alert: notify } = useConfirm();
   const [botUsername, setBotUsername] = useState('');
   const [isLinked, setIsLinked] = useState(false);
   const [alerts, setAlerts] = useState(DEFAULT_ALERTS);
@@ -44,7 +46,7 @@ export default function TelegramModal({ open, onClose, onSaved }) {
 
   function openLink() {
     if (!botUsername || !user?._id) {
-      window.alert('System error: Bot not configured by Admin.');
+      notify({ title: 'Telegram is not set up', message: 'The Telegram bot is not configured by the admin yet.' });
       return;
     }
     window.open(`https://t.me/${botUsername}?start=user_${user._id}`, '_blank');
@@ -59,7 +61,13 @@ export default function TelegramModal({ open, onClose, onSaved }) {
   }
 
   async function disconnect() {
-    if (!window.confirm('Unlink Telegram?')) return;
+    const ok = await confirm({
+      title: 'Unlink Telegram?',
+      message: 'Scanr stops sending trade and price alerts to your Telegram chat.',
+      confirmLabel: 'Unlink',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await api.post('/api/telegram/disconnect');
       load();
@@ -105,7 +113,7 @@ export default function TelegramModal({ open, onClose, onSaved }) {
             <div style={{ textAlign: 'center', padding: '1.5rem', background: '#0f1319', borderRadius: 12, marginBottom: '1rem', border: '1px solid #1a2030' }}>
               <div style={{ fontSize: '2rem', marginBottom: '0.5rem' }}>✈️</div>
               <div style={{ fontWeight: 600, fontSize: 15, color: '#e5e9f2', marginBottom: '0.4rem' }}>Connect your Telegram Account</div>
-              <div style={{ fontSize: 12, color: '#6b7897', marginBottom: '1rem', lineHeight: 1.5 }}>Click the button below to open Telegram.<br />Click <b>Start</b> in the bot to instantly link your account.</div>
+              <div style={{ fontSize: 12, color: '#94a0b4', marginBottom: '1rem', lineHeight: 1.5 }}>Click the button below to open Telegram.<br />Click <b>Start</b> in the bot to instantly link your account.</div>
               <button onClick={openLink} style={{ background: '#2481cc', color: 'white', border: 'none', borderRadius: 24, padding: '0.6rem 1.5rem', fontWeight: 600, fontSize: 14, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" /></svg> Open Telegram
               </button>

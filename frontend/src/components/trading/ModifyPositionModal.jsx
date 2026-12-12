@@ -25,7 +25,7 @@ export default function ModifyPositionModal({ open, position, category, exchange
       try {
         const res = await api.post('/api/binance/terminal/protection', { symbol: position.symbol, sl, tp });
         if (res?.ok) {
-          setMsg({ text: '✓ Updated!', color: 'var(--accent-green)' });
+          setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
           setTimeout(() => { onSaved?.(); onClose(); }, 900);
         } else {
           setMsg({ text: `✗ ${res?.error || 'Update failed'}`, color: 'var(--accent-red)' });
@@ -41,7 +41,7 @@ export default function ModifyPositionModal({ open, position, category, exchange
       if (tp) { body.takeProfit = String(tp); body.tpTriggerBy = 'MarkPrice'; }
       const res = await bybitRequest(creds, 'POST', '/v5/position/trading-stop', null, body, clockOffset);
       if (res.retCode === 0) {
-        setMsg({ text: '✓ Updated!', color: 'var(--accent-green)' });
+        setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
         setTimeout(() => { onSaved?.(); onClose(); }, 900);
       } else {
         setMsg({ text: `✗ ${res.retMsg}`, color: 'var(--accent-red)' });

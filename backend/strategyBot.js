@@ -126,18 +126,90 @@ function getSwingLows(candles, lookback = 20) {
     return lows;
 }
 
+// ── Execution-market data ────────────────────────────────────
+// Signals must come from the same venue/environment that receives the orders.
+// Binance Demo and live Binance can have different prints, so using live
+// klines while executing on Demo makes entries/TP/SL look wrong on the chart.
+const BYBIT_INTERVALS = {
+    '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30',
+    '1h': '60', '2h': '120', '4h': '240', '1d': 'D',
+};
+
+function marketFromStore(store) {
+    if (!store) return { exchange: 'binance', testnet: false };
+    if (store.exchange === 'binance') {
+        return { exchange: 'binance', testnet: store.testnet !== false };
+    }
+    return {
+        exchange: 'bybit',
+        testnet: store.testnet === true || store.env === 'testnet',
+    };
+}
+
+function marketForStrategy(strategy, store) {
+    if (store) return marketFromStore(store);
+    return {
+        exchange: strategy?.exchange === 'binance' ? 'binance' : 'bybit',
+        testnet: false,
+    };
+}
+
+function marketKey(market) {
+    return `${market?.exchange || 'binance'}:${market?.testnet ? 'demo' : 'live'}`;
+}
+
+async function fetchBinanceCandles(market, symbol, interval, limit) {
+    const base = market.testnet ? 'https://demo-fapi.binance.com' : 'https://fapi.binance.com';
+    const response = await fetch(`${base}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+    if (!response.ok) throw new Error(`Candles ${symbol}/${interval}: HTTP ${response.status}`);
+    return (await response.json()).map((candle) => ({
+        time: Number(candle[0]),
+        open: Number(candle[1]),
+        high: Number(candle[2]),
+        low: Number(candle[3]),
+        close: Number(candle[4]),
+        volume: Number(candle[5]),
+    }));
+}
+
+async function fetchBybitCandles(market, symbol, interval, limit) {
+    const base = market.testnet ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
+    const bybitInterval = BYBIT_INTERVALS[String(interval || '').toLowerCase()] || '5';
+    const capped = Math.min(1000, Math.max(2, Number(limit) || 100));
+    const response = await fetch(
+        `${base}/v5/market/kline?category=linear&symbol=${symbol}&interval=${bybitInterval}&limit=${capped}`,
+    );
+    if (!response.ok) throw new Error(`Candles ${symbol}/${interval}: HTTP ${response.status}`);
+    const data = await response.json();
+    if (data?.retCode !== 0) throw new Error(data?.retMsg || `Candles ${symbol}/${interval} failed`);
+    return (data.result?.list || []).slice().reverse().map((candle) => ({
+        time: Number(candle[0]),
+        open: Number(candle[1]),
+        high: Number(candle[2]),
+        low: Number(candle[3]),
+        close: Number(candle[4]),
+        volume: Number(candle[5]),
+    }));
+}
+
+async function fetchCandlesForMarket(market, symbol, interval, limit) {
+    return market?.exchange === 'bybit'
+        ? fetchBybitCandles(market, symbol, interval, limit)
+        : fetchBinanceCandles(market, symbol, interval, limit);
+}
+
 // ── Multi-timeframe trend cache ───────────────────────────────
-const _mtfCache = new Map(); // key: `${symbol}:${tf}` → { trend, cachedAt }
+const _mtfCache = new Map(); // key: `${market}:${symbol}:${tf}` → { trend, cachedAt }
 const TF_TTL_MS   = { '15m':900000,'30m':1800000,'1h':3600000,'2h':7200000,'4h':14400000,'1D':86400000,'1W':604800000 };
 
-async function getMtfTrend(symbol, tf) {
-    const key    = `${symbol}:${tf}`;
+async function getMtfTrend(symbol, tf, candlesFetcher = fetchCandles, cachePrefix = '') {
+    const key    = `${cachePrefix}:${symbol}:${tf}`;
     const cached = _mtfCache.get(key);
     const ttl    = TF_TTL_MS[tf] || 3600000;
     if (cached && (Date.now() - cached.cachedAt) < ttl) return cached.trend;
     try {
-        // Use Binance (same as scanner) — slice last open candle
-        const candles = (await fetchCandles(symbol, tf, 62)).slice(0, -1);
+        // Always slice the last open candle.
+        const candles = (await candlesFetcher(symbol, tf, 62)).slice(0, -1);
         const closes  = candles.map(c => c.close);
         const ema50   = calcEMASeries(closes, 50);
         const last    = closes[closes.length - 1];
@@ -154,10 +226,50 @@ async function getMtfTrend(symbol, tf) {
 }
 
 // ── Bybit API (server-side) ──────────────────────────────────
-function bybitRequest(apiKey, apiSecret, env, method, endpoint, params = {}) {
+// Bybit rejects requests when the local clock drifts outside recvWindow. Sync
+// against the public server time once every five minutes and sign with the
+// corrected timestamp instead of the machine's raw clock.
+let bybitClockOffsetMs = 0;
+let bybitClockSyncedAt = 0;
+let bybitClockSyncing = null;
+
+async function syncBybitClock() {
+    if (Date.now() - bybitClockSyncedAt < 5 * 60 * 1000) return bybitClockOffsetMs;
+    if (bybitClockSyncing) return bybitClockSyncing;
+    bybitClockSyncing = (async () => {
+        let timer = null;
+        try {
+            const controller = new AbortController();
+            timer = setTimeout(() => controller.abort(), 5000);
+            const response = await fetch('https://api.bybit.com/v5/market/time', { signal: controller.signal });
+            const data = await response.json();
+            const serverMs = Number(data?.time)
+                || (Number(data?.result?.timeNano) / 1e6);
+            if (Number.isFinite(serverMs) && serverMs > 0) {
+                bybitClockOffsetMs = serverMs - Date.now();
+            }
+        } catch (_) {
+            /* keep the previous offset */
+        } finally {
+            if (timer) clearTimeout(timer);
+            bybitClockSyncedAt = Date.now();
+            bybitClockSyncing = null;
+        }
+        return bybitClockOffsetMs;
+    })();
+    return bybitClockSyncing;
+}
+
+function isTransientNetworkError(message) {
+    return /fetch failed|ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|ECONNREFUSED|getaddrinfo|socket hang up|network/i
+        .test(String(message || ''));
+}
+
+async function bybitRequest(apiKey, apiSecret, env, method, endpoint, params = {}) {
+    await syncBybitClock();
     return new Promise((resolve, reject) => {
         const hostname = env === 'mainnet' ? 'api.bybit.com' : 'api-demo.bybit.com';
-        const ts         = Date.now().toString();
+        const ts         = String(Date.now() + bybitClockOffsetMs);
         const recvWindow = '15000';
         let path, bodyStr = '';
 
@@ -244,6 +356,33 @@ function isWithinTradingHours(hour, start, end) {
     return start <= end ? (hour >= start && hour <= end) : (hour >= start || hour <= end);
 }
 
+const DEFAULT_TRADING_TIMEZONE = 'Asia/Karachi';
+
+// Resolve the wall-clock hour/minute for a timestamp in an IANA timezone.
+// Falls back to PKT for old blocks that predate the timezone field.
+function zonedHourMinute(ms, timezone) {
+    const tz = timezone || DEFAULT_TRADING_TIMEZONE;
+    try {
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: tz,
+            hour: '2-digit',
+            minute: '2-digit',
+            hourCycle: 'h23',
+        }).formatToParts(new Date(ms));
+        const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+        const minute = Number(parts.find((part) => part.type === 'minute')?.value);
+        if (Number.isFinite(hour) && Number.isFinite(minute)) {
+            return { hour: hour % 24, minute, timezone: tz };
+        }
+    } catch (_) { /* invalid timezone — fall back to PKT */ }
+    const fallback = new Date(ms + 5 * 3600000);
+    return {
+        hour: fallback.getUTCHours(),
+        minute: fallback.getUTCMinutes(),
+        timezone: DEFAULT_TRADING_TIMEZONE,
+    };
+}
+
 function compareValue(val, op, threshold) {
     if (val == null) return false;
     switch (op) {
@@ -310,6 +449,9 @@ function blockSummary(block) {
         case 'ATR_FILTER':    return `ATR(${p.period || 14}) ${p.condition || '>'} ${p.value ?? 0}`;
         case 'VOLUME':        return `Volume(${p.period || 20}) ${p.condition || '>'} ${p.multiplier ?? 1}×avg`;
         case 'BB':            return `Price ${(p.condition || 'below_lower').replace(/_/g, ' ')} BB(${p.period ?? 20})`;
+        case 'DONCHIAN':      return p.condition === 'breakout_low'
+            ? `Donchian ${p.period ?? 55}-bar low break`
+            : `Donchian ${p.period ?? 55}-bar high break`;
         case 'STOCHASTIC':    return `Stoch(${p.kPeriod ?? 14},${p.dPeriod ?? 3}) ${(p.condition || 'k_below').replace(/_/g, ' ')} ${p.value ?? 20}`;
         case 'ADX':           return `ADX(${p.period ?? 14}) ${p.condition || '>'} ${p.value ?? 25}`;
         case 'DMI':           return `${p.direction === 'bearish' ? '−DI > +DI' : '+DI > −DI'} (${p.period ?? 14})`;
@@ -329,12 +471,20 @@ function blockSummary(block) {
         case 'LOWER_LOW':     return `Lower Low formed`;
         case 'TREND_MTF':     return `Trend(${p.timeframe || '4h'}): ${p.direction || 'bullish'}`;
         case 'TREND_ALIGN':   return `Trend Alignment: ${p.tfA || '1h'} + ${p.tfB || '4h'}`;
-        case 'TRADING_HOURS': return `Trading Hours(PKT): ${p.startHour ?? 8}:00–${p.endHour ?? 18}:00`;
+        case 'TRADING_HOURS': return `Trading Hours: ${p.startHour ?? 8}:00-${p.endHour ?? 18}:00 ${p.timezone || DEFAULT_TRADING_TIMEZONE}`;
         case 'DAY_OF_WEEK':   return `Day of Week: ${Array.isArray(p.days) ? p.days.join('/') : (p.days || 'Mon-Fri')}`;
         case 'TRADINGVIEW_SIGNAL': {
             const name = p.signal ? `"${p.signal}" ` : '';
             const dir = String(p.direction || 'any').toUpperCase();
             return `TradingView ${name}${dir} signal${p.maxAge ? ` (≤${p.maxAge}m old)` : ''}`;
+        }
+        case 'ENTER_POSITION': {
+            const dir = p.direction === 'short' ? 'SHORT' : 'LONG';
+            const size = `${p.sizeValue ?? 2}${p.sizeType === 'fixed_usdt' ? ' USDT' : '%'}`;
+            const lev = Number(p.leverage) > 1 ? ` · ${p.leverage}×` : '';
+            const sl = Number(p.slPnl) > 0 ? `SL $${p.slPnl}` : 'SL none';
+            const tp = Number(p.tpPnl) > 0 ? `TP $${p.tpPnl}` : 'TP none';
+            return `→ ENTER ${dir} · ${size}${lev} · ${sl} / ${tp}`;
         }
         case 'ENTER_LONG':    return `→ ENTER LONG`;
         case 'ENTER_SHORT':   return `→ ENTER SHORT`;
@@ -367,8 +517,11 @@ function evaluateBlockInternal(block, ind) {
             const thr = +(block.params.value ?? 30);
             const period = +(block.params.period ?? 14);
             const candles = candlesForCalc(ind);
+            const historyValue = ind.rsiByPeriod?.[period]?.value;
             const precomputed = usesPrecomputed(ind, { rsiPeriod: period }) || !candles;
-            const value = precomputed ? ind.rsi : calcRSI(candles.map((c) => c.close), period);
+            const value = historyValue != null
+                ? historyValue
+                : (precomputed ? ind.rsi : calcRSI(candles.map((c) => c.close), period));
             const result = compareValue(value, op, thr);
             ind._logMsgs?.push(`RSI(${period}) ${value?.toFixed(1)} ${op} ${thr} ${result ? '✓' : '✗'}`);
             return result;
@@ -378,10 +531,15 @@ function evaluateBlockInternal(block, ind) {
             const dir = block.params.direction || 'cross_above';
             const period = +(block.params.period ?? 14);
             const candles = candlesForCalc(ind);
+            const historyRsi = ind.rsiByPeriod?.[period];
             const precomputed = usesPrecomputed(ind, { rsiPeriod: period }) || !candles;
             const closes = precomputed ? null : candles.map((c) => c.close);
-            const value = precomputed ? ind.rsi : calcRSI(closes, period);
-            const prev = precomputed ? ind.prevRsi : calcRSI(closes.slice(0, -1), period);
+            const value = historyRsi?.value != null
+                ? historyRsi.value
+                : (precomputed ? ind.rsi : calcRSI(closes, period));
+            const prev = historyRsi?.prev != null
+                ? historyRsi.prev
+                : (precomputed ? ind.prevRsi : calcRSI(closes.slice(0, -1), period));
             let result;
             if (dir === 'cross_above') result = prev < lvl && value >= lvl;
             else if (dir === 'cross_below') result = prev > lvl && value <= lvl;
@@ -447,8 +605,24 @@ function evaluateBlockInternal(block, ind) {
             ind._logMsgs?.push(`BB(${period}) ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
             return result;
         }
-        case 'STOCHASTIC': {
-            const cond = block.params.condition || 'k_below';
+        case 'DONCHIAN': {
+            const period = Math.max(2, Math.round(+(block.params.period ?? 55)));
+            const breakoutLow = block.params.condition === 'breakout_low';
+            const candles = candlesForCalc(ind);
+            if (!candles || candles.length < period + 1) {
+                ind._logMsgs?.push(`Donchian(${period}) needs ${period + 1} bars ✗`);
+                return false;
+            }
+            const last = candles[candles.length - 1];
+            const prior = candles.slice(-period - 1, -1);
+            const level = breakoutLow
+                ? Math.min(...prior.map((c) => c.low))
+                : Math.max(...prior.map((c) => c.high));
+            const result = breakoutLow ? last.low < level : last.high > level;
+            ind._logMsgs?.push(`Donchian ${period}-bar ${breakoutLow ? 'low' : 'high'} ${level.toFixed(2)} ${result ? '✓' : '✗'}`);
+            return result;
+        }
+        case 'STOCHASTIC': {            const cond = block.params.condition || 'k_below';
             const val  = +(block.params.value ?? 20);
             const kPeriod = +(block.params.kPeriod ?? 14);
             const dPeriod = +(block.params.dPeriod ?? 3);
@@ -747,13 +921,14 @@ function evaluateBlockInternal(block, ind) {
             return result;
         }
         case 'TRADING_HOURS': {
-            const pkt    = new Date(Date.now() + 5 * 3600000);
-            const hour   = pkt.getUTCHours();
+            const nowMs  = Number.isFinite(ind.now) ? ind.now : Date.now();
+            const zoned  = zonedHourMinute(nowMs, block.params.timezone);
+            const hour   = zoned.hour;
             const start  = +(block.params.startHour ?? 8);
             const end    = +(block.params.endHour ?? 18);
             const result = isWithinTradingHours(hour, start, end);
-            const pktStr = `${String(pkt.getUTCHours()).padStart(2,'0')}:${String(pkt.getUTCMinutes()).padStart(2,'0')} PKT`;
-            ind._logMsgs?.push(`${pktStr} ∈ [${start}:00-${end}:00] ${result ? '✓' : '✗'}`);
+            const timeStr = `${String(zoned.hour).padStart(2, '0')}:${String(zoned.minute).padStart(2, '0')} ${zoned.timezone}`;
+            ind._logMsgs?.push(`${timeStr} ∈ [${start}:00-${end}:00] ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'DAY_OF_WEEK': {
@@ -771,7 +946,8 @@ function evaluateBlockInternal(block, ind) {
                 days = [1, 2, 3, 4, 5];
             }
             if (!days.length) days = [1, 2, 3, 4, 5];
-            const pkt = new Date(Date.now() + 5 * 3600000);
+            const nowMs = Number.isFinite(ind.now) ? ind.now : Date.now();
+            const pkt = new Date(nowMs + 5 * 3600000);
             const result = days.includes(pkt.getUTCDay());
             ind._logMsgs?.push(`Day ${pkt.getUTCDay()} ${result ? '✓' : '✗'}`);
             return result;
@@ -844,6 +1020,7 @@ function timeframeView(ind, timeframe, tradeDir) {
     const view = {
         ...frame,
         byTimeframe: ind.byTimeframe,
+        now: ind.now,
         tradeDir,
         externalSignals: ind.externalSignals,
         _logMsgs: ind._logMsgs,
@@ -863,9 +1040,32 @@ function syncPendingSignal(ind, view) {
     }
 }
 
+const LEGACY_ENTRY_TYPES = ['ENTER_LONG', 'ENTER_SHORT'];
+
+// One helper used by the live bot, the backtester and the tests. Returns the
+// new Enter Position block, or a legacy Enter Long/Short block for strategies
+// saved before the block model changed.
+function getEntryBlock(actions) {
+    return (actions || []).find((block) => block.type === 'ENTER_POSITION' || LEGACY_ENTRY_TYPES.includes(block.type));
+}
+
+function getEntryDirection(entryBlock) {
+    if (!entryBlock) return null;
+    if (entryBlock.type === 'ENTER_POSITION') {
+        return entryBlock.params?.direction === 'short' ? 'bearish' : 'bullish';
+    }
+    return entryBlock.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
+}
+
+function getEntryLeverage(entryBlock) {
+    if (entryBlock?.type !== 'ENTER_POSITION') return 1;
+    const raw = Number(entryBlock.params?.leverage);
+    return Number.isFinite(raw) ? Math.min(125, Math.max(1, Math.round(raw))) : 1;
+}
+
 function isActionableBranch(ifBlock) {
     return (ifBlock.actions || []).some((block) => (
-        ['ENTER_LONG', 'ENTER_SHORT', 'EXIT_POSITION', 'ALERT_ONLY'].includes(block.type)
+        ['ENTER_POSITION', 'ENTER_LONG', 'ENTER_SHORT', 'EXIT_POSITION', 'ALERT_ONLY'].includes(block.type)
     ));
 }
 
@@ -883,9 +1083,9 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
 
     for (const ifBlock of ifBlocks || []) {
         const actions = ifBlock.actions || [];
-        const dirBlock = actions.find((block) => ['ENTER_LONG', 'ENTER_SHORT'].includes(block.type));
-        const tradeDir = dirBlock
-            ? (dirBlock.type === 'ENTER_SHORT' ? 'bearish' : 'bullish')
+        const entryBlock = getEntryBlock(actions);
+        const tradeDir = entryBlock
+            ? getEntryDirection(entryBlock)
             : parentTradeDir;
         const { view, frame } = timeframeView(ind, ifBlock.timeframe, tradeDir);
 
@@ -976,13 +1176,13 @@ function findExitAction(ifBlocks, ind, parentTradeDir = 'bullish') {
 // _debugFirstScan tracks whether the one-time indicator debug log has fired
 const _debugFirstScan = new Set();
 
-async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTimeframes = [], indicatorParams = {}) {
-    // Fetch from Binance Futures (same exchange as scanner) with +1 candle so
-    // we can safely drop the last open candle via slice(0, -1).
+async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTimeframes = [], indicatorParams = {}, candlesFetcher = fetchCandles, cachePrefix = '') {
+    // Fetch from the execution market with +1 candle so we can safely drop the
+    // last open candle via slice(0, -1).
     const [cRaw, c1hRaw, c4hRaw] = await Promise.all([
-        fetchCandles(symbol, timeframe, 400),
-        fetchCandles(symbol, '1h', 61),
-        fetchCandles(symbol, '4h', 61),
+        candlesFetcher(symbol, timeframe, 1200),
+        candlesFetcher(symbol, '1h', 61),
+        candlesFetcher(symbol, '4h', 61),
     ]);
 
     // Always drop last (currently open) candle — matches scanner behavior
@@ -1054,7 +1254,7 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     const trendMtf = {};
     if (mtfTimeframes.length > 0) {
         await Promise.all(mtfTimeframes.map(async tf => {
-            trendMtf[tf] = await getMtfTrend(symbol, tf);
+            trendMtf[tf] = await getMtfTrend(symbol, tf, candlesFetcher, cachePrefix);
         }));
     }
 
@@ -1070,12 +1270,12 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
 }
 
 // Precompute one indicator set per signal timeframe (max 3).
-async function calcIndicatorsForTimeframes(symbol, timeframes, emaPeriods, smaPeriods, mtfTimeframes = [], indicatorParams = {}) {
+async function calcIndicatorsForTimeframes(symbol, timeframes, emaPeriods, smaPeriods, mtfTimeframes = [], indicatorParams = {}, candlesFetcher = fetchCandles, cachePrefix = '') {
     const list = [...new Set((timeframes || []).filter(Boolean))].slice(0, 3);
     if (!list.length) list.push('5m');
     const entries = await Promise.all(list.map(async (timeframe) => [
         timeframe,
-        await calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams),
+        await calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams, candlesFetcher, cachePrefix),
     ]));
     return Object.fromEntries(entries);
 }
@@ -1084,10 +1284,20 @@ function getNeededPeriods(allBlocks) {
     const emaPeriods   = new Set();
     const smaPeriods   = new Set();
     const mtfTimeframes = new Set();
+    // RSI is recursive, so every period used by a block needs a full-history
+    // series. indicatorParams can only hold one default, so keep the full set.
+    const rsiPeriods   = new Set();
     const indicatorParams = {};
     for (const b of allBlocks) {
-        if (b.type === 'RSI' || b.type === 'RSI_CROSS') indicatorParams.rsiPeriod = +(b.params.period ?? 14);
+        if (b.type === 'RSI' || b.type === 'RSI_CROSS') {
+            const period = +(b.params.period ?? 14);
+            indicatorParams.rsiPeriod = period;
+            rsiPeriods.add(period);
+        }
         if (b.type === 'ATR') indicatorParams.atrPeriod = +(b.params.period ?? 14);
+        if (b.type === 'ENTER_POSITION' && b.params?.stopMode === 'atr') {
+            indicatorParams.atrPeriod = +(b.params.atrPeriod ?? 20);
+        }
         if (b.type === 'BB') indicatorParams.bbPeriod = +(b.params.period ?? 20);
         if (b.type === 'STOCHASTIC') {
             indicatorParams.stochKPeriod = +(b.params.kPeriod ?? 14);
@@ -1141,13 +1351,13 @@ function getNeededPeriods(allBlocks) {
         emaPeriods: [...emaPeriods],
         smaPeriods: [...smaPeriods],
         mtfTimeframes: [...mtfTimeframes],
+        rsiPeriods: [...rsiPeriods],
         indicatorParams,
     };
 }
 
 function getSLBlock(actions) { return actions.find(b => b.type === 'STOP_LOSS'); }
 function getTPBlock(actions) { return actions.find(b => b.type === 'TAKE_PROFIT'); }
-function getSizeBlock(actions) { return actions.find(b => b.type === 'POSITION_SIZE'); }
 
 async function getBybitPositions(store) {
     if (!store?.apiKey) return [];
@@ -1162,7 +1372,29 @@ async function getBybitPositions(store) {
 
 // Resolve SL/TP to absolute prices. Kept pure so it can be tested without
 // touching Bybit. "signal" blocks use levels supplied by the TradingView alert.
-function resolveProtection(side, price, atr, actions, signal = null) {
+// Enter Position blocks define risk as a PnL amount, so they need the final
+// quantity to translate USDT into a price distance.
+function resolveProtection(side, price, atr, actions, signal = null, qty = null) {
+    const entryBlock = getEntryBlock(actions);
+    if (entryBlock?.type === 'ENTER_POSITION') {
+        const size = Number(qty);
+        const stopMode = entryBlock.params?.stopMode || 'pnl';
+        const tpPnl = Math.max(0, Number(entryBlock.params?.tpPnl) || 0);
+        const tpDist = size > 0 && tpPnl > 0 ? tpPnl / size : null;
+        let slDist = null;
+        if (stopMode === 'atr') {
+            const mult = Math.max(0.1, Number(entryBlock.params?.atrMult) || 2);
+            if (atr > 0) slDist = atr * mult;
+        } else {
+            const slPnl = Math.max(0, Number(entryBlock.params?.slPnl) || 0);
+            slDist = size > 0 && slPnl > 0 ? slPnl / size : null;
+        }
+        return {
+            sl: slDist != null ? (side === 'Buy' ? price - slDist : price + slDist) : null,
+            tp: tpDist != null ? (side === 'Buy' ? price + tpDist : price - tpDist) : null,
+        };
+    }
+
     const slBlock = getSLBlock(actions);
     const tpBlock = getTPBlock(actions);
 
@@ -1226,9 +1458,55 @@ function calculateQuantity(sizeBlock, price, balance = null) {
     return Number.isFinite(qty) && qty > 0 ? parseFloat(qty.toFixed(6)) : 0;
 }
 
+// Quantity for the new Enter Position block (margin × leverage), falling back
+// to the legacy Position Size block when a strategy still uses one.
+function calculateEntryQuantity(entryBlock, price, balance = null) {
+    if (!(price > 0)) return 0.01;
+    if (!entryBlock) return 0.01;
+    if (entryBlock.type !== 'ENTER_POSITION') return calculateQuantity(entryBlock, price, balance);
+
+    const value = Math.max(0, Number(entryBlock.params?.sizeValue) || 0);
+    const leverage = getEntryLeverage(entryBlock);
+    let margin;
+    if (entryBlock.params?.sizeType === 'fixed_usdt') {
+        margin = value;
+    } else if (balance != null) {
+        margin = balance * value / 100;
+    } else {
+        return 0.01;
+    }
+    if (balance != null && balance > 0) margin = Math.min(margin, balance);
+    const qty = (margin * leverage) / price;
+    return Number.isFinite(qty) && qty > 0 ? parseFloat(qty.toFixed(6)) : 0;
+}
+
+// ── Exchange leverage ───────────────────────────────────────
+async function setBinanceLeverage(store, symbol, leverage) {
+    const value = Math.max(1, Math.min(125, Math.round(Number(leverage) || 1)));
+    await binanceSigned(store, 'POST', '/fapi/v1/leverage', {
+        symbol,
+        leverage: String(value),
+    });
+}
+
+async function setBybitLeverage(store, symbol, leverage) {
+    const value = Math.max(1, Math.min(125, Math.round(Number(leverage) || 1)));
+    const res = await bybitRequest(
+        store.apiKey, store.apiSecret, store.env,
+        'POST', '/v5/position/set-leverage',
+        { category: 'linear', symbol, buyLeverage: String(value), sellLeverage: String(value) }
+    );
+    // 110043 = leverage not modified (already set to this value).
+    if (res.retCode !== 0 && res.retCode !== 110043) {
+        throw new Error(res.retMsg || 'Could not set leverage');
+    }
+}
+
 // ── Binance USDT-M order placement ──────────────────────────
 async function placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
-    const sizeBlock = getSizeBlock(actions);
+    const entryBlock = getEntryBlock(actions);
+    const sizeSource = entryBlock || (actions || []).find((b) => b.type === 'POSITION_SIZE') || null;
+    const leverage = getEntryLeverage(entryBlock);
     const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
 
     let balance = 0;
@@ -1237,7 +1515,7 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         balance = Number(account.availableBalance) || Number(account.totalWalletBalance) || 0;
     } catch (_) { /* fall through with the default size */ }
 
-    let qty = calculateQuantity(sizeBlock, price, balance);
+    let qty = calculateEntryQuantity(sizeSource, price, balance);
     qty = Number(binanceApi.roundDownToStep(qty, filters.stepSize));
     if (!(qty > 0) || qty < filters.minQty || qty * price < filters.minNotional) {
         throw new Error(
@@ -1246,11 +1524,13 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         );
     }
 
-    const { sl, tp } = resolveProtection(side, price, atr, actions, signal);
+    const { sl, tp } = resolveProtection(side, price, atr, actions, signal, qty);
     const slBlock = getSLBlock(actions);
     const tpBlock = getTPBlock(actions);
     const dual = await binancePositionMode(store);
     const positionSide = dual ? (side === 'Buy' ? 'LONG' : 'SHORT') : undefined;
+
+    await setBinanceLeverage(store, symbol, leverage);
 
     const entryParams = {
         symbol,
@@ -1322,6 +1602,7 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         tp: finalTp,
         qty,
         entryPrice: fillPrice,
+        leverage,
         protection,
     };
 }
@@ -1332,31 +1613,29 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
         return placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal);
     }
 
-    const sizeBlock = getSizeBlock(actions);
-    const { sl, tp } = resolveProtection(side, price, atr, actions, signal);
+    const entryBlock = getEntryBlock(actions);
+    const sizeSource = entryBlock || (actions || []).find((b) => b.type === 'POSITION_SIZE') || null;
+    const leverage = getEntryLeverage(entryBlock);
 
-    // Calculate quantity (use 1% of capital default)
-    let qty = 0.01;
-    if (sizeBlock) {
-        const t = sizeBlock.params.type || 'pct_capital';
-        if (t === 'USDT' || t === 'fixed_usdt') {
-            qty = calculateQuantity(sizeBlock, price);
-        } else {
-            // % of capital — fetch balance
-            try {
-                const balRes = await bybitRequest(
-                    store.apiKey, store.apiSecret, store.env,
-                    'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }
-                );
-                const bal = +balRes?.result?.list?.[0]?.totalAvailableBalance ?? 100;
-                qty = calculateQuantity(sizeBlock, price, bal);
-            } catch (_) { qty = 0.01; }
-        }
-    }
+    // Fetch the available balance once — needed for % sizing and to keep a
+    // fixed margin from exceeding the account.
+    let balance = null;
+    try {
+        const balRes = await bybitRequest(
+            store.apiKey, store.apiSecret, store.env,
+            'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }
+        );
+        balance = +balRes?.result?.list?.[0]?.totalAvailableBalance;
+        if (!Number.isFinite(balance)) balance = null;
+    } catch (_) { /* fall back to the default size */ }
 
+    const qty = calculateEntryQuantity(sizeSource, price, balance);
     if (!Number.isFinite(qty) || qty <= 0) {
         throw new Error('Calculated order quantity is zero. Increase position size or check the current price.');
     }
+
+    await setBybitLeverage(store, symbol, leverage);
+    const { sl, tp } = resolveProtection(side, price, atr, actions, signal, qty);
 
     const orderParams = {
         category: 'linear', symbol, side, orderType: 'Market',
@@ -1368,21 +1647,28 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
     const res = await bybitRequest(store.apiKey, store.apiSecret, store.env, 'POST', '/v5/order/create', orderParams);
     if (res.retCode !== 0) throw new Error(res.retMsg);
 
-    return { orderId: res.result?.orderId, sl, tp, qty, entryPrice: price };
+    return { orderId: res.result?.orderId, sl, tp, qty, entryPrice: price, leverage };
 }
 
 // ── External (TradingView webhook) orders ────────────────────
-async function getBybitStoreForUser(userId) {
+async function getBybitStoreForUser(userId, envOverride = null) {
     const raw = await BybitStore.findOne({ userId }).lean();
-    const env = raw?.activeEnv || 'mainnet';
+    const env = envOverride === 'testnet' || envOverride === 'mainnet'
+        ? envOverride
+        : (raw?.activeEnv || 'mainnet');
     const cred = raw?.[env] || {};
     if (!cred.apiKey || !cred.apiSecret) return null;
     return { exchange: 'bybit', apiKey: cred.apiKey, apiSecret: cred.apiSecret, env };
 }
 
-async function getBinanceStoreForUser(userId) {
+async function getBinanceStoreForUser(userId, envOverride = null) {
     const raw = await BinanceStore.findOne({ userId }).lean();
     if (!raw?.apiKey || !raw?.apiSecret) return null;
+    const testnet = raw.testnet !== false;
+    // A strategy that explicitly chose Binance Demo must never execute on a
+    // store that is currently configured for live (or the other way round).
+    if (envOverride === 'testnet' && !testnet) return null;
+    if (envOverride === 'mainnet' && testnet) return null;
     const apiKey = credentials.decrypt(raw.apiKey);
     const apiSecret = credentials.decrypt(raw.apiSecret);
     if (!apiKey || !apiSecret) return null;
@@ -1390,14 +1676,21 @@ async function getBinanceStoreForUser(userId) {
         exchange: 'binance',
         apiKey,
         apiSecret,
-        testnet: raw.testnet !== false,
+        testnet,
     };
 }
 
-async function getExecutionStore(userId, exchange = 'bybit') {
-    return exchange === 'binance'
-        ? getBinanceStoreForUser(userId)
-        : getBybitStoreForUser(userId);
+async function getExecutionStore(userId, exchange = 'bybit', exchangeAccount = '') {
+    const account = String(exchangeAccount || '');
+    const [accountExchange, accountEnv] = account.split(':');
+    // An explicitly saved account must match the strategy's exchange. If it
+    // does not, fail closed (alert-only) instead of silently routing orders to
+    // the other exchange's active account.
+    if (account && accountExchange !== exchange) return null;
+    if (exchange === 'binance') {
+        return getBinanceStoreForUser(userId, account ? accountEnv : null);
+    }
+    return getBybitStoreForUser(userId, account ? accountEnv : null);
 }
 
 async function binanceSigned(store, method, path, params = {}) {
@@ -1436,6 +1729,11 @@ async function getBinancePositions(store) {
             side: Number(position.positionAmt) > 0 ? 'Buy' : 'Sell',
             size: Math.abs(Number(position.positionAmt)),
             entryPrice: Number(position.entryPrice) || 0,
+            markPrice: Number(position.markPrice) || 0,
+            unrealisedPnl: Number(position.unRealizedProfit) || 0,
+            liquidationPrice: Number(position.liquidationPrice) || 0,
+            positionValue: Number(position.notional) || 0,
+            leverage: Number(position.leverage) || 1,
             positionSide: position.positionSide,
         }));
 }
@@ -1467,7 +1765,7 @@ async function closeBinancePosition(store, symbol) {
 
     const positions = await getBinancePositions(store);
     const position = positions.find((item) => String(item.symbol).toUpperCase() === String(symbol).toUpperCase());
-    if (!position) return { closed: false, price: await getLastPrice(symbol) };
+    if (!position) return { closed: false, price: await getLastPrice(symbol, store) };
 
     const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
     const dual = await binancePositionMode(store);
@@ -1489,13 +1787,22 @@ async function closeBinancePosition(store, symbol) {
         closed: true,
         orderId: order.orderId || null,
         qty: position.size,
-        price: Number(detail.avgPrice) || Number(order.avgPrice) || await getLastPrice(symbol),
+        price: Number(detail.avgPrice) || Number(order.avgPrice) || await getLastPrice(symbol, store),
     };
 }
 
-async function getLastPrice(symbol) {
+async function getLastPrice(symbol, marketOrStore = null) {
+    const market = marketFromStore(marketOrStore);
     try {
-        const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${symbol}`);
+        if (market.exchange === 'bybit') {
+            const base = market.testnet ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
+            const r = await fetch(`${base}/v5/market/tickers?category=linear&symbol=${symbol}`);
+            if (!r.ok) return 0;
+            const j = await r.json();
+            return Number(j?.result?.list?.[0]?.lastPrice) || 0;
+        }
+        const base = market.testnet ? 'https://demo-fapi.binance.com' : 'https://fapi.binance.com';
+        const r = await fetch(`${base}/fapi/v1/ticker/price?symbol=${symbol}`);
         if (!r.ok) return 0;
         const j = await r.json();
         return parseFloat(j.price) || 0;
@@ -1528,7 +1835,7 @@ async function placeExternalOrder(userId, { symbol, side, qty, sl = null, tp = n
     return {
         orderId: res.result?.orderId || null,
         qty: qtyNum,
-        price: await getLastPrice(symbol),
+        price: await getLastPrice(symbol, store),
     };
 }
 
@@ -1543,7 +1850,7 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') 
 
     const positions = await getBybitPositions(store);
     const position  = positions.find((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
-    if (!position) return { closed: false, price: await getLastPrice(symbol) };
+    if (!position) return { closed: false, price: await getLastPrice(symbol, store) };
 
     const side = position.side === 'Sell' ? 'Buy' : 'Sell';
     const qty  = position.size;
@@ -1564,7 +1871,7 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') 
         closed: true,
         orderId: res.result?.orderId || null,
         qty: Number(qty),
-        price: await getLastPrice(symbol),
+        price: await getLastPrice(symbol, store),
     };
 }
 
@@ -1588,7 +1895,7 @@ function clearBotTimer(userId) {
 
 function setBotTimer(userId, scanInterval = 30) {
     clearBotTimer(userId); // always evict the previous timer first
-    const seconds = Math.min(900, Math.max(15, Number(scanInterval) || 30));
+    const seconds = Math.min(86400, Math.max(1, Number(scanInterval) || 30));
     const id = setInterval(() => pollCandle(userId), seconds * 1000);
     _timers.set(userId, id);
     if (_timers.size > 1) {
@@ -1666,7 +1973,124 @@ async function sendStrategyAlert(userId, text) {
     if (tg) sendTelegramMessage(tg.botToken, tg.chatId, text).catch(() => {});
 }
 
-async function checkClosedTrades(userId, store, strategyId) {
+// ── Exchange fill reconciliation ─────────────────────────────
+// When a position is closed on the exchange (SL/TP/manual), the bot may only
+// notice on a later poll. The last price at that moment is not the exit price.
+// These helpers read the actual fills so PnL and the SL/TP label stay correct.
+async function getBinanceActualClose(store, trade) {
+    const startTime = Math.max(0, new Date(trade.openedAt).getTime() - 60 * 1000);
+    const fills = await binanceSigned(store, 'GET', '/fapi/v1/userTrades', {
+        symbol: trade.symbol,
+        startTime,
+        limit: 1000,
+    });
+    if (!Array.isArray(fills) || !fills.length) return null;
+
+    const entrySide = trade.side === 'LONG' ? 'BUY' : 'SELL';
+
+    // The query lookback is intentionally wide enough to include the entry
+    // fill, but only fills at/after that entry belong to this trade. Without
+    // this cutoff a previous trade closed seconds before the new entry gets
+    // counted again (double-counting its PnL).
+    const entryOrderId = String(trade.conditionsMet?.entryOrderId || '');
+    let entryFillTime = 0;
+    if (entryOrderId) {
+        for (const fill of fills) {
+            if (String(fill.orderId) === entryOrderId) {
+                entryFillTime = Math.max(entryFillTime, Number(fill.time) || 0);
+            }
+        }
+    }
+    const exitCutoff = entryFillTime || (new Date(trade.openedAt).getTime() - 1000);
+
+    const exits = fills.filter((fill) => (
+        String(fill.side || '').toUpperCase() !== entrySide
+        && Number(fill.qty) > 0
+        && Number(fill.time) >= exitCutoff
+    ));
+    if (!exits.length) return null;
+
+    let qty = 0;
+    let notional = 0;
+    let pnl = 0;
+    let pnlSeen = false;
+    let lastTime = 0;
+    for (const fill of exits) {
+        const fillQty = Number(fill.qty) || 0;
+        const fillPrice = Number(fill.price) || 0;
+        qty += fillQty;
+        notional += fillQty * fillPrice;
+        if (Number.isFinite(Number(fill.realizedPnl))) {
+            pnl += Number(fill.realizedPnl);
+            pnlSeen = true;
+        }
+        lastTime = Math.max(lastTime, Number(fill.time) || 0);
+    }
+    if (qty <= 0) return null;
+    const exitPrice = notional / qty;
+    if (!Number.isFinite(exitPrice) || exitPrice <= 0) return null;
+    return {
+        exitPrice,
+        pnl: pnlSeen ? pnl : null,
+        closedAt: new Date(lastTime || Date.now()),
+        source: 'exchange',
+    };
+}
+
+async function getBybitActualClose(store, trade) {
+    // Only include closes at/after this position opened; a 60s lookback would
+    // pick up a trade that closed just before the new entry.
+    const startTime = Math.max(0, new Date(trade.openedAt).getTime() - 1000);
+    const res = await bybitRequest(
+        store.apiKey, store.apiSecret, store.env,
+        'GET', '/v5/position/closed-pnl',
+        { category: 'linear', symbol: trade.symbol, startTime, limit: 50 }
+    );
+    if (res?.retCode !== 0) return null;
+
+    const list = res.result?.list || [];
+    const positionSide = trade.side === 'LONG' ? 'Buy' : 'Sell';
+    const matches = list
+        .filter((item) => String(item.side) === positionSide && Number(item.qty) > 0)
+        .sort((a, b) => (
+            Number(b.updatedTime || b.createdTime || 0) - Number(a.updatedTime || a.createdTime || 0)
+        ));
+    if (!matches.length) return null;
+
+    const item = matches[0];
+    const exitPrice = Number(item.avgExitPrice);
+    if (!Number.isFinite(exitPrice) || exitPrice <= 0) return null;
+    const pnl = Number(item.closedPnl);
+    return {
+        exitPrice,
+        pnl: Number.isFinite(pnl) ? pnl : null,
+        closedAt: new Date(Number(item.updatedTime || item.createdTime) || Date.now()),
+        source: 'exchange',
+    };
+}
+
+async function getActualCloseResult(store, trade) {
+    if (!store) return null;
+    try {
+        return store.exchange === 'binance'
+            ? await getBinanceActualClose(store, trade)
+            : await getBybitActualClose(store, trade);
+    } catch (_) {
+        return null;
+    }
+}
+
+function resolveCloseType(trade, exitPrice) {
+    const isLong = trade.side === 'LONG';
+    if (trade.sl != null && (isLong ? exitPrice <= trade.sl : exitPrice >= trade.sl)) return 'sl_hit';
+    if (trade.tp != null && (isLong ? exitPrice >= trade.tp : exitPrice <= trade.tp)) return 'tp_hit';
+    if (trade.sl != null && trade.tp != null) {
+        return Math.abs(exitPrice - trade.sl) <= Math.abs(exitPrice - trade.tp) ? 'sl_hit' : 'tp_hit';
+    }
+    return 'closed';
+}
+
+async function checkClosedTrades(userId, store, strategyId, market = null) {
     if (!store) return;
     const openTrades = await BotTrade.find({ userId, strategyId, status: 'open' }).lean().catch(() => []);
     if (!openTrades.length) return;
@@ -1689,35 +2113,66 @@ async function checkClosedTrades(userId, store, strategyId) {
     for (const trade of openTrades) {
         if (openSymbols.has(trade.symbol)) continue; // still open on the exchange
 
-        let exitPrice = trade.entryPrice;
-        try {
-            exitPrice = (await getLastPrice(trade.symbol)) || trade.entryPrice;
-        } catch (_) {}
+        // Prefer the exchange's actual fill. The last market price at poll time
+        // is not the exit price, especially after a reconnect or an SL/TP fill.
+        const actual = await getActualCloseResult(store, trade);
+        let exitPrice;
+        let pnl;
+        let closedAt;
+        let source = 'estimated';
 
-        // Determine if TP or SL hit
-        let closeType = 'tp_hit';
-        if (trade.sl != null && trade.tp != null) {
-            closeType = Math.abs(exitPrice - trade.sl) <= Math.abs(exitPrice - trade.tp) ? 'sl_hit' : 'tp_hit';
-        } else if (trade.sl != null) {
+        if (actual) {
+            exitPrice = actual.exitPrice;
+            pnl = actual.pnl;
+            closedAt = actual.closedAt;
+            source = 'exchange';
+        } else {
+            try {
+                exitPrice = (await getLastPrice(trade.symbol, market)) || trade.entryPrice;
+            } catch (_) {
+                exitPrice = trade.entryPrice;
+            }
             const isLong = trade.side === 'LONG';
-            closeType = (isLong ? exitPrice <= trade.sl : exitPrice >= trade.sl) ? 'sl_hit' : 'tp_hit';
+            // If the exchange is unreachable, the SL/TP level is a much better
+            // estimate than the current last price after a delayed poll.
+            if (trade.sl != null && (isLong ? exitPrice <= trade.sl : exitPrice >= trade.sl)) {
+                exitPrice = trade.sl;
+                source = 'estimated_sl';
+            } else if (trade.tp != null && (isLong ? exitPrice >= trade.tp : exitPrice <= trade.tp)) {
+                exitPrice = trade.tp;
+                source = 'estimated_tp';
+            }
+            closedAt = new Date();
         }
 
-        const pnl    = (exitPrice - trade.entryPrice) * (trade.quantity || 0.01) * (trade.side === 'LONG' ? 1 : -1);
+        const closeType = resolveCloseType(trade, exitPrice);
+        if (!Number.isFinite(pnl)) {
+            pnl = (exitPrice - trade.entryPrice) * (trade.quantity || 0.01) * (trade.side === 'LONG' ? 1 : -1);
+        }
+        if (!Number.isFinite(pnl)) pnl = 0;
         const pnlPct = trade.entryPrice ? pnl / (trade.entryPrice * (trade.quantity || 0.01)) * 100 : null;
+        const conditionsMet = { ...(trade.conditionsMet || {}), closeSource: source };
 
-        await BotTrade.findByIdAndUpdate(trade._id, { status: 'closed', exitPrice, closedAt: new Date(), pnl }).catch(() => {});
-        addLog(userId, 'trade', `${trade.symbol} ${closeType === 'tp_hit' ? 'TP' : 'SL'} hit @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT`);
+        await BotTrade.findByIdAndUpdate(
+            trade._id,
+            { status: 'closed', exitPrice, closedAt, pnl, conditionsMet },
+        ).catch(() => {});
+        const action = closeType === 'sl_hit' ? 'SL hit' : closeType === 'tp_hit' ? 'TP hit' : 'Closed';
+        addLog(
+            userId,
+            'trade',
+            `${trade.symbol} ${action} @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT${source === 'exchange' ? '' : ' (estimated)'}`,
+        );
         emit(userId, 'strategy:trade_closed', { symbol: trade.symbol, type: closeType, pnl, exitPrice });
 
-        if (webhook) {
+        if (webhook && closeType !== 'closed') {
             sendStrategyBotAlert(webhook, closeType, {
                 symbol: trade.symbol, direction: trade.side,
                 entryPrice: trade.entryPrice, exitPrice,
                 pnl, pnlPct, strategyName: strategyDoc?.name,
             }).catch(() => {});
         }
-        if (tgSettings) {
+        if (tgSettings && closeType !== 'closed') {
             sendTelegramStrategyBotAlert(tgSettings.botToken, tgSettings.chatId, closeType, {
                 symbol: trade.symbol, direction: trade.side,
                 entryPrice: trade.entryPrice, exitPrice,
@@ -1743,14 +2198,27 @@ async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, a
         // Close the actual exchange position size, not a default 0.01 order.
         const result = await closeExternalPosition(userId, symbol, store);
         if (!result.closed) throw new Error('No matching exchange position found.');
-        const exitPrice = result.price || ind.price;
-        const pnl = (exitPrice - openPos.entryPrice) * (openPos.quantity || 0) * (openPos.side === 'LONG' ? 1 : -1);
+
+        // Read the real fill so the recorded exit/PnL is not the last tick.
+        let actual = await getActualCloseResult(store, openPos);
+        if (!actual) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            actual = await getActualCloseResult(store, openPos);
+        }
+        const exitPrice = actual?.exitPrice || result.price || ind.price;
+        let pnl = actual?.pnl;
+        if (!Number.isFinite(pnl)) {
+            pnl = (exitPrice - openPos.entryPrice) * (openPos.quantity || 0) * (openPos.side === 'LONG' ? 1 : -1);
+        }
+        if (!Number.isFinite(pnl)) pnl = 0;
+        const source = actual ? 'exchange' : 'estimated';
+        const conditionsMet = { ...(openPos.conditionsMet || {}), closeSource: source };
         await BotTrade.updateOne(
             { _id: openPos._id },
-            { status: 'closed', closedAt: new Date(), exitPrice, pnl }
+            { status: 'closed', closedAt: actual?.closedAt || new Date(), exitPrice, pnl, conditionsMet },
         );
         await consumeExternalSignal(ind._pendingSignal, strategyId);
-        addLog(userId, 'trade', `${symbol} exit filled @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT`);
+        addLog(userId, 'trade', `${symbol} exit filled @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT${source === 'exchange' ? '' : ' (estimated)'}`);
         return true;
     } catch (e) {
         addLog(userId, 'error', `Exit order failed ${symbol}: ${e.message}`);
@@ -1772,6 +2240,13 @@ function collectIfConditions(chain, list) {
     }
 }
 
+function collectIfActions(chain, list) {
+    for (const block of chain || []) {
+        list.push(...(block.actions || []));
+        collectIfActions(block.children || [], list);
+    }
+}
+
 function getStrategyTimeframes(strategy) {
     // IF-level timeframes are the source of truth once they exist. The
     // strategy-level timeframe remains only as a fallback for legacy rules
@@ -1787,7 +2262,7 @@ function getStrategyTimeframes(strategy) {
 }
 
 // ── Scan cycle ───────────────────────────────────────────────
-async function runScanCycle(userId) {
+async function runScanCycle(userId, candlesFetcherOverride = null) {
     const bot = bots.get(userId);
     if (!bot || bot.status === 'stopped') return;
 
@@ -1810,22 +2285,71 @@ async function runScanCycle(userId) {
             userId, strategyId: bot.strategyId, openedAt: { $gte: dayStart },
         });
         addLog(userId, 'info', `Trades today (PKT): ${tradesToday}/${maxTPD}`);
-        if (tradesToday >= maxTPD) {
-            addLog(userId, 'warn', `Max trades reached: ${tradesToday}/${maxTPD} — bot pausing until midnight PKT`);
-            return;
+        const tradesLimitReached = tradesToday >= maxTPD;
+        if (tradesLimitReached) {
+            if (!bot.warnedTradesLimit) {
+                addLog(userId, 'warn', `Max trades reached: ${tradesToday}/${maxTPD} — new entries paused; managing open positions`);
+                bot.warnedTradesLimit = true;
+            }
+        } else {
+            bot.warnedTradesLimit = false;
+        }
+
+        // Guardrail: lifetime max drawdown for this strategy (closed trades).
+        const maxDrawdownLimit = Number(strategy.maxDrawdownLimit) || 0;
+        if (maxDrawdownLimit > 0) {
+            const closedTrades = await BotTrade.find({
+                userId, strategyId: bot.strategyId, status: { $ne: 'open' },
+            }).sort({ closedAt: 1 }).select('pnl').lean();
+            let equity = 0;
+            let peak = 0;
+            let drawdown = 0;
+            for (const trade of closedTrades) {
+                equity += Number(trade.pnl) || 0;
+                if (equity > peak) peak = equity;
+                const dd = peak - equity;
+                if (dd > drawdown) drawdown = dd;
+            }
+            if (drawdown >= maxDrawdownLimit) {
+                addLog(userId, 'warn', `Max drawdown reached: $${drawdown.toFixed(2)} / $${maxDrawdownLimit} — stopping bot`);
+                await stopBot(userId);
+                return;
+            }
+        }
+
+        // Guardrail: daily drawdown (checked every scan, even when max trades
+        // are reached, so open positions cannot keep a losing day running).
+        const dailyDrawdownLimit = Number(strategy.dailyDrawdownLimit) || 0;
+        if (dailyDrawdownLimit > 0) {
+            const closedToday = await BotTrade.find({
+                userId, strategyId: bot.strategyId, closedAt: { $gte: dayStart }, status: 'closed',
+            }).select('pnl').lean();
+            const todayPnl = closedToday.reduce((sum, trade) => sum + (Number(trade.pnl) || 0), 0);
+            if (todayPnl < 0 && Math.abs(todayPnl) >= dailyDrawdownLimit) {
+                addLog(userId, 'warn', `Daily drawdown reached: -$${Math.abs(todayPnl).toFixed(2)} / $${dailyDrawdownLimit} — stopping bot`);
+                await stopBot(userId);
+                return;
+            }
         }
 
         const strategyExchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
-        const store = await getExecutionStore(userId, strategyExchange);
+        const store = await getExecutionStore(userId, strategyExchange, strategy.exchangeAccount);
+        const market = marketForStrategy(strategy, store);
+        const candlesFetcher = candlesFetcherOverride
+            || ((symbol, interval, limit) => fetchCandlesForMarket(market, symbol, interval, limit));
+        const candleCacheKey = candlesFetcherOverride ? 'test:override' : marketKey(market);
         const alertOnly = !store;
         if (alertOnly) {
             addLog(userId, 'info', `No ${strategyExchange === 'binance' ? 'Binance' : 'Bybit'} API credentials — running in alert-only mode`);
         } else {
-            addLog(userId, 'info', `Execution exchange: ${strategyExchange === 'binance' ? (store.testnet !== false ? 'Binance Demo' : 'Binance Live') : 'Bybit'}`);
+            const executionLabel = store.exchange === 'binance'
+                ? (store.testnet !== false ? 'Binance Demo' : 'Binance Live')
+                : (store.env === 'testnet' ? 'Bybit Demo' : 'Bybit Live');
+            addLog(userId, 'info', `Execution exchange: ${executionLabel}`);
         }
 
         // Check if any open BotTrades were closed on Bybit (TP/SL hit)
-        await checkClosedTrades(userId, store, bot.strategyId);
+        await checkClosedTrades(userId, store, bot.strategyId, market);
 
         bot.status = 'scanning';
         bot.lastScan = Date.now();
@@ -1844,37 +2368,65 @@ async function runScanCycle(userId) {
         // indicator period detection.
         const allCondBlocks = [...filters, ...exitConditions];
         collectIfConditions(ifBlocks, allCondBlocks);
-        const { emaPeriods, smaPeriods, mtfTimeframes, indicatorParams } = getNeededPeriods(allCondBlocks);
+        const allActionBlocks = [];
+        collectIfActions(ifBlocks, allActionBlocks);
+        const { emaPeriods, smaPeriods, mtfTimeframes, indicatorParams } = getNeededPeriods([...allCondBlocks, ...allActionBlocks]);
 
-        // ── Position guard ──
-        // Always call Bybit API live. On error → default to SKIP (safe).
-        let bybitPositions = [];
-        let posApiError    = null;
+        // ── Position / concurrency guard ──
+        // Always read the exchange live. On error → block new entries (safe),
+        // but still let the loop manage exits for existing positions.
+        let exchangePositions = [];
+        let posApiError = null;
         try {
-            bybitPositions = store ? await getExchangePositions(store) : [];
+            exchangePositions = store ? await getExchangePositions(store) : [];
         } catch (e) {
             posApiError = e.message;
         }
 
-        const bybitHasPos = bybitPositions.length > 0;
-        const openDbCount = await BotTrade.countDocuments({ userId, strategyId: bot.strategyId, status: 'open' }).catch(() => 0);
+        const strategySymbols = new Set(coins.map((coin) => String(coin).toUpperCase()));
+        const liveStrategyPositions = exchangePositions.filter((position) => (
+            strategySymbols.has(String(position.symbol).toUpperCase())
+        ));
+        const liveStrategySymbols = new Set(
+            liveStrategyPositions.map((position) => String(position.symbol).toUpperCase())
+        );
+        const openDbTrades = await BotTrade.find({
+            userId, strategyId: bot.strategyId, status: 'open',
+        }).select('symbol').lean().catch(() => []);
 
-        // Any live Bybit position blocks new entries, even if the local DB is
-        // missing a record. A live position is the safer source of truth.
-        const hasOpenPosition = posApiError ? true : bybitHasPos;
+        // Count unique symbols: the DB and the exchange may both know about the
+        // same position. Positions on symbols outside this strategy are ignored
+        // so manual trades on another coin cannot block the bot.
+        const occupiedSymbols = new Set();
+        for (const trade of openDbTrades) occupiedSymbols.add(String(trade.symbol).toUpperCase());
+        for (const symbol of liveStrategySymbols) occupiedSymbols.add(symbol);
+        const openPositionCount = occupiedSymbols.size;
+        const maxConcurrent = Math.max(1, Number(strategy.maxConcurrentPositions) || 1);
+        let positionsOpen = openPositionCount;
+
+        const exchangeLabel = strategyExchange === 'binance' ? 'Binance' : 'Bybit';
         if (posApiError) {
-            addLog(userId, 'warn', `Bybit position API error — defaulting to SKIP (safe): ${posApiError}`);
-        } else if (!bybitHasPos && openDbCount > 0) {
-            addLog(userId, 'warn', 'Position flag mismatch — Bybit shows no position; stale DB trade will be reconciled');
+            if (bot.lastPosApiError !== posApiError) {
+                addLog(userId, 'warn', `${exchangeLabel} position API error — blocking new entries until it recovers: ${posApiError}`);
+            }
+            bot.lastPosApiError = posApiError;
+        } else {
+            bot.lastPosApiError = null;
+            if (!liveStrategyPositions.length && openDbTrades.length) {
+                addLog(userId, 'warn', 'Position flag mismatch — exchange shows no position on strategy symbols; stale DB trade will be reconciled');
+            }
         }
 
         if (!posApiError) {
-            if (hasOpenPosition) {
-                const topPos = bybitPositions[0];
-                addLog(userId, 'info', `${strategyExchange === 'binance' ? 'Binance' : 'Bybit'} check — ${bybitPositions.length} open position(s)${topPos ? ` (${topPos.symbol} ${topPos.side || ''})` : ''} — skipping scan`);
-            } else {
-                addLog(userId, 'info', `${strategyExchange === 'binance' ? 'Binance' : 'Bybit'} check — 0 open positions — proceeding with scan`);
-            }
+            const detail = liveStrategyPositions.length
+                ? ` (${liveStrategyPositions.map((p) => p.symbol).join(', ')})`
+                : '';
+            const exitsOnly = positionsOpen >= maxConcurrent || tradesLimitReached;
+            addLog(
+                userId,
+                'info',
+                `${exchangeLabel} check — ${positionsOpen}/${maxConcurrent} position(s) open${detail}${exitsOnly ? ' — exits only' : ' — scanning for new setups'}`,
+            );
         }
 
         let foundSignals = 0;
@@ -1902,7 +2454,8 @@ async function runScanCycle(userId) {
 
             try {
                 const byTimeframe = await calcIndicatorsForTimeframes(
-                    sym, signalTimeframes, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams
+                    sym, signalTimeframes, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams,
+                    candlesFetcher, candleCacheKey,
                 );
                 const ind = byTimeframe[tf] || Object.values(byTimeframe)[0];
                 if (!ind) throw new Error('No indicator data returned for the selected timeframes.');
@@ -1950,15 +2503,21 @@ async function runScanCycle(userId) {
                         const closed = await closeStrategyPosition(
                             userId, bot.strategyId, sym, openPos, ind, alertOnly, exitReason, store
                         );
-                        if (closed) foundSignals++;
+                        if (closed) {
+                            foundSignals++;
+                            positionsOpen = Math.max(0, positionsOpen - 1);
+                        }
                     }
                     continue; // Already in a trade — skip entry logic
                 }
 
-                // Skip entry if any Bybit position is open (one at a time rule)
-                if (hasOpenPosition) {
-                    const topPos = bybitPositions[0];
-                    addLog(userId, 'info', `Skipping scan — ${sym} ${topPos?.side || 'Buy'} position open`);
+                // Concurrency guard: one position per symbol, and no new entries
+                // once the configured number of positions is open.
+                if (posApiError) continue;
+                if (tradesLimitReached) continue;
+                if (positionsOpen >= maxConcurrent) continue;
+                if (liveStrategySymbols.has(String(sym).toUpperCase())) {
+                    addLog(userId, 'info', `${sym} already has an exchange position — skipping entry`);
                     continue;
                 }
 
@@ -1973,19 +2532,21 @@ async function runScanCycle(userId) {
                 if (matchedBranch) {
                     const ifBlock = matchedBranch.ifBlock;
                     const actions = ifBlock.actions || [];
-                    const dirBlock = actions.find(b => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
+                    const entryBlock = getEntryBlock(actions);
                     const isAlertOnly = actions.some(b => b.type === 'ALERT_ONLY') || alertOnly;
                     const isExitAction = actions.some(b => b.type === 'EXIT_POSITION');
                     const branchInd = matchedBranch.frame || ind;
                     const blockEvalStr = matchedBranch.blockEvalStr;
 
-                    if (!dirBlock && isExitAction) {
+                    if (!entryBlock && isExitAction) {
                         addLog(userId, 'info', `${sym} matched an exit action but no position is open — nothing to do`);
-                    } else if (!dirBlock && !isAlertOnly) {
+                    } else if (!entryBlock && !isAlertOnly) {
                         addLog(userId, 'warn', `${sym} matched ${ifBlock.type.toUpperCase()} but has no entry action — skipping`);
                     } else {
-                        const side = dirBlock?.type === 'ENTER_SHORT' ? 'Sell' : 'Buy';
-                        const dir  = side === 'Buy' ? 'LONG' : 'SHORT';
+                        const entryDir = getEntryDirection(entryBlock) || 'bullish';
+                        const side = entryDir === 'bearish' ? 'Sell' : 'Buy';
+                        const dir  = entryDir === 'bearish' ? 'SHORT' : 'LONG';
+                        const leverage = getEntryLeverage(entryBlock);
 
                         emit(userId, 'strategy:conditions_met', { symbol: sym, side: dir, conditions: blockEvalStr });
 
@@ -1996,52 +2557,43 @@ async function runScanCycle(userId) {
                             } catch (_) {}
                             await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
                         } else {
-                            // Guardrail: daily drawdown check (PKT midnight)
-                            const closedToday = await BotTrade.find({ userId, strategyId: bot.strategyId, openedAt: { $gte: dayStart }, status: 'closed' }).lean();
-                            const todayPnL    = closedToday.reduce((s, t) => s + (t.pnl || 0), 0);
-                            const ddLimit     = strategy.dailyDrawdownLimit ?? 50;
-                            const ddAbs       = Math.abs(todayPnL).toFixed(2);
-                            const ddSign      = todayPnL >= 0 ? '+' : '-';
-                            if (todayPnL < 0 && Math.abs(todayPnL) >= ddLimit) {
-                                addLog(userId, 'warn', `Drawdown check — Today PnL: -$${ddAbs} — limit: $${ddLimit} — stopping bot`);
-                                await stopBot(userId);
-                                return;
-                            }
-                            addLog(userId, 'info', `Drawdown check — Today PnL: ${ddSign}$${ddAbs} — limit: $${ddLimit} — OK`);
-
+                            // Daily drawdown is checked once at the start of the scan.
                             // Place order using the matched IF branch's timeframe
                             // (price/ATR may be from a 1m or 15m frame).
                             try {
-                                const { orderId, sl, tp, qty, entryPrice } = await placeOrder(
+                                const { orderId, sl, tp, qty, entryPrice, leverage: filledLeverage } = await placeOrder(
                                     userId, sym, side, branchInd.price, branchInd.atr, actions, store, ind._pendingSignal
                                 );
                                 await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
                                 const branchPath = (matchedBranch.path || []).map((block) => block.timeframe || 'primary');
                                 await BotTrade.create({
                                     userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
-                                    entryPrice: entryPrice || branchInd.price, sl, tp, quantity: qty, status: 'open',
+                                    entryPrice: entryPrice || branchInd.price, sl, tp, quantity: qty,
+                                    leverage: filledLeverage ?? leverage, status: 'open',
                                     conditionsMet: {
                                         conditions: blockEvalStr,
                                         depth: matchedBranch.depth,
                                         timeframes: branchPath,
+                                        entryOrderId: orderId || '',
                                     },
                                 });
-                                addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} depth ${matchedBranch.depth} (${blockEvalStr}) → ${dir} @ ${entryPrice || branchInd.price} | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | Qty: ${qty} | ${strategyExchange}`);
-                                emit(userId, 'strategy:order_placed', { symbol: sym, side: dir, entry: branchInd.price, sl, tp });
+                                addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} depth ${matchedBranch.depth} (${blockEvalStr}) → ${dir} @ ${entryPrice || branchInd.price} | ${filledLeverage ?? leverage}× | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | Qty: ${qty} | ${strategyExchange}`);
+                                emit(userId, 'strategy:order_placed', { symbol: sym, side: dir, entry: branchInd.price, sl, tp, leverage: filledLeverage ?? leverage });
                                 // Discord notification
                                 getStrategyBotWebhook(userId).then(wh => {
                                     if (wh) sendStrategyBotAlert(wh, 'trade_placed', {
                                         symbol: sym, direction: dir, entryPrice: entryPrice || branchInd.price,
-                                        sl, tp, qty, strategyName: strategy.name,
+                                        sl, tp, qty, leverage: filledLeverage ?? leverage, strategyName: strategy.name,
                                     }).catch(() => {});
                                 }).catch(() => {});
                                 getTelegramBotSettings(userId).then(tg => {
                                     if (tg) sendTelegramStrategyBotAlert(tg.botToken, tg.chatId, 'trade_placed', {
                                         symbol: sym, direction: dir, entryPrice: entryPrice || branchInd.price,
-                                        sl, tp, qty, strategyName: strategy.name,
+                                        sl, tp, qty, leverage: filledLeverage ?? leverage, strategyName: strategy.name,
                                     }).catch(() => {});
                                 }).catch(() => {});
                                 foundSignals++;
+                                positionsOpen += 1;
                             } catch (e) {
                                 addLog(userId, 'error', `Order failed ${sym}: ${e.message}`);
                                 emit(userId, 'strategy:order_failed', { symbol: sym, error: e.message });
@@ -2051,7 +2603,14 @@ async function runScanCycle(userId) {
                 }
 
             } catch (e) {
-                addLog(userId, 'error', `Scan error ${sym}: ${e.message}`);
+                const transient = isTransientNetworkError(e.message);
+                addLog(
+                    userId,
+                    transient ? 'warn' : 'error',
+                    transient
+                        ? `Connection issue scanning ${sym} — retrying automatically: ${e.message}`
+                        : `Scan error ${sym}: ${e.message}`,
+                );
             }
         }
 
@@ -2059,7 +2618,14 @@ async function runScanCycle(userId) {
         emit(userId, 'strategy:scan_complete', { found: foundSignals, duration: ((Date.now() - bot.lastScan) / 1000).toFixed(1) });
 
     } catch (e) {
-        addLog(userId, 'error', `Scan cycle error: ${e.message}`);
+        const transient = isTransientNetworkError(e.message);
+        addLog(
+            userId,
+            transient ? 'warn' : 'error',
+            transient
+                ? `Connection issue during scan — retrying automatically: ${e.message}`
+                : `Scan cycle error: ${e.message}`,
+        );
         bot.status = 'idle';
     }
 }
@@ -2084,12 +2650,16 @@ async function pollCandle(userId) {
         const tf      = strategy.timeframe || '5m';
         const refCoin = strategy.coins?.[0] || 'BTCUSDT';
         const timeframes = getStrategyTimeframes(strategy);
+        const strategyExchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
+        const store = await getExecutionStore(userId, strategyExchange, strategy.exchangeAccount);
+        const market = marketForStrategy(strategy, store);
+        const candlesFetcher = (symbol, interval, limit) => fetchCandlesForMarket(market, symbol, interval, limit);
 
-        // Use Binance (same source as indicator calculation) to detect a close
-        // on any of the selected signal timeframes.
+        // Use the execution market (live vs demo) to detect a close on any of
+        // the selected signal timeframes.
         const snapshots = await Promise.all(timeframes.map(async (frame) => [
             frame,
-            await fetchCandles(refCoin, frame, 2),
+            await candlesFetcher(refCoin, frame, 2),
         ]));
         const lastCandleTs = (bot.lastCandleTs && typeof bot.lastCandleTs === 'object')
             ? bot.lastCandleTs
@@ -2136,7 +2706,14 @@ async function pollCandle(userId) {
             }
         }
     } catch (e) {
-        addLog(userId, 'error', `Candle poll error: ${e.message}`);
+        const transient = isTransientNetworkError(e.message);
+        addLog(
+            userId,
+            transient ? 'warn' : 'error',
+            transient
+                ? `Connection issue while polling candles — retrying automatically: ${e.message}`
+                : `Candle poll error: ${e.message}`,
+        );
     }
 }
 
@@ -2160,9 +2737,11 @@ async function startBot(userId, strategyId) {
         const _maxTPD = strategy?.maxTradesPerDay;
         if (!_maxTPD) addLog(userId, 'warn', `maxTradesPerDay not set — defaulting to 3`);
         else          addLog(userId, 'info', `Max trades per day: ${_maxTPD} (loaded from strategy)`);
-        const _ddl    = strategy?.dailyDrawdownLimit;
-        if (!_ddl)    addLog(userId, 'warn', `dailyDrawdownLimit not set — defaulting to $50`);
-        else          addLog(userId, 'info', `Daily drawdown limit: $${_ddl}`);
+        const _ddl    = Number(strategy?.dailyDrawdownLimit) || 0;
+        if (_ddl > 0) addLog(userId, 'info', `Daily drawdown limit: $${_ddl}`);
+        else          addLog(userId, 'info', `Daily drawdown limit: off`);
+        const _mdd    = Number(strategy?.maxDrawdownLimit) || 0;
+        if (_mdd > 0) addLog(userId, 'info', `Max drawdown limit: $${_mdd}`);
 
         // Discord bot start notification
         getStrategyBotWebhook(userId).then(wh => {
@@ -2240,23 +2819,16 @@ async function closeTradeManually(userId, tradeId) {
 
     const strategyDoc = await Strategy.findById(trade.strategyId).lean().catch(() => null);
     const exchange = trade.exchange || strategyDoc?.exchange || 'bybit';
-    const store = await getExecutionStore(userId, exchange);
+    const store = await getExecutionStore(userId, exchange, strategyDoc?.exchangeAccount);
 
     let exitPrice = trade.entryPrice;
+    let closeResult = null;
 
     if (store) {
         if (store.exchange === 'binance') {
-            const result = await closeExternalPosition(userId, trade.symbol, store);
-            if (!result.closed) throw new Error('No matching Binance position found.');
-            exitPrice = result.price || await getLastPrice(trade.symbol) || trade.entryPrice;
+            closeResult = await closeExternalPosition(userId, trade.symbol, store);
+            if (!closeResult.closed) throw new Error('No matching Binance position found.');
         } else {
-            // Fetch current market price
-            try {
-                const pr = await bybitRequest(store.apiKey, store.apiSecret, store.env,
-                    'GET', '/v5/market/tickers', { category: 'linear', symbol: trade.symbol });
-                exitPrice = parseFloat(pr?.result?.list?.[0]?.lastPrice) || trade.entryPrice;
-            } catch (_) {}
-
             // Place market close order
             const closeSide = trade.side === 'LONG' ? 'Sell' : 'Buy';
             const closeRes  = await bybitRequest(store.apiKey, store.apiSecret, store.env,
@@ -2270,12 +2842,37 @@ async function closeTradeManually(userId, tradeId) {
         }
     }
 
-    const pnl = (exitPrice - trade.entryPrice) * (trade.quantity || 0.01) * (trade.side === 'LONG' ? 1 : -1);
-    const updated = await BotTrade.findByIdAndUpdate(trade._id,
-        { status: 'closed', exitPrice, closedAt: new Date(), pnl },
-        { new: true }
+    // Read the actual fill instead of the last price at the moment of polling.
+    let actual = store ? await getActualCloseResult(store, trade) : null;
+    if (store && !actual) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        actual = await getActualCloseResult(store, trade);
+    }
+    if (actual) {
+        exitPrice = actual.exitPrice;
+    } else {
+        try {
+            exitPrice = closeResult?.price || await getLastPrice(trade.symbol, store) || trade.entryPrice;
+        } catch (_) {
+            exitPrice = trade.entryPrice;
+        }
+    }
+
+    let pnl = actual?.pnl;
+    if (!Number.isFinite(pnl)) {
+        pnl = (exitPrice - trade.entryPrice) * (trade.quantity || 0.01) * (trade.side === 'LONG' ? 1 : -1);
+    }
+    if (!Number.isFinite(pnl)) pnl = 0;
+    const source = actual ? 'exchange' : 'estimated';
+    const conditionsMet = { ...(trade.conditionsMet || {}), closeSource: source };
+    const closedAt = actual?.closedAt || new Date();
+    const updated = await BotTrade.findByIdAndUpdate(
+        trade._id,
+        { status: 'closed', exitPrice, closedAt, pnl, conditionsMet },
+        { new: true },
     ).lean();
 
+    addLog(userId, 'trade', `${trade.symbol} manually closed @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT${source === 'exchange' ? '' : ' (estimated)'}`);
     notifyManualClose(userId, trade.symbol);
 
     // Discord manual close notification
@@ -2308,13 +2905,16 @@ async function closeTradeManually(userId, tradeId) {
 module.exports = {
     setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually,
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
+    getExecutionStore, getExchangePositions,
     __test: {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
         blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal,
-        findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, isWithinTradingHours,
+        findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, calculateEntryQuantity,
+        getEntryBlock, getEntryDirection, getEntryLeverage, isWithinTradingHours, zonedHourMinute,
         getTrend, getStrategyTimeframes, runScanCycle, bots,
         getBinanceStoreForUser, getExecutionStore, getExchangePositions,
         getBinancePositions, closeBinancePosition, placeBinanceOrder,
+        getActualCloseResult, resolveCloseType,
     },
 };
 

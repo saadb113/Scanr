@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import Pagination from '../../components/Pagination';
+import { useConfirm } from '../../components/ConfirmDialog';
 
 const fmt = (dt) => (dt ? new Date(dt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '—');
 const fmtDt = (dt) => (dt ? `${fmt(dt)} ${new Date(dt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '—');
@@ -12,6 +13,7 @@ function Badge({ status }) {
 const emptyForm = { buyerName: '', buyerContact: '', purchaseDate: new Date().toISOString().split('T')[0], price: '', currency: 'USD', notes: '', expireToggle: false, expireAmount: '7', expireUnit: 'days' };
 
 export default function AdminLicenses() {
+  const { confirm, alert: notify } = useConfirm();
   const [licenses, setLicenses] = useState(null);
   const [error, setError] = useState('');
   const [page, setPage] = useState(1);
@@ -43,25 +45,31 @@ export default function AdminLicenses() {
   const slice = sorted.slice((page - 1) * PER_PAGE, page * PER_PAGE);
 
   async function suspendLicense(id) {
-    if (!window.confirm('Suspend this license? The user will lose access.')) return;
-    try { await api.post(`/api/admin/licenses/suspend/${id}`); load(); } catch (e) { window.alert(e.message); }
+    const ok = await confirm({ title: 'Suspend this license?', message: 'The user will lose access until you reactivate it.', confirmLabel: 'Suspend', tone: 'danger' });
+    if (!ok) return;
+    try { await api.post(`/api/admin/licenses/suspend/${id}`); load(); } catch (e) { notify({ title: 'Could not suspend license', message: e.message }); }
   }
   async function reactivateLicense(id) {
-    try { await api.post(`/api/admin/licenses/reactivate/${id}`); load(); } catch (e) { window.alert(e.message); }
+    try { await api.post(`/api/admin/licenses/reactivate/${id}`); load(); } catch (e) { notify({ title: 'Could not reactivate license', message: e.message }); }
   }
   async function deleteLicense(id, key, status) {
-    let msg = `Are you sure you want to delete license ${key || id}?\nThis cannot be undone.`;
-    if (status === 'active') msg += '\n\n⚠️ This license is active — the user will lose access immediately.';
-    if (!window.confirm(msg)) return;
-    try { await api.del(`/api/admin/licenses/${id}`); load(); } catch (e) { window.alert(e.message); }
+    const ok = await confirm({
+      title: `Delete license ${key || id}?`,
+      message: `This cannot be undone.${status === 'active' ? ' This license is active — the user will lose access immediately.' : ''}`,
+      confirmLabel: 'Delete license',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try { await api.del(`/api/admin/licenses/${id}`); load(); } catch (e) { notify({ title: 'Could not delete license', message: e.message }); }
   }
   async function transferLicense(id) {
-    if (!window.confirm('Clear the device lock on this license? The user can re-activate from a new device.')) return;
+    const ok = await confirm({ title: 'Clear the device lock?', message: 'The user can then activate this license from a new device.', confirmLabel: 'Clear lock' });
+    if (!ok) return;
     try {
       const d = await api.post(`/api/admin/licenses/transfer/${id}`);
-      window.alert(`Device lock cleared. Transfers used: ${d.transferCount}/${d.maxTransfers}`);
+      notify({ title: 'Device lock cleared', message: `Transfers used: ${d.transferCount}/${d.maxTransfers}` });
       load();
-    } catch (e) { window.alert(e.message); }
+    } catch (e) { notify({ title: 'Could not clear the device lock', message: e.message }); }
   }
 
   function openCreateModal() {

@@ -51,7 +51,7 @@ test('Binance test connection signs a futures account request', async () => {
 
         assert.ok(captured.url.startsWith('https://demo-fapi.binance.com/fapi/v2/account?'));
         assert.match(captured.url, /timestamp=\d+/);
-        assert.match(captured.url, /recvWindow=5000/);
+        assert.match(captured.url, /recvWindow=10000/);
         assert.match(captured.url, /signature=[a-f0-9]{64}/);
         assert.equal(captured.options.headers['X-MBX-APIKEY'], 'A'.repeat(24));
     } finally {
@@ -102,6 +102,9 @@ test('Binance order placement uses market entry and Algo SL/TP', async () => {
         if (path === '/fapi/v1/positionSide/dual') {
             return { ok: true, status: 200, data: { dualSidePosition: false } };
         }
+        if (path === '/fapi/v1/leverage' && method === 'POST') {
+            return { ok: true, status: 200, data: { leverage: params.leverage, maxNotionalValue: '1000000' } };
+        }
         if (path === '/fapi/v1/order' && method === 'POST') {
             return { ok: true, status: 200, data: { orderId: 11, status: 'FILLED', avgPrice: '100' } };
         }
@@ -134,6 +137,10 @@ test('Binance order placement uses market entry and Algo SL/TP', async () => {
         assert.equal(result.sl, 95);
         assert.equal(result.tp, 110);
         assert.equal(result.protection.length, 2);
+
+        const leverageCall = calls.find((call) => call.path === '/fapi/v1/leverage');
+        assert.ok(leverageCall, 'leverage should be set before the entry');
+        assert.equal(leverageCall.params.leverage, '1');
 
         const slCall = calls.find((call) => call.path === '/fapi/v1/algoOrder' && call.params.type === 'STOP_MARKET');
         const tpCall = calls.find((call) => call.path === '/fapi/v1/algoOrder' && call.params.type === 'TAKE_PROFIT_MARKET');
@@ -206,6 +213,13 @@ test('Spot + Futures scope tests both Binance accounts', async () => {
     const calls = [];
     global.fetch = async (url) => {
         calls.push(url);
+        if (String(url).includes('/time')) {
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ serverTime: Date.now() }),
+            };
+        }
         const spot = url.includes('/api/v3/account');
         return {
             ok: true,
@@ -226,9 +240,10 @@ test('Spot + Futures scope tests both Binance accounts', async () => {
         assert.equal(result.ok, true);
         assert.equal(result.spot.ok, true);
         assert.equal(result.futures.ok, true);
-        assert.equal(calls.length, 2);
-        assert.ok(calls[0].startsWith('https://api.binance.com/api/v3/account?'));
-        assert.ok(calls[1].startsWith('https://fapi.binance.com/fapi/v2/account?'));
+        const accountCalls = calls.filter((url) => !String(url).includes('/time'));
+        assert.equal(accountCalls.length, 2);
+        assert.ok(accountCalls[0].startsWith('https://api.binance.com/api/v3/account?'));
+        assert.ok(accountCalls[1].startsWith('https://fapi.binance.com/fapi/v2/account?'));
     } finally {
         global.fetch = originalFetch;
     }

@@ -295,6 +295,9 @@
 .cell-action.terminal:hover { color: var(--signal-300); background: var(--info-bg); border-color: var(--info-border); }
 .cell-action.remove:hover { color: var(--bear-300); background: var(--bear-bg); border-color: var(--bear-border); }
 .cell-action.info:hover { color: var(--accent-300); background: var(--accent-bg); border-color: var(--accent-700); }
+.cell-action.zoom:hover { color: var(--signal-300); background: var(--info-bg); border-color: var(--info-border); }
+.cell-action:disabled { opacity: 0.32; cursor: not-allowed; }
+.cell-action:disabled:hover { color: var(--text-secondary); background: transparent; border-color: transparent; }
 .cell-action:focus-visible { outline: 2px solid var(--accent-500); outline-offset: 2px; }
 @media (hover: none) {
   .cell-actions { opacity: 1; visibility: visible; transform: none; }

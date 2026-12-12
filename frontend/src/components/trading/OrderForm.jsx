@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import {
-  bybitRequest, syncBybitClock, fetchBinanceExchangeInfo, fetchBinanceTicker24hr,
+  bybitRequest, syncBybitClock, fetchBinanceExchangeInfo, fetchBinanceTicker24hr, fetchBybitTicker,
   roundQtyStr, roundPriceStr, decimalsFor,
 } from '../../utils/bybit';
 import { FUTURES_UNIVERSE } from '../../utils/futuresUniverse';
 
-const GREEN = 'var(--accent-green)';
+const GREEN = 'var(--accent-bull)';
 const RED = 'var(--accent-red)';
 const AMBER = 'var(--accent-amber)';
 
@@ -82,6 +82,24 @@ export default function OrderForm({
     if (isBinance && category === 'spot') onCategoryChange?.('linear');
   }, [isBinance, category, onCategoryChange]);
 
+  // Keep the ticket's symbol field in step with the chart. Without this, a coin
+  // picked inside TradingView changed the terminal header but the order still
+  // used the previous symbol.
+  const firstSymbolRef = useRef(true);
+  useEffect(() => {
+    setSymbolText(baseOf(symbol));
+    if (firstSymbolRef.current) { firstSymbolRef.current = false; return; }
+    // A different coin invalidates prices typed for the old one.
+    setEntry('');
+    setCost('');
+    setQtyRaw('');
+    setMarginAmt('');
+    setSlPrice('');
+    setTpPrice('');
+    setSlPnl('');
+    setTpPnl('');
+  }, [symbol]);
+
   // "Apply to Order Form" from an AI analysis result — re-applied every time
   // applySignal.nonce changes, even if the values themselves repeat.
   useEffect(() => {
@@ -101,7 +119,7 @@ export default function OrderForm({
     let cancelled = false;
     (async () => {
       try {
-        const data = await fetchBinanceExchangeInfo(symbol);
+        const data = await fetchBinanceExchangeInfo(symbol, isBinance && binanceTestnet);
         const info = data?.symbols?.[0];
         if (!info || cancelled) return;
         const lot = (info.filters || []).find((f) => f.filterType === 'LOT_SIZE') || {};
@@ -117,20 +135,26 @@ export default function OrderForm({
       } catch { /* ignore — chart/order still usable, just no bounds info */ }
     })();
     return () => { cancelled = true; };
-  }, [symbol, category]);
+  }, [symbol, category, isBinance, binanceTestnet]);
 
   useEffect(() => {
     if (!symbol) return;
     let cancelled = false;
     (async () => {
       try {
-        const d = await fetchBinanceTicker24hr(symbol);
-        const px = parseFloat(d?.lastPrice);
-        if (px > 0 && !cancelled) setLivePrice(px);
+        if (isBinance) {
+          const d = await fetchBinanceTicker24hr(symbol, binanceTestnet);
+          const px = parseFloat(d?.lastPrice);
+          if (px > 0 && !cancelled) setLivePrice(px);
+        } else {
+          const d = await fetchBybitTicker(symbol, creds?.env === 'testnet');
+          const px = parseFloat(d?.lastPrice);
+          if (px > 0 && !cancelled) setLivePrice(px);
+        }
       } catch { /* ignore */ }
     })();
     return () => { cancelled = true; };
-  }, [symbol]);
+  }, [symbol, isBinance, binanceTestnet, creds?.env]);
 
   // ── Wallet balance (for display + risk-mode sizing) ─────────────────────
   useEffect(() => {
@@ -254,7 +278,12 @@ export default function OrderForm({
 
   async function fetchLivePriceNow(sym) {
     try {
-      const d = await fetchBinanceTicker24hr(sym);
+      if (isBinance) {
+        const d = await fetchBinanceTicker24hr(sym, binanceTestnet);
+        const px = parseFloat(d?.lastPrice);
+        return px > 0 ? px : null;
+      }
+      const d = await fetchBybitTicker(sym, creds?.env === 'testnet');
       const px = parseFloat(d?.lastPrice);
       return px > 0 ? px : null;
     } catch { return null; }
@@ -455,7 +484,7 @@ export default function OrderForm({
 
   return (
     <div className="trd-order-form">
-      <div className="trd-cat-toggle">
+      <div className={`trd-cat-toggle ${isBinance ? 'single' : ''}`}>
         <button type="button" className={`trd-cat-btn ${category === 'linear' ? 'active' : ''}`} onClick={() => onCategoryChange?.('linear')}>Futures</button>
         {!isBinance && (
           <button type="button" className={`trd-cat-btn ${isSpot ? 'active' : ''}`} onClick={() => onCategoryChange?.('spot')}>Spot</button>
@@ -463,7 +492,7 @@ export default function OrderForm({
       </div>
 
       {enableSymbolSearch && (
-        <div className="trd-field" style={{ position: 'relative' }}>
+        <div className="trd-field trd-symbol-field" style={{ position: 'relative' }}>
           <label>Symbol</label>
           <input
             className="trd-input"
@@ -521,6 +550,18 @@ export default function OrderForm({
       <div className="trd-field">
         <label>{qtyMode === 'cost' ? 'Amount (USDT Cost)' : qtyMode === 'margin' ? 'Margin (USDT)' : qtyMode === 'risk' ? 'Risk % of Equity' : 'Quantity (contracts)'}</label>
         {qtyMode === 'cost' && <input className="trd-input" type="number" step="any" placeholder="Enter amount in USDT" value={cost} onChange={(e) => setCost(e.target.value)} />}
+        {qtyMode === 'cost' && (
+          <div className="trd-size-chips">
+            {[25, 50, 75, 100].map((pct) => (
+              <button
+                key={pct}
+                type="button"
+                disabled={!balance.available}
+                onClick={() => setCost(((Number(balance.available) || 0) * pct / 100).toFixed(2))}
+              >{pct}%</button>
+            ))}
+          </div>
+        )}
         {qtyMode === 'margin' && <input className="trd-input" type="number" step="any" placeholder="Enter margin in USDT" value={marginAmt} onChange={(e) => setMarginAmt(e.target.value)} />}
         {qtyMode === 'qty' && <input className="trd-input" type="number" step="any" placeholder="Enter contracts" value={qtyRaw} onChange={(e) => setQtyRaw(e.target.value)} />}
         {qtyMode === 'risk' && (

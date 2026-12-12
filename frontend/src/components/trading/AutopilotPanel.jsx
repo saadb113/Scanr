@@ -76,14 +76,14 @@ export default function AutopilotPanel({ autopilot, creds, clockOffset }) {
               <span className={`trd-pos-side ${p.isLong ? 'long' : 'short'}`}>{p.isLong ? '▲ LONG' : '▼ SHORT'}</span>
               {p.lev && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{p.lev}x</span>}
             </div>
-            <div style={{ fontWeight: 700, color: wsPnl >= 0 ? 'var(--accent-green)' : 'var(--accent-red)' }}>
+            <div style={{ fontWeight: 700, color: wsPnl >= 0 ? 'var(--accent-bull)' : 'var(--accent-red)' }}>
               {wsPnl >= 0 ? '+' : '-'}${Math.abs(wsPnl).toFixed(2)}
             </div>
           </div>
           <div className="trd-ap-grid" style={{ gridTemplateColumns: 'repeat(3,1fr)', marginBottom: '0.55rem' }}>
             <div className="trd-ap-stat"><div className="trd-ap-stat-label">Entry</div><div className="trd-ap-stat-val">{p.entry?.toPrecision(5)}</div></div>
             <div className="trd-ap-stat" style={{ borderColor: 'rgba(255,77,106,0.3)' }}><div className="trd-ap-stat-label">Stop Loss</div><div className="trd-ap-stat-val" style={{ color: 'var(--accent-red)' }}>{p.sl}</div></div>
-            <div className="trd-ap-stat" style={{ borderColor: 'rgba(0,229,160,0.3)' }}><div className="trd-ap-stat-label">Take Profit</div><div className="trd-ap-stat-val" style={{ color: 'var(--accent-green)' }}>{p.tp}</div></div>
+            <div className="trd-ap-stat" style={{ borderColor: 'rgba(0,229,160,0.3)' }}><div className="trd-ap-stat-label">Take Profit</div><div className="trd-ap-stat-val" style={{ color: 'var(--accent-bull)' }}>{p.tp}</div></div>
           </div>
           <div style={{ marginBottom: '0.4rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-muted)' }}><span>TP Progress</span><span>{tpPct.toFixed(1)}%</span></div>
@@ -124,8 +124,8 @@ export default function AutopilotPanel({ autopilot, creds, clockOffset }) {
       <div className="trd-summary" style={{ padding: '1rem' }}>
         <div style={{ fontSize: 11, fontWeight: 700, color: '#a855f7', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: '0.75rem' }}>SL Mode — Trade Rules</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginBottom: '0.85rem' }}>
-          <div style={{ background: 'var(--bg-input)', borderRadius: 4, padding: '0.5rem 0.7rem', borderLeft: '3px solid var(--accent-green)', fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.7 }}>
-            <span style={{ color: 'var(--accent-green)', fontWeight: 700 }}>↑ TP Direction:</span> Price reaches <strong>50%</strong> toward TP → SL moves to <strong>half initial risk</strong> · Price reaches <strong>60%</strong> toward TP → SL moves to <strong style={{ color: 'var(--accent-amber)' }}>entry (breakeven)</strong>
+          <div style={{ background: 'var(--bg-input)', borderRadius: 4, padding: '0.5rem 0.7rem', borderLeft: '3px solid var(--accent-bull)', fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.7 }}>
+            <span style={{ color: 'var(--accent-bull)', fontWeight: 700 }}>↑ TP Direction:</span> Price reaches <strong>50%</strong> toward TP → SL moves to <strong>half initial risk</strong> · Price reaches <strong>60%</strong> toward TP → SL moves to <strong style={{ color: 'var(--accent-amber)' }}>entry (breakeven)</strong>
           </div>
           <div style={{ background: 'var(--bg-input)', borderRadius: 4, padding: '0.5rem 0.7rem', borderLeft: '3px solid var(--accent-red)', fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.7 }}>
             <span style={{ color: 'var(--accent-red)', fontWeight: 700 }}>↓ SL Direction:</span> Price drops <strong>60%</strong> toward SL → TP moves to <strong style={{ color: 'var(--accent-amber)' }}>entry (breakeven close)</strong>
@@ -148,7 +148,7 @@ export default function AutopilotPanel({ autopilot, creds, clockOffset }) {
               <div className="trd-ap-grid">
                 <div className="trd-ap-stat"><div className="trd-ap-stat-label">Entry</div><div className="trd-ap-stat-val">{preview.entry.toPrecision(5)}</div></div>
                 <div className="trd-ap-stat" style={{ borderColor: 'rgba(255,77,106,0.3)' }}><div className="trd-ap-stat-label">Current SL</div><div className="trd-ap-stat-val" style={{ color: 'var(--accent-red)' }}>{preview.sl || '—'}</div></div>
-                <div className="trd-ap-stat" style={{ borderColor: 'rgba(0,229,160,0.3)' }}><div className="trd-ap-stat-label">Current TP</div><div className="trd-ap-stat-val" style={{ color: 'var(--accent-green)' }}>{preview.tp || '—'}</div></div>
+                <div className="trd-ap-stat" style={{ borderColor: 'rgba(0,229,160,0.3)' }}><div className="trd-ap-stat-label">Current TP</div><div className="trd-ap-stat-val" style={{ color: 'var(--accent-bull)' }}>{preview.tp || '—'}</div></div>
                 <div className="trd-ap-stat"><div className="trd-ap-stat-label">Size</div><div className="trd-ap-stat-val">{preview.size}</div></div>
                 <div className="trd-ap-stat"><div className="trd-ap-stat-label">Leverage</div><div className="trd-ap-stat-val">{preview.lev}x</div></div>
                 <div className="trd-ap-stat"><div className="trd-ap-stat-label">R:R</div><div className="trd-ap-stat-val" style={{ color: 'var(--accent-blue)' }}>{preview.rr}</div></div>

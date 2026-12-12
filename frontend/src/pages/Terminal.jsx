@@ -5,6 +5,7 @@ import OrderForm from '../components/trading/OrderForm';
 import PositionsList from '../components/trading/PositionsList';
 import OrdersList from '../components/trading/OrdersList';
 import AssetsList from '../components/trading/AssetsList';
+import TradeHistory from '../components/trading/TradeHistory';
 import AutopilotPanel from '../components/trading/AutopilotPanel';
 import ModifyPositionModal from '../components/trading/ModifyPositionModal';
 import ModifyOrderModal from '../components/trading/ModifyOrderModal';
@@ -13,7 +14,9 @@ import { useAutopilot } from '../hooks/useAutopilot';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
 import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
 import { api, API_BASE } from '../api/client';
-import { TF_LABELS } from '../utils/bybit';
+import CoinIcon from '../components/CoinIcon';
+import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
+import { TF_LABELS, fetchBinanceTicker24hr, fetchBybitTicker } from '../utils/bybit';
 import '../components/trading/trading.css';
 import './Terminal.css';
 
@@ -65,6 +68,11 @@ function TerminalContent() {
   const [applySignal, setApplySignal] = useState(null);
   const [aiTf, setAiTf] = useState('1');
   const [aiLimitModalOpen, setAiLimitModalOpen] = useState(false);
+  const [ticker, setTicker] = useState(null);
+  const [sideTab, setSideTab] = useState('trade');
+  const [bottomOpen, setBottomOpen] = useState(false);
+  const [coinPickerOpen, setCoinPickerOpen] = useState(false);
+  const [coinQuery, setCoinQuery] = useState('');
 
   // Price alerts
   const [alerts, setAlerts] = useState([]);
@@ -74,8 +82,88 @@ function TerminalContent() {
   const [paErr, setPaErr] = useState(null);
 
   const chartRef = useRef(null);
-  const tvOptions = useMemo(() => ({ height: 550 }), []);
+  const coinPickerRef = useRef(null);
+  const tvOptions = useMemo(() => ({
+    autosize: true,
+    exchange: exchange === 'binance' ? 'BINANCE' : 'BYBIT',
+    suffix: category === 'linear' ? '.P' : '',
+    interval: '5',
+    withdateranges: false,
+    // The page owns the active coin so the header, ticket and orders can never
+    // drift away from the chart. The picker below the strip changes both.
+    allow_symbol_change: false,
+  }), [exchange, category]);
+  // The terminal owns the active coin: the strip picker, order form and chart
+  // all read the same `symbol`, so orders always land on the chart's coin.
   useTradingViewWidget(chartRef, symbol, tvOptions);
+
+  const coinMatches = useMemo(() => {
+    const q = coinQuery.toUpperCase().replace('USDT', '').trim();
+    return FUTURES_UNIVERSE
+      .filter((item) => !q || item.includes(q))
+      .slice(0, 40);
+  }, [coinQuery]);
+
+  useEffect(() => {
+    if (!coinPickerOpen) return undefined;
+    const close = (e) => {
+      if (coinPickerRef.current && !coinPickerRef.current.contains(e.target)) setCoinPickerOpen(false);
+    };
+    document.addEventListener('click', close);
+    return () => document.removeEventListener('click', close);
+  }, [coinPickerOpen]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadTicker() {
+      try {
+        if (exchange === 'bybit') {
+          const d = await fetchBybitTicker(symbol, creds?.env === 'testnet');
+          if (!cancelled && d) {
+            setTicker({
+              lastPrice: d.lastPrice,
+              priceChangePercent: Number(d.price24hPcnt) * 100,
+              quoteVolume: Number(d.turnover24h),
+            });
+          }
+        } else {
+          const d = await fetchBinanceTicker24hr(symbol, binanceTestnet);
+          if (!cancelled && d) setTicker(d);
+        }
+      } catch { /* strip just shows — */ }
+    }
+    loadTicker();
+    const id = setInterval(loadTicker, 15000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [symbol, exchange, binanceTestnet, creds?.env]);
+
+  function openTab(tab) {
+    setActiveTab(tab);
+    setBottomOpen(true);
+    // The whole terminal is one scroller now, so bring the dock (and its new
+    // tab's rows) into view instead of leaving it below the tall chart.
+    setTimeout(() => {
+      const page = document.querySelector('.terminal-page');
+      const body = document.querySelector('.term-bottom-body');
+      if (!page || !body) return;
+      const delta = body.getBoundingClientRect().top - page.getBoundingClientRect().top - 54;
+      if (delta > 8) page.scrollBy({ top: delta, behavior: 'auto' });
+    }, 220);
+  }
+
+  const lastPrice = Number(ticker?.lastPrice);
+  const changePct = Number(ticker?.priceChangePercent);
+  const quoteVol = Number(ticker?.quoteVolume);
+  const fmtPrice = (n) => Number.isFinite(n) && n > 0
+    ? n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 2 : 4 })
+    : '—';
+  const fmtVol = (n) => {
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `$${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e3) return `$${(n / 1e3).toFixed(1)}K`;
+    return `$${n.toFixed(0)}`;
+  };
 
   function showToast(text) {
     setToast(text);
@@ -114,7 +202,7 @@ function TerminalContent() {
       channel = new BroadcastChannel('orders');
       channel.onmessage = (e) => {
         if (e.data?.type === 'position:new') {
-          setActiveTab('positions');
+          openTab('positions');
           showToast(`✓ Position opened: ${e.data.symbol || ''}`);
         }
       };
@@ -183,26 +271,98 @@ function TerminalContent() {
     <div className="terminal-page">
       {toast && <div className="term-toast">{toast}</div>}
 
+      <div className="term-market-strip">
+        <div className="tms-ident" ref={coinPickerRef}>
+          <button
+            type="button"
+            className="tms-coin-btn"
+            onClick={(e) => { e.stopPropagation(); setCoinPickerOpen((v) => !v); setCoinQuery(''); }}
+            aria-haspopup="listbox"
+            aria-expanded={coinPickerOpen}
+            title="Switch chart and trading coin"
+          >
+            <CoinIcon symbol={symbol} size={26} />
+            <span className="tms-coin-text">
+              <span className="tms-sym">{symBase}/USDT</span>
+              <span className="tms-exch">
+                {exchange === 'binance'
+                  ? `Binance${binanceTestnet ? ' Demo' : ''}`
+                  : `Bybit${creds?.env === 'testnet' ? ' Demo' : ''}`}
+                {' · '}{category === 'linear' ? 'Perp' : 'Spot'}
+              </span>
+            </span>
+            <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+          </button>
+          {coinPickerOpen && (
+            <div className="tms-coin-menu" onClick={(e) => e.stopPropagation()}>
+              <input
+                className="tms-coin-search"
+                placeholder="Search coin…"
+                autoFocus
+                value={coinQuery}
+                onChange={(e) => setCoinQuery(e.target.value)}
+              />
+              <div className="tms-coin-list" role="listbox">
+                {coinMatches.map((item) => (
+                  <button
+                    type="button"
+                    key={item}
+                    className={item === symbol ? 'active' : ''}
+                    onClick={() => { setSymbol(item); setCoinPickerOpen(false); setCoinQuery(''); }}
+                  >
+                    <CoinIcon symbol={item} size={18} />
+                    <span>{item.replace('USDT', '')}<small>/USDT</small></span>
+                  </button>
+                ))}
+                {!coinMatches.length && <div className="tms-coin-empty">No match</div>}
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="tms-stat"><span>Last price</span><b>{fmtPrice(lastPrice)}</b></div>
+        <div className="tms-stat"><span>24h change</span><b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b></div>
+        <div className="tms-stat"><span>24h volume</span><b>{fmtVol(quoteVol)}</b></div>
+        <div className="tms-right">
+          {accounts.length ? (
+            <select className="tms-account" value={selectedAccountId || accounts[0].id} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
+              {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
+            </select>
+          ) : <a className="tms-connect" href="/settings">Connect account</a>}
+          <a className="tms-manage" href="/settings">Manage</a>
+        </div>
+      </div>
+
       <div className="term-top-layout">
         <div className="term-chart-col">
-          <div className="term-sym-bar">
-            <span className="term-sym-label">{symBase}/USDT</span>
-          </div>
           <div id="termTvChart" ref={chartRef} className="term-tv-chart" />
+          {((exchange === 'binance' && binanceTestnet) || (exchange === 'bybit' && creds?.env === 'testnet')) && (
+            <div className="term-demo-note">
+              <i className="fa-solid fa-circle-info" />
+              Chart shows live market data. Orders execute on
+              {' '}{exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.
+            </div>
+          )}
         </div>
 
         <div className="term-bottom-section">
           <div className="trd-tabs">
-            <button type="button" className={`trd-tab ${activeTab === 'positions' ? 'active' : ''}`} onClick={() => setActiveTab('positions')}>Positions <span className="trd-tab-badge">{posCount}</span></button>
-            <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => setActiveTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount}</span></button>
-            <button type="button" className={`trd-tab ${activeTab === 'assets' ? 'active' : ''}`} onClick={() => setActiveTab('assets')}>Assets</button>
+            <button type="button" className={`trd-tab ${activeTab === 'positions' ? 'active' : ''}`} onClick={() => openTab('positions')}>Positions <span className="trd-tab-badge">{posCount}</span></button>
+            <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => openTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount}</span></button>
+            <button type="button" className={`trd-tab ${activeTab === 'assets' ? 'active' : ''}`} onClick={() => openTab('assets')}>Assets</button>
+            <button type="button" className={`trd-tab ${activeTab === 'history' ? 'active' : ''}`} onClick={() => openTab('history')}>History</button>
             {category === 'linear' && exchange === 'bybit' && (
-              <button type="button" className={`trd-tab ${activeTab === 'autopilot' ? 'active' : ''}`} onClick={() => setActiveTab('autopilot')}>
+              <button type="button" className={`trd-tab ${activeTab === 'autopilot' ? 'active' : ''}`} onClick={() => openTab('autopilot')}>
                 Autopilot <span className="trd-tab-badge" style={{ background: '#3b0764', color: '#a855f7' }}>{autopilot.running ? 'ON' : 'OFF'}</span>
               </button>
             )}
-            <button type="button" className={`trd-tab ${activeTab === 'pricealerts' ? 'active' : ''}`} onClick={() => setActiveTab('pricealerts')}>Price Alerts <span className="trd-tab-badge">{alertCount}</span></button>
+            <button type="button" className={`trd-tab ${activeTab === 'pricealerts' ? 'active' : ''}`} onClick={() => openTab('pricealerts')}>Price Alerts <span className="trd-tab-badge">{alertCount}</span></button>
+            <button type="button" className="term-bottom-toggle" onClick={() => setBottomOpen((v) => !v)} title={bottomOpen ? 'Collapse panel' : 'Expand panel'}>
+              <i className={`fa-solid fa-chevron-${bottomOpen ? 'down' : 'up'}`} />
+            </button>
           </div>
+
+          {bottomOpen && (
+          <div className="term-bottom-body">
 
           {activeTab === 'positions' && (
             <div className="trd-page">
@@ -238,6 +398,18 @@ function TerminalContent() {
             <div className="trd-page">
               <div className="term-page-head"><span>Bybit wallet balances</span></div>
               <AssetsList key={`${exchange}-assets`} exchange={exchange} creds={creds} clockOffset={clockOffset} />
+            </div>
+          )}
+          {activeTab === 'history' && (
+            <div className="trd-page trd-page-history">
+              <div className="term-page-head"><span>Closed trades · last 90 days</span></div>
+              <TradeHistory
+                key={`${exchange}-${category}-history`}
+                exchange={exchange}
+                creds={creds}
+                clockOffset={clockOffset}
+                category={category}
+              />
             </div>
           )}
           {activeTab === 'autopilot' && category === 'linear' && (
@@ -281,36 +453,18 @@ function TerminalContent() {
               )}
             </div>
           )}
+          </div>
+          )}
         </div>
       </div>
 
       <div className="term-order-sidebar">
-        <div className="term-account-switch">
-          <div className="term-account-switch-head">
-            <span>Trading account</span>
-            <a href="/settings">Manage</a>
-          </div>
-          {accounts.length ? (
-            <select
-              className="trd-input"
-              value={selectedAccountId || accounts[0].id}
-              onChange={(event) => changeAccount(event.target.value)}
-              aria-label="Trading account"
-            >
-              {accounts.map((account) => (
-                <option key={account.id} value={account.id}>{account.label}</option>
-              ))}
-            </select>
-          ) : (
-            <a className="term-account-connect" href="/settings">Connect Bybit or Binance →</a>
-          )}
-          <small>
-            {exchange === 'binance'
-              ? 'Binance Futures · market, limit, SL/TP, leverage'
-              : 'Bybit · spot and futures'}
-          </small>
+        <div className="term-side-tabs">
+          <button type="button" className={sideTab === 'trade' ? 'active' : ''} onClick={() => setSideTab('trade')}>Trade</button>
+          <button type="button" className={sideTab === 'ai' ? 'active' : ''} onClick={() => setSideTab('ai')}>AI Analysis</button>
         </div>
 
+        {sideTab === 'trade' ? (
         <OrderForm
           symbol={symbol}
           onSymbolChange={setSymbol}
@@ -326,11 +480,11 @@ function TerminalContent() {
           showAutopilotToggle={exchange === 'bybit'}
           autopilotMode="inline"
           notifyDiscordOnOrder
-          onAutopilotStarted={(snapshot) => { autopilot.start(snapshot); setActiveTab('autopilot'); }}
-          onPlaceOrder={(result) => setActiveTab(result?.orderType === 'Limit' ? 'orders' : 'positions')}
+          onAutopilotStarted={(snapshot) => { autopilot.start(snapshot); openTab('autopilot'); }}
+          onPlaceOrder={(result) => openTab(result?.orderType === 'Limit' ? 'orders' : 'positions')}
           applySignal={applySignal}
         />
-
+        ) : (
         <div className="term-ai-panel">
           <div className="term-ai-head">🤖 AI Analysis</div>
           <select className="trd-input" value={aiTf} onChange={(e) => setAiTf(e.target.value)}>
@@ -340,8 +494,8 @@ function TerminalContent() {
             {ai.loading ? '⏳ Analyzing…' : '🤖 Analyze with AI'}
           </button>
           {ai.usage && (
-            <div className="term-ai-usage" style={{ color: ai.usage.isPremium ? 'var(--accent-green)' : (Number(ai.usage.used) >= Number(ai.usage.limit) ? 'var(--accent-red)' : 'var(--text-muted)') }}>
-              {ai.usage.isPremium ? 'AI ∞' : `AI ${ai.usage.used}/${ai.usage.limit}`}
+            <div className="term-ai-usage" style={{ color: ai.usage.isPremium ? 'var(--accent-bull)' : (Number(ai.usage.percentRemaining) <= 20 ? 'var(--accent-red)' : 'var(--text-muted)') }}>
+              {ai.usage.isPremium ? 'AI ∞' : `AI ${Math.max(0, Math.min(100, Number(ai.usage.percentRemaining) || 0))}% left today`}
             </div>
           )}
           <div className="term-ai-info">{symBase} · {TF_LABELS[aiTf]}</div>
@@ -349,7 +503,7 @@ function TerminalContent() {
           {ai.result && !ai.loading && (
             <div className="term-ai-result">
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.4rem' }}>
-                <span style={{ fontWeight: 800, color: ai.result.direction === 'LONG' ? 'var(--accent-green)' : ai.result.direction === 'SHORT' ? 'var(--accent-red)' : 'var(--text-muted)' }}>
+                <span style={{ fontWeight: 800, color: ai.result.direction === 'LONG' ? 'var(--accent-bull)' : ai.result.direction === 'SHORT' ? 'var(--accent-red)' : 'var(--text-muted)' }}>
                   {ai.result.direction === 'LONG' ? '▲' : ai.result.direction === 'SHORT' ? '▼' : '◆'} {ai.result.direction}
                 </span>
                 <span style={{ fontSize: 10, fontWeight: 700 }}>{ai.result.confidence}</span>
@@ -366,6 +520,7 @@ function TerminalContent() {
             </div>
           )}
         </div>
+        )}
       </div>
 
       <ModifyPositionModal

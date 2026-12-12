@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
+import { ConfirmProvider } from './components/ConfirmDialog';
 import ProtectedRoute from './components/ProtectedRoute';
 import Login from './pages/Login';
 import Register from './pages/Register';
@@ -20,14 +21,22 @@ import Admin from './pages/admin/Admin';
 import Settings from './pages/settings/Settings';
 import Setups from './pages/Setups';
 import Strategy from './pages/Strategy';
+import Strategies from './pages/Strategies';
+import Bots from './pages/Bots';
+import StrategyAI from './pages/StrategyAI';
+import Backtest from './pages/Backtest';
 import Terminal from './pages/Terminal';
 import CoinDetail from './pages/CoinDetail';
 import Scanner from './pages/Scanner';
+// v5 "Aurora Glass" skin — imported after every page stylesheet so the whole
+// product keeps the design-v5 look in dev and in the production bundle.
+import './v5.css';
 
 export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
+        <ConfirmProvider>
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
@@ -111,10 +120,50 @@ export default function App() {
             }
           />
           <Route
+            path="/strategies"
+            element={
+              <ProtectedRoute>
+                <Strategies />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/bots"
+            element={
+              <ProtectedRoute>
+                <Bots />
+              </ProtectedRoute>
+            }
+          />
+          <Route
             path="/strategy"
             element={
               <ProtectedRoute>
                 <Strategy />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/strategy-ai"
+            element={
+              <ProtectedRoute>
+                <StrategyAI />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/copilot"
+            element={
+              <ProtectedRoute>
+                <StrategyAI />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/backtest"
+            element={
+              <ProtectedRoute>
+                <Backtest />
               </ProtectedRoute>
             }
           />
@@ -145,6 +194,7 @@ export default function App() {
           {/* Everything else still lives on the Express-rendered pages during the migration. */}
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
+        </ConfirmProvider>
       </AuthProvider>
     </BrowserRouter>
   );

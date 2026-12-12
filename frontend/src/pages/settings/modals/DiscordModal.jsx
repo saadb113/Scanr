@@ -60,7 +60,7 @@ export default function DiscordModal({ open, onClose, onSaved }) {
         <div className="int-modal-body">
           <div className="disc-section">Setup</div>
           <div className="s-row"><label>Discord Webhook URL</label><input type="text" className="s-input-full" placeholder="https://discord.com/api/webhooks/…" autoComplete="off" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} /></div>
-          <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.65rem 0.85rem', marginTop: '0.5rem', fontSize: 12, color: '#6b7897', lineHeight: 1.7 }}>
+          <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.65rem 0.85rem', marginTop: '0.5rem', fontSize: 12, color: '#94a0b4', lineHeight: 1.7 }}>
             <div style={{ color: '#9aa3b5', fontWeight: 600, marginBottom: '0.3rem' }}>How to get your webhook URL:</div>
             1. Open Discord → go to any channel<br />
             2. Click ⚙️ Edit Channel → Integrations<br />

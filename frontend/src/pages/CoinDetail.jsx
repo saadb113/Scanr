@@ -8,6 +8,8 @@ import ModifyPositionModal from '../components/trading/ModifyPositionModal';
 import { useBybitCreds } from '../hooks/useBybitCreds';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
 import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
+import CoinIcon from '../components/CoinIcon';
+import { useConfirm } from '../components/ConfirmDialog';
 import { bybitRequest, roundQtyStr, fetchBinanceTicker24hr, fetchBinanceExchangeInfo, TF_LABELS } from '../utils/bybit';
 import '../components/trading/trading.css';
 import './CoinDetail.css';
@@ -70,6 +72,7 @@ const AI_TF_OPTIONS = ['1', '3', '5', '15', '30', '45', '60', '240', 'D', 'W', '
 //   read-only page. This is a deliberate judgment call, not a blind replay
 //   of current (brokenly inert) behavior — flagged in the port's report.
 export default function CoinDetail() {
+  const { confirm } = useConfirm();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { creds, hasCreds, clockOffset } = useBybitCreds();
@@ -156,7 +159,13 @@ export default function CoinDetail() {
       const qStr = roundQtyStr(rawQty, step);
       const qtyNum = parseFloat(qStr);
       if (!qtyNum || qtyNum < minQty) return showToast(`Qty too small (min ${minQty})`);
-      if (!window.confirm(`Market sell ${qStr} ${coinName} (${pct * 100}% of ${available.toFixed(6)})?`)) return;
+      const ok = await confirm({
+        title: `Market sell ${qStr} ${coinName}?`,
+        message: `This sells ${pct * 100}% of your available ${available.toFixed(6)} ${coinName} at the current market price.`,
+        confirmLabel: `Sell ${coinName}`,
+        tone: 'danger',
+      });
+      if (!ok) return;
       const res = await bybitRequest(creds, 'POST', '/v5/order/create', null, { category: 'spot', symbol: coinSymbol, side: 'Sell', orderType: 'Market', qty: qStr, timeInForce: 'IOC' }, clockOffset);
       if (res.retCode === 0) showToast(`✓ Sold ${qStr} ${coinName}`);
       else showToast(`✗ ${res.retMsg}`);
@@ -169,10 +178,10 @@ export default function CoinDetail() {
 
       <div className="cdet-header">
         <Link to="/scanner" className="cdet-back">← Scanner</Link>
-        <span className="cdet-sym-badge">{symBase}/USDT</span>
+        <span className="cdet-sym-badge"><CoinIcon symbol={symbol} size={20} />{symBase}/USDT</span>
         <span className="cdet-price-badge">{priceInfo.price != null ? `$${priceInfo.price.toFixed(4)}` : '—'}</span>
         {priceInfo.pct != null && (
-          <span className="cdet-pct-badge" style={{ color: priceInfo.pct >= 0 ? 'var(--accent-green)' : 'var(--accent-red)' }}>
+          <span className="cdet-pct-badge" style={{ color: priceInfo.pct >= 0 ? 'var(--accent-bull)' : 'var(--accent-red)' }}>
             {priceInfo.pct >= 0 ? '+' : ''}{priceInfo.pct.toFixed(2)}%
           </span>
         )}
@@ -252,6 +261,11 @@ export default function CoinDetail() {
         <button type="button" className="cdet-ai-run-btn" disabled={ai.loading} onClick={runAI}>
           {ai.loading ? 'Analyzing…' : 'Analyze with AI'}
         </button>
+        {ai.usage && !ai.usage.isPremium && (
+          <div style={{ textAlign: 'center', fontSize: 11, marginTop: 6, color: Number(ai.usage.percentRemaining) <= 20 ? 'var(--accent-red)' : 'var(--text-muted)' }}>
+            {Math.max(0, Math.min(100, Number(ai.usage.percentRemaining) || 0))}% of daily AI left
+          </div>
+        )}
         <div className="cdet-ai-body">
           {!ai.result && !ai.loading && !ai.error && <div className="cdet-ai-placeholder">Select a timeframe and click Analyze</div>}
           {ai.loading && <div className="cdet-ai-placeholder">Fetching candle data…</div>}
@@ -260,13 +274,13 @@ export default function CoinDetail() {
             <>
               <div className="cdet-ai-result-card">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.4rem' }}>
-                  <span style={{ fontSize: '1.05rem', fontWeight: 900, color: ai.result.direction === 'LONG' ? 'var(--accent-green)' : ai.result.direction === 'SHORT' ? 'var(--accent-red)' : 'var(--accent-amber)' }}>{ai.result.direction}</span>
+                  <span style={{ fontSize: '1.05rem', fontWeight: 900, color: ai.result.direction === 'LONG' ? 'var(--accent-bull)' : ai.result.direction === 'SHORT' ? 'var(--accent-red)' : 'var(--accent-amber)' }}>{ai.result.direction}</span>
                   <span className="cdet-ai-conf">{ai.result.confidence} CONFIDENCE</span>
                 </div>
                 <div className="cdet-ai-grid">
                   <div className="cdet-ai-cell"><div>ENTRY</div><div>{ai.result.entry ?? '—'}</div></div>
                   <div className="cdet-ai-cell"><div>R:R</div><div style={{ color: 'var(--accent-amber)' }}>{ai.result.rr ?? '—'}</div></div>
-                  <div className="cdet-ai-cell"><div>TAKE PROFIT</div><div style={{ color: 'var(--accent-green)' }}>{ai.result.tp ?? '—'}</div></div>
+                  <div className="cdet-ai-cell"><div>TAKE PROFIT</div><div style={{ color: 'var(--accent-bull)' }}>{ai.result.tp ?? '—'}</div></div>
                   <div className="cdet-ai-cell"><div>STOP LOSS</div><div style={{ color: 'var(--accent-red)' }}>{ai.result.sl ?? '—'}</div></div>
                 </div>
               </div>

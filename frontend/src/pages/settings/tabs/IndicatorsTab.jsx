@@ -49,8 +49,8 @@ export default function IndicatorsTab() {
       </div>
       <div className="sp-card">
         <div className="sp-card-title">Save Indicators</div>
-        <button onClick={save} style={{ background: 'linear-gradient(135deg,#065f46,#00c896)', color: '#000', border: 'none', borderRadius: 8, padding: '0.5rem 1.2rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
-        {savedMsg && <div style={{ fontSize: 13, color: 'var(--accent-green,#00e5a0)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
+        <button onClick={save} style={{ background: 'linear-gradient(115deg,#7A5CFF,#4D8DFF,#3FD9F0)', color: '#0A0716', border: 'none', borderRadius: 8, padding: '0.5rem 1.2rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
+        {savedMsg && <div style={{ fontSize: 13, color: 'var(--accent-bull,#22c585)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
       </div>
     </div>
   );

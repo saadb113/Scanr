@@ -58,13 +58,13 @@ select.trd-input { cursor: pointer; }
 .trd-dir-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border-radius: var(--radius-sm); overflow: hidden; margin-bottom: 0.6rem; }
 .trd-dir-btn { padding: 0.6rem 0.5rem; border: none; font-size: 13px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); transition: all 0.2s; letter-spacing: 0.3px; }
 .trd-dir-btn.long { background: var(--green-dim); color: rgba(0,229,160,0.5); }
-.trd-dir-btn.long.active { background: var(--accent-green); color: #04140f; }
+.trd-dir-btn.long.active { background: var(--accent-bull); color: #04140f; }
 .trd-dir-btn.short { background: var(--red-dim); color: rgba(255,77,106,0.5); }
 .trd-dir-btn.short.active { background: var(--accent-red); color: #fff; }
 
 .trd-avail-row { display: flex; justify-content: space-between; align-items: center; padding: 0.3rem 0; margin-bottom: 0.55rem; font-size: 12px; color: var(--text-muted); border-bottom: 1px solid var(--border-dim); }
 .trd-avail-row span:last-child { color: var(--text-primary); font-weight: 700; font-family: var(--font-mono); }
-.trd-live-badge { font-size: 10px; padding: 0.1rem 0.4rem; border-radius: 3px; font-weight: 700; background: var(--green-dim); color: var(--accent-green); border: 1px solid rgba(0,229,160,0.3); margin-left: 0.3rem; }
+.trd-live-badge { font-size: 10px; padding: 0.1rem 0.4rem; border-radius: 3px; font-weight: 700; background: var(--green-dim); color: var(--accent-bull); border: 1px solid rgba(0,229,160,0.3); margin-left: 0.3rem; }
 
 .trd-qty-hint { font-size: 11px; color: var(--text-dim); margin-top: 0.3rem; font-family: var(--font-mono); min-height: 13px; }
 
@@ -105,7 +105,7 @@ select.trd-input { cursor: pointer; }
 .trd-ap-hint { font-size: 11px; color: #a855f7; margin-bottom: 0.5rem; padding: 0.35rem 0.5rem; background: rgba(124,58,237,0.08); border-radius: 4px; border: 1px solid rgba(124,58,237,0.2); line-height: 1.5; }
 
 .trd-place-btn { width: 100%; padding: 0.7rem; border: none; border-radius: var(--radius-sm); font-size: 14px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); letter-spacing: 0.3px; margin-top: 0.2rem; transition: opacity 0.2s; }
-.trd-place-btn.long { background: var(--accent-green); color: #04140f; }
+.trd-place-btn.long { background: var(--accent-bull); color: #04140f; }
 .trd-place-btn.short { background: var(--accent-red); color: #fff; }
 .trd-place-btn:hover { opacity: 0.88; }
 .trd-place-btn:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -113,17 +113,17 @@ select.trd-input { cursor: pointer; }
 
 /* ── Position / order cards (shared) ── */
 .trd-pos-card, .trd-ord-card { background: var(--bg-raised); border: 1px solid var(--border-dim); border-radius: var(--radius-sm); padding: 0.65rem; margin-bottom: 0.6rem; position: relative; }
-.trd-pos-card.long-pos { border-left: 3px solid var(--accent-green); }
+.trd-pos-card.long-pos { border-left: 3px solid var(--accent-bull); }
 .trd-pos-card.short-pos { border-left: 3px solid var(--accent-red); }
 .trd-ap-badge { display: inline-block; background: #3b0764; color: #a855f7; border: 1px solid #7e22ce; border-radius: 10px; padding: 0.1rem 0.5rem; font-size: 10px; font-weight: 700; margin-bottom: 0.4rem; }
 .trd-pos-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.45rem; }
 .trd-pos-sym { font-weight: 800; font-size: 0.95rem; color: var(--text-primary); }
 .trd-pos-side { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 11px; font-weight: 700; font-family: var(--font-mono); }
-.trd-pos-side.long { background: var(--green-dim); color: var(--accent-green); }
+.trd-pos-side.long { background: var(--green-dim); color: var(--accent-bull); }
 .trd-pos-side.short { background: var(--red-dim); color: var(--accent-red); }
 .trd-pos-lev { font-size: 11px; color: var(--text-muted); }
 .trd-pos-pnl { font-family: var(--font-mono); font-size: 14px; font-weight: 700; }
-.trd-pos-pnl.profit { color: var(--accent-green); }
+.trd-pos-pnl.profit { color: var(--accent-bull); }
 .trd-pos-pnl.loss { color: var(--accent-red); }
 .trd-pos-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.4rem; margin-bottom: 0.5rem; }
 .trd-pos-item { background: var(--bg-input); border: 1px solid var(--border-dim); border-radius: 6px; padding: 0.3rem 0.5rem; }
@@ -153,7 +153,7 @@ select.trd-input { cursor: pointer; }
 
 /* ── Autopilot panel (Terminal only) — "trd-ap-" prefix, see note at top ── */
 .trd-ap-status-bar { display: flex; align-items: center; gap: 0.5rem; background: var(--bg-raised); border: 1px solid var(--border-dim); border-radius: var(--radius-sm); padding: 0.5rem 0.75rem; margin-bottom: 0.75rem; }
-.trd-ap-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-green); }
+.trd-ap-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-bull); }
 .trd-ap-pulse.monitoring { animation: trdApPulse 1.5s ease-in-out infinite; }
 @keyframes trdApPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .trd-ap-trade-card { background: var(--bg-raised); border: 1px solid var(--border-dim); border-radius: 8px; padding: 0.8rem; margin-bottom: 0.75rem; }
@@ -167,7 +167,7 @@ select.trd-input { cursor: pointer; }
 .trd-ap-stop-btn { width: 100%; padding: 0.45rem; background: var(--red-dim); border: 1px solid rgba(255,77,106,0.3); border-radius: 6px; color: var(--accent-red); font-size: 13px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); }
 .trd-ap-progress-track { height: 5px; background: var(--bg-input); border-radius: 3px; position: relative; overflow: visible; }
 .trd-ap-progress-fill { height: 100%; border-radius: 3px; transition: width 0.4s ease; }
-.trd-ap-progress-fill.toward-tp { background: var(--accent-green); }
+.trd-ap-progress-fill.toward-tp { background: var(--accent-bull); }
 .trd-ap-progress-fill.toward-sl { background: var(--accent-red); }
 .trd-ap-milestone { position: absolute; top: -6px; bottom: -6px; border-left: 2px dashed var(--border-hi); }
 .trd-ap-milestone-label { position: absolute; top: -18px; left: 2px; font-size: 9px; color: var(--text-dim); white-space: nowrap; }

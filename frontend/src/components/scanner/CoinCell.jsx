@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
+import CoinIcon from '../CoinIcon';
 import { drawCell, drawPlaceholder } from './cellCanvas';
+import { SCAN_CANDLE_STEPS, clampCandles } from './zoom';
 
 function formatPrice(value) {
   if (!Number.isFinite(value)) return '—';
@@ -11,19 +13,22 @@ function formatPrice(value) {
 // Scanner grid card — design-v2 `.coin-cell`: symbol/timeframe, change,
 // price, price + volume canvas, and hover actions. No indicator UI.
 export default function CoinCell({
-  cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred,
-  onOpen, onToggleWatchlist, onTimeframeChange, onRemove, onOpenTerminal,
+  cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred, candles,
+  onOpen, onToggleWatchlist, onTimeframeChange, onRemove, onOpenTerminal, onZoom,
   onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState,
 }) {
   const canvasRef = useRef(null);
+  const visibleCandles = clampCandles(candles);
+  const atZoomIn = visibleCandles <= SCAN_CANDLE_STEPS[0];
+  const atZoomOut = visibleCandles >= SCAN_CANDLE_STEPS[SCAN_CANDLE_STEPS.length - 1];
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    if (data) drawCell(canvas, data, colors, priceType);
+    if (data) drawCell(canvas, data, colors, priceType, visibleCandles);
     else drawPlaceholder(canvas);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, colors, priceType, resizeTick]);
+  }, [data, colors, priceType, resizeTick, visibleCandles]);
 
   const closes = data?.ohlc?.map((candle) => candle[3]) || [];
   const price = liveQuote?.price ?? data?.price ?? closes[closes.length - 1] ?? null;
@@ -83,6 +88,7 @@ export default function CoinCell({
     >
       <div className="cell-head">
         <span className="cell-sym">
+          <CoinIcon symbol={sym} size={17} />
           {sym.replace('USDT', '')}<small>USDT</small>
           <select
             className="cell-tf"
@@ -111,6 +117,26 @@ export default function CoinCell({
       <canvas ref={canvasRef} data-symbol={sym} data-card-id={cardId} />
 
       <div className="cell-actions" aria-label={`${sym.replace('USDT', '')} actions`} onDragStart={(event) => event.stopPropagation()}>
+        <button
+          type="button"
+          className="cell-action zoom"
+          title={`Zoom out · ${visibleCandles} candles`}
+          aria-label="Zoom chart out"
+          disabled={atZoomOut}
+          onClick={(event) => { event.stopPropagation(); onZoom(cardId, 1); }}
+        >
+          <i className="fa-solid fa-magnifying-glass-minus" />
+        </button>
+        <button
+          type="button"
+          className="cell-action zoom"
+          title={`Zoom in · ${visibleCandles} candles`}
+          aria-label="Zoom chart in"
+          disabled={atZoomIn}
+          onClick={(event) => { event.stopPropagation(); onZoom(cardId, -1); }}
+        >
+          <i className="fa-solid fa-magnifying-glass-plus" />
+        </button>
         <button
           type="button"
           className={`cell-action watchlist${starred ? ' active' : ''}`}

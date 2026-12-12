@@ -35,7 +35,7 @@
   cursor: pointer; font-family: var(--font-ui); font-size: 0.8rem; font-weight: 700;
   color: var(--text-muted); padding: 0.55rem 1rem; margin-bottom: -1px; transition: color .15s, border-color .15s;
 }
-.cd-tab.active { color: var(--green); border-bottom-color: var(--green); }
+.cd-tab.active { color: var(--accent-500); border-bottom-color: var(--accent-500); }
 .cd-tab:hover:not(.active) { color: var(--text-secondary); }
 .cd-tab-content { display: none; background: var(--bg-card); border: 1px solid var(--border); border-top: none; border-radius: 0 0 var(--radius) var(--radius); padding: 0.85rem; min-height: 200px; }
 .cd-tab-content.active { display: block; }
@@ -77,7 +77,7 @@
 .cd-short-btn { border-color: rgba(255,77,106,0.3); background: var(--red-dim); color: var(--red); }
 .cd-short-btn.active { background: var(--red); color: #fff; border-color: var(--red); }
 .cd-lev-row { display: flex; align-items: center; gap: 0.5rem; }
-.cd-lev-row input[type=range] { flex: 1; accent-color: var(--green); }
+.cd-lev-row input[type=range] { flex: 1; accent-color: var(--accent-500); }
 .cd-rr-display { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0.4rem 0.65rem; font-family: var(--font-mono); font-size: 0.85rem; font-weight: 700; color: var(--text-muted); }
 .cd-place-btn {
   width: 100%; margin-top: 0.75rem; padding: 0.55rem; font-size: 0.9rem; font-weight: 800;

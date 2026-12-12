@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../../api/client';
 import TradingViewWebhookCard from './TradingViewWebhookCard';
+import { useConfirm } from '../../../components/ConfirmDialog';
 
 const CARDS = [
-  { id: 'bybit', icon: '⚡', name: 'Bybit' },
-  { id: 'binance', name: 'Binance Futures', icon: '🟡' },
-  { id: 'discord', icon: '💬', name: 'Discord' },
-  { id: 'telegram', icon: '✈️', name: 'Telegram' },
-  { id: 'tradingview', icon: '📡', name: 'TradingView Webhook' },
+  { id: 'bybit', icon: 'fa-bolt', name: 'Bybit', group: 'Exchanges', desc: 'Derivatives trading' },
+  { id: 'binance', icon: 'fa-coins', name: 'Binance Futures', group: 'Exchanges', desc: 'USDⓈ-M futures' },
+  { id: 'discord', icon: 'fa-comment-dots', name: 'Discord', group: 'Alerts', desc: 'Trade alerts in a channel' },
+  { id: 'telegram', icon: 'fa-paper-plane', name: 'Telegram', group: 'Alerts', desc: 'Alerts in your chat' },
+  { id: 'tradingview', icon: 'fa-satellite-dish', name: 'TradingView', group: 'Automation', desc: 'Webhook signals' },
 ];
+const GROUPS = ['Exchanges', 'Alerts', 'Automation'];
 
 export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
+  const { confirm } = useConfirm();
   const [status, setStatus] = useState({});
   const [providers, setProviders] = useState([]);
   const [providersLoading, setProvidersLoading] = useState(true);
@@ -90,7 +93,13 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
   }
 
   async function removeProvider(p) {
-    if (!window.confirm(`Remove the AI connection "${p.label}"?`)) return;
+    const ok = await confirm({
+      title: `Remove "${p.label}"?`,
+      message: 'Scanr forgets this AI connection. You can add it again later.',
+      confirmLabel: 'Remove connection',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       const j = await api.del(`/api/ai/providers/${p._id}`);
       if (!j.ok) throw new Error(j.error || 'Delete failed');
@@ -99,59 +108,86 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
     } catch (e) { flash({ ok: false, text: e.message }); }
   }
 
+  const connectedCount = CARDS.filter((card) => status[card.id]).length;
+
   return (
-    <div>
-      <div style={{ fontSize: '0.82rem', color: '#6b7897', marginBottom: '1.1rem' }}>Connect external services to unlock notifications and AI analysis.</div>
-      <div className="int-grid">
-        {CARDS.map((c) => (
-          <div className="int-card" key={c.id}>
-            <div className="int-icon">{c.icon}</div>
-            <div className="int-name">{c.name}</div>
-            <div className={`int-status ${status[c.id] ? 'connected' : 'not-set'}`}>
-              {status[c.id] ? 'Connected ✅' : (c.id === 'discord' || c.id === 'telegram' || c.id === 'tradingview' ? 'Not set ⚪' : 'Not configured ⚪')}
-            </div>
-            <button
-              className="int-cfg-btn"
-              onClick={() => {
-                if (c.id === 'tradingview') {
-                  document.getElementById('tradingview-webhook-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                } else {
-                  onOpenModal(c.id);
-                }
-              }}
-            >
-              Configure
-            </button>
-          </div>
-        ))}
+    <div className="int-page">
+      <section className="int-hero">
+        <div>
+          <div className="int-eyebrow">Connections</div>
+          <h2 className="int-title">Wire Scanr to your stack.</h2>
+          <p className="int-sub">Connect exchanges for live data and orders, then route alerts and AI through one place.</p>
+        </div>
+        <div className="int-score">
+          <strong>{connectedCount}<span>/{CARDS.length}</span></strong>
+          <span>connected</span>
+        </div>
+      </section>
+
+      <div className="int-groups">
+        {GROUPS.map((group) => {
+          const items = CARDS.filter((card) => card.group === group);
+          const live = items.filter((card) => status[card.id]).length;
+          return (
+            <section className="int-group" key={group}>
+              <div className="int-group-head">
+                <span className="int-group-title">{group}</span>
+                <span className="int-group-count">{live}/{items.length}</span>
+              </div>
+              <div className="int-rows">
+                {items.map((c) => (
+                  <button
+                    type="button"
+                    className="int-row"
+                    key={c.id}
+                    onClick={() => {
+                      if (c.id === 'tradingview') {
+                        document.getElementById('tradingview-webhook-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      } else {
+                        onOpenModal(c.id);
+                      }
+                    }}
+                  >
+                    <span className="int-row-icon"><i className={`fa-solid ${c.icon}`} /></span>
+                    <span className="int-row-body">
+                      <strong>{c.name}</strong>
+                      <small>{c.desc}</small>
+                    </span>
+                    <span className={`int-status ${status[c.id] ? 'connected' : 'not-set'}`}>
+                      {status[c.id] ? 'Connected' : 'Not set'}
+                    </span>
+                    <i className="fa-solid fa-chevron-right int-row-chevron" aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            </section>
+          );
+        })}
       </div>
 
       {/* ── AI providers ── */}
-      <div className="sp-card" style={{ marginTop: '1.2rem' }}>
-        <div className="sp-card-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.6rem' }}>
-          <span>🤖 AI Providers</span>
+      <section className="int-panel">
+        <div className="int-panel-head">
+          <div>
+            <div className="int-panel-title"><i className="fa-solid fa-microchip" /> AI providers</div>
+            <div className="int-panel-sub">The default model powers Build with AI and the scanner's analysis.</div>
+          </div>
           <button
             className="aip-add-btn"
             onClick={() => onEditProvider?.(null)}
             type="button"
           >
-            + Connect provider
+            <i className="fa-solid fa-plus" /> Connect provider
           </button>
         </div>
 
-        <div style={{ fontSize: 12, color: '#6b7897', lineHeight: 1.6, margin: '0.35rem 0 0.75rem' }}>
-          Connect any AI model with an API key and base URL — OpenAI, OpenRouter, Groq, DeepSeek, Kimi, GLM,
-          Claude, a local Ollama server, or anything else that speaks the same API. The default one is used by
-          <strong style={{ color: '#9aa3b5' }}> Build with AI</strong> and the scanner's AI analysis.
-        </div>
-
         {providersLoading ? (
-          <div style={{ fontSize: 12, color: '#6b7897', padding: '0.6rem 0' }}>Loading providers…</div>
+          <div style={{ fontSize: 12, color: '#94a0b4', padding: '0.6rem 0' }}>Loading providers…</div>
         ) : providers.length === 0 ? (
           <div className="aip-empty">
-            <div style={{ fontSize: 22, marginBottom: 4 }}>🤖</div>
+            <div style={{ fontSize: 18, marginBottom: 6, color: 'var(--accent-300)' }}><i className="fa-solid fa-microchip" /></div>
             <div style={{ color: '#9aa3b5', fontWeight: 600, fontSize: 13 }}>No AI model connected</div>
-            <div style={{ fontSize: 12, color: '#6b7897', marginTop: 2 }}>
+            <div style={{ fontSize: 12, color: '#94a0b4', marginTop: 2 }}>
               Add a provider to start chatting with the strategy copilot.
             </div>
             <button className="aip-add-btn" style={{ marginTop: '0.6rem' }} onClick={() => onEditProvider?.(null)} type="button">
@@ -165,6 +201,7 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
                 <div className="aip-row-main">
                   <div className="aip-row-title">
                     <strong>{p.label}</strong>
+                    {p.isManaged && <span className="aip-badge free">Free</span>}
                     {p.isDefault && <span className="aip-badge default">Default</span>}
                     {p.lastTestOk === true && <span className="aip-badge ok">Verified</span>}
                     {p.lastTestOk === false && <span className="aip-badge bad">Test failed</span>}
@@ -181,16 +218,20 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
                     <div className="aip-row-err">{p.lastTestMessage}</div>
                   )}
                 </div>
-                <div className="aip-row-actions">
-                  <button type="button" className="aip-btn" onClick={() => testProvider(p._id)} disabled={testingId === p._id}>
-                    {testingId === p._id ? '…' : 'Test'}
-                  </button>
-                  {!p.isDefault && (
-                    <button type="button" className="aip-btn" onClick={() => makeDefault(p._id)}>Default</button>
-                  )}
-                  <button type="button" className="aip-btn" onClick={() => onEditProvider?.(p)}>Edit</button>
-                  <button type="button" className="aip-btn danger" onClick={() => removeProvider(p)}>Remove</button>
-                </div>
+                {p.isManaged ? (
+                  <span className="aip-managed"><i className="fa-solid fa-lock" /> Included</span>
+                ) : (
+                  <div className="aip-row-actions">
+                    <button type="button" className="aip-btn" onClick={() => testProvider(p._id)} disabled={testingId === p._id}>
+                      {testingId === p._id ? '…' : 'Test'}
+                    </button>
+                    {!p.isDefault && (
+                      <button type="button" className="aip-btn" onClick={() => makeDefault(p._id)}>Default</button>
+                    )}
+                    <button type="button" className="aip-btn" onClick={() => onEditProvider?.(p)}>Edit</button>
+                    <button type="button" className="aip-btn danger" onClick={() => removeProvider(p)}>Remove</button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -201,24 +242,25 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
             {providerMsg.text}
           </span>
         )}
-      </div>
+      </section>
 
       <TradingViewWebhookCard />
 
-      <div className="sp-card" style={{ marginTop: '1.2rem', maxWidth: 520 }}>
-        <div className="sp-card-title">Default Trading Exchange</div>
-        <div className="s-row">
-          <label>Preferred Exchange</label>
-          <select className="s-input-full" style={{ maxWidth: 260 }} value={exchange} onChange={(e) => saveExchange(e.target.value)}>
+      <section className="int-panel int-panel-sm">
+        <div className="int-panel-head">
+          <div>
+            <div className="int-panel-title"><i className="fa-solid fa-arrow-right-arrow-left" /> Default trading exchange</div>
+            <div className="int-panel-sub">New strategies start on this exchange; each strategy can override it.</div>
+          </div>
+        </div>
+        <div className="int-exchange-row">
+          <select className="int-select" value={exchange} onChange={(e) => saveExchange(e.target.value)}>
             <option value="bybit">Bybit</option>
             <option value="binance">Binance Futures</option>
           </select>
+          {exchangeMsg && <span className={`int-inline-msg ${exchangeMsg.ok ? 'ok' : 'bad'}`}>{exchangeMsg.text}</span>}
         </div>
-        <div style={{ fontSize: 11, color: '#6b7897', lineHeight: 1.6, marginTop: 8 }}>
-          New strategies default to this exchange. Each strategy can override it in the Strategy Builder.
-        </div>
-        {exchangeMsg && <span style={{ fontSize: '0.82rem', color: exchangeMsg.ok ? '#48bb78' : '#f87171', fontWeight: 600, marginTop: '0.4rem', display: 'inline-block' }}>{exchangeMsg.text}</span>}
-      </div>
+      </section>
     </div>
   );
 }

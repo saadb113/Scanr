@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { fetchBinanceKlines } from '../utils/bybit';
 import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
+import { stepCandles } from '../components/scanner/zoom';
 import './Scanner.css';
 
 const CoinChartModal = lazy(() => import('../components/scanner/CoinChartModal'));
@@ -50,6 +51,25 @@ const DEFAULT_SCANNER_CARDS = MAIN_SCANNER_SYMBOLS.map((symbol, index) => ({
 const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', lw: 2, price: '#e5e9f2' };
 const cardKey = (card) => `${card.symbol}:${card.timeframe}`;
 const newCardId = () => `card_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+// Per-card chart zoom is a device view preference, so it lives in localStorage
+// keyed by the saved card id. Without it the zoom reset on every reload.
+const ZOOM_STORE_KEY = 'scanr.scanner.zoom.v1';
+
+function readZoomStore() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ZOOM_STORE_KEY) || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+function writeZoomStore(cards) {
+  try {
+    const map = {};
+    cards.forEach((card) => { if (card.candles) map[card.id] = card.candles; });
+    localStorage.setItem(ZOOM_STORE_KEY, JSON.stringify(map));
+  } catch { /* storage can be unavailable; zoom just falls back to the default */ }
+}
 
 const SCANNER_FILTERS = [
   { id: 'all', label: 'All' },
@@ -137,11 +157,17 @@ export default function Scanner() {
       if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
       if (s.priceType) setPriceType(s.priceType);
       if (s.activeSort) setActiveSort(s.activeSort);
-      const hasSavedCards = Array.isArray(s.scannerCards);
-      const savedCards = hasSavedCards
+      const savedCards = Array.isArray(s.scannerCards)
         ? s.scannerCards.filter((card) => card && card.id && card.symbol && SCANNER_TF_OPTIONS.some((opt) => opt.value === card.timeframe))
         : [];
-      setCards(hasSavedCards ? savedCards.slice(0, MAX_SCANNER_CARDS) : DEFAULT_SCANNER_CARDS.map((card) => ({ ...card })));
+      const zoomStore = readZoomStore();
+      const withSavedZoom = (card) => {
+        const saved = Number(zoomStore[card.id]);
+        return Number.isFinite(saved) && saved > 0 ? { ...card, candles: saved } : card;
+      };
+      setCards(savedCards.length
+        ? savedCards.slice(0, MAX_SCANNER_CARDS).map(withSavedZoom)
+        : DEFAULT_SCANNER_CARDS.map((card) => withSavedZoom({ ...card })));
       if (Array.isArray(wl)) setWatchlist(wl);
 
       settingsLoadedRef.current = true;
@@ -336,7 +362,11 @@ export default function Scanner() {
   }
 
   function removeCard(cardId) {
-    setCards((prev) => prev.filter((card) => card.id !== cardId));
+    setCards((prev) => {
+      const next = prev.filter((card) => card.id !== cardId);
+      writeZoomStore(next);
+      return next;
+    });
     setOpenCard((current) => (current?.id === cardId ? null : current));
   }
 
@@ -350,6 +380,16 @@ export default function Scanner() {
     setCards((prev) => prev.map((item) => (item.id === cardId ? { ...item, timeframe } : item)));
     setOpenCard((current) => (current?.id === cardId ? { ...current, timeframe } : current));
     fetchAndDraw(card.symbol, timeframe);
+  }
+
+  function zoomCard(cardId, direction) {
+    setCards((prev) => {
+      const next = prev.map((card) => (
+        card.id === cardId ? { ...card, candles: stepCandles(card.candles, direction) } : card
+      ));
+      writeZoomStore(next);
+      return next;
+    });
   }
 
   function openModal(cardId) {
@@ -463,6 +503,25 @@ export default function Scanner() {
 
   return (
     <div className="page-shell page-shell-wide scn-page" onClick={() => setSearchOpen(false)}>
+      <div className="page-head scn-page-head">
+        <div>
+          <div className="eyebrow"><i className="fa-solid fa-satellite-dish" />Market scanner</div>
+          <h1 className="page-title">Find the move <em>before</em> it happens.</h1>
+          <div className="page-sub">
+            <span>{loaded ? `${cards.length} charts on the board` : 'Loading board…'}</span><span className="dot" />
+            <span>Live Binance futures universe</span><span className="dot" />
+            <span className="mono">refreshed continuously</span>
+          </div>
+        </div>
+        <div className="page-actions">
+          <button className="btn" type="button" onClick={() => setActiveFilter(activeFilter === 'watchlist' ? 'all' : 'watchlist')}>
+            <i className="fa-regular fa-star" /> {activeFilter === 'watchlist' ? 'Show all' : 'Watchlist'}
+          </button>
+          <button className="btn btn-primary" type="button" onClick={() => navigate('/terminal')}>
+            Open terminal <i className="fa-solid fa-arrow-up-right-from-square" />
+          </button>
+        </div>
+      </div>
       <div className="scn-toolbar">
         <div className="scn-search" onClick={(event) => event.stopPropagation()}>
           <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
@@ -595,11 +654,13 @@ export default function Scanner() {
             colors={colors}
             priceType={priceType}
             starred={watchlist.includes(card.symbol)}
+            candles={card.candles}
             resizeTick={resizeTick}
             onOpen={openModal}
             onToggleWatchlist={toggleWatchlist}
             onTimeframeChange={updateCardTimeframe}
             onRemove={removeCard}
+            onZoom={zoomCard}
             onOpenTerminal={(symbol) => navigate(`/terminal?symbol=${encodeURIComponent(symbol)}`)}
             onDragStart={handleDragStart}
             onDragOver={handleDragOver}
@@ -609,7 +670,7 @@ export default function Scanner() {
             dragState={dragState}
           />
         ))}
-        {!cards.length && (
+        {loaded && !cards.length && (
           <div className="scn-empty">
             <i className="fa-regular fa-chart-bar" aria-hidden="true" />
             <strong>No charts on the board</strong>

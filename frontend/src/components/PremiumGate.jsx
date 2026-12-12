@@ -11,7 +11,9 @@ export default function PremiumGate({ children }) {
   const navigate = useNavigate();
   const [showModal, setShowModal] = useState(false);
 
-  if (user?.accountTier === 'premium') return children;
+  // Admins get every premium feature. Checked client-side as well as in
+  // /api/auth/me so the gate still works against an older backend response.
+  if (user?.accountTier === 'premium' || user?.role === 'admin') return children;
 
   return (
     <>

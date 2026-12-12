@@ -5,6 +5,9 @@ const ScannerCardSchema = new mongoose.Schema({
     id:        { type: String, required: true },
     symbol:    { type: String, required: true },
     timeframe: { type: String, default: '15m' },
+    // How many candles the card chart shows (zoom level). Without this field
+    // Mongoose strips it and every card snaps back to the default on reload.
+    candles:   { type: Number },
 }, { _id: false });
 
 // ── Scanner settings (timeframe, RSI/MACD params, colors, symbol list, etc.) ──
@@ -180,6 +183,17 @@ const AiProviderSchema = new mongoose.Schema({
 }, { timestamps: true });
 AiProviderSchema.index({ userId: 1, updatedAt: -1 });
 
+// Daily free-AI usage counters — one document per user per UTC day. This
+// gives every account its own independent daily cap; nothing is shared
+// between users. The TTL index cleans old counters up automatically.
+const AiUsageSchema = new mongoose.Schema({
+    userId: { type: String, required: true },
+    day:    { type: String, required: true }, // YYYY-MM-DD (UTC)
+    count:  { type: Number, default: 0 },
+}, { timestamps: true });
+AiUsageSchema.index({ userId: 1, day: 1 }, { unique: true });
+AiUsageSchema.index({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 45 });
+
 // ── Visual Strategy Builder ──
 const StrategySchema = new mongoose.Schema({
     userId:          { type: String, required: true },
@@ -194,9 +208,18 @@ const StrategySchema = new mongoose.Schema({
     scanInterval:    { type: Number, default: 30 },
     maxTradesPerDay:     { type: Number, default: 3 },
     dailyDrawdownLimit:  { type: Number, default: 50 },
+    // Lifetime closed-trade drawdown cap for this strategy (USD). 0 = off.
+    maxDrawdownLimit:    { type: Number, default: 0 },
+    // How many symbols this bot may hold at the same time. One position per
+    // symbol; 1 keeps the old one-at-a-time behaviour.
+    maxConcurrentPositions: { type: Number, default: 1 },
     tradingHoursFrom: { type: String, default: '' },
     tradingHoursTo:   { type: String, default: '' },
     exchange:         { type: String, default: 'bybit' },
+    // Exact connected account used for execution, e.g. "bybit:testnet" or
+    // "binance:mainnet". Empty keeps the legacy behaviour (active Bybit env /
+    // the single Binance store) for strategies saved before account selection.
+    exchangeAccount:  { type: String, default: '' },
 }, { timestamps: true });
 
 const BotTradeSchema = new mongoose.Schema({
@@ -210,6 +233,7 @@ const BotTradeSchema = new mongoose.Schema({
     sl:            { type: Number, default: null },
     tp:            { type: Number, default: null },
     quantity:      { type: Number, default: 0 },
+    leverage:      { type: Number, default: 1 },
     pnl:           { type: Number, default: 0 },
     status:        { type: String, default: 'open' },
     conditionsMet: { type: mongoose.Schema.Types.Mixed, default: {} },
@@ -340,6 +364,56 @@ const BacktestSessionSchema = new mongoose.Schema({
     trades:        { type: [BacktestTradeSchema], default: [] },
 }, { timestamps: true });
 BacktestSessionSchema.index({ userId: 1, updatedAt: -1 });
+
+// ── Strategy backtests (automated rule simulation) ─────────────
+const StrategyBacktestTradeSchema = new mongoose.Schema({
+    direction:    { type: String, enum: ['LONG', 'SHORT'], required: true },
+    entryBar:     { type: Number, default: 0 },
+    exitBar:      { type: Number, default: 0 },
+    entryTime:    { type: Number, required: true },
+    exitTime:     { type: Number, required: true },
+    entryPrice:   { type: Number, required: true },
+    exitPrice:    { type: Number, required: true },
+    size:         { type: Number, required: true },
+    notional:     { type: Number, default: 0 },
+    sl:           { type: Number, default: null },
+    tp:           { type: Number, default: null },
+    pnl:          { type: Number, default: 0 },
+    pnlPct:       { type: Number, default: 0 },
+    rMultiple:    { type: Number, default: null },
+    fees:         { type: Number, default: 0 },
+    closeReason:  { type: String, default: 'manual' },
+    ambiguousExit:{ type: Boolean, default: false },
+    gapExit:      { type: Boolean, default: false },
+    holdBars:     { type: Number, default: 0 },
+}, { _id: false });
+
+const StrategyBacktestSchema = new mongoose.Schema({
+    userId:        { type: String, required: true, index: true },
+    strategyId:    { type: String, required: true, index: true },
+    strategyName:  { type: String, default: '' },
+    strategySnapshot: { type: mongoose.Schema.Types.Mixed, default: null },
+    symbol:        { type: String, required: true },
+    timeframe:     { type: String, default: '15m' },
+    dateFrom:      { type: Date, required: true },
+    dateTo:        { type: Date, required: true },
+    settings:      { type: mongoose.Schema.Types.Mixed, default: {} },
+    status:        { type: String, enum: ['queued', 'running', 'complete', 'error'], default: 'queued' },
+    progress:      { type: Number, default: 0 }, // 0..100
+    message:       { type: String, default: '' },
+    error:         { type: String, default: '' },
+    stats:         { type: mongoose.Schema.Types.Mixed, default: {} },
+    equityCurve:   { type: [mongoose.Schema.Types.Mixed], default: [] },
+    drawdownCurve: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    trades:        { type: [StrategyBacktestTradeSchema], default: [] },
+    warnings:      { type: [String], default: [] },
+    candleCount:   { type: Number, default: 0 },
+    truncated:     { type: Boolean, default: false },
+    stoppedReason: { type: String, default: '' },
+    completedAt:   { type: Date, default: null },
+}, { timestamps: true });
+StrategyBacktestSchema.index({ userId: 1, createdAt: -1 });
+StrategyBacktestSchema.index({ userId: 1, strategyId: 1, createdAt: -1 });
 
 // ── Auth: Users ──
 const UserSchema = new mongoose.Schema({
@@ -518,6 +592,7 @@ module.exports = {
     ChallengeTrade:   mongoose.model('ChallengeTrade',   ChallengeTradeSchema),
     Strategy:         mongoose.model('Strategy',         StrategySchema),
     AiProvider:       mongoose.model('AiProvider',       AiProviderSchema),
+    AiUsage:          mongoose.model('AiUsage',          AiUsageSchema),
     BotTrade:         mongoose.model('BotTrade',         BotTradeSchema),
     BotLog:           mongoose.model('BotLog',           new mongoose.Schema({
         userId:     { type: String, required: true, index: true },
@@ -528,6 +603,7 @@ module.exports = {
     }, { timestamps: false }).index({ userId: 1, timestamp: -1 })),
     PriceAlert:       mongoose.model('PriceAlert',       PriceAlertSchema),
     BacktestSession:  mongoose.model('BacktestSession',  BacktestSessionSchema),
+    StrategyBacktest: mongoose.model('StrategyBacktest', StrategyBacktestSchema),
     TradingViewWebhook: mongoose.model('TradingViewWebhook', TradingViewWebhookSchema),
     ExternalSignal:   mongoose.model('ExternalSignal',   ExternalSignalSchema),
 };

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../../api/client';
+import { useConfirm } from '../../../components/ConfirmDialog';
 
 const EXAMPLE_BUY = `{
   "action": "buy",
@@ -14,6 +15,7 @@ const EXAMPLE_CLOSE = `{
 }`;
 
 export default function TradingViewWebhookCard() {
+  const { confirm } = useConfirm();
   const [config, setConfig] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -60,7 +62,13 @@ export default function TradingViewWebhookCard() {
   }
 
   async function rotate() {
-    if (!window.confirm('Rotate the webhook token? Every TradingView alert using the old URL will stop working.')) return;
+    const ok = await confirm({
+      title: 'Rotate the webhook token?',
+      message: 'Every TradingView alert using the old URL stops working until you paste the new URL there.',
+      confirmLabel: 'Rotate token',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setSaving(true);
     setMsg(null);
     try {
@@ -86,23 +94,26 @@ export default function TradingViewWebhookCard() {
   }
 
   if (loading) {
-    return <div className="sp-card" style={{ marginTop: '1.2rem' }}><div className="sp-card-title">📡 TradingView Webhook</div><div style={{ fontSize: 12, color: '#6b7897', padding: '0.5rem 0' }}>Loading…</div></div>;
+    return <div className="int-panel"><div className="int-panel-title"><i className="fa-solid fa-satellite-dish" /> TradingView webhook</div><div style={{ fontSize: 12, color: 'var(--text-tertiary)', padding: '0.5rem 0' }}>Loading…</div></div>;
   }
 
   if (!config) {
-    return <div className="sp-card" style={{ marginTop: '1.2rem' }}><div className="sp-card-title">📡 TradingView Webhook</div><div style={{ fontSize: 12, color: '#f87171' }}>{msg?.text || 'Could not load webhook settings.'}</div></div>;
+    return <div className="int-panel"><div className="int-panel-title"><i className="fa-solid fa-satellite-dish" /> TradingView webhook</div><div style={{ fontSize: 12, color: 'var(--bear-500)' }}>{msg?.text || 'Could not load webhook settings.'}</div></div>;
   }
 
   return (
-    <div className="sp-card" id="tradingview-webhook-card" style={{ marginTop: '1.2rem', scrollMarginTop: '1rem' }}>
-      <div className="sp-card-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-        <span>📡 TradingView Webhook</span>
+    <div className="int-panel" id="tradingview-webhook-card" style={{ scrollMarginTop: '1rem' }}>
+      <div className="int-panel-head">
+        <div>
+          <div className="int-panel-title"><i className="fa-solid fa-satellite-dish" /> TradingView webhook</div>
+          <div className="int-panel-sub">Send alerts from any TradingView indicator into Scanr.</div>
+        </div>
         <span className={`int-status ${config.enabled ? 'connected' : 'not-set'}`} style={{ fontSize: 11 }}>
           {config.enabled ? 'Enabled' : 'Disabled'}
         </span>
       </div>
 
-      <p style={{ fontSize: 12, color: '#6b7897', lineHeight: 1.65, margin: '0.35rem 0 0.9rem' }}>
+      <p style={{ fontSize: 12, color: '#94a0b4', lineHeight: 1.65, margin: '0.35rem 0 0.9rem' }}>
         Use any TradingView indicator that Scanr doesn&apos;t have a block for. Create a TradingView alert,
         paste the webhook URL below, and send a JSON message such as <code>{'{"action":"buy","symbol":"BTCUSDT","signal":"squeeze"}'}</code>.
         In <strong>Use in strategy</strong> mode the alert is stored for the matching
@@ -207,7 +218,7 @@ export default function TradingViewWebhookCard() {
       )}
 
       {config.lastAlertAt && (
-        <div style={{ fontSize: 11, color: '#6b7897', marginBottom: 8 }}>
+        <div style={{ fontSize: 11, color: '#94a0b4', marginBottom: 8 }}>
           Last alert: {new Date(config.lastAlertAt).toLocaleString()} · {config.lastAction} {config.lastSymbol}
           {config.lastSignalName ? ` · "${config.lastSignalName}"` : ''} · total {config.alertCount || 0}
           {config.lastError ? <span style={{ color: '#f87171' }}> · {config.lastError}</span> : null}
@@ -216,16 +227,16 @@ export default function TradingViewWebhookCard() {
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
         <div>
-          <div style={{ fontSize: 11, color: '#6b7897', marginBottom: 4 }}>Entry alert message</div>
+          <div style={{ fontSize: 11, color: '#94a0b4', marginBottom: 4 }}>Entry alert message</div>
           <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: '#0b0e14', border: '1px solid #1e2636', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_BUY}</pre>
         </div>
         <div>
-          <div style={{ fontSize: 11, color: '#6b7897', marginBottom: 4 }}>Exit alert message</div>
+          <div style={{ fontSize: 11, color: '#94a0b4', marginBottom: 4 }}>Exit alert message</div>
           <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: '#0b0e14', border: '1px solid #1e2636', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_CLOSE}</pre>
         </div>
       </div>
 
-      <div style={{ fontSize: 11, color: '#6b7897', lineHeight: 1.6, marginTop: 8 }}>
+      <div style={{ fontSize: 11, color: '#94a0b4', lineHeight: 1.6, marginTop: 8 }}>
         Optional fields: <code>signal</code> (alert name), <code>price</code>, <code>sl</code>, <code>tp</code>, <code>message</code>.
         Set the stop-loss / take-profit block type to <strong>signal</strong> to use the alert&apos;s <code>sl</code>/<code>tp</code> levels.
         Use <code>{'{{ticker}}'}</code> in TradingView and it will be normalized to the Bybit symbol.

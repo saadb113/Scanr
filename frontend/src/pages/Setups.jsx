@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { api, API_BASE } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import PremiumGate from '../components/PremiumGate';
+import CoinIcon from '../components/CoinIcon';
 import './Setups.css';
 
 const RESULTS_KEY_BASE = 'setups_saved_results_v2';
@@ -154,9 +155,10 @@ function SetupsContent() {
 
   return (
     <div className="wrap">
-      <div className="page-header">
-        <div className="page-title">Setup Scanner</div>
-        <div className="page-sub">Hard-filter scan of your configured coin list for RSI/ATR-based long/short candidates</div>
+      <div className="page-header v5-page-head">
+        <div className="eyebrow"><i className="fa-solid fa-crosshairs" />Setup scanner</div>
+        <h1 className="page-title">Find the <em>cleanest</em> setups.</h1>
+        <div className="page-sub">Hard-filter scan of your configured coin list for RSI/ATR-based long/short candidates.</div>
       </div>
 
       <div className="controls-bar">
@@ -206,7 +208,7 @@ function SetupsContent() {
                 return (
                   <Fragment key={s.symbol}>
                     <tr className={`basic-row${isOpen ? ' open' : ''}`} onClick={() => toggleRow(s.symbol)}>
-                      <td>{s.symbol.replace('USDT', '')}</td>
+                      <td><span className="setups-sym"><CoinIcon symbol={s.symbol} size={18} />{s.symbol.replace('USDT', '')}</span></td>
                       <td className={s.direction === 'long' ? 'dir-long' : 'dir-short'}>{s.direction.toUpperCase()}</td>
                       <td>{s.rsi5m}</td>
                       <td>{s.atr5m}</td>

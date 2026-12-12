@@ -25,7 +25,36 @@ function normalizeExtraTimeframes(primary, extras) {
 function normalizeScanInterval(value, fallback = 30) {
     const number = Number(value);
     if (!Number.isFinite(number)) return fallback;
-    return Math.min(900, Math.max(15, Math.round(number)));
+    return Math.min(86400, Math.max(1, Math.round(number)));
+}
+
+function normalizeMaxTrades(value, fallback = 3) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(100, Math.max(1, Math.round(number)));
+}
+
+function normalizeMaxConcurrentPositions(value, fallback = 1) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(20, Math.max(1, Math.round(number)));
+}
+
+// Connected-account id used by the bot. Accepts "bybit:mainnet",
+// "bybit:testnet", "binance:mainnet" or "binance:testnet". Anything else is
+// rejected so a typo can never silently route orders to the wrong account.
+function normalizeExchangeAccount(value) {
+    const raw = String(value || '').trim().toLowerCase();
+    if (!raw) return '';
+    const [exchange, env] = raw.split(':');
+    if (exchange !== 'bybit' && exchange !== 'binance') return '';
+    return `${exchange}:${env === 'testnet' ? 'testnet' : 'mainnet'}`;
+}
+
+function exchangeFromAccount(account, fallback = 'bybit') {
+    if (String(account || '').startsWith('binance:')) return 'binance';
+    if (String(account || '').startsWith('bybit:')) return 'bybit';
+    return fallback === 'binance' ? 'binance' : 'bybit';
 }
 
 // GET /api/strategy — all strategies for user
@@ -47,12 +76,17 @@ router.get('/bot/log', (req, res) => {
     res.json({ ok: true, logs: bot.getLogs(req.session.userId) });
 });
 
-// GET /api/strategy/bot/logs — persistent logs from DB (supports ?from=&to=&strategyId=&limit=)
+// GET /api/strategy/bot/logs — persistent logs from DB
+// (?from=&to=&strategyId=&limit=&levels=trade,signal,warn,error)
 router.get('/bot/logs', async (req, res) => {
     try {
-        const { from, to, strategyId, limit = '500' } = req.query;
+        const { from, to, strategyId, limit = '500', levels } = req.query;
         const filter = { userId: req.session.userId };
         if (strategyId) filter.strategyId = strategyId;
+        if (levels) {
+            const wanted = String(levels).split(',').map((l) => l.trim()).filter(Boolean).slice(0, 10);
+            if (wanted.length) filter.level = { $in: wanted };
+        }
         if (from || to) {
             filter.timestamp = {};
             if (from) filter.timestamp.$gte = new Date(from);
@@ -67,12 +101,23 @@ router.get('/bot/logs', async (req, res) => {
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
-// DELETE /api/strategy/bot/logs — clear all DB logs for this user (optionally scoped to strategyId)
+// DELETE /api/strategy/bot/logs — clear all DB logs for this user, or delete
+// specific entries with { ids: [...] }. Optionally scoped to strategyId.
 router.delete('/bot/logs', async (req, res) => {
     try {
         const { strategyId } = req.query;
         const filter = { userId: req.session.userId };
         if (strategyId) filter.strategyId = strategyId;
+
+        const requestedIds = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+        if (requestedIds.length) {
+            const validIds = requestedIds.filter((id) => /^[a-f0-9]{24}$/i.test(id));
+            if (!validIds.length) {
+                return res.status(400).json({ ok: false, error: 'No valid log ids provided' });
+            }
+            filter._id = { $in: validIds };
+        }
+
         const result = await BotLog.deleteMany(filter);
         res.json({ ok: true, deleted: result.deletedCount });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
@@ -84,6 +129,71 @@ router.get('/bot/trades', async (req, res) => {
         const trades = await BotTrade.find({ userId: req.session.userId })
             .sort({ openedAt: -1 }).limit(500).lean();
         res.json({ ok: true, trades });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+// Normalize the exchange's live position shape (Binance vs Bybit) into one
+// record the Bots page can render: mark price, unrealised PnL, ROE, liq price.
+function normalizeLivePosition(position, exchange) {
+    const side = String(position.side || '').toLowerCase().startsWith('b') ? 'LONG' : 'SHORT';
+    const size = Math.abs(Number(position.size) || 0);
+    const entryPrice = Number(position.entryPrice ?? position.avgPrice) || 0;
+    const markPrice = Number(position.markPrice) || 0;
+    const leverage = Number(position.leverage) || 1;
+    const unrealisedPnl = Number(position.unrealisedPnl ?? position.unRealizedProfit) || 0;
+    const liquidationPrice = Number(position.liquidationPrice ?? position.liqPrice) || 0;
+    const margin = leverage > 0 ? (entryPrice * size) / leverage : 0;
+    return {
+        symbol: position.symbol,
+        side,
+        size,
+        entryPrice,
+        markPrice,
+        leverage,
+        unrealisedPnl,
+        liquidationPrice,
+        margin,
+        roePct: margin > 0 ? (unrealisedPnl / margin) * 100 : null,
+        exchange,
+    };
+}
+
+// GET /api/strategy/bot/positions — live exchange positions for the bot's
+// active account. Unlike /bot/trades this includes unrealised PnL.
+router.get('/bot/positions', async (req, res) => {
+    try {
+        const userId = req.session.userId;
+        let strategy = null;
+        if (req.query.strategyId) {
+            strategy = await Strategy.findOne({ _id: req.query.strategyId, userId }).lean();
+        }
+        if (!strategy) strategy = await Strategy.findOne({ userId, isActive: true }).lean();
+        if (!strategy) {
+            const openTrade = await BotTrade.findOne({ userId, status: 'open' })
+                .sort({ openedAt: -1 }).lean();
+            if (openTrade) strategy = await Strategy.findById(openTrade.strategyId).lean();
+        }
+        if (!strategy) return res.json({ ok: true, positions: [], exchange: null });
+
+        const exchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
+        const store = await bot.getExecutionStore(userId, exchange, strategy.exchangeAccount);
+        if (!store) return res.json({ ok: true, positions: [], exchange, alertOnly: true });
+
+        let positions = [];
+        let liveError = '';
+        try {
+            positions = await bot.getExchangePositions(store);
+        } catch (error) {
+            liveError = error.message;
+        }
+        res.json({
+            ok: true,
+            exchange,
+            strategyId: String(strategy._id),
+            positions: positions.map((position) => normalizeLivePosition(position, exchange)),
+            liveError,
+            updatedAt: Date.now(),
+        });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -99,26 +209,48 @@ router.delete('/trades/clear', async (req, res) => {
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
+// A strategy's rules must arrive as a plain object; anything else used to be
+// stored verbatim and then crashed the builder when it was opened again.
+function blocksProblem(blocks) {
+    if (blocks === undefined || blocks === null) return null;
+    if (typeof blocks !== 'object' || Array.isArray(blocks)) return 'Strategy rules are not valid. Reload the builder and try again.';
+    for (const key of ['filters', 'ifBlocks', 'exitConditions']) {
+        const value = blocks[key];
+        if (value !== undefined && value !== null && !Array.isArray(value)) {
+            return 'Strategy rules are not valid. Reload the builder and try again.';
+        }
+    }
+    return null;
+}
+
 // POST /api/strategy — create new
 router.post('/', async (req, res) => {
     try {
-        const { name, blocks, pineScript, coins, timeframe, extraTimeframes, scanInterval, maxTradesPerDay, dailyDrawdownLimit, exchange } = req.body;
+        const { name, blocks, pineScript, coins, timeframe, extraTimeframes, scanInterval, maxTradesPerDay, dailyDrawdownLimit, maxDrawdownLimit, maxConcurrentPositions, exchange, exchangeAccount } = req.body;
+        const problem = blocksProblem(blocks);
+        if (problem) return res.status(400).json({ ok: false, error: problem });
         const primaryTimeframe = normalizeTimeframe(timeframe);
+        const account = normalizeExchangeAccount(exchangeAccount);
+        const primaryExchange = exchangeFromAccount(account, exchange);
         const s = await Strategy.create({
             userId: req.session.userId,
-            name: name || 'My Strategy',
+            name: String(name || '').trim().slice(0, 120) || 'My Strategy',
             blocks: blocks || { filters: [], conditions: [], actions: [] },
             pineScript: pineScript || '',
             coins: coins || [],
             timeframe: primaryTimeframe,
             extraTimeframes: normalizeExtraTimeframes(primaryTimeframe, extraTimeframes),
             scanInterval: normalizeScanInterval(scanInterval),
-            maxTradesPerDay: maxTradesPerDay || 3,
+            maxTradesPerDay: normalizeMaxTrades(maxTradesPerDay, 3),
             // Bug fix (Strategy Builder React migration): dailyDrawdownLimit was accepted by
             // PUT (which $sets the raw body) but silently dropped on create, so new strategies
             // always fell back to the schema default of 50 regardless of what the UI sent.
-            dailyDrawdownLimit: dailyDrawdownLimit || 50,
-            exchange: exchange === 'binance' ? 'binance' : 'bybit',
+            // `|| 50` also turned an explicit 0 (guardrail off) into 50, so 0 is kept as 0.
+            dailyDrawdownLimit: Number.isFinite(Number(dailyDrawdownLimit)) ? Number(dailyDrawdownLimit) : 50,
+            maxDrawdownLimit: Math.max(0, Number(maxDrawdownLimit) || 0),
+            maxConcurrentPositions: normalizeMaxConcurrentPositions(maxConcurrentPositions, 1),
+            exchange: primaryExchange,
+            exchangeAccount: account,
         });
         res.json({ ok: true, strategy: s });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
@@ -139,15 +271,32 @@ router.put('/:id', async (req, res) => {
         // update. Activation is controlled by /activate and /stop.
         const allowedFields = [
             'name', 'blocks', 'pineScript', 'coins', 'timeframe', 'extraTimeframes',
-            'scanInterval', 'maxTradesPerDay', 'dailyDrawdownLimit', 'tradingHoursFrom',
-            'tradingHoursTo', 'exchange',
+            'scanInterval', 'maxTradesPerDay', 'dailyDrawdownLimit', 'maxDrawdownLimit',
+            'maxConcurrentPositions', 'tradingHoursFrom', 'tradingHoursTo', 'exchange',
+            'exchangeAccount',
         ];
         const update = {};
         for (const field of allowedFields) {
             if (req.body[field] !== undefined) update[field] = req.body[field];
         }
+        const problem = blocksProblem(update.blocks);
+        if (problem) return res.status(400).json({ ok: false, error: problem });
+        if (update.name !== undefined) update.name = String(update.name || '').trim().slice(0, 120) || 'My Strategy';
         if (update.exchange !== undefined) {
             update.exchange = update.exchange === 'binance' ? 'binance' : 'bybit';
+        }
+        if (update.exchangeAccount !== undefined) {
+            const account = normalizeExchangeAccount(update.exchangeAccount);
+            update.exchangeAccount = account;
+            // The account is the source of truth for routing, so keep the
+            // strategy's exchange in sync with the account prefix.
+            if (account) update.exchange = exchangeFromAccount(account);
+        }
+        if (update.maxDrawdownLimit !== undefined) {
+            update.maxDrawdownLimit = Math.max(0, Number(update.maxDrawdownLimit) || 0);
+        }
+        if (update.maxConcurrentPositions !== undefined) {
+            update.maxConcurrentPositions = normalizeMaxConcurrentPositions(update.maxConcurrentPositions, 1);
         }
         if (update.timeframe !== undefined) {
             update.timeframe = normalizeTimeframe(update.timeframe);
@@ -157,6 +306,9 @@ router.put('/:id', async (req, res) => {
         }
         if (update.scanInterval !== undefined) {
             update.scanInterval = normalizeScanInterval(update.scanInterval);
+        }
+        if (update.maxTradesPerDay !== undefined) {
+            update.maxTradesPerDay = normalizeMaxTrades(update.maxTradesPerDay, 3);
         }
 
         const s = await Strategy.findOneAndUpdate(

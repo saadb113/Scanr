@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import Pagination from '../../components/Pagination';
+import { useConfirm } from '../../components/ConfirmDialog';
 
 const fmt = (dt) => (dt ? new Date(dt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '—');
 const fmtDt = (dt) => (dt ? `${fmt(dt)} ${new Date(dt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '—');
@@ -30,6 +31,7 @@ function TierModal({ email, currentTier, onClose, onPick }) {
 }
 
 function UserDetailModal({ userId, onClose, onSuspended }) {
+  const { confirm, alert: notify } = useConfirm();
   const [state, setState] = useState({ loading: true, error: '', detail: null });
   const [msg, setMsg] = useState(null);
   const [toast, setToast] = useState(false);
@@ -47,17 +49,29 @@ function UserDetailModal({ userId, onClose, onSuspended }) {
   useEffect(() => { load(); }, [load]);
 
   async function clearSecurityLogs() {
-    if (!window.confirm('Clear all security logs for this user? This clears login history, blocked attempts, and resets the suspicious flag.')) return;
+    const ok = await confirm({
+      title: 'Clear all security logs?',
+      message: 'This clears login history and blocked attempts for this user, and resets the suspicious flag.',
+      confirmLabel: 'Clear logs',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await api.post(`/api/admin/users/${userId}/clear-security-logs`);
       await load();
       setToast(true);
       setTimeout(() => setToast(false), 2500);
-    } catch (e) { window.alert(e.message); }
+    } catch (e) { notify({ title: 'Could not clear logs', message: e.message }); }
   }
 
   async function suspend() {
-    if (!window.confirm('Suspend this user? They will lose access.')) return;
+    const ok = await confirm({
+      title: 'Suspend this user?',
+      message: 'They will lose access until you reactivate the account.',
+      confirmLabel: 'Suspend',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await api.post(`/api/admin/users/suspend/${userId}`);
       setMsg({ text: 'User suspended.', ok: true });
@@ -164,6 +178,7 @@ function UserDetailModal({ userId, onClose, onSuspended }) {
 }
 
 export default function AdminUsers() {
+  const { confirm, alert: notify } = useConfirm();
   const [users, setUsers] = useState(null);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
@@ -198,19 +213,22 @@ export default function AdminUsers() {
   const slice = filtered.slice((page - 1) * PER_PAGE, page * PER_PAGE);
 
   async function suspendUser(id) {
-    if (!window.confirm('Suspend this user? They will lose access.')) return;
-    try { await api.post(`/api/admin/users/suspend/${id}`); load(); } catch (e) { window.alert(e.message); }
+    const ok = await confirm({ title: 'Suspend this user?', message: 'They will lose access until you reactivate the account.', confirmLabel: 'Suspend', tone: 'danger' });
+    if (!ok) return;
+    try { await api.post(`/api/admin/users/suspend/${id}`); load(); } catch (e) { notify({ title: 'Could not suspend user', message: e.message }); }
   }
   async function reactivateUser(id) {
-    try { await api.post(`/api/admin/users/reactivate/${id}`); load(); } catch (e) { window.alert(e.message); }
+    try { await api.post(`/api/admin/users/reactivate/${id}`); load(); } catch (e) { notify({ title: 'Could not reactivate user', message: e.message }); }
   }
   async function deleteUser(id) {
-    if (!window.confirm('Permanently delete this user account?')) return;
-    try { await api.del(`/api/admin/users/${id}`); load(); } catch (e) { window.alert(e.message); }
+    const ok = await confirm({ title: 'Permanently delete this user?', message: 'Their account, data and access are removed. This cannot be undone.', confirmLabel: 'Delete user', tone: 'danger' });
+    if (!ok) return;
+    try { await api.del(`/api/admin/users/${id}`); load(); } catch (e) { notify({ title: 'Could not delete user', message: e.message }); }
   }
   async function resetAiLimit(id) {
-    if (!window.confirm('Reset AI daily usage for this user?')) return;
-    try { await api.post(`/api/admin/users/${id}/reset-ai-limit`, {}); load(); } catch (e) { window.alert(e.message); }
+    const ok = await confirm({ title: 'Reset AI daily usage?', message: 'This user gets a fresh daily AI allowance right away.', confirmLabel: 'Reset usage' });
+    if (!ok) return;
+    try { await api.post(`/api/admin/users/${id}/reset-ai-limit`, {}); load(); } catch (e) { notify({ title: 'Could not reset usage', message: e.message }); }
   }
   async function setUserTier(tier) {
     if (!tierModal) return;
@@ -218,7 +236,7 @@ export default function AdminUsers() {
       await api.post(`/api/admin/users/${tierModal.id}/tier`, { accountTier: tier });
       setTierModal(null);
       load();
-    } catch (e) { window.alert(e.message); }
+    } catch (e) { notify({ title: 'Could not change tier', message: e.message }); }
   }
 
   if (error) return <div className="adm-empty-row" style={{ color: 'var(--danger)' }}>{error}</div>;
@@ -246,6 +264,7 @@ export default function AdminUsers() {
                 <tr className="adm-empty-row"><td colSpan={11}>No users yet</td></tr>
               ) : slice.map((u) => {
                 const isAdmin = u.role === 'admin';
+                const tier = isAdmin ? 'premium' : (u.accountTier || 'free');
                 const aiUsed = Number(u.aiAnalysisCount || 0);
                 return (
                   <tr key={u._id}>
@@ -255,10 +274,10 @@ export default function AdminUsers() {
                       {u.suspiciousActivity && <span className="adm-badge adm-badge-warn" title="Suspicious activity detected" style={{ marginLeft: 4 }}>⚠️</span>}
                     </td>
                     <td>{u.email || ''}</td>
-                    <td><span className={`adm-badge ${u.accountTier === 'premium' ? 'adm-badge-active' : 'adm-badge-inactive'}`}>{u.accountTier === 'premium' ? '⭐ Premium' : 'Free'}</span></td>
+                    <td><span className={`adm-badge ${tier === 'premium' ? 'adm-badge-active' : 'adm-badge-inactive'}`}>{tier === 'premium' ? '⭐ Premium' : 'Free'}</span></td>
                     <td style={{ fontFamily: 'monospace', fontSize: 12 }}>{u.licenseKey || '—'}</td>
                     <td><Badge status={u.licenseStatus || 'inactive'} /></td>
-                    <td style={{ fontSize: 12, color: u.accountTier === 'premium' ? 'var(--success)' : 'var(--muted)' }}>{u.accountTier === 'premium' ? 'Unlimited' : `${aiUsed}/3`}</td>
+                    <td style={{ fontSize: 12, color: tier === 'premium' ? 'var(--success)' : 'var(--muted)' }}>{tier === 'premium' ? 'Unlimited' : `${aiUsed}/3`}</td>
                     <td>{fmtDt(u.lastLogin)}</td>
                     <td style={{ fontSize: 12, color: 'var(--muted)' }}>{u.lastIp || '—'}</td>
                     <td>{u.suspiciousActivity ? <span className="adm-badge adm-badge-warn">⚠️ Flagged</span> : <span style={{ color: 'var(--muted)', fontSize: 12 }}>OK</span>}</td>

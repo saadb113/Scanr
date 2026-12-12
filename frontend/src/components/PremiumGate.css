@@ -10,8 +10,8 @@
   background: rgba(8, 11, 17, 0.35);
 }
 .premium-overlay-hint {
-  background: rgba(13, 17, 23, 0.92);
-  border: 1px solid #243044;
+  background: rgba(12, 12, 13, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 10px;
   padding: 0.9rem 1.5rem;
   font-size: 0.95rem;
@@ -31,8 +31,8 @@
 }
 .premium-modal {
   width: min(420px, 95vw);
-  background: #121826;
-  border: 1px solid #2b3242;
+  background: #0c0c0d;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 12px;
   padding: 18px 16px;
   color: #dde4f0;
@@ -40,5 +40,5 @@
 .premium-modal-title { font-size: 18px; font-weight: 800; margin-bottom: 10px; }
 .premium-modal-body { font-size: 13px; color: #9aa3b5; line-height: 1.65; margin-bottom: 14px; }
 .premium-modal-actions { display: grid; grid-template-columns: 1fr; gap: 8px; }
-.premium-modal-btn { padding: 11px 12px; background: #00e5a0; color: #041017; border: none; border-radius: 8px; font-weight: 800; cursor: pointer; }
-.premium-modal-btn.secondary { background: #1b2433; color: #c9d1e2; border: 1px solid #2f3a4d; }
+.premium-modal-btn { padding: 11px 12px; background: #4a86f0; color: #fff; border: none; border-radius: 8px; font-weight: 800; cursor: pointer; }
+.premium-modal-btn.secondary { background: #17171a; color: #c9d1e2; border: 1px solid rgba(255, 255, 255, 0.12); }

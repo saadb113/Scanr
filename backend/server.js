@@ -1,5 +1,6 @@
 const path     = require('path');
 const fs       = require('fs');
+const mongoose = require('mongoose');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const express  = require('express');
@@ -16,19 +17,21 @@ const {
     Drawings, KimiSettings, KimiCache, BybitStore, BinanceStore,
     AgentSettings, AgentSession, AgentTrade, AgentState,
     FundedChallenge, ChallengeTrade, Contact,
-    Strategy, BotTrade, PriceAlert, AiProvider,
+    Strategy, BotTrade, PriceAlert, AiProvider, AiUsage,
 } = require('./models');
 const autopilot      = require('./autopilot');
 const dayAgent       = require('./dayAgent');
 const strategyRoutes = require('./strategy_routes');
 const backtestRoutes = require('./backtest_routes');
+const strategyBacktestRoutes = require('./strategyBacktestRoutes');
 const strategyBot    = require('./strategyBot');
 const tradingViewWebhook = require('./tradingViewWebhook');
 const binanceApi     = require('./binance');
 const credentials    = require('./utils/credentials');
 const { sendDiscordAlert, orderSummaryEmbed, priceAlertEmbed } = require('./discordNotifier');
 const { sendTelegramMessage, orderSummaryText, priceAlertText } = require('./telegramNotifier');
-const { analyzeWithAI, testAIProvider }                        = require('./aiAnalysis');
+const { testAIProvider }                                    = require('./aiAnalysis');
+const { buildMarketContext }                                   = require('./aiMarketContext');
 const {
     chatCompletion:  chatWithProvider,
     listModels:      listProviderModels,
@@ -72,6 +75,13 @@ app.use(cors(corsOptions));
 app.use(express.json({ limit: '4mb' }));
 // TradingView alerts may arrive as JSON or plain text.
 app.use(express.text({ type: 'text/plain', limit: '8kb' }));
+// Session cookie policy. SameSite=None + Secure is correct for a cross-origin
+// frontend, but a same-origin proxy (e.g. Vercel rewrites -> backend) can use
+// Lax so the cookie is still set when the proxy does not forward the HTTPS
+// protocol header. Override with COOKIE_SAMESITE / COOKIE_SECURE when needed.
+const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true'
+    || (IS_PRODUCTION && process.env.COOKIE_SECURE !== 'false');
+const COOKIE_SAME_SITE = process.env.COOKIE_SAMESITE || (IS_PRODUCTION ? 'none' : 'lax');
 const sessionMW = session({
     secret:            process.env.SESSION_SECRET || 'monty-fallback-secret',
     resave:            false,
@@ -79,10 +89,8 @@ const sessionMW = session({
     cookie: {
         maxAge:   7 * 24 * 60 * 60 * 1000,
         httpOnly: true,
-        // Cross-origin (Vercel <-> Render) cookies require SameSite=None + Secure,
-        // which in turn requires HTTPS — true in production, not in local dev.
-        sameSite: IS_PRODUCTION ? 'none' : 'lax',
-        secure:   IS_PRODUCTION,
+        sameSite: COOKIE_SAME_SITE,
+        secure:   COOKIE_SECURE,
     },
 });
 app.use(sessionMW);
@@ -162,6 +170,7 @@ async function requireActiveAuth(req, res, next) {
             }
         }
         req.appUserId = req.session.userId;
+        req.appUser = user;
         if (user.role === 'admin') return next();
         if (user.licenseStatus === 'suspended') {
             if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'License suspended' });
@@ -582,8 +591,8 @@ app.get('/api/public/whatsapp', async (req, res) => {
 app.get('/api/public/app-name', async (req, res) => {
     try {
         const doc = await AppSettings.findOne({ key: 'appName' }).lean();
-        res.json({ appName: doc?.value || '' });
-    } catch (e) { res.json({ appName: '' }); }
+        res.json({ appName: doc?.value || '', build: '2026-12-12-bots-v1' });
+    } catch (e) { res.json({ appName: '', build: '2026-12-12-bots-v1' }); }
 });
 
 app.post('/api/public/contact', async (req, res) => {
@@ -626,6 +635,7 @@ app.post('/api/webhook/tradingview/:token', tradingViewWebhook.handleAlert);
 // ═══════════════════════════════════════════════════════════════
 app.use('/api/', requireActiveAuth);
 app.use('/api/strategy', strategyRoutes);
+app.use('/api/backtest/strategy', strategyBacktestRoutes);
 app.use('/api/backtest', backtestRoutes);
 
 // ─────────────────────────────────────────────────────────────
@@ -1197,6 +1207,84 @@ app.get('/api/binance/terminal/assets', async (req, res) => {
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
+// Real manual trading history + daily P&L from the Binance futures account.
+// Income records are the authoritative realized P&L; userTrades (grouped by
+// order) provide the fills behind each row.
+app.get('/api/binance/terminal/history', async (req, res) => {
+    try {
+        const store = await getBinanceTerminalStore(req.appUserId);
+        const days = Math.min(180, Math.max(1, Number(req.query.days) || 90));
+        const startTime = Date.now() - days * 86400000;
+
+        const [realized, commission, funding] = await Promise.all([
+            binanceTerminalRequest(store, 'GET', '/fapi/v1/income', { incomeType: 'REALIZED_PNL', startTime, limit: 1000 }).catch(() => []),
+            binanceTerminalRequest(store, 'GET', '/fapi/v1/income', { incomeType: 'COMMISSION', startTime, limit: 1000 }).catch(() => []),
+            binanceTerminalRequest(store, 'GET', '/fapi/v1/income', { incomeType: 'FUNDING_FEE', startTime, limit: 1000 }).catch(() => []),
+        ]);
+
+        const daily = {};
+        const dayKeyOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+        const addIncome = (rows, countTrades) => {
+            (Array.isArray(rows) ? rows : []).forEach((row) => {
+                const key = dayKeyOf(Number(row.time));
+                if (!daily[key]) daily[key] = { pnl: 0, trades: 0, wins: 0 };
+                const amount = Number(row.income) || 0;
+                daily[key].pnl += amount;
+                if (countTrades && amount !== 0) {
+                    daily[key].trades += 1;
+                    if (amount > 0) daily[key].wins += 1;
+                }
+            });
+        };
+        addIncome(realized, true);
+        addIncome(commission, false);
+        addIncome(funding, false);
+
+        const symbols = [...new Set((Array.isArray(realized) ? realized : []).map((row) => row.symbol).filter(Boolean))].slice(0, 40);
+        const groups = new Map();
+        await Promise.all(symbols.map(async (symbol) => {
+            try {
+                // Binance ignores userTrades when startTime is older than its
+                // supported window on Demo Trading; request the latest fills.
+                const fills = await binanceTerminalRequest(store, 'GET', '/fapi/v1/userTrades', { symbol, limit: 100 });
+                (Array.isArray(fills) ? fills : []).forEach((fill) => {
+                    const key = `${symbol}:${fill.orderId}`;
+                    const current = groups.get(key) || {
+                        id: String(fill.orderId), symbol, side: fill.side === 'SELL' ? 'SELL' : 'BUY',
+                        qty: 0, quote: 0, pnl: 0, commission: 0, time: Number(fill.time) || 0,
+                    };
+                    const qty = Number(fill.qty) || 0;
+                    current.qty += qty;
+                    current.quote += Number(fill.quoteQty) || qty * (Number(fill.price) || 0);
+                    current.pnl += Number(fill.realizedPnl) || 0;
+                    current.commission += Number(fill.commission) || 0;
+                    current.time = Math.min(current.time || Number(fill.time) || 0, Number(fill.time) || current.time);
+                    groups.set(key, current);
+                });
+            } catch { /* one symbol can fail without hiding the rest */ }
+        }));
+
+        const trades = [...groups.values()]
+            .map((row) => ({
+                id: row.id,
+                symbol: row.symbol,
+                side: row.side,
+                qty: row.qty,
+                price: row.qty > 0 ? row.quote / row.qty : 0,
+                pnl: row.pnl,
+                time: row.time,
+                status: 'closed',
+                source: 'binance',
+            }))
+            .sort((a, b) => b.time - a.time)
+            .slice(0, 100);
+
+        res.json({ ok: true, trades, daily });
+    } catch (e) {
+        res.status(400).json({ ok: false, error: e.message });
+    }
+});
+
 app.post('/api/binance/terminal/order', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
@@ -1616,13 +1704,21 @@ app.get('/api/dashboard/summary', async (req, res) => {
         const cred     = bybitDoc?.[env];
         const creds    = cred?.apiKey && cred?.apiSecret ? { ...cred, env } : null;
 
-        let balance = { available: 0, total: 0, mode: env };
+        let balance = { available: 0, total: 0, mode: env, connected: !!creds, coins: [] };
         if (creds) {
             try {
                 const r = await dashBybitReq(creds, 'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' });
                 const w = r.result?.list?.[0];
                 balance.total     = parseFloat(w?.totalEquity)           || 0;
                 balance.available = parseFloat(w?.totalAvailableBalance) || 0;
+                balance.coins     = (w?.coin || [])
+                    .map(c => ({
+                        coin: c.coin,
+                        walletBalance: parseFloat(c.walletBalance) || 0,
+                        usdValue: parseFloat(c.usdValue) || 0,
+                    }))
+                    .filter(c => c.walletBalance > 0 || c.usdValue > 0)
+                    .sort((a, b) => b.usdValue - a.usdValue);
             } catch {}
         }
 
@@ -1667,6 +1763,143 @@ app.get('/api/dashboard/summary', async (req, res) => {
 
         res.json({ balance, openPosition, watchlist });
     } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── Dashboard market overview (public Binance data, cached) ─────
+// One shared cache for every user: the data is public and identical, so this
+// keeps Binance + CoinGecko requests well under their rate limits no matter
+// how many people have the dashboard open.
+const DASH_MAJOR_COINS = [
+    { symbol: 'BTCUSDT',  name: 'Bitcoin'  },
+    { symbol: 'ETHUSDT',  name: 'Ethereum' },
+    { symbol: 'BNBUSDT',  name: 'BNB'      },
+    { symbol: 'SOLUSDT',  name: 'Solana'   },
+    { symbol: 'XRPUSDT',  name: 'XRP'      },
+    { symbol: 'DOGEUSDT', name: 'Dogecoin' },
+    { symbol: 'ADAUSDT',  name: 'Cardano'  },
+    { symbol: 'AVAXUSDT', name: 'Avalanche'},
+];
+let dashMarketsCache = { at: 0, data: null };
+let dashGlobalCache  = { at: 0, data: null };
+
+async function dashFetchJson(url, timeoutMs = 8000) {
+    const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+}
+
+async function dashAdd7dChange(coins) {
+    await Promise.all(coins.map(async (coin) => {
+        try {
+            const kl = await dashFetchJson(`https://fapi.binance.com/fapi/v1/klines?symbol=${coin.symbol}&interval=1d&limit=8`);
+            if (Array.isArray(kl) && kl.length > 1) {
+                const first = parseFloat(kl[0][4]);
+                const last  = parseFloat(kl[kl.length - 1][4]);
+                coin.change7d = first > 0 ? ((last - first) / first) * 100 : null;
+            } else {
+                coin.change7d = null;
+            }
+        } catch {
+            coin.change7d = null;
+        }
+    }));
+    return coins;
+}
+
+async function dashLoadGlobal() {
+    const cacheAge = Date.now() - dashGlobalCache.at;
+    const cacheTtl = dashGlobalCache.data?.ok ? 5 * 60 * 1000 : 30 * 1000;
+    if (dashGlobalCache.data && cacheAge < cacheTtl) {
+        return dashGlobalCache.data;
+    }
+
+    const data = {
+        ok: false,
+        btcDominance: null,
+        marketCap: null,
+        marketCapChange24h: null,
+        fearGreed: null,
+    };
+    // Fetch both public APIs concurrently and cap each at 4s so a slow or
+    // rate-limited provider never holds the whole dashboard request open.
+    const [cgResult, fngResult] = await Promise.allSettled([
+        dashFetchJson('https://api.coingecko.com/api/v3/global', 4000),
+        dashFetchJson('https://api.alternative.me/fng/?limit=1', 4000),
+    ]);
+    if (cgResult.status === 'fulfilled') {
+        const g = cgResult.value;
+        data.btcDominance       = g?.data?.market_cap_percentage?.btc ?? null;
+        data.marketCap          = g?.data?.total_market_cap?.usd ?? null;
+        data.marketCapChange24h = g?.data?.market_cap_change_percentage_24h_usd ?? null;
+        data.ok = data.btcDominance != null || data.marketCap != null;
+    }
+    if (fngResult.status === 'fulfilled') {
+        const row = fngResult.value?.data?.[0];
+        if (row) data.fearGreed = { value: Number(row.value), label: row.value_classification };
+    }
+    dashGlobalCache = { at: Date.now(), data };
+    return data;
+}
+
+app.get('/api/dashboard/markets', async (req, res) => {
+    try {
+        if (dashMarketsCache.data && Date.now() - dashMarketsCache.at < 60 * 1000) {
+            return res.json(dashMarketsCache.data);
+        }
+
+        const [tickers, global] = await Promise.all([
+            dashFetchJson('https://fapi.binance.com/fapi/v1/ticker/24hr'),
+            dashLoadGlobal(),
+        ]);
+        if (!Array.isArray(tickers)) throw new Error('Unexpected ticker response');
+        const bySymbol = new Map(tickers.map(t => [t.symbol, t]));
+
+        const majors = DASH_MAJOR_COINS.map(({ symbol, name }) => {
+            const t = bySymbol.get(symbol);
+            if (!t) return null;
+            return {
+                symbol,
+                name,
+                price:      parseFloat(t.lastPrice) || 0,
+                change24h:  parseFloat(t.priceChangePercent) || 0,
+                change7d:   null,
+                quoteVolume: parseFloat(t.quoteVolume) || 0,
+            };
+        }).filter(Boolean);
+        await dashAdd7dChange(majors);
+
+        const gainers = tickers
+            .filter(t => t.symbol.endsWith('USDT'))
+            .filter(t => !/^.+?(UP|DOWN|BULL|BEAR)USDT$/.test(t.symbol))
+            .filter(t => (parseFloat(t.quoteVolume) || 0) > 10_000_000)
+            .sort((a, b) => (parseFloat(b.priceChangePercent) || 0) - (parseFloat(a.priceChangePercent) || 0))
+            .slice(0, 5)
+            .map(t => ({
+                symbol: t.symbol,
+                name:   t.symbol.replace('USDT', ''),
+                price:  parseFloat(t.lastPrice) || 0,
+                change24h: parseFloat(t.priceChangePercent) || 0,
+                change7d: null,
+            }));
+        await dashAdd7dChange(gainers);
+
+        const data = {
+            ok: true,
+            majors,
+            gainers,
+            btcDominance:       global.btcDominance,
+            marketCap:          global.marketCap,
+            marketCapChange24h: global.marketCapChange24h,
+            fearGreed:          global.fearGreed,
+            updatedAt:          Date.now(),
+        };
+        dashMarketsCache = { at: Date.now(), data };
+        res.json(data);
+    } catch (e) {
+        // Serve the last good snapshot if Binance is briefly unavailable.
+        if (dashMarketsCache.data) return res.json({ ...dashMarketsCache.data, stale: true });
+        res.status(500).json({ ok: false, error: e.message });
+    }
 });
 
 // ── Dashboard tab endpoints ─────────────────────────────────────
@@ -1829,7 +2062,9 @@ app.post('/api/discord/notify/order', requireActiveAuth, async (req, res) => {
         if (doc?.discord?.webhookUrl && doc?.discord?.alerts?.orderSummary !== false) {
             sendDiscordAlert(doc.discord.webhookUrl, orderSummaryEmbed(req.body));
         }
-        if (doc?.telegram?.botToken && doc?.telegram?.chatId && doc?.telegram?.alerts?.orderSummary !== false) {
+        // The bot token is admin-level (AppSettings/.env); per-user stores only
+        // the chat id. sendTelegramMessage falls back to the global token.
+        if (doc?.telegram?.chatId && doc?.telegram?.alerts?.orderSummary !== false) {
             sendTelegramMessage(doc.telegram.botToken, doc.telegram.chatId, orderSummaryText(req.body));
         }
     } catch(_) {}
@@ -1898,23 +2133,75 @@ app.post('/api/ai/test', requireActiveAuth, async (req, res) => {
     } catch(e) { res.json({ ok: false, error: e.message }); }
 });
 
-// Proxy AI analysis — frontend sends prompt, server calls selected provider
+// Proxy AI analysis — frontend sends a chart/candle prompt. This now uses the
+// same provider pool and the same daily free-AI ledger as the strategy chat.
 app.post('/api/ai/analyze', requireActiveAuth, async (req, res) => {
     try {
         const { prompt } = req.body;
         if (!prompt) return res.status(400).json({ ok: false, error: 'No prompt provided' });
-        let settings = await Settings.findOne({ userId: req.appUserId }).lean();
-        // Migration fallback: pull kimi key from legacy collection if needed
-        if (!settings?.ai?.kimiApiKey) {
-            const legacy = await KimiSettings.findOne({ userId: req.appUserId }).lean();
-            if (legacy?.apiKey) {
-                if (!settings) settings = {};
-                if (!settings.ai) settings.ai = {};
-                settings.ai.kimiApiKey = legacy.apiKey;
+
+        let provider = await AiProvider.findOne({ userId: req.appUserId, isDefault: true }).lean()
+            || await AiProvider.findOne({ userId: req.appUserId }).sort({ createdAt: 1 }).lean();
+        let managedPool = null;
+        if (!provider) {
+            managedPool = managedProviderPool();
+            provider = managedPool[0] || null;
+        }
+        if (!provider) {
+            return res.status(400).json({ ok: false, error: 'No AI provider connected. Add one in Settings → Integrations.' });
+        }
+
+        let quota = null;
+        if (provider.isManaged) {
+            quota = await consumeFreeQuota(req.appUserId, aiDailyLimitFor(req.appUser));
+            if (!quota.ok) {
+                return res.status(429).json({
+                    ok: false,
+                    error: 'limit_reached',
+                    message: quota.error,
+                    usage: {
+                        used: quota.used,
+                        limit: quota.limit,
+                        remaining: 0,
+                        percentRemaining: 0,
+                    },
+                });
             }
         }
-        const raw = await analyzeWithAI(prompt, settings);
-        res.json({ ok: true, result: raw });
+
+        const candidates = managedPool || [provider];
+        let out = null;
+        let lastError = null;
+        for (const candidate of candidates) {
+            try {
+                out = await chatWithProvider(candidate, [{ role: 'user', content: prompt }], {
+                    system: 'You are Scanr AI, an expert crypto futures technical analyst. Answer with the exact JSON requested by the user. No markdown fences, no prose outside the JSON.',
+                    temperature: 0.2,
+                    maxTokens: 1200,
+                });
+                if (String(out?.text || '').trim()) break;
+                lastError = new Error('The AI provider returned an empty analysis. Try again.');
+                out = null;
+            } catch (e) {
+                lastError = e;
+                if (!managedPool) throw e;
+            }
+        }
+        if (!out) throw lastError || new Error('No AI provider is available right now. Try again shortly.');
+        const text = String(out.text || '').trim();
+        if (!text) throw new Error('The AI provider returned an empty analysis. Try again.');
+
+        res.json({
+            ok: true,
+            result: text,
+            usage: quota ? {
+                used: quota.used,
+                limit: quota.limit,
+                remaining: quota.remaining,
+                percentRemaining: quota.percentRemaining,
+                isPremium: false,
+            } : null,
+        });
     } catch(e) {
         const msg = e.message || 'AI analysis failed';
         res.json({ ok: false, error: msg });
@@ -1934,6 +2221,191 @@ function maskKey(key) {
     return k.length > 8 ? `${k.slice(0, 4)}••••${k.slice(-4)}` : '••••';
 }
 
+// ── Server-managed provider pool ───────────────────────────────────────
+// Priority: Gemini Flash-Lite → Groq Qwen → Pollinations (keyless demo).
+// The pool is only used when a user has not connected their own provider.
+// All managed providers count against the same per-user daily ledger.
+const FREE_PROVIDER_ID = 'env-default';
+const FREE_AI_ENABLED = String(process.env.DEFAULT_AI_ENABLED ?? 'true').toLowerCase() !== 'false';
+const FREE_AI = {
+    label: process.env.DEFAULT_AI_LABEL || 'Scanr Free',
+    // Pollinations fallback, retained for when no Gemini/Groq key is set.
+    baseUrl: String(process.env.DEFAULT_AI_BASE_URL || 'https://text.pollinations.ai').replace(/\/+$/, ''),
+    model: process.env.DEFAULT_AI_MODEL || 'openai',
+    apiStyle: process.env.DEFAULT_AI_API_STYLE === 'anthropic' ? 'anthropic' : 'openai',
+    apiKey: process.env.DEFAULT_AI_API_KEY || '',
+    temperature: Number.isFinite(Number(process.env.DEFAULT_AI_TEMPERATURE)) ? Number(process.env.DEFAULT_AI_TEMPERATURE) : 0.4,
+    maxTokens: Math.max(256, Number(process.env.DEFAULT_AI_MAX_TOKENS) || 1024),
+    dailyLimit: Math.max(1, Number(process.env.DEFAULT_AI_DAILY_LIMIT) || 20),
+    premiumDailyLimit: Math.max(1, Number(process.env.PREMIUM_AI_DAILY_LIMIT) || 200),
+    adminDailyLimit: Math.max(1, Number(process.env.ADMIN_AI_DAILY_LIMIT) || 1000),
+};
+
+function aiDailyLimitFor(user) {
+    if (!user) return FREE_AI.dailyLimit;
+    if (user.role === 'admin') return FREE_AI.adminDailyLimit;
+    if (user.accountTier === 'premium') return FREE_AI.premiumDailyLimit;
+    return FREE_AI.dailyLimit;
+}
+
+// Gemini's OpenAI-compatible endpoint is a full path, not a bare host.
+const MANAGED_PROVIDERS = [];
+if (process.env.GEMINI_API_KEY) {
+    MANAGED_PROVIDERS.push({
+        _id: 'managed-gemini',
+        label: 'Gemini Flash-Lite',
+        baseUrl: process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+        apiStyle: 'openai',
+        apiKey: process.env.GEMINI_API_KEY,
+        temperature: 0.4,
+        maxTokens: Math.max(512, Number(process.env.GEMINI_MAX_TOKENS) || 1600),
+        isManaged: true,
+        hasKey: true,
+        apiKeyMasked: 'server-managed',
+    });
+}
+if (process.env.GROQ_API_KEY) {
+    MANAGED_PROVIDERS.push({
+        _id: 'managed-groq',
+        label: 'Groq Qwen',
+        baseUrl: process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
+        model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
+        apiStyle: 'openai',
+        apiKey: process.env.GROQ_API_KEY,
+        temperature: 0.35,
+        maxTokens: Math.max(512, Number(process.env.GROQ_MAX_TOKENS) || 1600),
+        isManaged: true,
+        hasKey: true,
+        apiKeyMasked: 'server-managed',
+    });
+}
+if (FREE_AI_ENABLED) {
+    MANAGED_PROVIDERS.push({
+        _id: 'managed-pollinations',
+        label: FREE_AI.label,
+        baseUrl: FREE_AI.baseUrl,
+        model: FREE_AI.model,
+        apiStyle: FREE_AI.apiStyle,
+        apiKey: FREE_AI.apiKey,
+        temperature: FREE_AI.temperature,
+        maxTokens: FREE_AI.maxTokens,
+        isManaged: true,
+        hasKey: !!FREE_AI.apiKey,
+        apiKeyMasked: FREE_AI.apiKey ? 'server-managed' : '',
+    });
+}
+
+function managedProviderPool() {
+    return FREE_AI_ENABLED ? MANAGED_PROVIDERS.map((provider) => ({ ...provider })) : [];
+}
+
+function freeProvider() {
+    const pool = managedProviderPool();
+    if (!pool.length) return null;
+    const primary = pool[0];
+    return {
+        ...primary,
+        _id: FREE_PROVIDER_ID,
+        label: FREE_AI.label,
+        isDefault: true,
+        isManaged: true,
+        hasKey: !!primary.apiKey,
+        apiKeyMasked: primary.apiKey ? 'server-managed' : '',
+    };
+}
+
+// Per-user daily counters stored in MongoDB. Every account has its own
+// independent cap — there is no shared global cap.
+async function consumeFreeQuota(userId, limit) {
+    const day = new Date().toISOString().slice(0, 10);
+    const max = Math.max(1, Number(limit) || FREE_AI.dailyLimit);
+
+    // Atomic conditional increment: only succeeds while count < limit.
+    let doc = await AiUsage.findOneAndUpdate(
+        { userId, day, count: { $lt: max } },
+        { $inc: { count: 1 } },
+        { new: true }
+    );
+
+    if (!doc) {
+        // First request of the day for this user — create the counter.
+        try {
+            doc = await AiUsage.create({ userId, day, count: 1 });
+        } catch (e) {
+            if (e?.code === 11000) {
+                // A concurrent request created it; retry the conditional
+                // increment once so both requests still count correctly.
+                doc = await AiUsage.findOneAndUpdate(
+                    { userId, day, count: { $lt: max } },
+                    { $inc: { count: 1 } },
+                    { new: true }
+                );
+            } else {
+                throw e;
+            }
+        }
+    }
+
+    if (!doc) {
+        const current = await AiUsage.findOne({ userId, day }).lean();
+        const used = current?.count || max;
+        return {
+            ok: false,
+            error: `The free AI limit (${max} messages/day) is used up. Connect your own provider in Settings → Integrations to keep building.`,
+            used,
+            limit: max,
+            remaining: 0,
+            percentRemaining: 0,
+        };
+    }
+
+    const remaining = Math.max(0, max - doc.count);
+    return {
+        ok: true,
+        used: doc.count,
+        limit: max,
+        remaining,
+        percentRemaining: max > 0 ? Math.round((remaining / max) * 1000) / 10 : 0,
+    };
+}
+
+// Read-only quota summary for the UI (chat header, chart-analysis panels,
+// and the home/copilot meters). Does not increment usage.
+async function getAiQuota(user) {
+    const day = new Date().toISOString().slice(0, 10);
+    const limit = aiDailyLimitFor(user);
+    const userId = String(user?._id || user || '');
+    const doc = userId ? await AiUsage.findOne({ userId, day }).lean() : null;
+    const used = doc?.count || 0;
+    const remaining = Math.max(0, limit - used);
+    return {
+        used,
+        limit,
+        remaining,
+        percentRemaining: limit > 0 ? Math.round((remaining / limit) * 1000) / 10 : 0,
+        isPremium: false,
+    };
+}
+
+app.get('/api/ai/quota', requireActiveAuth, async (req, res) => {
+    try {
+        res.json({ ok: true, ...(await getAiQuota(req.appUser)) });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message });
+    }
+});
+
+// Legacy chart-analysis usage endpoint used by useAiAnalysis / Terminal /
+// CoinDetail. It now reports the same shared daily ledger.
+app.get('/api/analysis/usage', requireActiveAuth, async (req, res) => {
+    try {
+        res.json({ ok: true, ...(await getAiQuota(req.appUser)) });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message });
+    }
+});
+
 // Never send a raw key back to the browser.
 function publicProvider(doc) {
     return {
@@ -1945,8 +2417,9 @@ function publicProvider(doc) {
         temperature: doc.temperature,
         maxTokens: doc.maxTokens,
         isDefault: !!doc.isDefault,
-        hasKey: !!String(doc.apiKey || '').trim(),
-        apiKeyMasked: maskKey(doc.apiKey),
+        isManaged: !!doc.isManaged,
+        hasKey: doc.isManaged ? !!doc.hasKey : !!String(doc.apiKey || '').trim(),
+        apiKeyMasked: doc.isManaged ? (doc.hasKey ? 'server-managed' : '') : maskKey(doc.apiKey),
         lastTestOk: doc.lastTestOk,
         lastTestMessage: doc.lastTestMessage,
         lastTestedAt: doc.lastTestedAt,
@@ -1968,7 +2441,13 @@ function validateProviderInput(body) {
 app.get('/api/ai/providers', requireActiveAuth, async (req, res) => {
     try {
         const docs = await AiProvider.find({ userId: req.appUserId }).sort({ isDefault: -1, updatedAt: -1 }).lean();
-        res.json({ ok: true, providers: docs.map(publicProvider) });
+        const providers = docs.map(publicProvider);
+        const free = freeProvider();
+        if (free) {
+            const hasDefault = providers.some((p) => p.isDefault);
+            providers.push({ ...publicProvider(free), isDefault: !hasDefault });
+        }
+        res.json({ ok: true, providers });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -1990,6 +2469,10 @@ app.post('/api/ai/providers', requireActiveAuth, async (req, res) => {
         // An empty apiKey on an update means "keep the stored key".
         const incomingKey = req.body.apiKey;
         if (typeof incomingKey === 'string' && incomingKey.trim()) payload.apiKey = incomingKey.trim();
+
+        if (_id === FREE_PROVIDER_ID) {
+            return res.status(400).json({ ok: false, error: 'The free provider is managed by the server.' });
+        }
 
         let doc;
         if (_id) {
@@ -2028,6 +2511,9 @@ app.post('/api/ai/providers', requireActiveAuth, async (req, res) => {
 
 app.delete('/api/ai/providers/:id', requireActiveAuth, async (req, res) => {
     try {
+        if (req.params.id === FREE_PROVIDER_ID) {
+            return res.status(400).json({ ok: false, error: 'The free provider is managed by the server.' });
+        }
         const doc = await AiProvider.findOneAndDelete({ _id: req.params.id, userId: req.appUserId });
         if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
         // Promote another connection so there is always a usable default.
@@ -2041,6 +2527,9 @@ app.delete('/api/ai/providers/:id', requireActiveAuth, async (req, res) => {
 
 app.post('/api/ai/providers/:id/default', requireActiveAuth, async (req, res) => {
     try {
+        if (req.params.id === FREE_PROVIDER_ID) {
+            return res.status(400).json({ ok: false, error: 'The free provider is managed by the server.' });
+        }
         const doc = await AiProvider.findOne({ _id: req.params.id, userId: req.appUserId });
         if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
         await AiProvider.updateMany({ userId: req.appUserId }, { $set: { isDefault: false } });
@@ -2056,6 +2545,14 @@ app.post('/api/ai/providers/test', requireActiveAuth, async (req, res) => {
         const { _id, providerId, baseUrl, apiKey, model, apiStyle } = req.body;
         let cfg = null;
         const id = _id || providerId;
+        if (id === FREE_PROVIDER_ID) {
+            const primary = freeProvider();
+            return res.json({
+                ok: true,
+                message: `${FREE_AI.label} is managed by Scanr and ready to use.`,
+                reply: primary?.model || FREE_AI.model,
+            });
+        }
         if (id) {
             const doc = await AiProvider.findOne({ _id: id, userId: req.appUserId }).lean();
             if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
@@ -2077,7 +2574,7 @@ app.post('/api/ai/providers/test', requireActiveAuth, async (req, res) => {
         } catch (e) {
             result = { ok: false, error: e.message };
         }
-        if (id) {
+        if (id && id !== FREE_PROVIDER_ID) {
             await AiProvider.updateOne(
                 { _id: id, userId: req.appUserId },
                 { $set: { lastTestOk: !!result.ok, lastTestMessage: result.ok ? result.message : (result.error || ''), lastTestedAt: new Date() } }
@@ -2090,6 +2587,10 @@ app.post('/api/ai/providers/test', requireActiveAuth, async (req, res) => {
 app.post('/api/ai/providers/models', requireActiveAuth, async (req, res) => {
     try {
         const { providerId, baseUrl, apiKey, apiStyle } = req.body;
+        if (providerId === FREE_PROVIDER_ID) {
+            const primary = freeProvider();
+            return res.json({ ok: true, models: [primary?.model || FREE_AI.model] });
+        }
         let cfg = { baseUrl, apiKey, apiStyle };
         if (providerId) {
             const doc = await AiProvider.findOne({ _id: providerId, userId: req.appUserId }).lean();
@@ -2112,21 +2613,81 @@ app.post('/api/ai/chat', requireActiveAuth, async (req, res) => {
         if (!Array.isArray(messages) || !messages.length) {
             return res.status(400).json({ ok: false, error: 'No messages to send.' });
         }
-        let provider;
-        if (providerId) {
+        let provider = null;
+        let managedPool = null;
+        if (providerId === FREE_PROVIDER_ID) {
+            managedPool = managedProviderPool();
+            provider = managedPool[0] || null;
+        } else if (providerId) {
+            if (!mongoose.Types.ObjectId.isValid(providerId)) {
+                return res.status(400).json({ ok: false, error: 'That AI provider no longer exists. Refresh the page and try again.' });
+            }
             provider = await AiProvider.findOne({ _id: providerId, userId: req.appUserId }).lean();
         } else {
             provider = await AiProvider.findOne({ userId: req.appUserId, isDefault: true }).lean()
                 || await AiProvider.findOne({ userId: req.appUserId }).sort({ createdAt: 1 }).lean();
+            if (!provider) {
+                managedPool = managedProviderPool();
+                provider = managedPool[0] || null;
+            }
         }
         if (!provider) {
             return res.status(400).json({ ok: false, error: 'No AI provider connected. Add one in Settings → Integrations.' });
         }
-        const out = await chatWithProvider(provider, messages, { system, temperature });
+        let freeQuota = null;
+        if (provider.isManaged) {
+            freeQuota = await consumeFreeQuota(req.appUserId, aiDailyLimitFor(req.appUser));
+            if (!freeQuota.ok) {
+                return res.status(429).json({
+                    ok: false,
+                    error: freeQuota.error,
+                    usage: {
+                        used: freeQuota.used,
+                        limit: freeQuota.limit,
+                        remaining: 0,
+                        percentRemaining: 0,
+                    },
+                });
+            }
+        }
+        const marketContext = await buildMarketContext(messages);
+        const combinedSystem = [system, marketContext].filter(Boolean).join('\n\n');
+
+        // Try the managed pool in order (Gemini → Groq → Pollinations).
+        // A user-connected provider is used directly with no hidden fallback.
+        const candidates = managedPool || [provider];
+        let out = null;
+        let usedProvider = provider;
+        let lastError = null;
+        for (const candidate of candidates) {
+            try {
+                out = await chatWithProvider(candidate, messages, { system: combinedSystem, temperature });
+                usedProvider = candidate;
+                if (String(out?.text || '').trim()) break;
+                lastError = new Error('The model answered with internal reasoning only. Raise "Max tokens" for this provider in Settings → Integrations (try 4096).');
+                out = null;
+            } catch (e) {
+                lastError = e;
+                if (!managedPool) throw e;
+            }
+        }
+        if (!out) throw lastError || new Error('No AI provider is available right now. Try again shortly.');
         if (!String(out.text || '').trim()) {
             throw new Error('The model answered with internal reasoning only. Raise "Max tokens" for this provider in Settings → Integrations (try 4096).');
         }
-        res.json({ ok: true, reply: out.text, usage: out.usage, model: out.model, provider: { label: provider.label, model: provider.model } });
+        res.json({
+            ok: true,
+            reply: out.text,
+            usage: out.usage,
+            model: out.model,
+            provider: { label: usedProvider.label, model: out.model || usedProvider.model, managed: !!usedProvider.isManaged },
+            free: freeQuota ? {
+                used: freeQuota.used,
+                limit: freeQuota.limit,
+                remaining: freeQuota.remaining,
+                percentRemaining: freeQuota.percentRemaining,
+            } : undefined,
+        });
     } catch (e) {
         res.status(502).json({ ok: false, error: e.message });
     }
@@ -2200,7 +2761,7 @@ async function checkPriceAlerts() {
                 if (settings?.discord?.webhookUrl && settings?.discord?.alerts?.priceAlert !== false) {
                     sendDiscordAlert(settings.discord.webhookUrl, priceAlertEmbed({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
                 }
-                if (settings?.telegram?.botToken && settings?.telegram?.chatId && settings?.telegram?.alerts?.priceAlert !== false) {
+                if (settings?.telegram?.chatId && settings?.telegram?.alerts?.priceAlert !== false) {
                     sendTelegramMessage(settings.telegram.botToken, settings.telegram.chatId, priceAlertText({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
                 }
             } catch(_) {}
@@ -2223,9 +2784,14 @@ connectDB()
         httpServer.listen(PORT, () => {
             console.log(`RSI + MACD Scanner running at http://localhost:${PORT}`);
         });
-        await autopilot.resumeOnBoot();
-        await dayAgent.resumeOnBoot();
-        await strategyBot.resumeActiveBots();
+        // Trading jobs are heavy and can resume old bots on boot. Small hosts
+        // can disable them with DISABLE_TRADING_JOBS=1 while keeping the rest
+        // of the app (scanner, terminal, backtesting, strategy builder) live.
+        if (process.env.DISABLE_TRADING_JOBS !== '1') {
+            await autopilot.resumeOnBoot();
+            await dayAgent.resumeOnBoot();
+            await strategyBot.resumeActiveBots();
+        }
         setInterval(checkPriceAlerts, 30000);
     })
     .catch(err => {

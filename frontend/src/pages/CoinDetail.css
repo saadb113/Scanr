@@ -21,8 +21,8 @@
   padding: 0.25rem 0.6rem; border: 1px solid var(--border-mid); border-radius: var(--radius-sm);
 }
 .cdet-back:hover { color: var(--text-primary); border-color: var(--border-hi); }
-.cdet-sym-badge { font-size: 1rem; font-weight: 800; }
-.cdet-price-badge { font-family: var(--font-mono); font-size: 0.95rem; color: var(--accent-green); }
+.cdet-sym-badge { display: inline-flex; align-items: center; gap: 7px; font-size: 1rem; font-weight: 800; }
+.cdet-price-badge { font-family: var(--font-mono); font-size: 0.95rem; color: var(--accent-bull); }
 .cdet-pct-badge { font-family: var(--font-mono); font-size: 0.9rem; font-weight: 700; }
 .cdet-nav-links { margin-left: auto; display: flex; gap: 0.5rem; }
 .cdet-nav-btn {

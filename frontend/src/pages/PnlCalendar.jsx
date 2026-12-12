@@ -101,8 +101,12 @@ function PnlCalendarContent() {
   return (
     <div className="page-content">
       <div className="cal-wrap">
-        <div className="cal-header">
-          <div className="cal-title">📅 PnL Calendar</div>
+        <div className="cal-header v5-page-head">
+          <div>
+            <div className="eyebrow"><i className="fa-solid fa-calendar-days" />Trade journal</div>
+            <h1 className="cal-title">Your <em>P&amp;L</em> calendar.</h1>
+            <div className="page-sub">Every green day and red day, one year at a time.</div>
+          </div>
           <div className="cal-year-nav">
             <button className="cal-year-btn" onClick={() => setYear((y) => y - 1)}>← Prev</button>
             <span className="cal-year-label">{year}</span>

@@ -3,8 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api/client';
 import { getDeviceFingerprint } from '../utils/fingerprint';
-import './Login.css';
-import './LicenseActivate.css';
+import './Auth.css';
 
 export default function LicenseActivate() {
   const { logout, refreshUser } = useAuth();
@@ -39,37 +38,43 @@ export default function LicenseActivate() {
   }
 
   return (
-    <div className="auth-page">
-      <div className="lic-card">
-        <div className="lic-icon">🔑</div>
+    <div className="license-shell">
+      <div className="license-card">
+        <div className="license-icon"><i className="fa-solid fa-key" /></div>
         <h1>Activate Your License</h1>
-        <p className="lic-sub">Enter the license key you received after purchase to unlock full access.</p>
+        <p className="sub">Enter the license key you received after purchase to unlock full access.</p>
 
-        <label>License Key</label>
-        <input
-          className="key-input"
-          type="text"
-          placeholder="SCAN-XXXX-XXXX-XXXX-XXXX"
-          maxLength={24}
-          autoComplete="off"
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') handleActivate(); }}
-        />
-        <button className="auth-btn" disabled={submitting} onClick={handleActivate}>
-          {submitting ? 'Activating...' : 'Activate'}
+        <div className="field" style={{ marginTop: 'var(--space-5)' }}>
+          <label className="field-label">License Key</label>
+          <input
+            className="input license-key-input"
+            type="text"
+            placeholder="SCAN-XXXX-XXXX-XXXX-XXXX"
+            maxLength={24}
+            autoComplete="off"
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') handleActivate(); }}
+          />
+        </div>
+        <button className="btn btn-primary btn-lg btn-block" style={{ marginTop: 'var(--space-4)' }} disabled={submitting} onClick={handleActivate}>
+          {submitting ? 'Activating…' : 'Activate'}
         </button>
-        {msg && <div className="lic-msg" style={{ color: msg.ok ? '#29ffb8' : '#f56565' }}>{msg.text}</div>}
+        {msg && (
+          <div className={msg.ok ? 'auth-banner ok' : 'auth-banner err'} style={{ marginTop: 'var(--space-4)', marginBottom: 0 }}>
+            {msg.text}
+          </div>
+        )}
 
-        <hr className="lic-divider" />
-        <p className="lic-wa-text">Don't have a license key? Email us at support@scanr.me.</p>
-        <a className="wa-btn" href="mailto:support@scanr.me?subject=License%20Activation%20Help">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z" /></svg>
-          Contact via Email
+        <hr className="hr" style={{ margin: 'var(--space-6) 0' }} />
+        <p className="sub" style={{ marginBottom: 'var(--space-3)' }}>Don't have a license key? Email us at support@scanr.me.</p>
+        <a className="btn btn-secondary btn-block" href="mailto:support@scanr.me?subject=License%20Activation%20Help">
+          <i className="fa-solid fa-envelope" /> Contact via Email
         </a>
-        <br />
-        <button className="licensesignout" onClick={handleSignOut}>🚪 Sign Out</button>
-        <p className="lic-signin-link">Already have an account? <Link to="/login">Sign in</Link></p>
+        <button className="btn btn-ghost btn-block" style={{ marginTop: 'var(--space-3)' }} onClick={handleSignOut}>
+          <i className="fa-solid fa-right-from-bracket" /> Sign Out
+        </button>
+        <div className="auth-footer-link">Already have an account? <Link to="/login">Sign in</Link></div>
       </div>
     </div>
   );

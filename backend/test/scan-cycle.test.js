@@ -55,7 +55,13 @@ function installMocks({ strategy, openPosition = null, tradesToday = 0 }) {
     const captured = { logs: [], trades: [], updates: [] };
 
     models.Strategy.findById = () => ({ lean: async () => strategy });
-    models.BotTrade.find = () => ({ lean: async () => [] });
+    const emptyTradeQuery = {
+        lean: async () => [],
+        select: () => emptyTradeQuery,
+        sort: () => emptyTradeQuery,
+        limit: () => emptyTradeQuery,
+    };
+    models.BotTrade.find = () => emptyTradeQuery;
     models.BotTrade.findOne = async () => openPosition;
     models.BotTrade.countDocuments = async () => tradesToday;
     models.BotTrade.create = async (doc) => { captured.trades.push(doc); return doc; };
@@ -93,7 +99,7 @@ test('the real scan cycle evaluates an entry rule and stays alert-only without e
     __test.bots.set('scan-user-1', { strategyId: 'strategy1', status: 'idle' });
 
     try {
-        await __test.runScanCycle('scan-user-1');
+        await __test.runScanCycle('scan-user-1', async () => candles);
         assert.equal(captured.trades.length, 0, 'alert-only scan must not create a BotTrade');
         assert.equal(captured.updates.length, 0, 'alert-only scan must not touch exchange trades');
         assert.ok(captured.logs.some((line) => line.includes('alert-only')), 'entry should be logged as alert-only');
@@ -118,7 +124,7 @@ test('the real scan cycle closes through an EXIT_POSITION action', async () => {
     __test.bots.set('scan-user-2', { strategyId: 'strategy1', status: 'idle' });
 
     try {
-        await __test.runScanCycle('scan-user-2');
+        await __test.runScanCycle('scan-user-2', async () => candles);
         assert.ok(captured.logs.some((line) => line.includes('exit-action')), 'exit action should be logged');
         assert.equal(captured.trades.length, 0, 'exit must not create a new trade');
         assert.equal(captured.updates.length, 0, 'alert-only exit must not call the exchange close');
@@ -139,7 +145,7 @@ test('max trades per day blocks a new entry before scanning', async () => {
     __test.bots.set('scan-user-4', { strategyId: 'strategy1', status: 'idle' });
 
     try {
-        await __test.runScanCycle('scan-user-4');
+        await __test.runScanCycle('scan-user-4', async () => candles);
         assert.ok(captured.logs.some((line) => line.includes('Max trades reached')), 'daily guard should log');
         assert.equal(captured.logs.some((line) => line.includes('→ alert-only')), false, 'daily guard must block the entry');
         assert.equal(captured.trades.length, 0);
@@ -159,7 +165,7 @@ test('an exit-only branch does nothing while flat and sends no alert', async () 
     __test.bots.set('scan-user-3', { strategyId: 'strategy1', status: 'idle' });
 
     try {
-        await __test.runScanCycle('scan-user-3');
+        await __test.runScanCycle('scan-user-3', async () => candles);
         assert.ok(captured.logs.some((line) => line.includes('no position is open')), 'flat exit should be a no-op');
         assert.equal(captured.logs.some((line) => line.includes('→ alert-only')), false, 'flat exit must not alert');
         assert.equal(captured.trades.length, 0);

@@ -3,6 +3,7 @@ import {
   createChart, CandlestickSeries, HistogramSeries,
   ColorType, CrosshairMode, LineStyle,
 } from 'lightweight-charts';
+import CoinIcon from '../CoinIcon';
 
 const MAX_CANDLES = 200;
 const TF_SECONDS = { '1m': 60, '3m': 180, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400, '1w': 604800 };
@@ -66,7 +67,7 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
       layout: {
         background: { type: ColorType.Solid, color: '#000000' },
         textColor: '#8a94a6',
-        fontFamily: 'JetBrains Mono, monospace',
+        fontFamily: 'IBM Plex Mono, monospace',
         attributionLogo: false,
       },
       grid: {
@@ -141,6 +142,7 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
       <div className="coin-chart-modal" role="dialog" aria-modal="true" aria-label={`${base} chart`}>
         <div className="coin-chart-head">
           <div className="coin-chart-title">
+            <CoinIcon symbol={sym} size={20} />
             <span className="sym">{base}/USDT</span>
             <span className={`badge ${bullish ? 'badge-bull' : 'badge-bear'}`}>{bias}</span>
           </div>
@@ -170,3 +172,4 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
     </div>
   );
 }
+

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
+import { useConfirm } from '../components/ConfirmDialog';
 import './ChallengeList.css';
 
 const fmt2 = (n) => (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2);
@@ -96,6 +97,7 @@ function ChallengeCard({ c, onDelete, onOpen }) {
 
 export default function ChallengeList() {
   const navigate = useNavigate();
+  const { confirm } = useConfirm();
   const [challenges, setChallenges] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [formOpen, setFormOpen] = useState(false);
@@ -142,15 +144,25 @@ export default function ChallengeList() {
   }
 
   async function handleDelete(id) {
-    if (!window.confirm('Delete this challenge?')) return;
+    const ok = await confirm({
+      title: 'Delete this challenge?',
+      message: 'Its trades and progress are removed permanently. This cannot be undone.',
+      confirmLabel: 'Delete challenge',
+      tone: 'danger',
+    });
+    if (!ok) return;
     await api.del(`/api/challenge/${id}`);
     load();
   }
 
   return (
     <div className="ch-wrap">
-      <div className="ch-header">
-        <div className="ch-title">🏆 Prop Firm Challenge</div>
+      <div className="ch-header v5-page-head">
+        <div>
+          <div className="eyebrow"><i className="fa-solid fa-trophy" />Prop firm tracker</div>
+          <h1 className="ch-title">Your next <em>funded</em> account.</h1>
+          <div className="page-sub">Track drawdown, profit targets and payouts across every challenge.</div>
+        </div>
         <button className="ch-add-btn" onClick={() => { setFormOpen((v) => !v); setFormMsg(''); }}>+ New Challenge</button>
       </div>
 

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
+import CoinIcon from '../CoinIcon';
+import { useConfirm } from '../ConfirmDialog';
 import { bybitRequest } from '../../utils/bybit';
 
 // Renders live Bybit futures positions (or, in spot category, wallet coin
@@ -23,6 +25,7 @@ export default function PositionsList({
   onCountChange,
   onClosed,
 }) {
+  const { confirm } = useConfirm();
   const [state, setState] = useState({ loading: true, error: null, positions: [], spotCoins: [] });
 
   const load = useCallback(async () => {
@@ -69,7 +72,13 @@ export default function PositionsList({
   }, [load]);
 
   async function closePosition(sym, side, qty, label) {
-    if (!window.confirm(`Close ${label === 'all' ? 'entire' : '50% of'} ${sym} position?`)) return;
+    const ok = await confirm({
+      title: `Close ${label === 'all' ? 'the entire' : '50% of the'} ${sym} position?`,
+      message: 'A market order is sent to the exchange and the position is reduced right away.',
+      confirmLabel: label === 'all' ? 'Close position' : 'Close 50%',
+      tone: 'danger',
+    });
+    if (!ok) return;
     if (exchange === 'binance') {
       try {
         const res = await api.post('/api/binance/terminal/close', { symbol: sym });
@@ -101,18 +110,19 @@ export default function PositionsList({
           const uval = parseFloat(c.usdValue) || 0;
           const avail = parseFloat(c.availableToWithdraw) || bal;
           return (
-            <div key={c.coin} className="trd-pos-card" style={{ borderLeft: '3px solid var(--accent-green)' }}>
+            <div key={c.coin} className="trd-pos-card" style={{ borderLeft: '3px solid var(--accent-bull)' }}>
               <div className="trd-pos-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <CoinIcon symbol={c.coin} size={22} />
                   <span className="trd-pos-sym">{c.coin}</span>
                   <span className="trd-pos-side long">SPOT</span>
                 </div>
-                <div style={{ fontWeight: 700, color: 'var(--accent-green)', fontFamily: 'var(--font-mono)' }}>~${uval.toFixed(2)}</div>
+                <div style={{ fontWeight: 700, color: 'var(--accent-bull)', fontFamily: 'var(--font-mono)' }}>~${uval.toFixed(2)}</div>
               </div>
               <div className="trd-pos-grid">
                 <div className="trd-pos-item"><div className="trd-pos-label">Balance</div><div className="trd-pos-val">{bal.toFixed(6)}</div></div>
                 <div className="trd-pos-item"><div className="trd-pos-label">Available</div><div className="trd-pos-val">{avail.toFixed(6)}</div></div>
-                <div className="trd-pos-item"><div className="trd-pos-label">USD Value</div><div className="trd-pos-val" style={{ color: 'var(--accent-green)' }}>${uval.toFixed(2)}</div></div>
+                <div className="trd-pos-item"><div className="trd-pos-label">USD Value</div><div className="trd-pos-val" style={{ color: 'var(--accent-bull)' }}>${uval.toFixed(2)}</div></div>
               </div>
             </div>
           );
@@ -139,6 +149,7 @@ export default function PositionsList({
             {underAutopilot && <span className="trd-ap-badge">Autopilot Active</span>}
             <div className="trd-pos-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <CoinIcon symbol={p.symbol} size={22} />
                 <span className="trd-pos-sym">{p.symbol}</span>
                 <span className={`trd-pos-side ${isLong ? 'long' : 'short'}`}>{isLong ? '▲ LONG' : '▼ SHORT'}</span>
                 <span className="trd-pos-lev">{p.leverage}x</span>
@@ -153,7 +164,7 @@ export default function PositionsList({
               <div className="trd-pos-item"><div className="trd-pos-label">Avg Entry</div><div className="trd-pos-val">{avgPrice.toFixed(4)}</div></div>
               <div className="trd-pos-item"><div className="trd-pos-label">Mark Price</div><div className="trd-pos-val">{parseFloat(p.markPrice).toFixed(4)}</div></div>
               <div className="trd-pos-item"><div className="trd-pos-label">Stop Loss</div><div className="trd-pos-val" style={{ color: 'var(--accent-red)' }}>{parseFloat(p.stopLoss) > 0 ? parseFloat(p.stopLoss).toFixed(4) : '—'}</div></div>
-              <div className="trd-pos-item"><div className="trd-pos-label">Take Profit</div><div className="trd-pos-val" style={{ color: 'var(--accent-green)' }}>{parseFloat(p.takeProfit) > 0 ? parseFloat(p.takeProfit).toFixed(4) : '—'}</div></div>
+              <div className="trd-pos-item"><div className="trd-pos-label">Take Profit</div><div className="trd-pos-val" style={{ color: 'var(--accent-bull)' }}>{parseFloat(p.takeProfit) > 0 ? parseFloat(p.takeProfit).toFixed(4) : '—'}</div></div>
             </div>
             <div className="trd-pos-actions">
               <button type="button" className="trd-act-btn modify" onClick={() => onModify?.(p)}>Modify SL/TP</button>

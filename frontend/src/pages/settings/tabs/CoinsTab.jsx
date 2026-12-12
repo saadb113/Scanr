@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../../api/client';
 import { DEFAULT_SYMBOLS, UNIVERSE } from '../constants';
+import { useConfirm } from '../../../components/ConfirmDialog';
 
 export default function CoinsTab() {
+  const { confirm } = useConfirm();
   const [symbols, setSymbols] = useState([]);
   const [query, setQuery] = useState('');
   const loaded = useRef(false);
@@ -29,12 +31,12 @@ export default function CoinsTab() {
 
   return (
     <div className="sp-card" style={{ maxWidth: 500 }}>
-      <div className="sp-card-title">Active Coins &nbsp;<span style={{ color: '#29ffb8', fontWeight: 700 }}>({symbols.length}/{UNIVERSE.length})</span></div>
+      <div className="sp-card-title">Active Coins &nbsp;<span style={{ color: '#4a86f0', fontWeight: 700 }}>({symbols.length}/{UNIVERSE.length})</span></div>
       <div className="coin-list-wrap">
         <input className="coin-list-search" placeholder="Filter coins…" autoComplete="off" value={query} onChange={(e) => setQuery(e.target.value)} />
         <div className="coin-list-actions">
           <button onClick={() => setSymbols([...UNIVERSE])}>Select All</button>
-          <button onClick={() => { if (window.confirm('Deselect all coins?')) setSymbols([]); }}>Deselect All</button>
+          <button onClick={() => { confirm({ title: 'Deselect all coins?', message: 'No coins stay in your active list. You can reselect them any time.', confirmLabel: 'Deselect all', tone: 'danger' }).then((ok) => { if (ok) setSymbols([]); }); }}>Deselect All</button>
           <button onClick={() => setSymbols([...DEFAULT_SYMBOLS])}>Reset Default</button>
         </div>
         <div className="coin-list">

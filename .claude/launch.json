@@ -12,6 +12,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["--prefix", "backend", "start"],
       "port": 3000
+    },
+    {
+      "name": "design-v2-preview",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["--yes", "serve", "design-v2", "-l", "4322"],
+      "port": 4322
     }
   ]
 }

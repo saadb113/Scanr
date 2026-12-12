@@ -1,0 +1,119 @@
+.cfd-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(4, 3, 10, .62);
+  backdrop-filter: blur(8px);
+  animation: cfd-fade .14s ease-out;
+}
+
+.cfd-card {
+  width: 100%;
+  max-width: 418px;
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: 0 14px;
+  padding: 20px 20px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  background: linear-gradient(180deg, #241f36, #15121f);
+  box-shadow: 0 30px 90px -20px rgba(0, 0, 0, .85), 0 0 0 1px rgba(255, 255, 255, .04);
+  animation: cfd-pop .16s cubic-bezier(.2, .9, .3, 1.2);
+}
+
+.cfd-icon {
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  font-size: 16px;
+  background: rgba(139, 124, 255, .14);
+  color: #b3a8ff;
+}
+
+.cfd-icon.danger {
+  background: rgba(255, 107, 138, .14);
+  color: var(--bear-500);
+}
+
+.cfd-body { min-width: 0; }
+
+.cfd-body h2 {
+  margin: 4px 0 6px;
+  font-family: var(--font-display, 'Sora', sans-serif);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.cfd-body p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.cfd-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.cfd-btn {
+  min-width: 92px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.cfd-btn.ghost {
+  background: transparent;
+  border-color: var(--border-mid);
+  color: var(--text-secondary);
+}
+
+.cfd-btn.ghost:hover { color: var(--text-primary); border-color: var(--border-strong); }
+
+.cfd-btn.primary {
+  background: linear-gradient(120deg, var(--iris), var(--info));
+  color: #fff;
+}
+
+.cfd-btn.danger {
+  background: var(--bear-500);
+  color: #20040a;
+}
+
+.cfd-btn.danger:hover { filter: brightness(1.06); }
+.cfd-btn.primary:hover { filter: brightness(1.08); }
+
+.cfd-btn:focus-visible {
+  outline: 2px solid rgba(139, 124, 255, .8);
+  outline-offset: 2px;
+}
+
+[data-theme="light"] .cfd-overlay { background: rgba(30, 24, 50, .4); }
+[data-theme="light"] .cfd-icon { background: rgba(108, 92, 231, .1); color: #5b4bd6; }
+
+@keyframes cfd-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes cfd-pop { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+[data-theme="light"] .cfd-card {
+  background: #ffffff;
+  box-shadow: 0 30px 80px -24px rgba(30, 22, 60, .35), 0 0 0 1px rgba(30, 22, 60, .04);
+}

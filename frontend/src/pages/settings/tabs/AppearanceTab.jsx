@@ -6,7 +6,7 @@ const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', mac
 export default function AppearanceTab() {
   const [colors, setColors] = useState(DEFAULT_COLORS);
   const [priceType, setPriceType] = useState('line');
-  const [accent, setAccent] = useState('#00e5a0');
+  const [accent, setAccent] = useState('#4a86f0');
   const [savedMsg, setSavedMsg] = useState(false);
   const [accentMsg, setAccentMsg] = useState(false);
 
@@ -36,7 +36,7 @@ export default function AppearanceTab() {
   }
 
   function resetAccent() {
-    setAccent('#00e5a0');
+    setAccent('#4a86f0');
   }
 
   return (
@@ -92,17 +92,17 @@ export default function AppearanceTab() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.7rem' }}>
-          <button onClick={saveAccent} style={{ flex: 1, background: 'linear-gradient(135deg,#065f46,#00c896)', color: '#000', border: 'none', borderRadius: 8, padding: '0.45rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
-          <button onClick={resetAccent} style={{ background: 'none', border: '1px solid var(--border,#1a2030)', color: 'var(--text-muted,#6b7897)', borderRadius: 8, padding: '0.45rem 0.75rem', fontSize: 13, fontWeight: 700, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>Reset</button>
+          <button onClick={saveAccent} style={{ flex: 1, background: 'linear-gradient(115deg,#7A5CFF,#4D8DFF,#3FD9F0)', color: '#0A0716', border: 'none', borderRadius: 8, padding: '0.45rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
+          <button onClick={resetAccent} style={{ background: 'none', border: '1px solid var(--border,#1a2030)', color: 'var(--text-muted,#94a0b4)', borderRadius: 8, padding: '0.45rem 0.75rem', fontSize: 13, fontWeight: 700, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>Reset</button>
         </div>
-        {accentMsg && <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--accent-green,#00e5a0)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
+        {accentMsg && <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--accent-bull,#22c585)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
       </div>
 
       <div className="sp-card">
         <div className="sp-card-title">Save Appearance</div>
         <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: '0.6rem' }}>Colors, volume, chart type and line width above.</p>
-        <button onClick={save} style={{ background: 'linear-gradient(135deg,#065f46,#00c896)', color: '#000', border: 'none', borderRadius: 8, padding: '0.5rem 1.2rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
-        {savedMsg && <div style={{ fontSize: 13, color: 'var(--accent-green,#00e5a0)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
+        <button onClick={save} style={{ background: 'linear-gradient(115deg,#7A5CFF,#4D8DFF,#3FD9F0)', color: '#0A0716', border: 'none', borderRadius: 8, padding: '0.5rem 1.2rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
+        {savedMsg && <div style={{ fontSize: 13, color: 'var(--accent-bull,#22c585)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
       </div>
     </div>
   );

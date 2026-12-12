@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { fetchBinanceKlines, TF_TO_BINANCE, TF_LABELS } from '../utils/bybit';
 
@@ -62,16 +62,18 @@ export function useAiAnalysis() {
     }
   }, []);
 
+  useEffect(() => { fetchUsage(); }, [fetchUsage]);
+  useEffect(() => {
+    const onFocus = () => fetchUsage();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [fetchUsage]);
+
   const run = useCallback(async (symbol, tf) => {
     setLoading(true);
     setError(null);
     setResult(null);
     try {
-      if (usage && !usage.isPremium && Number(usage.used || 0) >= Number(usage.limit || 3)) {
-        const limitErr = new Error('Daily AI analysis limit reached');
-        limitErr.limitReached = true;
-        throw limitErr;
-      }
       const interval = TF_TO_BINANCE[tf] || tf;
       const klData = await fetchBinanceKlines(symbol, interval, 100);
       if (!Array.isArray(klData) || !klData.length) throw new Error(`Failed to fetch klines for ${symbol}`);
@@ -103,7 +105,8 @@ Respond ONLY in this exact JSON (no markdown):
 
       const aiData = await api.post('/api/ai/analyze', { prompt });
       if (aiData?.error === 'limit_reached') {
-        const limitErr = new Error(aiData.message || 'Daily AI analysis limit reached');
+        if (aiData.usage) setUsage(aiData.usage);
+        const limitErr = new Error(aiData.message || 'Daily AI limit reached');
         limitErr.limitReached = true;
         throw limitErr;
       }
@@ -114,15 +117,37 @@ Respond ONLY in this exact JSON (no markdown):
       try { parsed = JSON.parse(raw.replace(/```json|```/gi, '').trim()); } catch { throw new Error('Could not parse AI response'); }
 
       setResult(parsed);
-      setUsage((u) => (u && !u.isPremium ? { ...u, used: Number(u.used || 0) + 1 } : u));
+      if (aiData.usage) {
+        setUsage(aiData.usage);
+      } else {
+        setUsage((u) => {
+          if (!u) return u;
+          const used = Number(u.used || 0) + 1;
+          const limit = Number(u.limit || 20);
+          const remaining = Math.max(0, limit - used);
+          return {
+            ...u,
+            used,
+            remaining,
+            percentRemaining: limit > 0 ? Math.round((remaining / limit) * 1000) / 10 : 0,
+          };
+        });
+      }
       return parsed;
     } catch (e) {
+      if (e.data?.usage) setUsage(e.data.usage);
+      if (e.status === 429 || e.data?.error === 'limit_reached') {
+        e.limitReached = true;
+        if (!e.message || e.message === 'Request failed (429)') {
+          e.message = e.data?.message || e.data?.error || 'Daily AI limit reached';
+        }
+      }
       setError(e);
       throw e;
     } finally {
       setLoading(false);
     }
-  }, [usage]);
+  }, []);
 
   return { usage, fetchUsage, loading, result, error, run, setResult };
 }

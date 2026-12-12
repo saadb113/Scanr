@@ -1,13 +1,14 @@
 .wrap {
-  --bg-card: #0d1117;
-  --bg-raised: #121820;
-  --bg-input: #0a0f16;
+  --bg-card: #0c0c0d;
+  --bg-raised: #111113;
+  --bg-input: #080808;
   --border: #1c2435;
   --border-mid: #243044;
   --text-primary: #dde4f0;
   --text-secondary: #9aa3b5;
-  --text-muted: #5a6478;
-  --green: #00e5a0;
+  --text-muted: #8b96a9;
+  --green: #22c585;
+  --accent: #4a86f0;
   --red: #ff4d6a;
   --amber: #f5a623;
   --blue: #4da8ff;
@@ -24,7 +25,7 @@
 .page-sub { font-size: 0.9rem; color: var(--text-muted); }
 
 .controls-bar { display: flex; gap: 0.75rem; margin-bottom: 1.5rem; }
-.scan-btn { background: var(--green); color: #000; font-weight: 800; padding: 0.7rem 1.8rem; border: none; border-radius: 6px; cursor: pointer; font-size: 0.95rem; transition: opacity 0.15s; }
+.scan-btn { background: var(--accent); color: #fff; font-weight: 800; padding: 0.7rem 1.8rem; border: none; border-radius: 6px; cursor: pointer; font-size: 0.95rem; transition: opacity 0.15s; }
 .scan-btn:hover { opacity: 0.88; }
 .scan-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .scan-btn-secondary { background: transparent; color: var(--text-secondary); border: 1px solid var(--border); }
@@ -32,12 +33,12 @@
 .progress-wrap { background: var(--bg-raised); border: 1px solid var(--border); border-radius: 6px; padding: 1rem; margin-bottom: 1.5rem; }
 .progress-step { font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.5rem; }
 .progress-bar { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }
-.progress-fill { height: 100%; background: linear-gradient(90deg, var(--green), var(--blue)); transition: width 0.3s ease; }
+.progress-fill { height: 100%; background: linear-gradient(90deg, var(--accent), #6ea2fb); transition: width 0.3s ease; }
 
 .filters-row { display: flex; gap: 1rem; margin-bottom: 1.5rem; flex-wrap: wrap; align-items: center; }
 .filter-btn { background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 1rem; color: var(--text-secondary); font-size: 0.85rem; font-weight: 600; cursor: pointer; transition: all 0.15s; }
-.filter-btn.active { background: var(--green); color: #000; border-color: var(--green); }
-.filter-btn:hover:not(.active) { border-color: var(--green); }
+.filter-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.filter-btn:hover:not(.active) { border-color: var(--accent); }
 .sort-select { background: var(--bg-input); border: 1px solid var(--border); color: var(--text-primary); padding: 0.4rem 0.6rem; border-radius: 6px; font-size: 0.85rem; }
 .results-count { margin-left: auto; font-size: 0.85rem; color: var(--text-muted); }
 
@@ -59,8 +60,8 @@
 .ai-box-value { font-size: 0.8rem; font-weight: 700; }
 
 .action-btn { padding: 0.5rem 0.6rem; background: var(--bg-raised); border: 1px solid var(--border); border-radius: 6px; color: var(--text-secondary); font-size: 0.75rem; font-weight: 700; cursor: pointer; transition: all 0.15s; }
-.action-btn:hover { background: var(--border-mid); color: var(--green); border-color: var(--green); }
-.action-btn.primary { background: var(--green); color: #000; border-color: var(--green); }
+.action-btn:hover { background: var(--border-mid); color: var(--accent); border-color: var(--accent); }
+.action-btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 .action-btn:disabled { opacity: 0.6; cursor: not-allowed; }
 
 .empty-state { text-align: center; padding: 3rem 1rem; color: var(--text-muted); }
@@ -69,7 +70,8 @@
 .empty-sub { font-size: 0.9rem; color: var(--text-muted); }
 
 @keyframes setups-spin { to { transform: rotate(360deg); } }
-.spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid var(--border-mid); border-top-color: var(--green); border-radius: 50%; animation: setups-spin 0.7s linear infinite; }
+.setups-sym { display: inline-flex; align-items: center; gap: 7px; }
+.spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid var(--border-mid); border-top-color: var(--accent); border-radius: 50%; animation: setups-spin 0.7s linear infinite; }
 
 @media (max-width: 900px) {
   .wrap { padding: 0.7rem 0.6rem 2rem; }

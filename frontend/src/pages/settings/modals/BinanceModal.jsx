@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../../api/client';
 import PasswordField from '../PasswordField';
+import { useConfirm } from '../../../components/ConfirmDialog';
 
 const BINANCE_API_PAGE = 'https://www.binance.com/en/my/settings/api-management';
 const BINANCE_DEMO_PAGE = 'https://demo.binance.com/en/futures';
 
 export default function BinanceModal({ open, onClose, onSaved }) {
+  const { confirm } = useConfirm();
   const [config, setConfig] = useState(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState('api');
@@ -82,7 +84,13 @@ export default function BinanceModal({ open, onClose, onSaved }) {
   }
 
   async function disconnect() {
-    if (!window.confirm('Disconnect Binance and delete the saved API key?')) return;
+    const ok = await confirm({
+      title: 'Disconnect Binance?',
+      message: 'The saved API key is deleted from Scanr. Your Binance account and positions are not changed.',
+      confirmLabel: 'Disconnect',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setSaving(true);
     setMsg(null);
     try {

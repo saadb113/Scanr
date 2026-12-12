@@ -1,5 +1,9 @@
 {
-  "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
+  "routes": [
+    { "src": "/api/(.*)", "dest": "http://137.23.55.139:3000/api/$1" },
+    { "src": "/payment", "dest": "http://137.23.55.139:3000/payment" },
+    { "src": "/payment/(.*)", "dest": "http://137.23.55.139:3000/payment/$1" },
+    { "handle": "filesystem" },
+    { "src": "/(.*)", "dest": "/index.html" }
   ]
 }

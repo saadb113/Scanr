@@ -43,7 +43,7 @@ export function drawPlaceholder(canvas) {
   ctx.setLineDash([]);
 }
 
-export function drawCell(canvas, data, colors = {}, priceType = 'candle') {
+export function drawCell(canvas, data, colors = {}, priceType = 'candle', candles) {
   if (!canvas || !data?.ohlc || data.ohlc.length < 2) return;
 
   const pr = window.devicePixelRatio || 1;
@@ -58,9 +58,17 @@ export function drawCell(canvas, data, colors = {}, priceType = 'candle') {
   ctx.scale(pr, pr);
   ctx.clearRect(0, 0, W, H);
 
-  const ohlc = data.ohlc;
+  // The scanner fetches 200 klines but only keeps 50 in `ohlc`. Zooming out
+  // past 50 draws from the full series so the card can show the whole window.
+  const fullOhlc = Array.isArray(data.ohlcFull) && data.ohlcFull.length > data.ohlc.length ? data.ohlcFull : data.ohlc;
+  const wanted = Number.isFinite(Number(candles)) ? Number(candles) : data.ohlc.length;
+  const count = Math.max(2, Math.min(Math.round(wanted), fullOhlc.length));
+  const ohlc = fullOhlc.slice(-count);
   const n = ohlc.length;
-  const volumes = Array.isArray(data.volume) && data.volume.length >= n ? data.volume.slice(-n) : null;
+  const fullVolumes = Array.isArray(data.volumeFull) && data.volumeFull.length >= fullOhlc.length ? data.volumeFull : null;
+  const volumes = fullVolumes
+    ? fullVolumes.slice(-n)
+    : (Array.isArray(data.volume) && data.volume.length >= n ? data.volume.slice(-n) : null);
   const volH = volumes ? Math.max(16, H * 0.2) : 0;
   const gap = volumes ? 6 : 0;
   const priceH = H - volH - gap;

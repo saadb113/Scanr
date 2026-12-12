@@ -1,12 +1,33 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, API_BASE } from '../api/client';
+import { useNavigate } from 'react-router-dom';
+import { api } from '../api/client';
 import PremiumGate from '../components/PremiumGate';
-import Pagination from '../components/Pagination';
+import { useConfirm } from '../components/ConfirmDialog';
 import './Strategy.css';
 
 // Ported from public/js/strategy.js BLOCK_DEFS — the drag-and-drop block
 // library + the rules for which canvas zones each block type may be dropped
 // into ('filters' | 'conditions' | 'actions'; 'exit' validates as 'conditions').
+const TIMEZONE_OPTIONS = [
+  { value: 'UTC', label: 'UTC' },
+  { value: 'Asia/Karachi', label: 'Karachi · PKT' },
+  { value: 'Asia/Dubai', label: 'Dubai · GST' },
+  { value: 'Asia/Kolkata', label: 'Kolkata · IST' },
+  { value: 'Asia/Singapore', label: 'Singapore · SGT' },
+  { value: 'Asia/Tokyo', label: 'Tokyo · JST' },
+  { value: 'Europe/London', label: 'London · GMT/BST' },
+  { value: 'Europe/Berlin', label: 'Berlin · CET' },
+  { value: 'America/New_York', label: 'New York · ET' },
+  { value: 'America/Chicago', label: 'Chicago · CT' },
+  { value: 'America/Los_Angeles', label: 'Los Angeles · PT' },
+  { value: 'Australia/Sydney', label: 'Sydney · AET' },
+];
+const timezoneLabel = (value) => (
+  TIMEZONE_OPTIONS.find((option) => option.value === value)?.label
+  || value
+  || 'Karachi · PKT'
+);
+
 const BLOCK_DEFS = {
   RSI: {
     label: 'RSI Value', icon: '📈', category: 'INDICATORS', zones: ['filters', 'conditions'],
@@ -69,6 +90,25 @@ const BLOCK_DEFS = {
       { key: 'condition', label: 'Price', type: 'select', options: ['above_upper', 'below_lower'] },
     ],
     summary: (p) => `Price ${p.condition.replace('_', ' ')} BB(${p.period})`,
+  },
+  DONCHIAN: {
+    label: 'Donchian Breakout', icon: '📐', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 55, condition: 'breakout_high' },
+    params: [
+      { key: 'period', label: 'Lookback (bars)', type: 'number', min: 2, max: 300 },
+      {
+        key: 'condition',
+        label: 'Condition',
+        type: 'select',
+        options: [
+          { value: 'breakout_high', label: 'Breaks above N-bar high' },
+          { value: 'breakout_low', label: 'Breaks below N-bar low' },
+        ],
+      },
+    ],
+    summary: (p) => (p.condition === 'breakout_low'
+      ? `Donchian ${p.period}-bar low break`
+      : `Donchian ${p.period}-bar high break`),
   },
   VOLUME_SPIKE: {
     label: 'Volume Spike', icon: '🔊', category: 'INDICATORS', zones: ['filters', 'conditions'],
@@ -269,13 +309,14 @@ const BLOCK_DEFS = {
     summary: (p) => `${p.tfA} & ${p.tfB} ${p.alignment} alignment`,
   },
   TRADING_HOURS: {
-    label: 'Trading Hours (PKT)', icon: '🕐', category: 'TIME', zones: ['filters'],
-    defaults: { startHour: 8, endHour: 18 },
+    label: 'Trading Hours', icon: '🕐', category: 'TIME', zones: ['filters'],
+    defaults: { timezone: 'Asia/Karachi', startHour: 8, endHour: 18 },
     params: [
-      { key: 'startHour', label: 'Start Hour (0-23)', type: 'number', min: 0, max: 23 },
-      { key: 'endHour', label: 'End Hour (0-23)', type: 'number', min: 0, max: 23 },
+      { key: 'timezone', label: 'Timezone', type: 'select', options: TIMEZONE_OPTIONS },
+      { key: 'startHour', label: 'Start hour (0-23)', type: 'number', min: 0, max: 23 },
+      { key: 'endHour', label: 'End hour (0-23)', type: 'number', min: 0, max: 23 },
     ],
-    summary: (p) => `Hours ${p.startHour}:00–${p.endHour}:00 PKT`,
+    summary: (p) => `${p.startHour}:00–${p.endHour}:00 · ${timezoneLabel(p.timezone)}`,
   },
   DAY_OF_WEEK: {
     label: 'Day of Week', icon: '📅', category: 'TIME', zones: ['filters'],
@@ -293,13 +334,113 @@ const BLOCK_DEFS = {
     ],
     summary: (p) => `TradingView${p.signal ? ` "${p.signal}"` : ''} ${(p.direction || 'any').toUpperCase()} signal`,
   },
-  ENTER_LONG: {
-    label: 'Enter Long', icon: '🟢', category: 'ACTIONS', zones: ['actions'],
-    defaults: {}, params: [], summary: () => 'Enter LONG',
-  },
-  ENTER_SHORT: {
-    label: 'Enter Short', icon: '🔴', category: 'ACTIONS', zones: ['actions'],
-    defaults: {}, params: [], summary: () => 'Enter SHORT',
+  ENTER_POSITION: {
+    label: 'Enter Position', icon: '🚀', category: 'ACTIONS', zones: ['actions'],
+    defaults: {
+      direction: 'long',
+      sizeType: 'pct_capital',
+      sizeValue: 2,
+      leverage: 1,
+      stopMode: 'pnl',
+      slPnl: 50,
+      atrPeriod: 20,
+      atrMult: 2,
+      tpPnl: 100,
+    },
+    params: [
+      {
+        key: 'direction',
+        label: 'Direction',
+        type: 'select',
+        options: [{ value: 'long', label: 'Long (buy)' }, { value: 'short', label: 'Short (sell)' }],
+      },
+      {
+        key: 'sizeType',
+        label: 'Position size mode',
+        type: 'select',
+        options: [
+          { value: 'pct_capital', label: '% of equity (margin)' },
+          { value: 'fixed_usdt', label: 'Fixed USDT (margin)' },
+        ],
+      },
+      {
+        key: 'sizeValue',
+        label: 'Position size',
+        type: 'number',
+        min: 0.01,
+        max: 10000000,
+        step: 0.01,
+        help: 'Margin committed to the trade. Notional = margin × leverage.',
+      },
+      {
+        key: 'leverage',
+        label: 'Leverage (futures)',
+        type: 'number',
+        min: 1,
+        max: 125,
+        step: 1,
+        help: '1x means no leverage. Futures only — the engine sets this on the exchange before entry.',
+      },
+      {
+        key: 'stopMode',
+        label: 'Stop loss mode',
+        type: 'select',
+        options: [
+          { value: 'pnl', label: 'Fixed USDT loss (PnL)' },
+          { value: 'atr', label: 'ATR multiple (volatility)' },
+        ],
+        help: 'ATR mode widens the stop when volatility rises — the classic trend-following stop.',
+      },
+      {
+        key: 'slPnl',
+        label: 'Stop loss (PnL, USDT)',
+        type: 'number',
+        min: 0,
+        max: 10000000,
+        step: 0.01,
+        help: 'Used with the fixed USDT mode. USDT loss at the stop (before fees). Price distance = SL ÷ position size; e.g. $50 on a $50,000 position is 0.10%.',
+      },
+      {
+        key: 'atrPeriod',
+        label: 'ATR period',
+        type: 'number',
+        min: 1,
+        max: 100,
+        help: 'Used with ATR stop mode. 20 is the classic trend-following default.',
+      },
+      {
+        key: 'atrMult',
+        label: 'ATR multiple',
+        type: 'number',
+        min: 0.1,
+        max: 10,
+        step: 0.1,
+        help: 'Stop distance = ATR × this multiple. 2×ATR is standard for daily breakouts.',
+      },
+      {
+        key: 'tpPnl',
+        label: 'Take profit (PnL, USDT)',
+        type: 'number',
+        min: 0,
+        max: 10000000,
+        step: 0.01,
+        help: 'USDT profit at the target (before fees). Price distance = TP ÷ position size. 0 disables the target.',
+      },
+    ],
+    summary: (p) => {
+      const dir = p.direction === 'short' ? 'SHORT' : 'LONG';
+      const size = `${p.sizeValue ?? 0}${p.sizeType === 'fixed_usdt' ? ' USDT' : '%'}`;
+      const lev = Number(p.leverage) > 1 ? ` · ${p.leverage}x` : '';
+      const atrStop = p.stopMode === 'atr';
+      const sl = atrStop
+        ? `SL ${Number(p.atrMult) || 2}×ATR(${Number(p.atrPeriod) || 20})`
+        : (Number(p.slPnl) > 0 ? `SL $${p.slPnl}` : 'SL —');
+      const tp = Number(p.tpPnl) > 0 ? `TP $${p.tpPnl}` : 'TP —';
+      const stopPct = !atrStop && p.sizeType === 'fixed_usdt' && Number(p.sizeValue) > 0 && Number(p.leverage) > 0 && Number(p.slPnl) > 0
+        ? (Number(p.slPnl) / (Number(p.sizeValue) * Number(p.leverage))) * 100
+        : null;
+      return `${dir} · ${size}${lev} · ${sl} / ${tp}${stopPct != null ? ` · ${stopPct.toFixed(2)}% stop` : ''}`;
+    },
   },
   EXIT_POSITION: {
     label: 'Exit Position', icon: '⬛', category: 'ACTIONS', zones: ['actions'],
@@ -308,33 +449,6 @@ const BLOCK_DEFS = {
   ALERT_ONLY: {
     label: 'Send Alert Only', icon: '🔔', category: 'ACTIONS', zones: ['actions'],
     defaults: {}, params: [], summary: () => 'Alert only (no order)',
-  },
-  STOP_LOSS: {
-    label: 'Stop Loss', icon: '🛑', category: 'RISK', zones: ['actions'],
-    defaults: { type: 'points', value: 0.5 },
-    params: [
-      { key: 'type', label: 'Type', type: 'select', options: ['points', 'rr', 'signal'] },
-      { key: 'value', label: 'Value', type: 'number', min: 0.0001, max: 100000 },
-    ],
-    summary: (p) => p.type === 'signal' ? 'SL: from TradingView alert' : `SL: ${p.value}${p.type === 'rr' ? '× RR (TP÷RR)' : ' pts offset'}`,
-  },
-  TAKE_PROFIT: {
-    label: 'Take Profit', icon: '🎯', category: 'RISK', zones: ['actions'],
-    defaults: { type: 'rr', value: 2 },
-    params: [
-      { key: 'type', label: 'Type', type: 'select', options: ['rr', 'points', 'signal'] },
-      { key: 'value', label: 'Value', type: 'number', min: 0.0001, max: 100000 },
-    ],
-    summary: (p) => p.type === 'signal' ? 'TP: from TradingView alert' : `TP: ${p.value}${p.type === 'rr' ? '× RR (SL×RR)' : ' pts offset'}`,
-  },
-  POSITION_SIZE: {
-    label: 'Position Size', icon: '💰', category: 'RISK', zones: ['actions'],
-    defaults: { type: 'pct_capital', value: 2 },
-    params: [
-      { key: 'type', label: 'Type', type: 'select', options: ['pct_capital', 'fixed_usdt'] },
-      { key: 'value', label: 'Value', type: 'number', min: 0.01, max: 100000 },
-    ],
-    summary: (p) => `Size: ${p.value}${p.type === 'pct_capital' ? '% capital' : ' USDT'}`,
   },
   IF: {
     label: 'IF Block', icon: '🔵', category: 'LOGIC', zones: ['actions'],
@@ -350,30 +464,26 @@ const BLOCK_DEFS = {
   },
 };
 
-const LIB_CATEGORIES = ['INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'LOGIC', 'RISK'];
+const LIB_CATEGORIES = ['INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'LOGIC'];
+const CATEGORY_ICONS = {
+  INDICATORS: 'fa-chart-line',
+  SIGNALS: 'fa-bolt',
+  'PRICE ACTION': 'fa-chart-simple',
+  TREND: 'fa-arrow-trend-up',
+  TIME: 'fa-clock',
+  ACTIONS: 'fa-play',
+  LOGIC: 'fa-code-branch',
+};
+const CATEGORY_TONES = {
+  INDICATORS: 'violet',
+  SIGNALS: 'blue',
+  'PRICE ACTION': 'amber',
+  TREND: 'green',
+  TIME: 'cyan',
+  ACTIONS: 'green',
+  LOGIC: 'indigo',
+};
 const STRAT_TIMEFRAMES = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d'];
-const SCAN_INTERVALS = [
-  { value: '15', label: '15 seconds' },
-  { value: '30', label: '30 seconds' },
-  { value: '60', label: '1 minute' },
-  { value: '120', label: '2 minutes' },
-  { value: '300', label: '5 minutes' },
-  { value: '600', label: '10 minutes' },
-  { value: '900', label: '15 minutes' },
-];
-
-// Coin autocomplete suggestions — ported from the inline <script> at the
-// bottom of public/strategy.html.
-const COIN_SUGGESTIONS = [
-  'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'ADAUSDT',
-  'AVAXUSDT', 'TRXUSDT', 'DOTUSDT', 'MATICUSDT', 'LINKUSDT', 'LTCUSDT', 'UNIUSDT',
-  'XLMUSDT', 'ATOMUSDT', 'ETCUSDT', 'NEARUSDT', 'APTUSDT', 'ARBUSDT', 'OPUSDT',
-  'INJUSDT', 'SUIUSDT', 'SEIUSDT', 'TONUSDT', 'WLDUSDT', 'FTMUSDT', 'SANDUSDT',
-  'MANAUSDT', 'AAVEUSDT', 'SNXUSDT', 'CRVUSDT', 'LDOUSDT', 'RNDRUSDT', 'FETUSDT',
-  'AGIXUSDT', 'GALAUSDT', 'AXSUSDT', 'GMTUSDT', 'STXUSDT', 'ENAUSDT', 'JUPUSDT',
-  'PYTHUSDT', 'TIAUSDT', 'COMPUSDT', 'MKRUSDT', '1000PEPEUSDT', '1000SHIBUSDT',
-  'WIFUSDT', 'BOMEUSDT', 'ORDIUSDT', 'TAOUSDT', 'EIGENUSDT', 'SCRUSDT', 'MOVEUSDT',
-];
 
 const TF_TO_PINE = { '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1D': 'D', '1W': 'W' };
 
@@ -388,7 +498,7 @@ function emptyIfBlocks() {
 function normalizeBlock(b) {
   const out = { ...b };
   if (!out.id) out.id = newId('blk');
-  if (!out.params) out.params = { ...(BLOCK_DEFS[out.type]?.defaults || {}) };
+  out.params = { ...(BLOCK_DEFS[out.type]?.defaults || {}), ...(out.params || {}) };
   if (!out.operator) out.operator = 'AND';
   return out;
 }
@@ -402,6 +512,83 @@ function normalizeIfBlock(ib) {
   out.actions = (out.actions || []).map(normalizeBlock);
   out.children = (out.children || []).map(normalizeIfBlock);
   return out;
+}
+
+// "btc, ethusdt" -> ['BTCUSDT', 'ETHUSDT']: uppercase, no separators, and a
+// missing quote currency is filled in so the bot and backtester get a pair
+// Binance actually lists.
+function parseCoins(text) {
+  return [...new Set(
+    String(text || '')
+      .split(/[\s,;]+/)
+      .map((part) => part.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+      .filter(Boolean)
+      .map((sym) => (!sym.endsWith('USDT') && sym.length <= 10 ? `${sym}USDT` : sym)),
+  )].slice(0, 20);
+}
+
+// Old saved strategies used five separate action/risk blocks. The builder now
+// exposes a single Enter Position block, so legacy actions are folded into it
+// when a strategy is opened. Legacy execution support stays in the backend.
+const LEGACY_ACTION_TYPES = new Set(['ENTER_LONG', 'ENTER_SHORT', 'STOP_LOSS', 'TAKE_PROFIT', 'POSITION_SIZE']);
+
+function migrateLegacyActions(actions) {
+  if (!Array.isArray(actions) || actions.length === 0) return { actions: actions || [], migrated: false };
+  const legacy = actions.filter((block) => LEGACY_ACTION_TYPES.has(block.type));
+  if (legacy.length === 0) return { actions, migrated: false };
+
+  const withoutLegacy = actions.filter((block) => !LEGACY_ACTION_TYPES.has(block.type));
+  if (actions.some((block) => block.type === 'ENTER_POSITION')) {
+    return { actions: withoutLegacy, migrated: true };
+  }
+
+  const dir = actions.find((block) => block.type === 'ENTER_LONG' || block.type === 'ENTER_SHORT');
+  const size = actions.find((block) => block.type === 'POSITION_SIZE');
+  const legacySl = actions.find((block) => block.type === 'STOP_LOSS');
+  const legacyTp = actions.find((block) => block.type === 'TAKE_PROFIT');
+  if (!dir && !size) return { actions: withoutLegacy, migrated: true };
+
+  const anchor = dir || size;
+  const sizeValue = Number(size?.params?.value) > 0 ? Number(size.params.value) : 2;
+  const sizeType = size?.params?.type === 'fixed_usdt' ? 'fixed_usdt' : 'pct_capital';
+  // Old RR stops were anchored to ATR at execution. Use a conservative 5% of
+  // the fixed margin as the base risk so migrated strategies keep protection;
+  // percentage-sized strategies fall back to a $25 base. The banner asks the
+  // user to review these PnL targets.
+  const baseRisk = sizeType === 'fixed_usdt' ? Math.max(1, sizeValue * 0.05) : 25;
+  const slPnl = legacySl?.params?.type === 'rr'
+    ? Number((baseRisk * (Number(legacySl.params.value) || 1)).toFixed(2))
+    : 0;
+  const tpPnl = legacyTp?.params?.type === 'rr'
+    ? Number((baseRisk * (Number(legacyTp.params.value) || 2)).toFixed(2))
+    : 0;
+
+  const entry = {
+    id: anchor.id || newId('blk'),
+    type: 'ENTER_POSITION',
+    operator: anchor.operator || 'AND',
+    params: {
+      direction: dir?.type === 'ENTER_SHORT' ? 'short' : 'long',
+      sizeType,
+      sizeValue,
+      leverage: 1,
+      slPnl,
+      tpPnl,
+    },
+  };
+  const index = Math.min(actions.indexOf(anchor), withoutLegacy.length);
+  withoutLegacy.splice(index, 0, entry);
+  return { actions: withoutLegacy, migrated: true };
+}
+
+function migrateLegacyCanvas(canvas) {
+  let migrated = false;
+  const walk = (chain) => (chain || []).map((ifBlock) => {
+    const result = migrateLegacyActions(ifBlock.actions);
+    if (result.migrated) migrated = true;
+    return { ...ifBlock, actions: result.actions, children: walk(ifBlock.children) };
+  });
+  return { canvas: { ...canvas, ifBlocks: walk(canvas.ifBlocks) }, migrated };
 }
 
 function collectIfTimeframes(chain, set = new Set()) {
@@ -490,37 +677,95 @@ function computeMobileZones(blockType, canvas) {
   const zones = [];
   const isLogicBlock = ['IF', 'ELSE_IF', 'ELSE'].includes(blockType);
 
-  if (def.zones.includes('filters')) zones.push({ key: 'filters', label: '📋 Filters' });
+  if (def.zones.includes('filters')) {
+    zones.push({
+      key: 'filters',
+      label: '📋 Filters',
+      title: 'Filters',
+      desc: 'All must pass before IF blocks run',
+      icon: 'fa-filter',
+      tone: 'violet',
+    });
+  }
   const walk = (chain, depth) => {
     for (const ifb of chain || []) {
       const typeLabel = ifb.type === 'if' ? `IF${depth > 1 ? ` ${depth}` : ''}` : ifb.type === 'elseif' ? 'ELSE IF' : 'ELSE';
+      const emoji = ifb.type === 'if' ? '🔵' : ifb.type === 'elseif' ? '🟡' : '⚫';
       if (!isLogicBlock && ifb.type !== 'else' && def.zones.includes('conditions')) {
-        zones.push({ key: `if:${ifb.id}:conditions`, label: `🔵 ${typeLabel} — Conditions` });
+        zones.push({
+          key: `if:${ifb.id}:conditions`,
+          label: `${emoji} ${typeLabel} — Conditions`,
+          title: `${typeLabel} conditions`,
+          desc: 'Decides whether this branch runs',
+          icon: 'fa-code-branch',
+          tone: ifb.type === 'elseif' ? 'amber' : 'blue',
+        });
       }
       if (def.zones.includes('actions') && (!isLogicBlock || depth < 3)) {
         zones.push({
           key: `if:${ifb.id}:actions`,
           label: isLogicBlock ? `🧩 Inside ${typeLabel} — THEN` : `⚡ ${typeLabel} — Actions`,
+          title: isLogicBlock ? `Inside ${typeLabel} · THEN` : `${typeLabel} actions`,
+          desc: ifb.type === 'else' ? 'Runs when earlier branches fail' : 'Runs when the conditions are met',
+          icon: 'fa-bolt',
+          tone: ifb.type === 'elseif' ? 'amber' : 'green',
         });
       }
       walk(ifb.children || [], depth + 1);
     }
   };
   walk(canvas.ifBlocks, 1);
-  if (!isLogicBlock && def.zones.includes('conditions')) zones.push({ key: 'exit', label: '🚪 Exit Conditions' });
+  if (!isLogicBlock && def.zones.includes('conditions')) {
+    zones.push({
+      key: 'exit',
+      label: '🚪 Exit Conditions',
+      title: 'Exit Conditions',
+      desc: 'Closes the position when met',
+      icon: 'fa-right-from-bracket',
+      tone: 'amber',
+    });
+  }
+
+  // Two ELSE IF branches produce the same label, so the picker could not tell
+  // one "ELSE IF - Actions" row from the other. Number the repeats.
+  const seen = new Map();
+  for (const zone of zones) {
+    const base = zone.label;
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    if (n > 1) {
+      zone.label = `${base} (${n})`;
+      zone.title = `${zone.title} (${n})`;
+    }
+  }
   return zones;
 }
 
-function relativeTime(ts) {
-  const diff = (Date.now() - new Date(ts).getTime()) / 1000;
-  if (diff < 60) return `${Math.floor(diff)}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  return `${Math.floor(diff / 3600)}h ago`;
+// The canvas is a nested IF chain, but the right-hand inspector only needs a
+// flat view of it. Keep this pure so it can be memoized on canvas changes.
+function flattenCanvas(canvas) {
+  const conditions = [];
+  const actions = [];
+  const walk = (chain) => {
+    for (const ib of chain || []) {
+      conditions.push(...(ib.conditions || []));
+      actions.push(...(ib.actions || []));
+      walk(ib.children || []);
+    }
+  };
+  walk(canvas.ifBlocks);
+  return {
+    filters: canvas.filters || [],
+    conditions,
+    actions,
+    exits: canvas.exitConditions || [],
+  };
 }
 
-function formatLogTime(entry) {
-  const raw = entry.timestamp || entry.ts;
-  return new Date(raw || Date.now()).toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour12: false });
+function findEntryBlock(actions) {
+  return actions.find((b) => b.type === 'ENTER_POSITION')
+    || actions.find((b) => b.type === 'ENTER_LONG' || b.type === 'ENTER_SHORT')
+    || null;
 }
 
 function pineOp(op) { return op === '=' ? '==' : op; }
@@ -545,6 +790,12 @@ function blockToPine(block) {
     case 'PRICE_EMA':
     case 'PRICE_MA': return p.direction === 'above' ? `close > ${pfx}${p.period}` : `close < ${pfx}${p.period}`;
     case 'BB': return p.condition === 'above_upper' ? 'close > bbUpper' : 'close < bbLower';
+    case 'DONCHIAN': {
+      const period = Math.max(2, Math.round(+(p.period ?? 55)));
+      return p.condition === 'breakout_low'
+        ? `low < ta.lowest(low, ${period})[1]`
+        : `high > ta.highest(high, ${period})[1]`;
+    }
     case 'VOLUME_SPIKE': return `volRatio >= ${p.multiplier}`;
     case 'ATR': return `atrVal ${pineOp(p.condition)} ${p.value}`;
     case 'STOCHASTIC': {
@@ -655,9 +906,6 @@ function condsToPine(blocks) {
 }
 
 function generatePineScript(name, canvas) {
-  const sizeBlock = canvas.ifBlocks.flatMap((b) => b.actions).find((b) => b.type === 'POSITION_SIZE');
-  const sizeVal = sizeBlock ? sizeBlock.params.value : 2;
-
   const allCondBlocks = [
     ...canvas.filters,
     ...canvas.ifBlocks.flatMap((b) => b.conditions),
@@ -733,7 +981,7 @@ function generatePineScript(name, canvas) {
 
   const L = [];
   L.push('//@version=5');
-  L.push(`strategy("${name}", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=${sizeVal})`);
+  L.push(`strategy("${name}", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=1)`);
   L.push('');
   L.push('// ── Indicators ──');
   if (usesRSI || usesRSICross) {
@@ -821,50 +1069,166 @@ function generatePineScript(name, canvas) {
 
   L.push('');
   L.push('// ── Entry Logic ──');
-  if (canvas.ifBlocks.some((b) => b.conditions.length > 0 || b.type === 'else')) {
-    L.push('if filterPass');
-    canvas.ifBlocks.forEach((ifBlock, idx) => {
-      const keyword = ifBlock.type === 'if' ? '    if' : ifBlock.type === 'elseif' ? '    else if' : '    else';
-      if (ifBlock.type === 'else') {
-        L.push(`${keyword}`);
+  const protection = [];
+  let branchSeq = 0;
+  const ENTRY_TYPES = ['ENTER_POSITION', 'ENTER_LONG', 'ENTER_SHORT'];
+
+  const branchHasAction = (b) => (b.actions || []).some((a) => (
+    ENTRY_TYPES.includes(a.type) || a.type === 'EXIT_POSITION' || a.type === 'ALERT_ONLY'
+  ));
+  const chainHasAction = (chain) => (chain || []).some((b) => branchHasAction(b) || chainHasAction(b.children || []));
+  const branchHasExit = (b) => (b.actions || []).some((a) => a.type === 'EXIT_POSITION');
+  const chainHasExit = (chain) => (chain || []).some((b) => branchHasExit(b) || chainHasExit(b.children || []));
+
+  // Translate one IF branch's actions. Returns raw (unindented) Pine lines.
+  // mode 'entry' emits the position-opening side; mode 'exit' emits close_all
+  // for branches that carry an EXIT_POSITION action.
+  const actionLines = (ifBlock, seq, mode = 'entry') => {
+    const actions = ifBlock.actions || [];
+    const entry = actions.find((b) => ENTRY_TYPES.includes(b.type));
+    const alertOnly = actions.some((b) => b.type === 'ALERT_ONLY');
+    const exit = actions.some((b) => b.type === 'EXIT_POSITION');
+    const lines = [];
+    if (mode === 'exit') {
+      if (exit) lines.push(`strategy.close_all(comment="Exit Block ${seq}", immediately=true)`);
+      return lines;
+    }
+    if (entry) {
+      const isShort = entry.type === 'ENTER_POSITION'
+        ? entry.params?.direction === 'short'
+        : entry.type === 'ENTER_SHORT';
+      const leverage = entry.type === 'ENTER_POSITION'
+        ? Math.max(1, Math.min(125, Number(entry.params?.leverage) || 1))
+        : 1;
+      const sizeType = entry.type === 'ENTER_POSITION' ? entry.params?.sizeType : 'pct_capital';
+      const sizeValue = entry.type === 'ENTER_POSITION'
+        ? Math.max(0.01, Number(entry.params?.sizeValue) || 2)
+        : 2;
+      const slPnl = entry.type === 'ENTER_POSITION' ? Math.max(0, Number(entry.params?.slPnl) || 0) : 0;
+      const tpPnl = entry.type === 'ENTER_POSITION' ? Math.max(0, Number(entry.params?.tpPnl) || 0) : 0;
+      const stopMode = entry.type === 'ENTER_POSITION' ? (entry.params?.stopMode || 'pnl') : 'pnl';
+      const atrMult = Math.max(0.1, Number(entry.params?.atrMult) || 2);
+      const atrStopPeriod = Math.max(1, Math.round(Number(entry.params?.atrPeriod) || 20));
+      const entryName = isShort ? `"Short${seq}"` : `"Long${seq}"`;
+      const stratDir = isShort ? 'strategy.short' : 'strategy.long';
+      const qtyVar = `qty${seq}`;
+      const qtyExpr = sizeType === 'fixed_usdt'
+        ? `(${sizeValue} * ${leverage}) / close`
+        : `(strategy.equity * ${sizeValue / 100} * ${leverage}) / close`;
+      lines.push(`${qtyVar} = ${qtyExpr}`);
+      lines.push(`strategy.entry(${entryName}, ${stratDir}, qty=${qtyVar})`);
+
+      // Stops are set in their own block below, from the real fill price.
+      if (stopMode === 'atr' || slPnl > 0 || tpPnl > 0) {
+        protection.push({ index: seq, entryName, isShort, slPnl, tpPnl, stopMode, atrMult, atrStopPeriod });
+      }
+    } else if (alertOnly) {
+      lines.push('alert("Strategy signal triggered", alert.freq_once_per_bar)');
+    }
+    return lines;
+  };
+
+  // Emit an IF / ELSE IF / ELSE chain (nested chains included). A branch with
+  // no action still has to exist in the chain: the Scanr engine stops at the
+  // first matching branch even when that branch does nothing, so dropping it
+  // would let a later branch fire when it must not. Pine needs a statement in
+  // every block, so empty branches get a harmless local assignment.
+  //
+  // mode 'entry' emits the chain that opens positions (gated by filterPass by
+  // the caller). mode 'exit' emits the same branch structure with only the
+  // close_all calls, and it is emitted OUTSIDE the filter gate: the engine's
+  // findExitAction skips filters, so an old entry filter must never leave a
+  // TradeView position open that the app would have closed.
+  const emitChain = (chain, indent, fallback = [], mode = 'entry') => {
+    const lines = [];
+    const branches = chain || [];
+    const hasOwn = mode === 'exit' ? branchHasExit : branchHasAction;
+    const hasKids = mode === 'exit' ? chainHasExit : chainHasAction;
+    const hasAny = branches.some((b) => hasOwn(b) || hasKids(b.children || []))
+      || fallback.length > 0;
+    if (!hasAny) return lines;
+
+    let emitted = 0;
+    let hasElse = false;
+    for (const b of branches) {
+      branchSeq += 1;
+      const seq = branchSeq;
+      const own = actionLines(b, seq, mode);
+      const kids = (b.children || []).length > 0 && hasKids(b.children);
+      let body;
+      if (kids) {
+        const childFallback = own.length ? own : fallback;
+        body = emitChain(b.children, `${indent}    `, childFallback, mode);
+        if (!body.length) {
+          const raw = childFallback.length ? childFallback : [`noop${seq} = false`];
+          body = raw.map((line) => `${indent}    ${line}`);
+        }
       } else {
-        const condStr = ifBlock.conditions.length > 0 ? condsToPine(ifBlock.conditions) : 'false';
-        L.push(`${keyword} ${condStr}`);
+        const raw = own.length ? own : (fallback.length ? fallback : [`noop${seq} = false`]);
+        body = raw.map((line) => `${indent}    ${line}`);
       }
 
-      const slBlk = ifBlock.actions.find((b) => b.type === 'STOP_LOSS');
-      const tpBlk = ifBlock.actions.find((b) => b.type === 'TAKE_PROFIT');
-      const dir = ifBlock.actions.find((b) => ['ENTER_LONG', 'ENTER_SHORT'].includes(b.type));
-      const isShort = dir?.type === 'ENTER_SHORT';
-      const alertOnly = ifBlock.actions.some((b) => b.type === 'ALERT_ONLY');
-      const exit = ifBlock.actions.some((b) => b.type === 'EXIT_POSITION');
+      let keyword;
+      let condition = '';
+      if (b.type === 'else') {
+        // An ELSE with no earlier branch is "always": give it a real IF header.
+        if (emitted === 0) { keyword = 'if'; condition = ' true'; } else { keyword = 'else'; }
+      } else {
+        keyword = emitted === 0 ? 'if' : 'else if';
+        condition = ` ${b.conditions.length > 0 ? condsToPine(b.conditions) : 'false'}`;
+      }
+      lines.push(`${indent}${keyword}${condition}`);
+      lines.push(...body);
+      emitted += 1;
+      if (b.type === 'else') { hasElse = true; break; }
+    }
 
-      if (slBlk && slBlk.params.type !== 'signal') {
-        const dist = slBlk.params.type === 'points' ? `${slBlk.params.value}`
-          : (slBlk.params.type === 'rr' && tpBlk) ? `tpDist${idx} / ${slBlk.params.value}`
-          : `${slBlk.params.value}`;
-        L.push(`        slDist${idx} = ${dist}`);
-      }
-      if (tpBlk && tpBlk.params.type !== 'signal') {
-        const dist = tpBlk.params.type === 'points' ? `${tpBlk.params.value}`
-          : (tpBlk.params.type === 'rr' && slBlk) ? `slDist${idx} * ${tpBlk.params.value}`
-          : `${tpBlk.params.value}`;
-        L.push(`        tpDist${idx} = ${dist}`);
-      }
+    if (fallback.length && !hasElse) {
+      lines.push(`${indent}else`);
+      lines.push(...fallback.map((line) => `${indent}    ${line}`));
+    }
+    return lines;
+  };
 
-      if (exit) {
-        L.push(`        strategy.close_all(comment="Exit Block ${idx + 1}")`);
-      } else if (alertOnly) {
-        L.push('        alert("Strategy signal triggered", alert.freq_once_per_bar)');
-      } else if (dir) {
-        const entryName = isShort ? `"Short${idx + 1}"` : `"Long${idx + 1}"`;
-        const stratDir = isShort ? 'strategy.short' : 'strategy.long';
-        const entryArgs = [entryName, stratDir];
-        if (slBlk && slBlk.params.type !== 'signal') entryArgs.push(isShort ? `stop=close + slDist${idx}` : `stop=close - slDist${idx}`);
-        if (tpBlk && tpBlk.params.type !== 'signal') entryArgs.push(isShort ? `limit=close - tpDist${idx}` : `limit=close + tpDist${idx}`);
-        L.push(`        strategy.entry(${entryArgs.join(', ')})`);
+  // Exit actions first: they must run whether or not the entry filters pass.
+  const exitLines = emitChain(canvas.ifBlocks, '', [], 'exit');
+  if (exitLines.length) {
+    L.push('// Exit actions (closures run even when the entry filters fail)');
+    L.push('if strategy.position_size != 0');
+    L.push(...exitLines.map((line) => `    ${line}`));
+  }
+
+  const entryLines = emitChain(canvas.ifBlocks, '    ');
+  if (entryLines.length) {
+    L.push('if filterPass');
+    L.push(...entryLines);
+  }
+
+  // SL/TP must be measured from the price the entry actually filled at, and
+  // only once per trade. Issuing strategy.exit inside the entry block anchored
+  // it to the signal bar's close and re-issued it on every qualifying bar, so
+  // the stop drifted with price instead of staying where it was placed.
+  if (protection.length) {
+    L.push('');
+    L.push('// ── Stops and targets (from the real fill price, set once per trade) ──');
+    for (const p of protection) {
+      const i = p.index;
+      const side = p.isShort ? 'strategy.position_size < 0' : 'strategy.position_size > 0';
+      const qty = `posQty${i}`;
+      const entryVar = `posEntry${i}`;
+      L.push(`if ${side} and strategy.position_size[1] == 0`);
+      L.push(`    ${entryVar} = strategy.position_avg_price`);
+      L.push(`    ${qty} = math.abs(strategy.position_size)`);
+      const exitArgs = [];
+      if (p.stopMode === 'atr') {
+        const dist = `(ta.atr(${p.atrStopPeriod}) * ${p.atrMult})`;
+        exitArgs.push(p.isShort ? `stop=${entryVar} + ${dist}` : `stop=${entryVar} - ${dist}`);
+      } else if (p.slPnl > 0) {
+        exitArgs.push(p.isShort ? `stop=${entryVar} + ${p.slPnl} / ${qty}` : `stop=${entryVar} - ${p.slPnl} / ${qty}`);
       }
-    });
+      if (p.tpPnl > 0) exitArgs.push(p.isShort ? `limit=${entryVar} - ${p.tpPnl} / ${qty}` : `limit=${entryVar} + ${p.tpPnl} / ${qty}`);
+      L.push(`    strategy.exit("Exit${i}", from_entry=${p.entryName}, ${exitArgs.join(', ')})`);
+    }
   }
 
   if (canvas.exitConditions.length > 0) {
@@ -872,7 +1236,9 @@ function generatePineScript(name, canvas) {
     L.push('// ── Exit Conditions ──');
     L.push('if strategy.position_size != 0');
     L.push(`    if ${condsToPine(canvas.exitConditions)}`);
-    L.push('        strategy.close_all(comment="Exit condition")');
+    // immediately=true fills at this bar's close, like the Scanr engine; a plain
+    // strategy.close_all() would fill at the next bar's open.
+    L.push('        strategy.close_all(comment="Exit condition", immediately=true)');
   }
 
   return L.join('\n');
@@ -909,33 +1275,6 @@ function BlockCard({ block, idx, zoneKey, onRemove, onToggleOp, onEdit }) {
       <span className="bc-params">{def.summary(block.params)}</span>
       <button type="button" className="bc-remove" title="Remove" onClick={(e) => { e.stopPropagation(); onRemove(zoneKey, block.id); }}>✕</button>
     </div>
-  );
-}
-
-function TradeRow({ trade: t, strategies, live, onClose }) {
-  const isOpen = t.status === 'open';
-  const hasLive = isOpen && live;
-  const pnlVal = hasLive ? live.pnl : (t.pnl != null ? t.pnl : null);
-  const pnlPctVal = hasLive ? live.pnlPct : (t.pnl != null && t.entryPrice && t.quantity ? (t.pnl / (t.entryPrice * t.quantity)) * 100 : null);
-  const cls = pnlVal != null && pnlVal >= 0 ? 'pnl-pos' : 'pnl-neg';
-  const pnlStr = pnlVal != null ? `${pnlVal >= 0 ? '+' : ''}${pnlVal.toFixed(2)}` : '—';
-  const date = t.openedAt ? new Date(t.openedAt).toLocaleString('en-PK', { timeZone: 'Asia/Karachi', dateStyle: 'short', timeStyle: 'short' }) : '—';
-  const stratName = strategies.find((s) => s._id === t.strategyId)?.name || '—';
-  return (
-    <tr>
-      <td>{date}</td>
-      <td style={{ fontWeight: 700, color: '#e5e9f2' }}>{t.symbol}</td>
-      <td><span className={`badge badge-${(t.side || '').toLowerCase()}`}>{(t.side || '').toUpperCase()}</span></td>
-      <td>{t.entryPrice != null ? t.entryPrice.toFixed(4) : '—'}</td>
-      <td>{t.exitPrice != null ? t.exitPrice.toFixed(4) : '—'}</td>
-      <td className={pnlVal != null ? cls : undefined} style={{ fontWeight: 700 }}>
-        {pnlVal != null ? `${pnlStr} USDT` : '—'}
-        {pnlPctVal != null && <span style={{ fontSize: '0.8em', opacity: 0.8 }}> ({pnlPctVal >= 0 ? '+' : ''}{pnlPctVal.toFixed(2)}%)</span>}
-      </td>
-      <td><span className={`badge badge-${t.status}`}>{t.status}</span></td>
-      <td style={{ color: '#8a95a8', fontSize: '0.8rem', maxWidth: 100, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{stratName}</td>
-      <td>{isOpen && <button type="button" className="hist-close-btn" onClick={() => onClose(t._id)}>Close</button>}</td>
-    </tr>
   );
 }
 
@@ -1013,8 +1352,8 @@ function IfBlockCard({
           {ifb.actions.length === 0 && (ifb.children || []).length === 0 && (
             <div className="strat-zone-empty">
               {depth >= 3
-                ? 'Drop action blocks here (Enter Long/Short, SL, TP, Size)'
-                : 'Drop actions or IF / ELSE blocks here (Enter Long/Short, SL, TP, Size)'}
+                ? 'Drop action blocks here (Enter Position, Exit, Alert)'
+                : 'Drop actions or IF / ELSE blocks here (Enter Position, Exit, Alert)'}
             </div>
           )}
 
@@ -1095,24 +1434,21 @@ function IfChain(props) {
 }
 
 function StrategyContent() {
+  const navigate = useNavigate();
+  const { confirm, alert: notify } = useConfirm();
   // ── Strategy meta + canvas state ──
   const [stratName, setStratName] = useState('Untitled Strategy');
-  const [coins, setCoins] = useState([]);
+  const [coinsText, setCoinsText] = useState('');
   const [timeframe, setTimeframe] = useState('5m');
   const [scanInterval, setScanInterval] = useState('30');
   const [exchange, setExchange] = useState('bybit');
   const [defaultExchange, setDefaultExchange] = useState('bybit');
-  const [binanceStatus, setBinanceStatus] = useState(null);
   const [maxTrades, setMaxTrades] = useState('3');
   const [drawdownLimit, setDrawdownLimit] = useState('50');
   const [canvas, setCanvas] = useState(() => ({ filters: [], ifBlocks: emptyIfBlocks(), exitConditions: [] }));
+  const [legacyNotice, setLegacyNotice] = useState(false);
   const [currentStrategyId, setCurrentStrategyId] = useState(null);
   const [strategies, setStrategies] = useState([]);
-
-  // ── Coin tagger ──
-  const [coinInputVal, setCoinInputVal] = useState('');
-  const [coinDropdown, setCoinDropdown] = useState([]);
-  const [coinDdIdx, setCoinDdIdx] = useState(-1);
 
   // ── Block edit modal ──
   const [editingBlock, setEditingBlock] = useState(null); // { zoneKey, blockId, type }
@@ -1124,41 +1460,17 @@ function StrategyContent() {
   // ── Pine modal ──
   const [pineOpen, setPineOpen] = useState(false);
 
-  // ── Bot modal ──
-  const [botModalOpen, setBotModalOpen] = useState(false);
-  const [botTab, setBotTab] = useState('controls');
-  const [botActive, setBotActive] = useState(false);
-  const [botStrategyId, setBotStrategyId] = useState(null);
-  const [botSelId, setBotSelId] = useState('');
-  const [botStatus, setBotStatus] = useState({ status: null, lastScan: null, tradesToday: null });
-  const [botStats, setBotStats] = useState({ tradesToday: '—', winRate: '—', todayPnl: '—', todayPnlColor: '#e5e9f2' });
-  const [ddStatus, setDdStatus] = useState({ text: '', color: '#6b7897' });
-  const [discordRowVisible, setDiscordRowVisible] = useState(false);
-  const [discordChecked, setDiscordChecked] = useState(true);
-  const [logs, setLogs] = useState([]);
-  const [logFilterFrom, setLogFilterFrom] = useState('');
-  const [logFilterTo, setLogFilterTo] = useState('');
-
-  // ── Trade history ──
-  const [allTrades, setAllTrades] = useState([]);
-  const [filterStrategy, setFilterStrategy] = useState('all');
-  const [filterDir, setFilterDir] = useState('all');
-  const [filterStatus, setFilterStatus] = useState('all');
-  const [sortPnl, setSortPnl] = useState('default');
-  const [tradePage, setTradePage] = useState(1);
-  const [livePnl, setLivePnl] = useState({});
-
   // ── Misc UI ──
   const [dragOverZone, setDragOverZone] = useState(null);
   const [mobilePicker, setMobilePicker] = useState(null);
   const [collapsedCats, setCollapsedCats] = useState(() => new Set());
   const [mobileCat, setMobileCat] = useState('ALL');
   const [toast, setToast] = useState(null);
+  const [blockSearch, setBlockSearch] = useState('');
+  const [libCategory, setLibCategory] = useState('ALL');
 
   const toastTimerRef = useRef(null);
-  const logFeedRef = useRef(null);
-  const logAtBottomRef = useRef(true);
-  const coinInputRef = useRef(null);
+  const blockSearchRef = useRef(null);
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -1167,60 +1479,16 @@ function StrategyContent() {
   }, []);
 
   // ── Data loading ──
-  const fetchBotStatus = useCallback(async () => {
-    try {
-      const d = await api.get('/api/strategy/bot/status');
-      if (d.ok) setBotStatus({ status: d.status, lastScan: d.lastScan, tradesToday: d.tradesToday });
-    } catch { /* ignore */ }
-  }, []);
-
-  const loadAllTrades = useCallback(async () => {
-    try {
-      const d = await api.get('/api/strategy/bot/trades');
-      if (d.ok) setAllTrades(d.trades || []);
-    } catch { /* ignore */ }
-  }, []);
-
   const loadStrategies = useCallback(async () => {
     try {
       const d = await api.get('/api/strategy');
       if (!d.ok) return;
       setStrategies(d.strategies);
-      const activeSt = d.strategies.find((s) => s.isActive);
-      if (activeSt) {
-        setBotActive(true);
-        setBotStrategyId(activeSt._id);
-        setBotSelId(activeSt._id);
-        fetchBotStatus();
-      } else {
-        setBotActive(false);
-        setBotStrategyId(null);
-      }
-      loadAllTrades();
     } catch (e) { console.error('loadStrategies', e); }
-  }, [fetchBotStatus, loadAllTrades]);
+  }, []);
 
   useEffect(() => {
     loadStrategies();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // ── Socket.io — bot log / trade events ──
-  useEffect(() => {
-    if (typeof window.io !== 'function') return;
-    const sock = window.io(API_BASE || undefined, { withCredentials: true });
-    const push = (level, message) => setLogs((prev) => {
-      const next = [...prev, { level, message, timestamp: Date.now() }];
-      return next.length > 100 ? next.slice(next.length - 100) : next;
-    });
-    sock.on('strategy:log', (d) => push(d.level || 'info', d.message));
-    sock.on('strategy:scan_started', (d) => push('info', `Scanning ${d.total} coins…`));
-    sock.on('strategy:scan_complete', (d) => { push('success', `Scan done — ${d.found} signal(s) in ${d.duration}s`); fetchBotStatus(); });
-    sock.on('strategy:conditions_met', (d) => push('success', `✔ ${d.symbol} — ${d.side} signal`));
-    sock.on('strategy:order_placed', (d) => { push('success', `Order: ${d.symbol} ${d.side} @ ${d.entry}`); loadAllTrades(); });
-    sock.on('strategy:trade_closed', (d) => { push('info', `Closed: ${d.symbol} ${d.type} PnL: ${d.pnl?.toFixed(2)}`); loadAllTrades(); });
-    sock.on('strategy:order_failed', (d) => push('error', `Order failed ${d.symbol}: ${d.error}`));
-    return () => sock.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1250,64 +1518,7 @@ function StrategyContent() {
     };
   }, []);
 
-  // Auto-scroll the bot log feed to the bottom when new entries arrive, but
-  // only if the viewer was already at the bottom (matches strategy.js addLog).
   useEffect(() => {
-    const el = logFeedRef.current;
-    if (el && logAtBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [logs]);
-
-  function onLogFeedScroll(e) {
-    const el = e.currentTarget;
-    logAtBottomRef.current = el.scrollTop >= el.scrollHeight - el.clientHeight - 10;
-  }
-
-  // Live PnL ticker for open trades. NOTE: this calls /api/proxy/binance,
-  // which — same as in public/js/strategy.js and public/js/app.js — has no
-  // matching Express route anywhere in this codebase. It fails silently
-  // (caught per-symbol) exactly as it does today in production; see the
-  // migration report for details instead of inventing a different endpoint.
-  const updateOpenPnl = useCallback(async () => {
-    const openTrades = allTrades.filter((t) => t.status === 'open');
-    if (!openTrades.length) return;
-    const symbols = [...new Set(openTrades.map((t) => t.symbol))];
-    const prices = {};
-    await Promise.all(symbols.map(async (sym) => {
-      try {
-        const d = await api.get(`/api/proxy/binance?path=/fapi/v1/ticker/price&symbol=${sym}`);
-        const price = parseFloat(d?.price);
-        if (!Number.isNaN(price)) prices[sym] = price;
-      } catch { /* ignore — endpoint does not exist server-side */ }
-    }));
-    if (Object.keys(prices).length === 0) return;
-    setLivePnl((prev) => {
-      const next = { ...prev };
-      openTrades.forEach((t) => {
-        const price = prices[t.symbol];
-        if (!price) return;
-        const side = (t.side || '').toLowerCase();
-        const entry = t.entryPrice;
-        const qty = t.quantity;
-        if (!entry || !qty) return;
-        const pnl = side === 'long' ? (price - entry) * qty : (entry - price) * qty;
-        const pnlPct = (pnl / (entry * qty)) * 100;
-        next[t._id] = { pnl, pnlPct };
-      });
-      return next;
-    });
-  }, [allTrades]);
-
-  useEffect(() => {
-    const id = setInterval(updateOpenPnl, 3000);
-    return () => clearInterval(id);
-  }, [updateOpenPnl]);
-
-  useEffect(() => { setTradePage(1); }, [filterStrategy, filterDir, filterStatus, sortPnl]);
-
-  useEffect(() => {
-    api.get('/api/binance-store')
-      .then((data) => setBinanceStatus(data || null))
-      .catch(() => setBinanceStatus(null));
     api.get('/api/settings')
       .then((settings) => {
         if (settings?.defaultExchange === 'binance') setDefaultExchange('binance');
@@ -1317,32 +1528,36 @@ function StrategyContent() {
 
   // ── Save / load / delete ──
   const applyStrategy = useCallback((s) => {
+    const savedCoins = (s.coins || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean);
     setCurrentStrategyId(s._id);
     setStratName(s.name || 'My Strategy');
-    setCoins((s.coins || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean));
+    setCoinsText(savedCoins.join(', '));
     setTimeframe(s.timeframe || '5m');
     setScanInterval(String(s.scanInterval || 30));
     setExchange(s.exchange === 'binance' ? 'binance' : 'bybit');
     setMaxTrades(String(s.maxTradesPerDay || 3));
     setDrawdownLimit(String(s.dailyDrawdownLimit || 50));
 
-    const blk = s.blocks || {};
+    const blk = (s.blocks && typeof s.blocks === 'object' && !Array.isArray(s.blocks)) ? s.blocks : {};
+    const asList = (value) => (Array.isArray(value) ? value : []);
     let nextCanvas;
-    if (blk.ifBlocks) {
+    if (Array.isArray(blk.ifBlocks) && blk.ifBlocks.length > 0) {
       nextCanvas = {
-        filters: (blk.filters || []).map(normalizeBlock),
-        ifBlocks: blk.ifBlocks.map(normalizeIfBlock),
-        exitConditions: (blk.exitConditions || []).map(normalizeBlock),
+        filters: asList(blk.filters).map(normalizeBlock),
+        ifBlocks: asList(blk.ifBlocks).map(normalizeIfBlock),
+        exitConditions: asList(blk.exitConditions).map(normalizeBlock),
       };
     } else {
       nextCanvas = {
-        filters: (blk.filters || []).map(normalizeBlock),
-        ifBlocks: [normalizeIfBlock({ id: 'if_main', type: 'if', conditions: blk.conditions || [], actions: blk.actions || [] })],
+        filters: asList(blk.filters).map(normalizeBlock),
+        ifBlocks: [normalizeIfBlock({ id: 'if_main', type: 'if', conditions: asList(blk.conditions), actions: asList(blk.actions) })],
         exitConditions: [],
       };
     }
     if (nextCanvas.ifBlocks.length === 0) nextCanvas.ifBlocks = emptyIfBlocks();
-    setCanvas(nextCanvas);
+    const migrated = migrateLegacyCanvas(nextCanvas);
+    setCanvas(migrated.canvas);
+    setLegacyNotice(migrated.migrated);
   }, []);
 
   const stratLoad = useCallback((id) => {
@@ -1368,35 +1583,51 @@ function StrategyContent() {
   const stratNew = useCallback(() => {
     setCurrentStrategyId(null);
     setCanvas({ filters: [], ifBlocks: emptyIfBlocks(), exitConditions: [] });
+    setLegacyNotice(false);
     setStratName('Untitled Strategy');
-    setCoins([]);
+    setCoinsText('');
     setTimeframe('5m');
     setScanInterval('30');
     setExchange(defaultExchange);
     setMaxTrades('3');
     setDrawdownLimit('50');
-    setDdStatus({ text: '', color: '#6b7897' });
   }, [defaultExchange]);
+
+  const clearCanvas = useCallback(async () => {
+    const ok = await confirm({
+      title: 'Clear every block?',
+      message: 'All filters, IF conditions and actions are removed. The strategy name and settings stay.',
+      confirmLabel: 'Clear canvas',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setCanvas({ filters: [], ifBlocks: emptyIfBlocks(), exitConditions: [] });
+    setLegacyNotice(false);
+    showToast('Canvas cleared');
+  }, [confirm, showToast]);
 
   const doPostStrategy = useCallback(async (body) => {
     try {
       const d = await api.post('/api/strategy', body);
-      if (!d.ok) { window.alert('Save failed: ' + (d.error || 'Unknown error')); return; }
+      if (!d.ok) { notify({ title: 'Save failed', message: d.error || 'Unknown error' }); return null; }
       setCurrentStrategyId(d.strategy._id);
+      setLegacyNotice(false);
       showToast('Strategy saved ✓');
       loadStrategies();
-    } catch (e) { window.alert('Save failed: ' + e.message); }
-  }, [loadStrategies, showToast]);
+      return d.strategy._id;
+    } catch (e) { notify({ title: 'Save failed', message: e.message }); return null; }
+  }, [loadStrategies, notify, showToast]);
 
   const stratSave = useCallback(async () => {
     const name = stratName.trim() || 'Untitled Strategy';
     const pineScript = generatePineScript(name, canvas);
     const ifTimeframes = [...collectIfTimeframes(canvas.ifBlocks)];
+    const parsedCoins = parseCoins(coinsText);
     const body = {
       name,
       blocks: canvas,
       pineScript,
-      coins,
+      coins: parsedCoins,
       // The hidden primary is only a fallback for filters/exit conditions.
       timeframe: ifTimeframes[0] || timeframe || '5m',
       extraTimeframes: [],
@@ -1408,16 +1639,23 @@ function StrategyContent() {
     try {
       if (currentStrategyId) {
         const d = await api.put(`/api/strategy/${currentStrategyId}`, body);
-        if (!d.ok) { window.alert('Save failed: ' + (d.error || 'Unknown error')); return; }
+        if (!d.ok) { notify({ title: 'Save failed', message: d.error || 'Unknown error' }); return null; }
+        setLegacyNotice(false);
         showToast('Strategy saved ✓');
         loadStrategies();
+        return currentStrategyId;
       } else {
         const existing = strategies.find((s) => s.name.trim().toLowerCase() === name.toLowerCase());
-        if (existing) { setOverwrite({ name, existing, body }); return; }
-        await doPostStrategy(body);
+        if (existing) { setOverwrite({ name, existing, body }); return null; }
+        return await doPostStrategy(body);
       }
-    } catch (e) { window.alert('Save failed: ' + e.message); }
-  }, [stratName, canvas, coins, timeframe, scanInterval, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, showToast]);
+    } catch (e) { notify({ title: 'Save failed', message: e.message }); return null; }
+  }, [stratName, canvas, coinsText, timeframe, scanInterval, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, notify, showToast]);
+
+  const openBacktest = useCallback(async () => {
+    const id = await stratSave();
+    if (id) navigate(`/backtest?mode=strategy&strategy=${id}`);
+  }, [stratSave, navigate]);
 
   const confirmOverwrite = useCallback(async () => {
     if (!overwrite) return;
@@ -1425,12 +1663,13 @@ function StrategyContent() {
     setOverwrite(null);
     try {
       const d = await api.put(`/api/strategy/${existing._id}`, body);
-      if (!d.ok) { window.alert('Save failed: ' + (d.error || 'Unknown')); return; }
+      if (!d.ok) { notify({ title: 'Save failed', message: d.error || 'Unknown' }); return; }
       setCurrentStrategyId(existing._id);
+      setLegacyNotice(false);
       showToast('Strategy overwritten ✓');
       loadStrategies();
-    } catch (e) { window.alert('Error: ' + e.message); }
-  }, [overwrite, loadStrategies, showToast]);
+    } catch (e) { notify({ title: 'Could not save', message: e.message }); }
+  }, [overwrite, loadStrategies, notify, showToast]);
 
   const saveOverwriteAsNew = useCallback(async () => {
     if (!overwrite) return;
@@ -1441,11 +1680,16 @@ function StrategyContent() {
 
   const stratDelete = useCallback(async () => {
     if (!currentStrategyId) return;
-    if (botActive && botStrategyId === currentStrategyId) { window.alert('Stop the bot first before deleting this strategy.'); return; }
-    if (!window.confirm(`Are you sure you want to delete "${stratName.trim()}"? This cannot be undone.`)) return;
+    const ok = await confirm({
+      title: `Delete "${stratName.trim() || 'this strategy'}"?`,
+      message: 'The strategy and its saved rules are removed permanently. This cannot be undone.',
+      confirmLabel: 'Delete strategy',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       const d = await api.del(`/api/strategy/${currentStrategyId}`);
-      if (!d.ok) { window.alert('Delete failed: ' + (d.error || 'Unknown')); return; }
+      if (!d.ok) { notify({ title: 'Delete failed', message: d.error || 'Unknown' }); return; }
       showToast('Strategy deleted');
       const delId = currentStrategyId;
       const dList = await api.get('/api/strategy');
@@ -1454,8 +1698,8 @@ function StrategyContent() {
       const remaining = list.filter((s) => s._id !== delId);
       if (remaining.length > 0) stratLoad(remaining[0]._id);
       else stratNew();
-    } catch (e) { window.alert('Error: ' + e.message); }
-  }, [currentStrategyId, botActive, botStrategyId, stratName, stratLoad, stratNew, showToast]);
+    } catch (e) { notify({ title: 'Could not delete', message: e.message }); }
+  }, [confirm, currentStrategyId, stratName, stratLoad, stratNew, showToast, notify]);
 
   // ── IF timeframe controls ──
   const setIfTimeframe = useCallback((id, value) => {
@@ -1610,8 +1854,25 @@ function StrategyContent() {
     const newParams = {};
     def.params.forEach((p) => {
       const raw = editValues[p.key];
-      newParams[p.key] = p.type === 'number' ? parseFloat(raw) : raw;
+      let value = p.type === 'number' ? parseFloat(raw) : raw;
+      if (p.type === 'number') {
+        if (!Number.isFinite(value)) value = p.min ?? 0;
+        if (p.min != null) value = Math.max(p.min, value);
+        if (p.max != null) value = Math.min(p.max, value);
+      }
+      newParams[p.key] = value;
     });
+
+    if (editingBlock.type === 'ENTER_POSITION') {
+      newParams.leverage = Math.max(1, Math.min(125, Math.round(Number(newParams.leverage) || 1)));
+      newParams.sizeValue = Math.max(0.01, Number(newParams.sizeValue) || 0.01);
+      newParams.slPnl = Math.max(0, Number(newParams.slPnl) || 0);
+      newParams.tpPnl = Math.max(0, Number(newParams.tpPnl) || 0);
+      if (newParams.slPnl === 0 && newParams.tpPnl === 0) {
+        showToast('No SL/TP set — this position will only close on exit rules.');
+      }
+    }
+
     setCanvas((prev) => {
       const arr = getZoneArray(prev, editingBlock.zoneKey);
       if (!arr) return prev;
@@ -1619,7 +1880,14 @@ function StrategyContent() {
       return setZoneArray(prev, editingBlock.zoneKey, newArr);
     });
     setEditingBlock(null);
-  }, [editingBlock, editValues]);
+  }, [editingBlock, editValues, showToast]);
+
+  const deleteEditingBlock = useCallback(() => {
+    if (!editingBlock) return;
+    removeBlock(editingBlock.zoneKey, editingBlock.blockId);
+    setEditingBlock(null);
+    showToast('Block removed');
+  }, [editingBlock, removeBlock, showToast]);
 
   // ── Drag & drop handlers (native HTML5 DnD, no library) ──
   const onDropZone = useCallback((e, zoneKey) => {
@@ -1628,8 +1896,11 @@ function StrategyContent() {
     setDragOverZone(null);
     const type = e.dataTransfer.getData('block-type');
     if (!type || !BLOCK_DEFS[type]) return;
-    if (!handleBlockDrop(zoneKey, type)) window.alert(`"${BLOCK_DEFS[type].label}" cannot be placed in this zone.`);
-  }, [handleBlockDrop]);
+    if (!handleBlockDrop(zoneKey, type)) notify({
+      title: 'Block cannot go here',
+      message: `"${BLOCK_DEFS[type].label}" does not fit this zone. Drop it into filters, IF conditions or actions.`,
+    });
+  }, [handleBlockDrop, notify]);
 
   const onDragOverZone = useCallback((e, zoneKey) => {
     e.preventDefault();
@@ -1732,50 +2003,6 @@ function StrategyContent() {
     });
   }, []);
 
-  // ── Coin tagger ──
-  const addCoin = useCallback((raw) => {
-    const c = raw.toUpperCase().trim();
-    setCoinInputVal('');
-    setCoinDropdown([]);
-    setCoinDdIdx(-1);
-    if (!c) return;
-    setCoins((prev) => (prev.includes(c) ? prev : [...prev, c]));
-  }, []);
-
-  const removeCoinAt = useCallback((idx) => {
-    setCoins((prev) => prev.filter((_, i) => i !== idx));
-  }, []);
-
-  function onCoinInputChange(e) {
-    const val = e.target.value;
-    setCoinInputVal(val);
-    const q = val.trim().toUpperCase();
-    if (!q) { setCoinDropdown([]); return; }
-    let matches = COIN_SUGGESTIONS.filter((c) => c.startsWith(q) && !coins.includes(c));
-    if (!matches.length) matches = COIN_SUGGESTIONS.filter((c) => c.includes(q) && !coins.includes(c));
-    if (!coins.includes(q) && q.length >= 3 && !matches.includes(q)) matches = [q, ...matches];
-    setCoinDropdown(matches.slice(0, 10));
-    setCoinDdIdx(-1);
-  }
-
-  function onCoinInputKeyDown(e) {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setCoinDdIdx((i) => Math.min(i + 1, coinDropdown.length - 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setCoinDdIdx((i) => Math.max(i - 1, 0));
-    } else if (e.key === 'Enter' || e.key === ',') {
-      e.preventDefault();
-      if (coinDdIdx >= 0 && coinDropdown[coinDdIdx]) addCoin(coinDropdown[coinDdIdx]);
-      else if (coinInputVal.trim()) addCoin(coinInputVal.trim());
-    } else if (e.key === 'Backspace' && !coinInputVal && coins.length) {
-      setCoins((prev) => prev.slice(0, -1));
-    } else if (e.key === 'Escape') {
-      setCoinDropdown([]);
-    }
-  }
-
   // ── Pine script ──
   const pineScript = useMemo(() => generatePineScript(stratName.trim() || 'My Strategy', canvas), [stratName, canvas]);
 
@@ -1796,180 +2023,6 @@ function StrategyContent() {
     }
   }, [pineScript, showToast]);
 
-  // ── Bot ──
-  const loadBotStats = useCallback(async () => {
-    try {
-      const d = await api.get('/api/strategy/bot/trades');
-      if (!d.ok) return;
-      const today = new Date(); today.setHours(0, 0, 0, 0);
-      const todayTrades = (d.trades || []).filter((t) => t.openedAt && new Date(t.openedAt) >= today);
-      const closed = todayTrades.filter((t) => t.status === 'closed');
-      const wins = closed.filter((t) => (t.pnl || 0) > 0).length;
-      const totalPnl = closed.reduce((s2, t) => s2 + (t.pnl || 0), 0);
-      const winRate = closed.length ? Math.round((wins / closed.length) * 100) : null;
-      setBotStats({
-        tradesToday: todayTrades.length,
-        winRate: winRate !== null ? `${winRate}%` : '—',
-        todayPnl: closed.length ? `${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} USDT` : '—',
-        todayPnlColor: closed.length ? (totalPnl >= 0 ? '#0ecb81' : '#f6465d') : '#e5e9f2',
-      });
-      if (closed.length) {
-        const ddLimit = parseFloat(drawdownLimit) || 50;
-        const loss = Math.min(totalPnl, 0);
-        const lossAbs = Math.abs(loss);
-        const sign = totalPnl >= 0 ? '+' : '-';
-        setDdStatus({
-          text: `Today: ${sign}$${Math.abs(totalPnl).toFixed(2)} / $${ddLimit} limit`,
-          color: totalPnl < 0 && lossAbs >= ddLimit * 0.5 ? '#f6465d' : '#0ecb81',
-        });
-      }
-    } catch { /* ignore */ }
-  }, [drawdownLimit]);
-
-  const loadDiscordToggle = useCallback(async () => {
-    try {
-      const d = await api.get('/api/discord/config');
-      if (d.webhookUrl) { setDiscordRowVisible(true); setDiscordChecked(d.alerts?.strategyBotAlerts !== false); }
-      else setDiscordRowVisible(false);
-    } catch { /* ignore */ }
-  }, []);
-
-  const saveDiscordToggle = useCallback(async (checked) => {
-    setDiscordChecked(checked);
-    try {
-      const cur = await api.get('/api/discord/config').catch(() => ({}));
-      await api.post('/api/discord/config', {
-        webhookUrl: cur.webhookUrl || '',
-        alerts: { ...(cur.alerts || {}), strategyBotAlerts: checked },
-      });
-    } catch { /* ignore */ }
-  }, []);
-
-  const loadDbLogs = useCallback(async (from, to) => {
-    try {
-      let url = '/api/strategy/bot/logs?limit=500';
-      if (from) url += `&from=${encodeURIComponent(from)}`;
-      if (to) url += `&to=${encodeURIComponent(to)}`;
-      const d = await api.get(url);
-      if (d.ok) setLogs(d.logs || []);
-    } catch { /* ignore */ }
-  }, []);
-
-  const applyLogFilter = useCallback(() => {
-    const from = logFilterFrom ? new Date(logFilterFrom).toISOString() : null;
-    const to = logFilterTo ? new Date(logFilterTo).toISOString() : null;
-    loadDbLogs(from, to);
-  }, [logFilterFrom, logFilterTo, loadDbLogs]);
-
-  const clearLogFilter = useCallback(() => {
-    setLogFilterFrom('');
-    setLogFilterTo('');
-    loadDbLogs();
-  }, [loadDbLogs]);
-
-  const clearAllLogs = useCallback(async () => {
-    if (!window.confirm('Clear ALL bot logs from the database? This cannot be undone.')) return;
-    try {
-      const d = await api.del('/api/strategy/bot/logs');
-      if (d.ok) setLogs([]);
-    } catch { /* ignore */ }
-  }, []);
-
-  const openBotModal = useCallback(() => {
-    setBotModalOpen(true);
-    loadBotStats();
-    loadDiscordToggle();
-    loadDbLogs();
-  }, [loadBotStats, loadDiscordToggle, loadDbLogs]);
-
-  const startBotClick = useCallback(async () => {
-    if (!botSelId) { window.alert('Please select a strategy to run.'); return; }
-    try {
-      const d = await api.post(`/api/strategy/${botSelId}/activate`);
-      if (!d.ok) { window.alert('Failed to start bot: ' + (d.error || d.message || 'Unknown')); return; }
-      setBotActive(true);
-      setBotStrategyId(botSelId);
-      showToast('Bot started ✓');
-      loadAllTrades();
-      fetchBotStatus();
-      loadStrategies();
-    } catch (e) { window.alert('Error: ' + e.message); }
-  }, [botSelId, loadAllTrades, fetchBotStatus, loadStrategies, showToast]);
-
-  const stopBotClick = useCallback(async () => {
-    if (!botStrategyId) return;
-    try {
-      const d = await api.post(`/api/strategy/${botStrategyId}/stop`);
-      if (!d.ok) { window.alert('Failed to stop bot: ' + (d.error || 'Unknown')); return; }
-      setBotActive(false);
-      setBotStrategyId(null);
-      showToast('Bot stopped');
-      loadStrategies();
-    } catch (e) { window.alert('Error: ' + e.message); }
-  }, [botStrategyId, loadStrategies, showToast]);
-
-  const closeBotTrade = useCallback(async (tradeId) => {
-    if (!window.confirm('Close this position now? A market close order will be placed immediately.')) return;
-    try {
-      const d = await api.post(`/api/strategy/close-trade/${tradeId}`);
-      if (d.ok) loadAllTrades();
-      else window.alert('Failed to close: ' + (d.error || 'Unknown error'));
-    } catch (e) { window.alert('Error: ' + e.message); }
-  }, [loadAllTrades]);
-
-  const clearTradeHistory = useCallback(async () => {
-    if (!window.confirm('This will permanently delete all closed trade history for all strategies.\nOpen trades will NOT be deleted.\n\nAre you sure?')) return;
-    try {
-      const d = await api.del('/api/strategy/trades/clear');
-      if (d.ok) {
-        let msg = `Cleared ${d.deleted} trade(s).`;
-        if (d.openSkipped > 0) msg += ` ${d.openSkipped} open trade(s) were not cleared.`;
-        showToast(msg);
-        loadAllTrades();
-      } else window.alert('Failed to clear: ' + (d.error || 'Unknown error'));
-    } catch (e) { window.alert('Error: ' + e.message); }
-  }, [loadAllTrades, showToast]);
-
-  // ── Trade history derived state ──
-  const strategyFilterOptions = useMemo(() => {
-    const seen = new Set();
-    const opts = [{ id: 'all', name: 'All Strategies' }];
-    allTrades.forEach((t) => {
-      if (!seen.has(t.strategyId)) {
-        seen.add(t.strategyId);
-        const strat = strategies.find((s) => s._id === t.strategyId);
-        opts.push({ id: t.strategyId, name: strat?.name || t.strategyId?.slice(-6) || '?' });
-      }
-    });
-    return opts;
-  }, [allTrades, strategies]);
-
-  const filteredTrades = useMemo(() => {
-    let list = [...allTrades];
-    if (filterStrategy !== 'all') list = list.filter((t) => t.strategyId === filterStrategy);
-    if (filterDir !== 'all') list = list.filter((t) => (t.side || '').toLowerCase() === filterDir);
-    if (filterStatus !== 'all') list = list.filter((t) => t.status === filterStatus);
-    if (sortPnl === 'high') list.sort((a, b) => (b.pnl || 0) - (a.pnl || 0));
-    else if (sortPnl === 'low') list.sort((a, b) => (a.pnl || 0) - (b.pnl || 0));
-    return list;
-  }, [allTrades, filterStrategy, filterDir, filterStatus, sortPnl]);
-
-  const pagedTrades = useMemo(() => filteredTrades.slice((tradePage - 1) * 10, tradePage * 10), [filteredTrades, tradePage]);
-
-  const histSummary = useMemo(() => {
-    const closed = filteredTrades.filter((t) => t.status === 'closed');
-    const wins = closed.filter((t) => (t.pnl || 0) > 0).length;
-    const totalPnl = closed.reduce((a, t) => a + (t.pnl || 0), 0);
-    const winRate = closed.length ? Math.round((wins / closed.length) * 100) : 0;
-    return {
-      winRate,
-      winColor: wins > closed.length / 2 ? 'green' : 'red',
-      pnlStr: `${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} USDT`,
-      pnlColor: totalPnl >= 0 ? 'green' : 'red',
-    };
-  }, [filteredTrades]);
-
-  const runningStrategyName = strategies.find((s) => s._id === botStrategyId)?.name || '—';
   const blocksByCategory = useMemo(() => {
     const map = {};
     LIB_CATEGORIES.forEach((cat) => {
@@ -1977,6 +2030,122 @@ function StrategyContent() {
     });
     return map;
   }, []);
+
+  // Library search + category filter (mirrors the design-v3 block library).
+  const visibleLibrary = useMemo(() => {
+    const q = blockSearch.trim().toLowerCase();
+    return LIB_CATEGORIES
+      .map((cat) => ({
+        cat,
+        items: (blocksByCategory[cat] || []).filter(([, def]) => {
+          if (libCategory !== 'ALL' && cat !== libCategory) return false;
+          if (!q) return true;
+          return def.label.toLowerCase().includes(q) || cat.toLowerCase().includes(q);
+        }),
+      }))
+      .filter((group) => group.items.length > 0);
+  }, [blocksByCategory, blockSearch, libCategory]);
+
+  // Derived inspector data — read-only summaries of the canvas.
+  const summary = useMemo(() => flattenCanvas(canvas), [canvas]);
+  const entryBlock = useMemo(() => findEntryBlock(summary.actions), [summary]);
+
+  const risk = useMemo(() => {
+    if (!entryBlock) {
+      return {
+        direction: '—', margin: '—', leverage: '—', sl: '—', tp: '—', rr: '—',
+      };
+    }
+    const p = entryBlock.params || {};
+    const sl = Math.max(0, Number(p.slPnl) || 0);
+    const tp = Math.max(0, Number(p.tpPnl) || 0);
+    const atrStop = p.stopMode === 'atr';
+    return {
+      direction: p.direction === 'short' ? 'Short' : 'Long',
+      margin: p.sizeType === 'fixed_usdt' ? `${p.sizeValue ?? 0} USDT` : `${p.sizeValue ?? 0}%`,
+      leverage: `${Math.max(1, Number(p.leverage) || 1)}x`,
+      sl: atrStop
+        ? `${Number(p.atrMult) || 2}×ATR`
+        : (sl > 0 ? `-${sl} USDT` : '—'),
+      tp: tp > 0 ? `+${tp} USDT` : '—',
+      rr: sl > 0 && tp > 0 ? `1 : ${(tp / sl).toFixed(1)}` : '—',
+    };
+  }, [entryBlock]);
+
+  const health = useMemo(() => {
+    const p = entryBlock?.params || {};
+    const hasStop = Number(p.slPnl) > 0 || p.stopMode === 'atr';
+    const marketCount = parseCoins(coinsText).length;
+    const items = [
+      {
+        key: 'entry',
+        label: 'Entry action',
+        ok: Boolean(entryBlock),
+        hint: entryBlock ? 'Enter Position is in a THEN zone.' : 'Add Enter Position to a THEN zone.',
+      },
+      {
+        key: 'trigger',
+        label: 'Entry trigger',
+        ok: summary.conditions.length > 0,
+        hint: summary.conditions.length > 0
+          ? `${summary.conditions.length} condition${summary.conditions.length === 1 ? '' : 's'} set.`
+          : 'Drop a condition into an IF block.',
+      },
+      {
+        key: 'risk',
+        label: 'Risk management',
+        ok: hasStop || summary.exits.length > 0,
+        hint: hasStop || summary.exits.length > 0
+          ? 'Stop, target or exit rule defined.'
+          : 'Set SL/TP or add an exit condition.',
+      },
+      {
+        key: 'markets',
+        label: 'Markets',
+        ok: marketCount > 0,
+        hint: marketCount > 0
+          ? `${marketCount} pair${marketCount === 1 ? '' : 's'} configured.`
+          : 'No pairs configured for this strategy.',
+      },
+    ];
+    const passed = items.filter((item) => item.ok).length;
+    const pct = Math.round((passed / items.length) * 100);
+    let title = 'Ready to run';
+    let text = 'Entry, risk and markets are configured. Save and backtest it.';
+    if (passed === 0) {
+      title = "Let's get started";
+      text = 'Add an entry action to begin building your strategy.';
+    } else if (passed < items.length) {
+      title = 'Almost there';
+      text = 'Finish the remaining checks before running this strategy.';
+    }
+    return { items, passed, total: items.length, pct, title, text };
+  }, [entryBlock, summary, coinsText]);
+
+  // "/" focuses the block search, like the prototype.
+  useEffect(() => {
+    function onKey(e) {
+      if (e.key !== '/') return;
+      const target = e.target;
+      if (target instanceof HTMLElement
+        && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
+          || target.tagName === 'SELECT' || target.isContentEditable)) return;
+      e.preventDefault();
+      blockSearchRef.current?.focus();
+    }
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Escape closes the block editor, like the design-v3 modal.
+  useEffect(() => {
+    if (!editingBlock) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setEditingBlock(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [editingBlock]);
 
   function handleLibraryBlockClick(type) {
     // Tap/click is a fallback to dragging: pick the destination zone from a
@@ -1986,20 +2155,25 @@ function StrategyContent() {
 
   return (
     <div className="strat-page">
-      {/* ── Top bar ── */}
-      <div className="strat-topbar">
-        <div className="strat-topbar-left">
-          <span className="strat-page-title">Strategy Builder</span>
-          <input
-            className="strat-name-input"
-            type="text"
-            placeholder="Untitled Strategy"
-            maxLength={60}
-            value={stratName}
-            onChange={(e) => setStratName(e.target.value)}
-          />
+      {/* ── Toolbar ── */}
+      <div className="strat-toolbar">
+        <div className="strat-name-wrap">
+          <span className="strat-eyebrow">STRATEGY</span>
+          <div className="strat-name-line">
+            <input
+              className="strat-name-input"
+              type="text"
+              placeholder="Untitled Strategy"
+              maxLength={60}
+              value={stratName}
+              onChange={(e) => setStratName(e.target.value)}
+            />
+            <span className={`strat-draft-pill${currentStrategyId ? ' saved' : ''}`}>
+              {currentStrategyId ? 'Saved' : 'Draft'}
+            </span>
+          </div>
         </div>
-        <div className="strat-topbar-right">
+        <div className="strat-actions">
           <select
             className="strat-load-sel"
             value={currentStrategyId || ''}
@@ -2007,183 +2181,255 @@ function StrategyContent() {
           >
             <option value="">Switch Strategy…</option>
             {strategies.map((s) => (
-              <option key={s._id} value={s._id}>{s.name}{s.isActive ? ' 🟢' : ''}</option>
+              <option key={s._id} value={s._id}>{s.name}</option>
             ))}
           </select>
-          <button type="button" className="strat-btn primary" onClick={stratNew}>+ New</button>
-          <button type="button" className="strat-btn accent" onClick={stratSave}><i className="fa-solid fa-floppy-disk" /> Save</button>
-          <button type="button" className="strat-btn accent" onClick={() => setPineOpen(true)}><i className="fa-solid fa-code" /> Pine Script</button>
-          <button type="button" className="strat-btn accent" onClick={openBotModal}><i className="fa-solid fa-robot" /> Bot</button>
-          {currentStrategyId && <button type="button" className="strat-btn danger" onClick={stratDelete}>Delete</button>}
+          <button type="button" className="strat-btn ghost" onClick={stratNew}>
+            <i className="fa-solid fa-plus" /> New
+          </button>
+          <button type="button" className="strat-btn ghost" onClick={openBacktest}>
+            <i className="fa-solid fa-flask" /> Backtest
+          </button>
+          <button type="button" className="strat-btn ghost" onClick={() => setPineOpen(true)}>
+            <i className="fa-solid fa-code" /> Pine
+          </button>
+          <button type="button" className="strat-btn primary" onClick={stratSave}>
+            <i className="fa-solid fa-floppy-disk" /> Save
+          </button>
+          {currentStrategyId && (
+            <button type="button" className="strat-btn danger-ghost" onClick={stratDelete}>
+              <i className="fa-regular fa-trash-can" /> Delete
+            </button>
+          )}
         </div>
       </div>
+
+      {legacyNotice && (
+        <div className="strat-legacy-notice" role="status">
+          <span>
+            <strong>Block model updated.</strong> Legacy entry / SL / TP / size blocks were merged into
+            {' '}<b>Enter Position</b>. Set your stop and target in PnL (USDT), then save.
+          </span>
+          <button type="button" onClick={() => setLegacyNotice(false)} aria-label="Dismiss">✕</button>
+        </div>
+      )}
 
       {/* ── 3-column builder ── */}
       <div className="strat-builder">
         {/* LEFT: Block library */}
-        <div className="strat-lib-outer">
+        <aside className="strat-lib-outer">
           <div className="strat-lib-heading">
-            Blocks <span className="strat-lib-hint">drag or click</span>
+            <div>
+              <span className="strat-eyebrow">BLOCK LIBRARY</span>
+              <h2>Building blocks</h2>
+            </div>
+            <span className="strat-lib-count">{Object.keys(BLOCK_DEFS).length}</span>
           </div>
-          <div className="strat-library">
-            {LIB_CATEGORIES.map((cat) => (
-              <Fragment key={cat}>
-                <div className={`strat-lib-cat${collapsedCats.has(cat) ? ' collapsed' : ''}`} onClick={() => toggleCat(cat)}>
-                  {cat}<span className="cat-arrow">▾</span>
-                </div>
-                {!collapsedCats.has(cat) && blocksByCategory[cat].map(([type, def]) => (
-                  <div
-                    key={type}
-                    className="strat-lib-block"
-                    draggable
-                    title="Drag into a zone, or click to choose one"
-                    onDragStart={(e) => { e.dataTransfer.setData('block-type', type); e.dataTransfer.effectAllowed = 'copy'; }}
-                    onClick={() => handleLibraryBlockClick(type)}
-                  >
-                    <span className="blk-icon">{def.icon}</span>{def.label}
-                  </div>
-                ))}
-              </Fragment>
+
+          <div className="strat-search">
+            <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
+            <input
+              ref={blockSearchRef}
+              type="search"
+              placeholder="Search blocks…"
+              aria-label="Search blocks"
+              value={blockSearch}
+              onChange={(e) => setBlockSearch(e.target.value)}
+            />
+            <kbd>/</kbd>
+          </div>
+
+          <div className="strat-cat-filter">
+            {['ALL', ...LIB_CATEGORIES].map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                className={`strat-cat-pill${libCategory === cat ? ' active' : ''}`}
+                onClick={() => setLibCategory(cat)}
+              >
+                {cat === 'ALL' ? 'All' : cat}
+              </button>
             ))}
           </div>
-        </div>
+
+          <div className="strat-library">
+            {visibleLibrary.length === 0 && (
+              <div className="strat-lib-empty">No blocks match “{blockSearch}”.</div>
+            )}
+            {visibleLibrary.map(({ cat, items }) => {
+              const collapsed = collapsedCats.has(cat) && !blockSearch.trim();
+              return (
+                <Fragment key={cat}>
+                  <div className={`strat-lib-cat${collapsed ? ' collapsed' : ''}`} onClick={() => toggleCat(cat)}>
+                    {cat}<span className="cat-arrow">▾</span>
+                  </div>
+                  {!collapsed && items.map(([type, def]) => (
+                    <div
+                      key={type}
+                      className="strat-lib-block"
+                      draggable
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Add ${def.label} block`}
+                      title="Drag into a zone, or click to choose one"
+                      onDragStart={(e) => { e.dataTransfer.setData('block-type', type); e.dataTransfer.effectAllowed = 'copy'; }}
+                      onClick={() => handleLibraryBlockClick(type)}
+                      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleLibraryBlockClick(type); } }}
+                    >
+                      <span className="blk-icon">{def.icon}</span>
+                      <span className="blk-label">{def.label}</span>
+                    </div>
+                  ))}
+                </Fragment>
+              );
+            })}
+          </div>
+
+          <div className="strat-lib-foot">
+            <i className="fa-regular fa-lightbulb" aria-hidden="true" />
+            <span>Drag onto the canvas, or click a block to choose a zone.</span>
+          </div>
+        </aside>
 
         {/* CENTER: Canvas */}
-        <div className="strat-canvas">
-          <div className="strat-zone strat-zone-filters">
-            <div className="strat-zone-header">
-              <span className="zh-emoji"><i className="fa-solid fa-filter" /></span> Filters
-              <small style={{ color: '#4a5568', fontWeight: 500, fontSize: '0.68rem', marginLeft: 'auto' }}>All must pass before IF blocks run</small>
+        <section className="strat-canvas-panel">
+          <div className="strat-canvas-toolbar">
+            <div className="strat-canvas-title">
+              <span className="strat-canvas-dot" aria-hidden="true" />
+              <strong>Strategy logic</strong>
+              <span>Filters → IF → Actions</span>
             </div>
-            <div
-              className={`strat-zone-drop${dragOverZone === 'filters' ? ' drag-over' : ''}`}
-              onDragOver={(e) => onDragOverZone(e, 'filters')}
-              onDragLeave={() => onDragLeaveZone('filters')}
-              onDrop={(e) => onDropZone(e, 'filters')}
-            >
-              {canvas.filters.length === 0
-                ? <div className="strat-zone-empty">Drag filter blocks here</div>
-                : canvas.filters.map((blk, idx) => (
-                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="filters" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
-                ))}
+            <div className="strat-canvas-tools">
+              <button
+                type="button"
+                className="strat-tool-btn"
+                title="Clear canvas"
+                aria-label="Clear canvas"
+                onClick={clearCanvas}
+              >
+                <i className="fa-regular fa-trash-can" />
+              </button>
             </div>
           </div>
 
-          <div className="strat-zone-arrow">↓</div>
-
-          <div className="strat-zone strat-zone-botcfg">
-            <div className="strat-zone-header"><span className="zh-emoji">⚙</span> Bot Settings</div>
-            <div className="bot-settings-row" style={{ padding: '0.75rem' }}>
-              <div className="bot-field" style={{ flex: 2, minWidth: 200 }}>
-                <label>Coins</label>
-                <div className="strat-coins-wrap">
-                  <div className="coins-tagger" onClick={() => coinInputRef.current?.focus()}>
-                    {coins.map((c, i) => (
-                      <span className="ct-chip" key={c}>
-                        {c}
-                        <button type="button" className="ct-chip-x" tabIndex={-1} onMouseDown={(e) => { e.preventDefault(); removeCoinAt(i); }}>✕</button>
-                      </span>
-                    ))}
-                    <input
-                      ref={coinInputRef}
-                      className="ct-type"
-                      type="text"
-                      placeholder="Add coin…"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={coinInputVal}
-                      onChange={onCoinInputChange}
-                      onKeyDown={onCoinInputKeyDown}
-                      onBlur={() => setTimeout(() => setCoinDropdown([]), 150)}
-                    />
-                  </div>
-                  {coinDropdown.length > 0 && (
-                    <div className="ct-dropdown" style={{ display: 'block' }}>
-                      {coinDropdown.map((c, i) => (
-                        <div key={c} className={`ct-dd-item${i === coinDdIdx ? ' ct-active' : ''}`} onMouseDown={(e) => { e.preventDefault(); addCoin(c); }}>{c}</div>
-                      ))}
-                    </div>
-                  )}
-                </div>
+          <div className="strat-canvas">
+            <div className="strat-zone strat-zone-filters">
+              <div className="strat-zone-header">
+                <span className="zh-emoji"><i className="fa-solid fa-filter" /></span> Filters
+                <span className="strat-zone-hint">All must pass before IF blocks run</span>
               </div>
-              <div className="bot-field">
-                <label>Check Every</label>
-                <select className="strat-tf-sel" value={scanInterval} onChange={(e) => setScanInterval(e.target.value)}>
-                  {SCAN_INTERVALS.map((item) => (
-                    <option key={item.value} value={item.value}>{item.label}</option>
+              <div
+                className={`strat-zone-drop${dragOverZone === 'filters' ? ' drag-over' : ''}`}
+                onDragOver={(e) => onDragOverZone(e, 'filters')}
+                onDragLeave={() => onDragLeaveZone('filters')}
+                onDrop={(e) => onDropZone(e, 'filters')}
+              >
+                {canvas.filters.length === 0
+                  ? <div className="strat-zone-empty">Drag filter blocks here</div>
+                  : canvas.filters.map((blk, idx) => (
+                    <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="filters" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
                   ))}
-                </select>
-                <div style={{ fontSize: '0.7rem', color: '#6b7897', marginTop: '0.3rem', lineHeight: 1.4 }}>
-                  How often to check for a new candle close. Restart the bot after changing.
-                </div>
               </div>
-              <div className="bot-field">
-                <label>Exchange</label>
-                <select className="strat-tf-sel" value={exchange} onChange={(e) => setExchange(e.target.value)}>
-                  <option value="bybit">Bybit</option>
-                  <option value="binance">Binance Futures</option>
-                </select>
-                {exchange === 'binance' && binanceStatus && (
-                  <div style={{
-                    fontSize: '0.7rem',
-                    marginTop: '0.3rem',
-                    color: binanceStatus.connected ? '#4ade80' : '#f59e0b',
-                    lineHeight: 1.4,
-                  }}>
-                    {binanceStatus.connected
-                      ? `Connected · ${binanceStatus.testnet ? 'Demo' : 'Live'} · Futures`
-                      : 'Binance not connected — bot will run alert-only'}
+            </div>
+
+            <div className="strat-zone-arrow">↓</div>
+
+            <IfChain
+              blocks={canvas.ifBlocks}
+              parentId={null}
+              depth={1}
+              dragOverZone={dragOverZone}
+              onDragOverZone={onDragOverZone}
+              onDragLeaveZone={onDragLeaveZone}
+              onDropZone={onDropZone}
+              onRemoveBlock={removeBlock}
+              onToggleOperator={toggleOperator}
+              onEditBlock={openBlockEdit}
+              onRemoveIf={removeIfBlock}
+              onAddElseIf={addElseIf}
+              onAddElse={addElse}
+              onIfTimeframeChange={setIfTimeframe}
+            />
+
+            <div className="strat-zone strat-zone-exit">
+              <div className="strat-zone-header">
+                <span className="zh-emoji">🚪</span> Exit Conditions
+                <span className="strat-zone-hint">Optional — closes the position when met</span>
+              </div>
+              <div
+                className={`strat-zone-drop${dragOverZone === 'exit' ? ' drag-over' : ''}`}
+                onDragOver={(e) => onDragOverZone(e, 'exit')}
+                onDragLeave={() => onDragLeaveZone('exit')}
+                onDrop={(e) => onDropZone(e, 'exit')}
+              >
+                {canvas.exitConditions.length === 0
+                  ? <div className="strat-zone-empty">Drag condition blocks here</div>
+                  : canvas.exitConditions.map((blk, idx) => (
+                    <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="exit" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
+                  ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="strat-canvas-status">
+            <span>
+              <i className="fa-solid fa-circle-check" />
+              <strong>{health.passed === health.total ? 'All rules valid' : `${health.passed} of ${health.total} checks ready`}</strong>
+            </span>
+            <span><i className="fa-solid fa-keyboard" /> Drag to add · Click a block to edit</span>
+          </div>
+        </section>
+
+        {/* RIGHT: Strategy inspector */}
+        <aside className="strat-inspector">
+          <div className="strat-inspector-head">
+            <span className="strat-eyebrow">OVERVIEW</span>
+            <h2>Strategy health</h2>
+          </div>
+
+          <div className="strat-health-card">
+            <div className="strat-health-ring" style={{ '--pct': `${health.pct}` }}>
+              <span>{health.pct}%</span>
+            </div>
+            <div className="strat-health-copy">
+              <strong>{health.title}</strong>
+              <p>{health.text}</p>
+            </div>
+          </div>
+
+          <div className="strat-inspector-card">
+            <div className="strat-card-title">
+              <span><i className="fa-solid fa-shield-halved" /> Risk preview</span>
+              <span className="strat-mini-pill">Paper</span>
+            </div>
+            <div className="strat-risk-grid">
+              <div><span>Direction</span><strong>{risk.direction}</strong></div>
+              <div><span>Margin</span><strong>{risk.margin}</strong></div>
+              <div><span>Leverage</span><strong>{risk.leverage}</strong></div>
+              <div><span>Stop loss</span><strong>{risk.sl}</strong></div>
+              <div><span>Take profit</span><strong>{risk.tp}</strong></div>
+              <div><span>R : R</span><strong>{risk.rr}</strong></div>
+            </div>
+          </div>
+
+          <div className="strat-inspector-card">
+            <div className="strat-card-title">
+              <span><i className="fa-solid fa-list-check" /> Validation</span>
+              <span className="strat-mini-pill">{health.passed} / {health.total}</span>
+            </div>
+            <ul className="strat-checklist">
+              {health.items.map((item) => (
+                <li key={item.key} className={item.ok ? 'ok' : 'todo'}>
+                  <i className={`fa-solid ${item.ok ? 'fa-circle-check' : 'fa-circle'}`} />
+                  <div>
+                    <strong>{item.label}</strong>
+                    <span>{item.hint}</span>
                   </div>
-                )}
-              </div>
-              <div className="bot-field">
-                <label>Max Trades / Day</label>
-                <input className="strat-cfg-input" type="number" min={1} max={20} value={maxTrades} onChange={(e) => setMaxTrades(e.target.value)} />
-              </div>
-              <div className="bot-field">
-                <label>Daily Drawdown Limit (USDT)</label>
-                <input className="strat-cfg-input" type="number" min={1} placeholder="e.g. 50" value={drawdownLimit} onChange={(e) => setDrawdownLimit(e.target.value)} />
-                <div style={{ fontSize: '0.72rem', marginTop: '0.3rem', color: ddStatus.color, minHeight: '1rem' }}>{ddStatus.text}</div>
-              </div>
-            </div>
+                </li>
+              ))}
+            </ul>
           </div>
-
-          <IfChain
-            blocks={canvas.ifBlocks}
-            parentId={null}
-            depth={1}
-            dragOverZone={dragOverZone}
-            onDragOverZone={onDragOverZone}
-            onDragLeaveZone={onDragLeaveZone}
-            onDropZone={onDropZone}
-            onRemoveBlock={removeBlock}
-            onToggleOperator={toggleOperator}
-            onEditBlock={openBlockEdit}
-            onRemoveIf={removeIfBlock}
-            onAddElseIf={addElseIf}
-            onAddElse={addElse}
-            onIfTimeframeChange={setIfTimeframe}
-          />
-
-          <div className="strat-zone strat-zone-exit" style={{ marginTop: '0.5rem' }}>
-            <div className="strat-zone-header">
-              <span className="zh-emoji">🚪</span> Exit Conditions
-              <small style={{ color: '#4a5568', fontWeight: 500, fontSize: '0.68rem', marginLeft: 'auto' }}>Optional — closes open position when met</small>
-            </div>
-            <div
-              className={`strat-zone-drop${dragOverZone === 'exit' ? ' drag-over' : ''}`}
-              onDragOver={(e) => onDragOverZone(e, 'exit')}
-              onDragLeave={() => onDragLeaveZone('exit')}
-              onDrop={(e) => onDropZone(e, 'exit')}
-            >
-              {canvas.exitConditions.length === 0
-                ? <div className="strat-zone-empty">Drag condition blocks here</div>
-                : canvas.exitConditions.map((blk, idx) => (
-                  <BlockCard key={blk.id} block={blk} idx={idx} zoneKey="exit" onRemove={removeBlock} onToggleOp={toggleOperator} onEdit={openBlockEdit} />
-                ))}
-            </div>
-          </div>
-        </div>
+        </aside>
 
         {/* MOBILE block library */}
         <div className="mobile-lib-panel">
@@ -2208,53 +2454,146 @@ function StrategyContent() {
       {editingBlock && (() => {
         const def = BLOCK_DEFS[editingBlock.type];
         if (!def) return null;
-        const allActions = canvas.ifBlocks.flatMap((b) => b.actions);
-        const slBlk = allActions.find((b) => b.type === 'STOP_LOSS');
-        const tpBlk = allActions.find((b) => b.type === 'TAKE_PROFIT');
-        const bothRR = (editingBlock.type === 'STOP_LOSS' || editingBlock.type === 'TAKE_PROFIT')
-          && slBlk?.params?.type === 'rr' && tpBlk?.params?.type === 'rr';
+        const isEntry = editingBlock.type === 'ENTER_POSITION';
+        const sizeVal = Math.max(0, Number(editValues.sizeValue) || 0);
+        const leverage = Math.max(1, Math.min(125, Number(editValues.leverage) || 1));
+        const isPct = editValues.sizeType !== 'fixed_usdt';
+        const slVal = Math.max(0, Number(editValues.slPnl) || 0);
+        const tpVal = Math.max(0, Number(editValues.tpPnl) || 0);
+        const notional = isPct ? null : sizeVal * leverage;
+        const atrStop = editValues.stopMode === 'atr';
+        const atrMult = Math.max(0.1, Number(editValues.atrMult) || 2);
+        const atrPeriod = Math.max(1, Math.round(Number(editValues.atrPeriod) || 20));
+        const stopPct = !atrStop && notional > 0 && slVal > 0 ? (slVal / notional) * 100 : null;
+        const tone = CATEGORY_TONES[def.category] || 'blue';
+        const categoryIcon = CATEGORY_ICONS[def.category] || 'fa-cube';
+        const previewParams = { ...def.defaults, ...editValues };
+        let previewSummary = def.label;
+        try {
+          previewSummary = def.summary(previewParams) || def.label;
+        } catch { /* keep the label as a fallback */ }
+        const previewStats = def.params.slice(0, 4).map((p) => {
+          const raw = editValues[p.key];
+          if (p.type === 'select') {
+            const option = p.options.find((opt) => (typeof opt === 'object' ? opt.value : opt) === raw);
+            return {
+              label: p.label,
+              value: option && typeof option === 'object' ? option.label : (raw ?? '—'),
+            };
+          }
+          return { label: p.label, value: raw === '' || raw == null ? '—' : raw };
+        });
         return (
           <div className="strat-modal-bg open">
-            <div className="strat-modal">
-              <button type="button" className="strat-modal-close" onClick={() => setEditingBlock(null)}>✕</button>
-              <h3>Edit — {def.label}</h3>
-              <div>
-                {def.params.map((p) => {
-                  const isSignalLevel = p.key === 'value'
-                    && (editingBlock.type === 'STOP_LOSS' || editingBlock.type === 'TAKE_PROFIT')
-                    && editValues.type === 'signal';
-                  if (isSignalLevel) return null;
-                  return (
-                    <div className="strat-field" key={p.key}>
+            <div className="strat-modal strat-edit-modal" role="dialog" aria-modal="true" aria-labelledby="stratEditTitle">
+              <header className="strat-modal-head">
+                <div className="strat-modal-title">
+                  <span className={`strat-modal-icon tone-${tone}`}>
+                    <i className={`fa-solid ${categoryIcon}`} />
+                  </span>
+                  <div>
+                    <span className="strat-eyebrow">{def.category}</span>
+                    <h2 id="stratEditTitle">{def.label}</h2>
+                  </div>
+                </div>
+                <button type="button" className="strat-modal-x" onClick={() => setEditingBlock(null)} aria-label="Close">
+                  <i className="fa-solid fa-xmark" />
+                </button>
+              </header>
+
+              <div className="strat-modal-body">
+                <div className="strat-form-grid">
+                  {def.params.map((p, index) => (
+                    <div className="strat-field" style={{ '--i': index }} key={p.key}>
                       <label>{p.label}</label>
                       {p.type === 'select' ? (
-                        <select value={editValues[p.key] ?? ''} onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}>
-                          {p.options.map((opt) => <option key={opt} value={opt}>{opt}</option>)}
-                        </select>
+                        <div className="strat-select-wrap">
+                          <select
+                            aria-label={p.label}
+                            value={editValues[p.key] ?? ''}
+                            autoFocus={index === 0}
+                            onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}
+                          >
+                            {p.options.map((opt) => {
+                              const value = typeof opt === 'object' ? opt.value : opt;
+                              const label = typeof opt === 'object' ? opt.label : opt;
+                              return <option key={value} value={value}>{label}</option>;
+                            })}
+                          </select>
+                          <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+                        </div>
                       ) : (
                         <input
+                          aria-label={p.label}
                           type={p.type || 'text'}
                           min={p.min}
                           max={p.max}
                           step={p.step}
                           placeholder={p.placeholder}
                           value={editValues[p.key] ?? ''}
+                          autoFocus={index === 0}
                           onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}
                         />
                       )}
+                      {p.help && <div className="strat-field-help">{p.help}</div>}
                     </div>
-                  );
-                })}
-                {bothRR && (
-                  <div style={{ background: '#7c3b00', color: '#fbd38d', padding: '8px 10px', borderRadius: '6px', marginTop: '10px', fontSize: '12px', lineHeight: 1.4 }}>
-                    ⚠️ Both SL and TP are set to RR — they reference each other and neither can be calculated. Set either SL or TP as Price Offset first, then use RR on the other. Recommended: SL = Price Offset, TP = RR.
+                  ))}
+                </div>
+
+                {isEntry && (
+                  <div className="strat-entry-note">
+                    <i className="fa-solid fa-circle-info" />
+                    <span>
+                      {atrStop
+                        ? `Stop distance = ${atrMult}×ATR(${atrPeriod}), recalculated on every signal.`
+                        : 'SL/TP are converted to price levels from the final position size.'}
+                    </span>
+                  </div>
+                )}
+                {stopPct != null && stopPct < 0.15 && (
+                  <div className="strat-entry-warning">
+                    <i className="fa-solid fa-triangle-exclamation" />
+                    <span>Very tight stop: {stopPct.toFixed(2)}% of notional. It can trigger inside a single candle — increase the SL or reduce leverage/size.</span>
                   </div>
                 )}
               </div>
-              <div className="strat-modal-btns">
-                <button type="button" className="strat-btn primary" style={{ flex: 1 }} onClick={applyBlockEdit}>Apply</button>
-                <button type="button" className="strat-btn" style={{ flex: 1 }} onClick={() => setEditingBlock(null)}>Cancel</button>
+
+              <div className="strat-modal-preview">
+                <div className="strat-preview-label">
+                  <i className="fa-solid fa-wand-magic-sparkles" /> Live preview
+                </div>
+                <div className="strat-preview-rule">
+                  <span className="strat-preview-chip">{def.label}</span>
+                  <strong>{previewSummary}</strong>
+                </div>
+                <div className="strat-preview-stats">
+                  {isEntry ? (
+                    <>
+                      <div><span>Margin</span><strong>{isPct ? `${sizeVal}% of equity` : `${sizeVal} USDT`}</strong></div>
+                      <div><span>Notional</span><strong>{isPct ? `${sizeVal}% × equity × ${leverage}x` : `${(sizeVal * leverage).toFixed(2)} USDT`}</strong></div>
+                      <div><span>Stop loss</span><strong>{atrStop ? `${atrMult}×ATR` : (slVal > 0 ? `-${slVal} USDT` : 'None')}</strong></div>
+                      <div><span>Take profit</span><strong>{tpVal > 0 ? `+${tpVal} USDT` : 'None'}</strong></div>
+                    </>
+                  ) : previewStats.map((stat) => (
+                    <div key={stat.label}>
+                      <span>{stat.label}</span>
+                      <strong>{String(stat.value)}</strong>
+                    </div>
+                  ))}
+                </div>
               </div>
+
+              <footer className="strat-modal-foot">
+                <button type="button" className="strat-btn danger-ghost" onClick={deleteEditingBlock}>
+                  <i className="fa-regular fa-trash-can" /> Delete block
+                </button>
+                <div className="strat-modal-foot-right">
+                  <button type="button" className="strat-btn ghost" onClick={() => setEditingBlock(null)}>Cancel</button>
+                  <button type="button" className="strat-btn primary" onClick={applyBlockEdit}>
+                    <i className="fa-solid fa-check" /> Apply changes
+                  </button>
+                </div>
+              </footer>
             </div>
           </div>
         );
@@ -2288,148 +2627,64 @@ function StrategyContent() {
             <pre className="strat-pine-out">{pineScript}</pre>
             <div className="pine-modal-ftr">
               <button type="button" className="strat-btn" onClick={copyPine}>Copy</button>
-              <button type="button" className="strat-btn" onClick={() => window.open('https://www.tradingview.com/pine-editor/', '_blank')}>TradingView ↗</button>
+              <button type="button" className="strat-btn" onClick={() => window.open('https://www.tradingview.com/chart/', '_blank')}>TradingView ↗</button>
               <button type="button" className="strat-btn" onClick={() => setPineOpen(false)}>Close</button>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── Bot Modal ── */}
-      {botModalOpen && (
-        <div className="strat-modal-bg open" id="botModal">
-          <div className="strat-modal">
-            <div className="bot-modal-hdr">
-              <div className="bot-modal-tabs">
-                <button type="button" className={`bot-modal-tab${botTab === 'controls' ? ' active' : ''}`} onClick={() => setBotTab('controls')}>Bot Controls</button>
-                <button type="button" className={`bot-modal-tab${botTab === 'history' ? ' active' : ''}`} onClick={() => setBotTab('history')}>Trade History</button>
-              </div>
-              <button type="button" className="bot-modal-close" onClick={() => setBotModalOpen(false)}>✕</button>
-            </div>
-
-            <div className={`bot-modal-pane${botTab === 'controls' ? ' active' : ''}`}>
-              {!botActive ? (
-                <div>
-                  <select className="strat-bot-sel" value={botSelId} onChange={(e) => setBotSelId(e.target.value)}>
-                    <option value="">Select Strategy to Run…</option>
-                    {strategies.map((s) => (
-                      <option key={s._id} value={s._id}>
-                        {s.name}{s.createdAt ? ` — ${new Date(s.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}` : ''}{s.isActive ? ' 🟢 Active' : ''}
-                      </option>
-                    ))}
-                  </select>
-                  <button type="button" className="strat-btn primary strat-btn-full" disabled={!botSelId} onClick={startBotClick}>▶ Start Bot</button>
-                </div>
-              ) : (
-                <div>
-                  <div className="bot-running-label">🟢 Bot Running</div>
-                  <div className="strat-bot-row"><span>Strategy</span><span style={{ color: '#0ecb81', fontWeight: 700 }}>{runningStrategyName}</span></div>
-                  <div className="strat-bot-row"><span>Status</span><span>{botStatus.status || '—'}</span></div>
-                  <div className="strat-bot-row"><span>Last scan</span><span>{botStatus.lastScan ? relativeTime(botStatus.lastScan) : '—'}</span></div>
-                  <div className="strat-bot-row"><span>Trades today</span><span>{botStatus.tradesToday != null ? botStatus.tradesToday : '—'}</span></div>
-                  <button type="button" className="strat-btn danger strat-btn-full" onClick={stopBotClick}>⏹ Stop Bot</button>
-                </div>
-              )}
-
-              <div className="bot-stats-row">
-                <div className="bot-stat-cell"><span>Trades Today</span><strong>{botStats.tradesToday}</strong></div>
-                <div className="bot-stat-cell"><span>Win Rate</span><strong>{botStats.winRate}</strong></div>
-                <div className="bot-stat-cell"><span>Today&apos;s PnL</span><strong style={{ color: botStats.todayPnlColor }}>{botStats.todayPnl}</strong></div>
-              </div>
-
-              {discordRowVisible && (
-                <div className="bot-discord-row">
-                  <div>
-                    <div className="bot-discord-label">Discord Alerts</div>
-                    <div className="bot-discord-sub">Strategy bot trade notifications</div>
-                  </div>
-                  <label className="bot-toggle">
-                    <input type="checkbox" checked={discordChecked} onChange={(e) => saveDiscordToggle(e.target.checked)} />
-                    <span className="bot-toggle-slider" />
-                  </label>
-                </div>
-              )}
-
-              <hr className="bot-divider" />
-              <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#6b7897', textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: '0.4rem' }}>Bot Log</div>
-              <div className="log-filter-row">
-                <input type="datetime-local" className="log-filter-dt" title="From (PKT)" value={logFilterFrom} onChange={(e) => setLogFilterFrom(e.target.value)} />
-                <span style={{ color: '#6b7897', fontSize: '0.72rem', flexShrink: 0 }}>to</span>
-                <input type="datetime-local" className="log-filter-dt" title="To (PKT)" value={logFilterTo} onChange={(e) => setLogFilterTo(e.target.value)} />
-                <button type="button" className="strat-btn" style={{ padding: '0.28rem 0.7rem', fontSize: '0.75rem' }} onClick={applyLogFilter}>Filter</button>
-                <button type="button" className="strat-btn" style={{ padding: '0.28rem 0.7rem', fontSize: '0.75rem' }} onClick={clearLogFilter}>Clear</button>
-                <button type="button" className="strat-btn danger" style={{ padding: '0.28rem 0.7rem', fontSize: '0.75rem' }} onClick={clearAllLogs}>Clear All</button>
-                <span className="log-count-label">{logs.length ? `Showing ${logs.length} log${logs.length !== 1 ? 's' : ''}` : ''}</span>
-              </div>
-              <div className="strat-log-feed" ref={logFeedRef} onScroll={onLogFeedScroll}>
-                {logs.length === 0
-                  ? <span className="log-info">— No log entries —</span>
-                  : logs.map((l, i) => <div key={i} className={`log-${l.level || 'info'}`}>{formatLogTime(l)} {l.message}</div>)}
-              </div>
-            </div>
-
-            <div className={`bot-modal-pane${botTab === 'history' ? ' active' : ''}`}>
-              <div className="bot-hist-header">
-                <div className="strat-hist-summary">
-                  <span className="strat-hist-stat">Total: <span>{filteredTrades.length}</span></span>
-                  <span className="strat-hist-stat">Win rate: <span className={histSummary.winColor}>{histSummary.winRate}%</span></span>
-                  <span className="strat-hist-stat">Net PnL: <span className={histSummary.pnlColor}>{histSummary.pnlStr}</span></span>
-                </div>
-                <button type="button" className="btn-clear-hist" onClick={clearTradeHistory}>Clear History</button>
-              </div>
-
-              <div className="hist-filters">
-                <select className="hist-filter-sel" value={filterStrategy} onChange={(e) => setFilterStrategy(e.target.value)}>
-                  {strategyFilterOptions.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
-                </select>
-                <select className="hist-filter-sel" value={filterDir} onChange={(e) => setFilterDir(e.target.value)}>
-                  <option value="all">All Directions</option>
-                  <option value="long">Long</option>
-                  <option value="short">Short</option>
-                </select>
-                <select className="hist-filter-sel" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
-                  <option value="all">All Status</option>
-                  <option value="open">Open</option>
-                  <option value="closed">Closed</option>
-                </select>
-                <select className="hist-filter-sel" value={sortPnl} onChange={(e) => setSortPnl(e.target.value)}>
-                  <option value="default">Sort: Default</option>
-                  <option value="high">PnL: High → Low</option>
-                  <option value="low">PnL: Low → High</option>
-                </select>
-                <span className="hist-trade-count">Showing {filteredTrades.length} trade{filteredTrades.length !== 1 ? 's' : ''}</span>
-              </div>
-
-              <div className="hist-table-scroll">
-                <table className="strat-hist-table">
-                  <thead>
-                    <tr><th>Date</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Exit</th><th>PnL</th><th>Status</th><th>Strategy</th><th /></tr>
-                  </thead>
-                  <tbody>
-                    {pagedTrades.length === 0
-                      ? <tr><td colSpan={9} style={{ textAlign: 'center', color: '#2a3545', padding: '1.5rem' }}>No trade history yet</td></tr>
-                      : pagedTrades.map((t) => <TradeRow key={t._id} trade={t} strategies={strategies} live={livePnl[t._id]} onClose={closeBotTrade} />)}
-                  </tbody>
-                </table>
-              </div>
-              <Pagination page={tradePage} perPage={10} total={filteredTrades.length} onChange={setTradePage} />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── Mobile Zone Picker ── */}
+      {/* ── Destination picker (block click) ── */}
       {mobilePicker && (
         <div className="mobile-zone-bg open" onClick={(e) => { if (e.target === e.currentTarget) setMobilePicker(null); }}>
-          <div className="mobile-zone-sheet">
+          <div className="mobile-zone-sheet strat-picker-sheet" role="dialog" aria-modal="true" aria-labelledby="stratPickerTitle">
             <div className="mobile-zone-handle" />
-            <div className="mobile-zone-title">Add &quot;{BLOCK_DEFS[mobilePicker]?.label}&quot; to…</div>
-            <div className="mobile-zone-list">
-              {computeMobileZones(mobilePicker, canvas).map((z) => (
-                <button key={z.key} type="button" className="mobile-zone-btn" onClick={() => pickMobileZone(z.key)}>{z.label}</button>
-              ))}
+
+            <header className="strat-picker-head">
+              <div className="strat-modal-title">
+                <span className="strat-modal-icon tone-blue">
+                  <i className="fa-solid fa-arrow-down-wide-short" />
+                </span>
+                <div>
+                  <span className="strat-eyebrow">ADD BLOCK</span>
+                  <h2 id="stratPickerTitle">Where should this block go?</h2>
+                </div>
+              </div>
+              <button type="button" className="strat-modal-x" onClick={() => setMobilePicker(null)} aria-label="Close">
+                <i className="fa-solid fa-xmark" />
+              </button>
+            </header>
+
+            <div className="strat-picker-body">
+              <div className="strat-picker-block">
+                <span className="blk-icon">{BLOCK_DEFS[mobilePicker]?.icon}</span>
+                <div>
+                  <strong>{BLOCK_DEFS[mobilePicker]?.label}</strong>
+                  <small>{BLOCK_DEFS[mobilePicker]?.category}</small>
+                </div>
+              </div>
+              <div className="strat-zone-options">
+                {computeMobileZones(mobilePicker, canvas).map((z) => (
+                  <button key={z.key} type="button" className="strat-zone-option" onClick={() => pickMobileZone(z.key)}>
+                    <span className={`strat-zone-option-icon tone-${z.tone}`}>
+                      <i className={`fa-solid ${z.icon}`} />
+                    </span>
+                    <span className="strat-zone-option-copy">
+                      <strong>{z.title}</strong>
+                      <small>{z.desc}</small>
+                    </span>
+                    <i className="fa-solid fa-chevron-right strat-zone-option-arrow" />
+                  </button>
+                ))}
+              </div>
             </div>
-            <button type="button" className="strat-btn strat-btn-full" onClick={() => setMobilePicker(null)}>Cancel</button>
+
+            <footer className="strat-picker-foot">
+              <span className="strat-picker-hint">
+                <i className="fa-regular fa-lightbulb" /> You can also drag the block onto a zone.
+              </span>
+              <button type="button" className="strat-btn ghost" onClick={() => setMobilePicker(null)}>Cancel</button>
+            </footer>
           </div>
         </div>
       )}

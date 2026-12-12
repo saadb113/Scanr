@@ -1,41 +1,228 @@
-/* Shared design tokens — ported from the inline <style> block duplicated across every
-   public/*.html page. Centralized here once instead of repeating it per React page. */
+/* ==========================================================================
+   SCANR — DESIGN SYSTEM (v5 "Aurora Glass")
+   The single source of truth for every design token in the app. Legacy token
+   names are kept as aliases so every page and component picks up the v5 look
+   without markup changes. Design reference: design-v5/styles.css.
+   ========================================================================== */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
-  --bg: #080b11; --bg-card: #0d1117; --bg-raised: #121820; --bg-input: #0a0f16;
-  --border: #1c2435; --border-mid: #243044;
-  --text-primary: #dde4f0; --text-secondary: #9aa3b5; --text-muted: #5a6478;
-  --green: #00e5a0; --red: #ff4d6a; --amber: #f5a623; --blue: #4da8ff; --purple: #a78bfa;
-  --green-dim: #051a10; --red-dim: #1a0509; --amber-dim: #1a1100;
-  --font-ui: 'Space Grotesk', system-ui, sans-serif; --font-mono: 'JetBrains Mono', monospace;
-  --radius: 10px; --radius-sm: 6px; --radius-lg: 14px;
+  color-scheme: dark;
+
+  /* ---- Background layers — light over depth, not flat panels ---- */
+  --bg-canvas:   #07070C;
+  --bg-surface:  rgba(255, 255, 255, 0.045);
+  --bg-elevated: rgba(255, 255, 255, 0.07);
+  --bg-overlay:  rgba(16, 15, 26, 0.96);
+  --bg-input:    rgba(6, 6, 14, 0.38);
+  --bg-backdrop: rgba(4, 4, 10, 0.68);
+
+  /* ---- Glass + strokes ---- */
+  --glass:   rgba(255, 255, 255, 0.045);
+  --glass-2: rgba(255, 255, 255, 0.07);
+  --glass-3: rgba(255, 255, 255, 0.10);
+  --border-subtle:  rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.09);
+  --border-strong:  rgba(255, 255, 255, 0.16);
+  --border-focus:   #8B7CFF;
+
+  /* ---- Brand accent — iris → cyan ---- */
+  --accent-200: #E4DEFF;
+  --accent-300: #C7C0FF;
+  --accent-400: #A79BFF;
+  --accent-500: #8B7CFF;
+  --accent-600: #7258F0;
+  --accent-700: #5A3FD0;
+  --accent-glow: rgba(139, 124, 255, 0.28);
+  --accent-bg:   rgba(139, 124, 255, 0.13);
+  --grad:        linear-gradient(115deg, #7A5CFF 0%, #4D8DFF 52%, #3FD9F0 100%);
+  --grad-soft:   linear-gradient(115deg, rgba(139,124,255,.22), rgba(99,230,255,.12));
+
+  /* ---- Signal — secondary identity, links, info ---- */
+  --signal-300: #C7C0FF;
+  --signal-400: #A79BFF;
+  --signal-500: #8B7CFF;
+  --signal-600: #7258F0;
+  --cyan: #63E6FF;
+
+  /* ---- Semantic — P&L, risk, status only ---- */
+  --bull-300: #7FE9C4;
+  --bull-500: #3DDFA4;
+  --bull-700: #12805C;
+  --bull-bg:  rgba(61, 223, 164, 0.13);
+  --bull-border: rgba(61, 223, 164, 0.30);
+
+  --bear-300: #FFA3B6;
+  --bear-500: #FF6B8A;
+  --bear-700: #A82A44;
+  --bear-bg:  rgba(255, 107, 138, 0.13);
+  --bear-border: rgba(255, 107, 138, 0.30);
+
+  --warn-300: #FFE1A6;
+  --warn-500: #FFC76B;
+  --warn-bg:  rgba(255, 199, 107, 0.13);
+  --warn-border: rgba(255, 199, 107, 0.30);
+
+  --info-500: #7FB2FF;
+  --info-bg:  rgba(127, 178, 255, 0.14);
+  --info-border: rgba(127, 178, 255, 0.30);
+
+  --ai-300: #D3BBFF;
+  --ai-500: #A78BFA;
+  --ai-bg:  rgba(167, 139, 250, 0.14);
+  --ai-border: rgba(167, 139, 250, 0.30);
+
+  /* ---- Text hierarchy ---- */
+  --text-primary:   #F5F5FB;
+  --text-secondary: #D6D8E6;
+  --text-tertiary:  #A2A7BC;
+  --text-disabled:  #6C7189;
+  --text-on-accent: #0A0716;
+  --text-on-bear:   #1A060C;
+
+  /* ---- Typography ---- */
+  --font-display: "Geist", "Segoe UI", system-ui, sans-serif;
+  --font-ui: "Geist", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "SFMono-Regular", ui-monospace, Consolas, monospace;
+  --font-serif: "Instrument Serif", Georgia, serif;
+
+  --text-xs:   0.6875rem;
+  --text-sm:   0.75rem;
+  --text-base: 0.8125rem;
+  --text-md:   0.9375rem;
+  --text-lg:   1.125rem;
+  --text-xl:   1.375rem;
+  --text-2xl:  1.75rem;
+  --text-3xl:  2.25rem;
+  --text-4xl:  2.875rem;
+  --text-5xl:  3.75rem;
+
+  --leading-tight: 1.08;
+  --leading-snug: 1.3;
+  --leading-normal: 1.5;
+
+  /* ---- Spacing ---- */
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --space-5: 20px; --space-6: 24px; --space-7: 28px; --space-8: 32px;
+  --space-10: 40px; --space-12: 48px; --space-16: 64px; --space-20: 80px; --space-24: 96px;
+
+  /* ---- Radius ---- */
+  --radius-sm: 8px; --radius-md: 12px; --radius-lg: 18px; --radius-xl: 24px; --radius-2xl: 28px; --radius-full: 999px;
+
+  /* ---- Elevation ---- */
+  --shadow-sm: 0 8px 20px -14px rgba(0, 0, 0, 0.9);
+  --shadow-md: 0 26px 50px -42px rgba(0, 0, 0, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-lg: 0 40px 80px -48px rgba(0, 0, 0, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --shadow-xl: 0 40px 100px -30px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.10);
+  --shadow-accent-glow: 0 14px 30px -14px rgba(120, 110, 255, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  /* Content cards do not blur the page behind them: dozens of live backdrop
+     filters made scrolling stutter on every page. The translucent gradients
+     keep the glass look; only the fixed nav and menus use real blur. */
+  --glass-blur: none;
+
+  /* ---- Motion ---- */
+  --ease: cubic-bezier(.22, .61, .36, 1);
+  --fast: 160ms;
+  --dur-fast: 160ms; --dur-base: 220ms; --dur-slow: 420ms;
+
+  /* ---- Layout ---- */
+  --app-nav-h: 66px;
+  --app-maxw: 1520px;
+  --mkt-maxw: 1180px;
   --sidebar-w: 335px;
+
+  /* =======================================================================
+     LEGACY ALIASES — unported pages/components keep working visually.
+     ======================================================================= */
+  --bg: var(--bg-canvas);
+  --bg-card: var(--bg-surface);
+  --bg-raised: var(--bg-elevated);
+  --border: var(--border-subtle);
+  --border-mid: var(--border-default);
+  --text-muted: var(--text-tertiary);
+  --green: var(--bull-500);
+  --red: var(--bear-500);
+  --amber: var(--warn-500);
+  --blue: var(--signal-500);
+  --purple: var(--ai-500);
+  --green-dim: var(--bull-bg);
+  --red-dim: var(--bear-bg);
+  --amber-dim: var(--warn-bg);
+  --radius: var(--radius-md);
 }
 
+/* ---- Light ---- */
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas:   #F6F4FF;
+  --bg-surface:  rgba(255, 255, 255, 0.62);
+  --bg-elevated: rgba(255, 255, 255, 0.82);
+  --bg-overlay:  rgba(255, 255, 255, 0.98);
+  --bg-input:    rgba(255, 255, 255, 0.62);
+  --bg-backdrop: rgba(30, 20, 60, 0.30);
+  --glass:   rgba(255, 255, 255, 0.55);
+  --glass-2: rgba(255, 255, 255, 0.72);
+  --border-subtle:  rgba(30, 20, 60, 0.08);
+  --border-default: rgba(30, 20, 60, 0.10);
+  --border-strong:  rgba(30, 20, 60, 0.18);
+  --text-primary:   #14111F;
+  --text-secondary: #3A3550;
+  --text-tertiary:  #6E6885;
+  --text-disabled:  #8F8AA3;
+  --text-on-accent: #FFFFFF;
+  --bull-500: #0E9F62;
+  --bull-300: #0A7C4C;
+  --bull-bg:  rgba(14, 159, 98, 0.10);
+  --bull-border: rgba(14, 159, 98, 0.22);
+  --bear-500: #D93B57;
+  --bear-300: #B92B44;
+  --bear-bg:  rgba(217, 59, 87, 0.09);
+  --bear-border: rgba(217, 59, 87, 0.22);
+  --warn-500: #A96A00;
+  --warn-300: #8A5600;
+  --info-500: #3457D5;
+  --shadow-sm: 0 8px 18px -14px rgba(40, 20, 90, 0.35);
+  --shadow-md: 0 24px 46px -38px rgba(40, 20, 90, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-lg: 0 30px 60px -40px rgba(40, 20, 90, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+html { font-size: 14px; }
 html, body {
   min-height: 100%;
-  background: var(--bg);
+  background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: clamp(13px, 1vw, 18px);
+  font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "ss01", "cv11";
+}
+body { overflow-x: hidden; }
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-display);
+  font-weight: 550;
+  letter-spacing: -0.025em;
+  line-height: var(--leading-tight);
 }
 
-html.light-mode {
-  --bg: #f2f5fb; --bg-card: #ffffff; --bg-raised: #e8edf6; --bg-input: #edf1f8;
-  --border: #cdd5e3; --border-mid: #b4bfcf;
-  --text-primary: #1a2335; --text-secondary: #445068; --text-muted: #7080a0;
+.mono {
+  font-family: var(--font-mono);
+  font-feature-settings: "tnum" 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
 }
 
-/* Shared centered-card layout used by the standalone auth pages (login, register,
-   license activation, suspended). */
+/* Shared centered-card layout used by the standalone auth pages. */
 .auth-page {
   min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #050711;
-  font-family: 'Space Grotesk', sans-serif;
+  background: var(--bg-canvas);
+  font-family: var(--font-ui);
 }
+
+/* light-mode class left on <html> from older sessions maps to the v5 paper theme */
+html.light-mode { background: var(--bg-canvas); }

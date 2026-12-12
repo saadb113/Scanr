@@ -64,7 +64,7 @@ export default function KimiModal({ open, onClose, onSaved }) {
                 <input type="radio" name="aiProvider" checked={provider === p.id} onChange={() => setProvider(p.id)} style={{ accentColor: '#a855f7', marginTop: 3 }} />
                 <div>
                   <div style={{ fontWeight: 600, color: '#e5e9f2', fontSize: '0.87rem' }}>{p.name}</div>
-                  <div style={{ fontSize: 11, color: '#6b7897', marginTop: '0.15rem' }}>{p.desc}</div>
+                  <div style={{ fontSize: 11, color: '#94a0b4', marginTop: '0.15rem' }}>{p.desc}</div>
                 </div>
               </label>
             ))}
@@ -73,17 +73,17 @@ export default function KimiModal({ open, onClose, onSaved }) {
           <div style={{ display: provider === 'glm' ? 'block' : 'none' }}>
             <div className="disc-section">GLM API Key</div>
             <div style={{ marginBottom: '0.5rem' }}><PasswordField value={keys.glm} onChange={(v) => setKeys((k) => ({ ...k, glm: v }))} placeholder="your-glm-key" /></div>
-            <div style={{ fontSize: 12, color: '#4a5568' }}>Get your key at <span style={{ color: '#29ffb8' }}>open.bigmodel.cn</span></div>
+            <div style={{ fontSize: 12, color: '#4a5568' }}>Get your key at <span style={{ color: '#4a86f0' }}>open.bigmodel.cn</span></div>
           </div>
           <div style={{ display: provider === 'kimi' ? 'block' : 'none' }}>
             <div className="disc-section">Kimi API Key</div>
             <div style={{ marginBottom: '0.5rem' }}><PasswordField value={keys.kimi} onChange={(v) => setKeys((k) => ({ ...k, kimi: v }))} placeholder="sk-…" /></div>
-            <div style={{ fontSize: 12, color: '#4a5568' }}>Get your key at <span style={{ color: '#29ffb8' }}>platform.moonshot.ai</span></div>
+            <div style={{ fontSize: 12, color: '#4a5568' }}>Get your key at <span style={{ color: '#4a86f0' }}>platform.moonshot.ai</span></div>
           </div>
           <div style={{ display: provider === 'claude' ? 'block' : 'none' }}>
             <div className="disc-section">Anthropic API Key</div>
             <div style={{ marginBottom: '0.5rem' }}><PasswordField value={keys.claude} onChange={(v) => setKeys((k) => ({ ...k, claude: v }))} placeholder="sk-ant-…" /></div>
-            <div style={{ fontSize: 12, color: '#4a5568' }}>Get your key at <span style={{ color: '#29ffb8' }}>console.anthropic.com</span> — Free credits included on signup.</div>
+            <div style={{ fontSize: 12, color: '#4a5568' }}>Get your key at <span style={{ color: '#4a86f0' }}>console.anthropic.com</span> — Free credits included on signup.</div>
           </div>
 
           <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1.2rem' }}>

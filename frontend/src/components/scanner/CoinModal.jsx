@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { drawModalPrice, drawModalRSI, drawModalMACD, drawObj, segDist } from './modalCanvas';
 import { calcPositionSize } from './positionCalc';
+import { useConfirm } from '../ConfirmDialog';
 
 const TOOLS = [
   { id: 'brush', key: 'b', title: 'Brush (B)', icon: 'fa-paintbrush' },
@@ -26,6 +27,7 @@ export default function CoinModal({
   aiUsage, onAiUsageChange, aiCached, onAiCacheSet, onAiCacheClear,
   hasBybitCreds, navigate, onClose,
 }) {
+  const { confirm, alert: notify } = useConfirm();
   const priceRef = useRef(null);
   const rsiRef = useRef(null);
   const macdRef = useRef(null);
@@ -36,7 +38,7 @@ export default function CoinModal({
   const historyRef = useRef([JSON.stringify(initialDrawObjs || [])]);
 
   const [tool, setTool] = useState('brush');
-  const [color, setColor] = useState('#29ffb8');
+  const [color, setColor] = useState('#4a86f0');
   const [size, setSize] = useState(3);
   const isDrawingRef = useRef(false);
   const activeCanvasRef = useRef(null); // 'price' | 'rsi' | 'macd'
@@ -116,12 +118,19 @@ export default function CoinModal({
     onSaveDrawing(drawObjsRef.current);
   }
   function clearDraws() {
-    if (!window.confirm('Clear drawings?')) return;
-    drawObjsRef.current = [];
-    historyRef.current = [JSON.stringify([])];
-    setHistIdx(0);
-    redraw();
-    onSaveDrawing([]);
+    confirm({
+      title: 'Clear drawings?',
+      message: 'All drawings on this chart will be removed.',
+      confirmLabel: 'Clear drawings',
+      tone: 'danger',
+    }).then((ok) => {
+      if (!ok) return;
+      drawObjsRef.current = [];
+      historyRef.current = [JSON.stringify([])];
+      setHistIdx(0);
+      redraw();
+      onSaveDrawing([]);
+    });
   }
 
   function coordsFromEvent(e, canvas) {
@@ -336,11 +345,7 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
   }
 
   async function runAiAnalysis() {
-    if (!data) { window.alert('No data loaded for this coin yet. Wait for it to load.'); return; }
-    if (aiUsage && !aiUsage.isPremium && Number(aiUsage.used || 0) >= Number(aiUsage.limit || 3)) {
-      setAiLimitOpen(true);
-      return;
-    }
+    if (!data) { notify({ title: 'Chart still loading', message: 'No data loaded for this coin yet. Wait a moment and try again.' }); return; }
     setAiOpen(true);
     setAiLoading(true);
     setAiError(null);
@@ -354,8 +359,9 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
       });
       const resData = await res.json();
       if (res.status === 429 || resData?.error === 'limit_reached') {
+        if (resData?.usage) onAiUsageChange(resData.usage);
         setAiLimitOpen(true);
-        throw new Error(resData.message || 'Daily AI analysis limit reached');
+        throw new Error(resData.message || 'Daily AI limit reached');
       }
       if (!res.ok) throw new Error(resData.error || `Server error ${res.status}`);
       // /api/ai/analyze always responds HTTP 200, even on failure (e.g. no
@@ -370,7 +376,14 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
       const analyzedAt = new Date().toLocaleString();
       setAiResult(parsed);
       onAiCacheSet({ result: parsed, price: data.price, analyzedAt });
-      if (aiUsage && !aiUsage.isPremium) onAiUsageChange({ ...aiUsage, used: Number(aiUsage.used || 0) + 1 });
+      if (resData?.usage) {
+        onAiUsageChange(resData.usage);
+      } else if (aiUsage && !aiUsage.isPremium) {
+        const used = Number(aiUsage.used || 0) + 1;
+        const limit = Number(aiUsage.limit || 20);
+        const remaining = Math.max(0, limit - used);
+        onAiUsageChange({ ...aiUsage, used, remaining, percentRemaining: limit > 0 ? Math.round((remaining / limit) * 1000) / 10 : 0 });
+      }
     } catch (e) {
       setAiError(e.message);
     } finally {
@@ -405,9 +418,8 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
     navigate(`/terminal?symbol=${encodeURIComponent(sym)}`);
   }
 
-  const usageDisabled = aiUsage && !aiUsage.isPremium && Number(aiUsage.used || 0) >= Number(aiUsage.limit || 3);
   const usageLabel = aiUsage
-    ? (aiUsage.isPremium ? 'AI ∞' : `${Math.min(Number(aiUsage.used || 0), Number(aiUsage.limit || 3))}/${aiUsage.limit || 3}`)
+    ? (aiUsage.isPremium ? 'AI ∞' : `${Math.max(0, Math.min(100, Number(aiUsage.percentRemaining) || 0))}% left`)
     : null;
 
   const coinMaxLev = 100; // live Bybit max-leverage lookup intentionally skipped — see positionCalc.js note
@@ -515,7 +527,7 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
               </button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={clearDraws}>Clear</button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={exportBoth}>Export</button>
-              <button type="button" className="btn btn-secondary btn-sm" disabled={usageDisabled} onClick={runAiAnalysis}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={runAiAnalysis}>
                 <i className="fa-solid fa-wand-magic-sparkles" /> Analyze with AI
                 {usageLabel && <span className="badge badge-neutral">{usageLabel}</span>}
               </button>

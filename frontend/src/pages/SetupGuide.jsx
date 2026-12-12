@@ -88,9 +88,9 @@ export default function SetupGuide() {
             <div className="step-title">Add Your Coins</div>
             <p className="step-desc">Configure which coins the scanner monitors.</p>
             <ul className="step-list">
-              <li>Go to Settings → Coins tab</li>
-              <li>Add coins you want to scan (e.g. SOLUSDT, LINKUSDT, AVAXUSDT)</li>
-              <li>Click Save</li>
+              <li>Open the Scanner and search for a symbol</li>
+              <li>Pick a timeframe, then add it to the board</li>
+              <li>Set each card's timeframe and zoom as you like — the board saves itself</li>
             </ul>
           </div>
         </FadeIn>

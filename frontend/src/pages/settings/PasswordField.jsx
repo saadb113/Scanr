@@ -17,7 +17,7 @@ export default function PasswordField({ value, onChange, placeholder }) {
       <button
         type="button"
         onClick={() => setVisible((v) => !v)}
-        style={{ position: 'absolute', right: '0.5rem', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#6b7897', cursor: 'pointer', fontSize: 12, fontFamily: 'inherit' }}
+        style={{ position: 'absolute', right: '0.5rem', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#94a0b4', cursor: 'pointer', fontSize: 12, fontFamily: 'inherit' }}
       >
         {visible ? 'Hide' : 'Show'}
       </button>

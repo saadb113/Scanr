@@ -116,6 +116,39 @@ function binanceErrorMessage(data, status) {
  * Signed Binance request. Credentials never leave the backend.
  * For GET requests the signed parameters live in the query string.
  */
+const _binanceClockCache = new Map();
+const _binanceClockPending = new Map();
+
+async function syncBinanceClock(testnet = false, market = 'futures') {
+    const key = `${testnet ? 'demo' : 'live'}:${market}`;
+    const cached = _binanceClockCache.get(key);
+    if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.offset;
+    if (_binanceClockPending.has(key)) return _binanceClockPending.get(key);
+
+    const pending = (async () => {
+        try {
+            const time = await publicRequest({
+                testnet,
+                market,
+                path: market === 'spot' ? '/api/v3/time' : '/fapi/v1/time',
+            });
+            const serverTime = Number(time?.serverTime);
+            if (Number.isFinite(serverTime) && serverTime > 0) {
+                const offset = serverTime - Date.now();
+                _binanceClockCache.set(key, { offset, at: Date.now() });
+                return offset;
+            }
+        } catch (_) { /* fall back to the local clock */ }
+        return 0;
+    })();
+    _binanceClockPending.set(key, pending);
+    try {
+        return await pending;
+    } finally {
+        _binanceClockPending.delete(key);
+    }
+}
+
 async function signedRequest({
     apiKey,
     apiSecret,
@@ -129,13 +162,14 @@ async function signedRequest({
     if (!apiKey || !apiSecret) throw new Error('API key and secret are required.');
     if (!path) throw new Error('Binance request path is required.');
 
+    const clockOffset = await syncBinanceClock(testnet, market);
     const search = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {
         if (value === undefined || value === null || value === '') continue;
         search.append(key, String(value));
     }
-    search.append('recvWindow', '5000');
-    search.append('timestamp', String(Date.now()));
+    search.append('recvWindow', '10000');
+    search.append('timestamp', String(Date.now() + clockOffset));
 
     const query = search.toString();
     const signature = crypto.createHmac('sha256', apiSecret).update(query).digest('hex');

@@ -81,8 +81,8 @@ export default function BybitModal({ open, onClose }) {
             <div className="sp-card">
               <div className="sp-card-title">⚡ Bybit API Credentials</div>
               <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '1rem', background: '#090c12', borderRadius: 8, padding: '0.3rem' }}>
-                <button onClick={() => switchAccount('mainnet')} style={{ flex: 1, padding: '0.45rem 0.5rem', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit', background: env === 'mainnet' ? '#166534' : '#0f1319', color: env === 'mainnet' ? '#4ade80' : '#6b7897', transition: 'all .15s' }}>🟢 Live Account</button>
-                <button onClick={() => switchAccount('testnet')} style={{ flex: 1, padding: '0.45rem 0.5rem', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit', background: env === 'testnet' ? '#1e3a8a' : '#0f1319', color: env === 'testnet' ? '#60a5fa' : '#6b7897', transition: 'all .15s' }}>🧪 Demo Account</button>
+                <button onClick={() => switchAccount('mainnet')} style={{ flex: 1, padding: '0.45rem 0.5rem', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit', background: env === 'mainnet' ? '#166534' : '#0f1319', color: env === 'mainnet' ? '#4ade80' : '#94a0b4', transition: 'all .15s' }}>🟢 Live Account</button>
+                <button onClick={() => switchAccount('testnet')} style={{ flex: 1, padding: '0.45rem 0.5rem', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit', background: env === 'testnet' ? '#1e3a8a' : '#0f1319', color: env === 'testnet' ? '#60a5fa' : '#94a0b4', transition: 'all .15s' }}>🧪 Demo Account</button>
               </div>
               {credMsg && <div style={{ textAlign: 'center', fontSize: 12, marginBottom: '0.6rem', fontWeight: 700, padding: '0.35rem', borderRadius: 6, color: credMsg.ok ? '#4ade80' : '#f87171' }}>{credMsg.text}</div>}
               {env === 'mainnet' ? (
@@ -111,7 +111,7 @@ export default function BybitModal({ open, onClose }) {
               <div style={{ fontSize: 13, color: '#7a8499', lineHeight: 1.85, display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
                 <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.7rem 0.85rem', borderLeft: '3px solid #f59e0b' }}><div style={{ color: '#f59e0b', fontWeight: 700, fontSize: 12, marginBottom: '0.4rem' }}>🔑 Get API Keys</div>1. Bybit → Account → API Management<br />2. Create key → enable <strong style={{ color: '#e5e9f2' }}>Derivatives Read + Trade</strong><br />3. Bind to your IP (recommended)<br />4. Paste key + secret here</div>
                 <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.7rem 0.85rem', borderLeft: '3px solid #60a5fa' }}><div style={{ color: '#60a5fa', fontWeight: 700, fontSize: 12, marginBottom: '0.25rem' }}>🧪 Demo Account</div>Switch to Demo mode on bybit.com → API Management → create key there. Paste in Demo tab above.</div>
-                <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.7rem 0.85rem', borderLeft: '3px solid #29ffb8' }}><div style={{ color: '#29ffb8', fontWeight: 700, fontSize: 12, marginBottom: '0.25rem' }}>⚡ Features</div>Place limit orders with SL+TP · Track live PnL · Modify SL/TP · Close positions · Cancel orders</div>
+                <div style={{ background: '#0f1319', borderRadius: 8, padding: '0.7rem 0.85rem', borderLeft: '3px solid #4a86f0' }}><div style={{ color: '#4a86f0', fontWeight: 700, fontSize: 12, marginBottom: '0.25rem' }}>⚡ Features</div>Place limit orders with SL+TP · Track live PnL · Modify SL/TP · Close positions · Cancel orders</div>
               </div>
             </div>
 
@@ -129,7 +129,7 @@ export default function BybitModal({ open, onClose }) {
                 </select>
               </div>
               <button onClick={savePos} style={{ width: '100%', marginTop: '0.9rem', background: 'linear-gradient(135deg,#92400e,var(--accent-amber))', color: '#0f0700', border: 'none', borderRadius: 8, padding: '0.55rem', fontWeight: 800, fontSize: 14, cursor: 'pointer', fontFamily: 'var(--font-ui)', letterSpacing: '0.2px' }}>💾 Save Settings</button>
-              {posMsg && <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--accent-green)', marginTop: '0.45rem', fontWeight: 600 }}>✓ Saved!</div>}
+              {posMsg && <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--accent-bull)', marginTop: '0.45rem', fontWeight: 600 }}>✓ Saved!</div>}
             </div>
           </div>
         </div>

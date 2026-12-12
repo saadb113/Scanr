@@ -4,6 +4,16 @@ node_modules/
 .enc
 public-react/
 
+# Local runtime logs (PM2/npm dev) and generated deployment artifacts
+backend/run*.log
+backend/run*.err
+backend/_server_*.log
+frontend/vite-live.*
+*.zip
+=13
+test.html
+frontend/public/__audit_login.html
+
 # frontend/.env holds no secrets — just a committed default (empty) for
 # VITE_API_URL so local/CI builds resolve correctly without one.
 !frontend/.env

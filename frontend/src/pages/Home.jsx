@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import MarketingLayout from '../components/MarketingLayout';
 import FadeIn from '../components/FadeIn';
 import { api } from '../api/client';
@@ -101,6 +102,7 @@ export default function Home() {
           <p className="hero-p">AI-powered Professional crypto scanner built for serious traders.</p>
           <div className="hero-btns">
             <a href="/register?plan=lifetime&redirect=payment" className="btn-lg filled">Get Started →</a>
+            <Link to="/copilot" className="btn-lg outline"><i className="fa-solid fa-wand-magic-sparkles" /> Ask Scanr Copilot</Link>
             <a href="/features" className="btn-lg outline">View Features</a>
           </div>
         </div>

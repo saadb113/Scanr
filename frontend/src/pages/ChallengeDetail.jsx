@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import Chart from 'chart.js/auto';
 import { api } from '../api/client';
 import Pagination from '../components/Pagination';
+import { useConfirm } from '../components/ConfirmDialog';
 import { useExternalScript } from '../utils/useExternalScript';
 import './ChallengeDetail.css';
 
@@ -127,7 +128,7 @@ function PnlChart({ data }) {
         maintainAspectRatio: false,
         plugins: { legend: { labels: { color: '#9aa3b5', font: { size: 11 } } } },
         scales: {
-          x: { ticks: { color: '#5a6478', font: { size: 10 } }, grid: { color: '#1c2435' } },
+          x: { ticks: { color: '#8b96a9', font: { size: 10 } }, grid: { color: '#1c2435' } },
           y: { ticks: { color: '#9aa3b5', font: { size: 10 }, callback: (v) => `$${v.toFixed(0)}` }, grid: { color: '#1c2435' } },
         },
       },
@@ -330,6 +331,7 @@ function OrderForm({ challengeId, onPlaced, onSymbolChange }) {
 
 export default function ChallengeDetail() {
   const { id } = useParams();
+  const { confirm, alert: notify } = useConfirm();
   const [challenge, setChallenge] = useState(null);
   const [error, setError] = useState('');
   const [tab, setTab] = useState('open');
@@ -388,7 +390,13 @@ export default function ChallengeDetail() {
   }
 
   async function handleClose(tradeId) {
-    if (!window.confirm('Close this position at market price?')) return;
+    const ok = await confirm({
+      title: 'Close this position?',
+      message: 'The position is closed at the current market price and added to your history.',
+      confirmLabel: 'Close position',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       const d = await api.post(`/api/challenge/${id}/trade/close`, { tradeId });
       if (!d.ok) throw new Error(d.error || 'Close failed');
@@ -396,7 +404,7 @@ export default function ChallengeDetail() {
       await loadTrades();
       loadDailyPnl();
     } catch (e) {
-      window.alert(`Close failed: ${e.message}`);
+      notify({ title: 'Could not close the position', message: e.message });
     }
   }
 

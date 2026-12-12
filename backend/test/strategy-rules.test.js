@@ -6,7 +6,8 @@ const { __test } = require('../strategyBot');
 const {
     evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
     blockSummary, getNeededPeriods, resolveProtection,
-    findExitAction, findMatchingIfBranch, calculateQuantity, isWithinTradingHours,
+    findExitAction, findMatchingIfBranch, calculateQuantity, calculateEntryQuantity,
+    getEntryBlock, getEntryDirection, getEntryLeverage, isWithinTradingHours, zonedHourMinute,
     getTrend, getStrategyTimeframes,
 } = __test;
 
@@ -621,6 +622,21 @@ test('exit actions, position sizing and trading hours are correct', () => {
     assert.match(blockSummary({ type: 'STOP_LOSS', params: { type: 'points', value: 5 } }), /5 pts/);
 });
 
+test('trading hours use the selected timezone', () => {
+    const utcMidnight = Date.UTC(2026, 0, 1, 0, 30);
+    const utc = zonedHourMinute(utcMidnight, 'UTC');
+    assert.equal(utc.hour, 0);
+    const pkt = zonedHourMinute(utcMidnight, 'Asia/Karachi');
+    assert.equal(pkt.hour, 5);
+
+    const block = { type: 'TRADING_HOURS', params: { timezone: 'UTC', startHour: 0, endHour: 0 } };
+    const ind = { ...baseInd(), now: utcMidnight };
+    assert.equal(evaluateBlock(block, ind), true);
+
+    const pktBlock = { ...block, params: { ...block.params, timezone: 'Asia/Karachi' } };
+    assert.equal(evaluateBlock(pktBlock, ind), false);
+});
+
 test('SL/TP resolution uses TradingView levels only when requested', () => {
     const actions = (slType, slValue, tpType, tpValue) => [
         { type: 'STOP_LOSS', params: { type: slType, value: slValue } },
@@ -653,4 +669,49 @@ test('SL/TP resolution uses TradingView levels only when requested', () => {
     r = resolveProtection('Buy', 100, 2, actions('rr', 2, 'signal', 1), { tp: 110 });
     assert.equal(r.sl, 95);
     assert.equal(r.tp, 110);
+});
+
+test('Enter Position sizes with margin × leverage and resolves PnL SL/TP', () => {
+    const block = {
+        type: 'ENTER_POSITION',
+        params: {
+            direction: 'long', sizeType: 'pct_capital', sizeValue: 10, leverage: 10, slPnl: 50, tpPnl: 100,
+        },
+    };
+
+    assert.equal(getEntryBlock([block]), block);
+    assert.equal(getEntryDirection(block), 'bullish');
+    assert.equal(getEntryLeverage(block), 10);
+
+    // 10% of 1,000 = 100 margin, 10x = 1,000 notional, price 50 => 20 qty.
+    assert.equal(calculateEntryQuantity(block, 50, 1000), 20);
+
+    const fixed = {
+        ...block,
+        params: { ...block.params, sizeType: 'fixed_usdt', sizeValue: 100, leverage: 5 },
+    };
+    assert.equal(calculateEntryQuantity(fixed, 50, 1000), 10); // 500 notional
+
+    const short = { ...block, params: { ...block.params, direction: 'short' } };
+    assert.equal(getEntryDirection(short), 'bearish');
+
+    // 50 USDT SL / 2 qty = 25 price distance; 100 USDT TP = 50 distance.
+    const long = resolveProtection('Buy', 100, 2, [block], null, 2);
+    assert.equal(long.sl, 75);
+    assert.equal(long.tp, 150);
+
+    const sell = resolveProtection('Sell', 100, 2, [block], null, 2);
+    assert.equal(sell.sl, 125);
+    assert.equal(sell.tp, 50);
+
+    const none = resolveProtection('Buy', 100, 2, [{
+        ...block,
+        params: { ...block.params, slPnl: 0, tpPnl: 0 },
+    }], null, 2);
+    assert.equal(none.sl, null);
+    assert.equal(none.tp, null);
+
+    assert.match(blockSummary(block), /ENTER LONG/);
+    assert.match(blockSummary(block), /10×/);
+    assert.match(blockSummary(block), /SL \$50/);
 });

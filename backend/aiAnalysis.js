@@ -1,5 +1,8 @@
 'use strict';
 
+const { AiProvider } = require('./models');
+const { chatCompletion } = require('./aiProviders');
+
 const TRADING_SYSTEM_PROMPT = `You are an expert crypto trader analyzing chart data. You MUST respond ONLY with valid JSON, no markdown, no explanation outside JSON.
 Response format:
 {
@@ -103,9 +106,30 @@ async function callClaude(prompt, settings) {
 async function analyzeWithAI(prompt, userSettings) {
     const provider = userSettings?.provider || userSettings?.ai?.provider || 'glm';
     const systemPrompt = userSettings?.systemPrompt;
-    
+
+    // Prefer a connection the user added in Settings → Integrations → AI
+    // Providers. Those support any OpenAI-compatible or Anthropic endpoint, so
+    // they supersede the three legacy hard-coded providers.
+    const userId = userSettings?.userId || null;
+    if (userId) {
+        const connection = await AiProvider.findOne({ userId, isDefault: true }).lean()
+            || await AiProvider.findOne({ userId }).sort({ createdAt: 1 }).lean();
+        if (connection) {
+            const out = await chatCompletion(connection, [{ role: 'user', content: prompt }], {
+                system: systemPrompt || TRADING_SYSTEM_PROMPT,
+                temperature: userSettings?.temperature ?? connection.temperature,
+            });
+            const raw = String(out.text || '');
+            if (systemPrompt) return raw;
+            const start = raw.indexOf('{');
+            const end = raw.lastIndexOf('}');
+            if (start !== -1 && end !== -1 && end > start) return raw.slice(start, end + 1).trim();
+            return raw.replace(/```json\s*/gi, '').replace(/```/g, '').trim();
+        }
+    }
+
     console.log('[AI Analysis] Using provider:', provider, 'Mode:', systemPrompt ? 'chatbot' : 'trading');
-    
+
     let raw;
     switch (provider) {
         case 'claude': raw = await callClaude(prompt, userSettings); break;

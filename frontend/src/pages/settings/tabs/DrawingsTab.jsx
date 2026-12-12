@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../../api/client';
+import { useConfirm } from '../../../components/ConfirmDialog';
 
 // The source page had a "Drawings" tab (list + "Clear All" button) with zero JS behind
 // it anywhere — no fetch to /api/drawings, no click handler, nothing. The backend route
 // fully supports listing and clearing per-symbol drawings, so this implements the tab
 // for real instead of porting an empty shell.
 export default function DrawingsTab() {
+  const { confirm } = useConfirm();
   const [drawings, setDrawings] = useState(null);
 
   const load = useCallback(() => {
@@ -21,7 +23,13 @@ export default function DrawingsTab() {
 
   async function clearAll() {
     if (!drawings || !Object.keys(drawings).length) return;
-    if (!window.confirm('Clear ALL drawings from ALL coins? This cannot be undone.')) return;
+    const ok = await confirm({
+      title: 'Clear ALL drawings?',
+      message: `Drawings on every saved coin (${Object.keys(drawings).length}) are removed. This cannot be undone.`,
+      confirmLabel: 'Clear all',
+      tone: 'danger',
+    });
+    if (!ok) return;
     await Promise.all(Object.keys(drawings).map((sym) => api.del(`/api/drawings/${encodeURIComponent(sym)}`)));
     load();
   }
@@ -31,7 +39,7 @@ export default function DrawingsTab() {
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-        <div style={{ fontSize: '0.92rem', color: '#6b7897' }}>Coins with saved drawings across all timeframes</div>
+        <div style={{ fontSize: '0.92rem', color: '#94a0b4' }}>Coins with saved drawings across all timeframes</div>
         <button
           onClick={clearAll}
           style={{ background: '#1a0f0f', border: '1px solid rgba(245,101,101,0.3)', color: '#f56565', borderRadius: 7, padding: '0.38rem 1rem', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', transition: 'all 0.15s' }}

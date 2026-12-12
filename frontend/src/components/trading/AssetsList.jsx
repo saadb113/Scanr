@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
+import CoinIcon from '../CoinIcon';
 import { bybitRequest } from '../../utils/bybit';
 
 // Wallet balances tab. Ported from bytLoadAssets()/cdLoadAssets() — Terminal
@@ -73,9 +74,13 @@ export default function AssetsList({ creds, exchange = 'bybit', clockOffset, fil
             const usd = parseFloat(c.usdValue || 0);
             return (
               <tr key={c.coin}>
-                <td style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{c.coin}</td>
+                <td style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <CoinIcon symbol={c.coin} size={20} />{c.coin}
+                  </span>
+                </td>
                 <td style={{ textAlign: 'right' }}>{total.toFixed(6)}</td>
-                <td style={{ textAlign: 'right', color: 'var(--accent-green)' }}>{avail.toFixed(6)}</td>
+                <td style={{ textAlign: 'right', color: 'var(--accent-bull)' }}>{avail.toFixed(6)}</td>
                 <td style={{ textAlign: 'right', color: 'var(--accent-blue)' }}>${usd.toFixed(2)}</td>
                 {onSell && c.coin !== 'USDT' && (
                   <td>
@@ -91,7 +96,7 @@ export default function AssetsList({ creds, exchange = 'bybit', clockOffset, fil
           {!filterToSymbols && (
             <tr style={{ fontWeight: 700, borderTop: '1px solid var(--border-dim)' }}>
               <td colSpan={3} style={{ color: 'var(--text-muted)' }}>Total</td>
-              <td style={{ textAlign: 'right', color: 'var(--accent-green)' }}>${totalUSD.toFixed(2)}</td>
+              <td style={{ textAlign: 'right', color: 'var(--accent-bull)' }}>${totalUSD.toFixed(2)}</td>
               {onSell && <td />}
             </tr>
           )}

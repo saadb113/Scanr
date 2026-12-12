@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
+import { useConfirm } from '../../components/ConfirmDialog';
 import Pagination from '../../components/Pagination';
 
 const fmtDt = (dt) => (dt ? `${new Date(dt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} ${new Date(dt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '—');
 const PER_PAGE = 10;
 
 export default function AdminContacts({ onUnreadChange }) {
+  const { confirm, alert: notify } = useConfirm();
   const [contacts, setContacts] = useState(null);
   const [error, setError] = useState('');
   const [page, setPage] = useState(1);
@@ -27,14 +29,15 @@ export default function AdminContacts({ onUnreadChange }) {
   async function markRead(id) {
     setBusyId(id);
     try { await api.post(`/api/admin/contacts/${id}/read`); await load(); }
-    catch (e) { window.alert(e.message); }
+    catch (e) { notify({ title: 'Could not mark as read', message: e.message }); }
     finally { setBusyId(null); }
   }
   async function del(id) {
-    if (!window.confirm('Delete this contact submission?')) return;
+    const ok = await confirm({ title: 'Delete this submission?', message: 'The contact message is removed permanently.', confirmLabel: 'Delete', tone: 'danger' });
+    if (!ok) return;
     setBusyId(id);
     try { await api.del(`/api/admin/contacts/${id}`); await load(); }
-    catch (e) { window.alert(e.message); }
+    catch (e) { notify({ title: 'Could not delete submission', message: e.message }); }
     finally { setBusyId(null); }
   }
 
@@ -63,7 +66,7 @@ export default function AdminContacts({ onUnreadChange }) {
               ) : slice.map((c) => (
                 <tr key={c._id} style={!c.read ? { background: 'rgba(239,68,68,0.04)' } : undefined}>
                   <td style={{ fontWeight: c.read ? 400 : 700 }}>{c.name}</td>
-                  <td><a href={`mailto:${c.email}`} style={{ color: 'var(--accent)', textDecoration: 'none' }}>{c.email}</a></td>
+                  <td><a href={`mailto:${c.email}`} style={{ color: 'var(--accent-500)', textDecoration: 'none' }}>{c.email}</a></td>
                   <td>{c.phone || '—'}</td>
                   <td style={{ maxWidth: 260, whiteSpace: 'pre-wrap', fontSize: 12, color: 'var(--muted)' }}>{c.message.slice(0, 120)}{c.message.length > 120 ? '…' : ''}</td>
                   <td style={{ whiteSpace: 'nowrap' }}>{fmtDt(c.createdAt)}</td>

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
+import CoinIcon from '../CoinIcon';
+import { useConfirm } from '../ConfirmDialog';
 import { bybitRequest } from '../../utils/bybit';
 
 // Open (pending) Bybit orders tab. Ported from bytLoadOrders()/cdLoadOrders().
@@ -7,6 +9,7 @@ import { bybitRequest } from '../../utils/bybit';
 // (only Cancel) — `allowModify` lets Terminal show Edit while Coin-Detail
 // doesn't, so each page faithfully matches its own prior behavior.
 export default function OrdersList({ creds, exchange = 'bybit', clockOffset, category, allowModify = false, onModify, onCountChange, onCancelled }) {
+  const { confirm } = useConfirm();
   const [state, setState] = useState({ loading: true, error: null, orders: [] });
 
   const load = useCallback(async () => {
@@ -46,7 +49,14 @@ export default function OrdersList({ creds, exchange = 'bybit', clockOffset, cat
   }, [load]);
 
   async function cancelOrder(orderId, sym) {
-    if (!window.confirm(`Cancel order ${orderId.slice(0, 8)}…?`)) return;
+    const ok = await confirm({
+      title: `Cancel order ${orderId.slice(0, 8)}…?`,
+      message: `${sym} · the pending order is removed from the exchange.`,
+      confirmLabel: 'Cancel order',
+      cancelLabel: 'Keep order',
+      tone: 'danger',
+    });
+    if (!ok) return;
     if (exchange === 'binance') {
       try {
         const res = await api.post('/api/binance/terminal/cancel', { symbol: sym, orderId });
@@ -75,14 +85,15 @@ export default function OrdersList({ creds, exchange = 'bybit', clockOffset, cat
           <div key={o.orderId} className="trd-ord-card">
             <div className="trd-ord-info">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <CoinIcon symbol={o.symbol} size={22} />
                 <span className="trd-ord-sym">{o.symbol}</span>
-                <span style={{ fontSize: 11, fontWeight: 700, color: isLong ? 'var(--accent-green)' : 'var(--accent-red)' }}>{isLong ? '▲ LONG' : '▼ SHORT'}</span>
+                <span style={{ fontSize: 11, fontWeight: 700, color: isLong ? 'var(--accent-bull)' : 'var(--accent-red)' }}>{isLong ? '▲ LONG' : '▼ SHORT'}</span>
                 <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{o.orderType}</span>
               </div>
               <div className="trd-ord-detail">
                 Price: {parseFloat(o.price) > 0 ? o.price : 'Market'} · Qty: {o.qty}
                 {parseFloat(o.stopLoss) > 0 && <> · SL: <span style={{ color: 'var(--accent-red)' }}>{o.stopLoss}</span></>}
-                {parseFloat(o.takeProfit) > 0 && <> · TP: <span style={{ color: 'var(--accent-green)' }}>{o.takeProfit}</span></>}
+                {parseFloat(o.takeProfit) > 0 && <> · TP: <span style={{ color: 'var(--accent-bull)' }}>{o.takeProfit}</span></>}
               </div>
               <div style={{ fontSize: 10, color: 'var(--text-dim)' }}>{o.orderStatus} · {new Date(parseInt(o.createdTime, 10)).toLocaleTimeString()}</div>
             </div>

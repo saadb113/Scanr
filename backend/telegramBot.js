@@ -15,14 +15,17 @@ async function fetchBotMe(token) {
 }
 
 async function startTelegramPolling() {
-    if (isPolling) return;
-    
     const doc = await AppSettings.findOne({ key: 'telegramBotToken' }).lean();
     const token = doc?.value || process.env.TELEGRAM_BOT_TOKEN;
     if (!token) {
+        if (isPolling) stopTelegramPolling();
         console.log('[Telegram] No Bot Token configured in AppSettings or .env');
         return;
     }
+    // Reuse the running poller only when the token is unchanged. Saving a new
+    // token from Admin Settings must reconnect the bot and refresh its username.
+    if (isPolling && token === currentToken) return;
+    if (isPolling) stopTelegramPolling();
 
     currentToken = token;
     botUsername = await fetchBotMe(token);
