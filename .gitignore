@@ -10,7 +10,6 @@ backend/run*.err
 backend/_server_*.log
 frontend/vite-live.*
 *.zip
-=13
 test.html
 frontend/public/__audit_login.html
 
