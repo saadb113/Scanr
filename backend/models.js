@@ -208,7 +208,7 @@ const StrategySchema = new mongoose.Schema({
     scanInterval:    { type: Number, default: 30 },
     maxTradesPerDay:     { type: Number, default: 3 },
     dailyDrawdownLimit:  { type: Number, default: 50 },
-    // Lifetime closed-trade drawdown cap for this strategy (USD). 0 = off.
+    // Per-deployment closed-trade drawdown cap for this strategy (USD). 0 = off.
     maxDrawdownLimit:    { type: Number, default: 0 },
     // Start of the current deployment run. The max-drawdown guardrail only
     // counts closed trades from this point, so redeploying a stopped bot gets
