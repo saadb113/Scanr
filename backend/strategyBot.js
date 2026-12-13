@@ -2246,13 +2246,18 @@ async function _reconcileOpenTradesNow(userId) {
                 closeSource: 'exchange',
                 reconciled: true,
             };
-            await BotTrade.findByIdAndUpdate(trade._id, {
-                status: 'closed',
-                exitPrice: actual.exitPrice,
-                closedAt: actual.closedAt || new Date(),
-                pnl,
-                conditionsMet,
-            });
+            const updated = await BotTrade.findOneAndUpdate(
+                { _id: trade._id, status: 'open' },
+                {
+                    status: 'closed',
+                    exitPrice: actual.exitPrice,
+                    closedAt: actual.closedAt || new Date(),
+                    pnl,
+                    conditionsMet,
+                },
+                { new: true },
+            );
+            if (!updated) continue; // another reconciler closed it first
             const action = closeType === 'sl_hit' ? 'SL hit' : closeType === 'tp_hit' ? 'TP hit' : 'Closed';
             addLog(userId, 'trade', `${trade.symbol} ${action} @ ${actual.exitPrice} | PnL: ${pnl.toFixed(4)} USDT (reconciled)`);
             emit(userId, 'strategy:trade_closed', {
