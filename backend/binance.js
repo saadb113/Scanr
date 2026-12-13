@@ -30,7 +30,10 @@ function roundDownToStep(value, step) {
     const number = Number(value);
     const size = Number(step);
     if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
-    return (Math.floor(number / size) * size).toFixed(stepDecimals(size));
+    // A tiny epsilon stops 0.0251 / 0.0001 = 250.999… from rounding down to
+    // 0.025 and leaving an uncloseable dust position on the exchange.
+    const steps = Math.floor(number / size + 1e-9);
+    return (steps * size).toFixed(stepDecimals(size));
 }
 
 function roundToTick(value, tick) {

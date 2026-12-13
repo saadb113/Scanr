@@ -83,6 +83,7 @@ test('Binance permission errors map to a useful message', async () => {
 test('Binance quantity and price rounding respect exchange filters', () => {
     assert.equal(binance.roundDownToStep(0.0019, 0.001), '0.001');
     assert.equal(binance.roundDownToStep(1.239, 0.01), '1.23');
+    assert.equal(binance.roundDownToStep(0.0251, 0.0001), '0.0251');
     assert.equal(binance.roundToTick(57014.94, 0.1), '57014.9');
     assert.equal(binance.roundToTick(57014.96, 0.1), '57015.0');
 });
