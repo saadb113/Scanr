@@ -31,6 +31,18 @@ export default function PositionsList({
   const load = useCallback(async () => {
     if (exchange === 'binance') {
       try {
+        if (category === 'spot') {
+          const data = await api.get('/api/binance/terminal/assets?market=spot');
+          const coins = (data?.spot?.coins || data?.coins || []).map((c) => ({
+            coin: c.coin,
+            walletBalance: String(c.walletBalance ?? 0),
+            availableToWithdraw: String(c.availableToWithdraw ?? c.walletBalance ?? 0),
+            usdValue: String(c.usdValue ?? 0),
+          }));
+          setState({ loading: false, error: null, positions: [], spotCoins: coins });
+          onCountChange?.(coins.length);
+          return;
+        }
         const data = await api.get('/api/binance/terminal/positions');
         const positions = data?.positions || [];
         setState({ loading: false, error: null, positions, spotCoins: [] });

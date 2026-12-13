@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import {
-  bybitRequest, syncBybitClock, fetchBinanceExchangeInfo, fetchBinanceTicker24hr, fetchBybitTicker,
+  bybitRequest, syncBybitClock, fetchBinanceExchangeInfo, fetchBinanceSpotExchangeInfo,
+  fetchBinanceTicker24hr, fetchBinanceSpotTicker24hr, fetchBybitTicker,
   roundQtyStr, roundPriceStr, decimalsFor,
 } from '../../utils/bybit';
 import { FUTURES_UNIVERSE } from '../../utils/futuresUniverse';
@@ -68,7 +69,7 @@ export default function OrderForm({
   const [tpPnl, setTpPnl] = useState('');
   const [apMode, setApMode] = useState('manual');
   const [livePrice, setLivePrice] = useState(0);
-  const [symInfo, setSymInfo] = useState({ maxLev: 125, qtyStep: 0.001, minQty: 0, tickSize: 0 });
+  const [symInfo, setSymInfo] = useState({ maxLev: 125, qtyStep: 0.001, minQty: 0, tickSize: 0, minNotional: 0 });
   const [balance, setBalance] = useState({ equity: null, available: null });
   const [placing, setPlacing] = useState(false);
   const [msg, setMsg] = useState(null);
@@ -77,10 +78,6 @@ export default function OrderForm({
 
   const qtyRef = useRef(0);
   const isBinance = exchange === 'binance';
-
-  useEffect(() => {
-    if (isBinance && category === 'spot') onCategoryChange?.('linear');
-  }, [isBinance, category, onCategoryChange]);
 
   // Keep the ticket's symbol field in step with the chart. Without this, a coin
   // picked inside TradingView changed the terminal header but the order still
@@ -119,17 +116,27 @@ export default function OrderForm({
     let cancelled = false;
     (async () => {
       try {
-        const data = await fetchBinanceExchangeInfo(symbol, isBinance && binanceTestnet);
+        let data;
+        if (isBinance && category === 'spot') {
+          data = await fetchBinanceSpotExchangeInfo(symbol, binanceTestnet).catch(() => null);
+          if (!data) data = await fetchBinanceExchangeInfo(symbol, binanceTestnet).catch(() => null);
+        } else {
+          data = await fetchBinanceExchangeInfo(symbol, isBinance && binanceTestnet);
+        }
         const info = data?.symbols?.[0];
         if (!info || cancelled) return;
         const lot = (info.filters || []).find((f) => f.filterType === 'LOT_SIZE') || {};
         const pf = (info.filters || []).find((f) => f.filterType === 'PRICE_FILTER') || {};
+        const notional = (info.filters || []).find((f) => f.filterType === 'NOTIONAL')
+          || (info.filters || []).find((f) => f.filterType === 'MIN_NOTIONAL')
+          || {};
         const maxLev = category === 'spot' ? 1 : 125;
         setSymInfo({
           maxLev,
           qtyStep: parseFloat(lot.stepSize || '0.001') || 0.001,
           minQty: parseFloat(lot.minQty || '0') || 0,
           tickSize: parseFloat(pf.tickSize || '0') || 0,
+          minNotional: parseFloat(notional.minNotional ?? notional.notional ?? '0') || 0,
         });
         setLev((v) => Math.max(1, Math.min(v, maxLev)));
       } catch { /* ignore — chart/order still usable, just no bounds info */ }
@@ -143,7 +150,11 @@ export default function OrderForm({
     (async () => {
       try {
         if (isBinance) {
-          const d = await fetchBinanceTicker24hr(symbol, binanceTestnet);
+          let d = null;
+          if (category === 'spot') {
+            d = await fetchBinanceSpotTicker24hr(symbol, binanceTestnet).catch(() => null);
+          }
+          if (!d) d = await fetchBinanceTicker24hr(symbol, binanceTestnet);
           const px = parseFloat(d?.lastPrice);
           if (px > 0 && !cancelled) setLivePrice(px);
         } else {
@@ -154,7 +165,7 @@ export default function OrderForm({
       } catch { /* ignore */ }
     })();
     return () => { cancelled = true; };
-  }, [symbol, isBinance, binanceTestnet, creds?.env]);
+  }, [symbol, category, isBinance, binanceTestnet, creds?.env]);
 
   // ── Wallet balance (for display + risk-mode sizing) ─────────────────────
   useEffect(() => {
@@ -163,11 +174,12 @@ export default function OrderForm({
       let cancelled = false;
       async function loadBinanceBalance() {
         try {
-          const data = await api.get('/api/binance/terminal/assets');
+          const data = await api.get(`/api/binance/terminal/assets?market=${category === 'spot' ? 'spot' : 'futures'}`);
           if (cancelled) return;
+          const bucket = category === 'spot' ? (data?.spot || data) : (data?.futures || data);
           setBalance({
-            equity: Number(data?.equity) || 0,
-            available: Number(data?.available) || 0,
+            equity: Number(bucket?.equity) || 0,
+            available: Number(bucket?.available) || 0,
           });
         } catch { /* the terminal still shows the form */ }
       }
@@ -193,7 +205,7 @@ export default function OrderForm({
     const id = setInterval(loadBalance, 15000);
     return () => { cancelled = true; clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, isBinance, binanceConnected]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, isBinance, binanceConnected, category]);
 
   function getEffectiveEntry() {
     const typed = parseFloat(entry);
@@ -250,14 +262,14 @@ export default function OrderForm({
     const slNum = parseFloat(slPrice) || null;
     const tpNum = parseFloat(tpPrice) || null;
     const posVal = qty && effEntry ? qty * effEntry : null;
-    const marginReq = posVal != null ? posVal / lev : null;
+    const marginReq = posVal != null ? (category === 'spot' ? posVal : posVal / lev) : null;
     const slDist = effEntry && slNum ? Math.abs(effEntry - slNum) : null;
     const maxLoss = slDist && qty ? slDist * qty : null;
     const tpDist = effEntry && tpNum ? Math.abs(tpNum - effEntry) : null;
     const profit = tpDist && qty ? tpDist * qty : null;
     const rr = maxLoss && profit ? `1 : ${(profit / maxLoss).toFixed(2)}` : '—';
     return { posVal, marginReq, maxLoss, profit, rr };
-  }, [qty, effEntry, slPrice, tpPrice, lev]);
+  }, [qty, effEntry, slPrice, tpPrice, lev, category]);
 
   // ── Symbol search (Terminal only) ───────────────────────────────────────
   const matches = useMemo(() => {
@@ -279,7 +291,11 @@ export default function OrderForm({
   async function fetchLivePriceNow(sym) {
     try {
       if (isBinance) {
-        const d = await fetchBinanceTicker24hr(sym, binanceTestnet);
+        let d = null;
+        if (category === 'spot') {
+          d = await fetchBinanceSpotTicker24hr(sym, binanceTestnet).catch(() => null);
+        }
+        if (!d) d = await fetchBinanceTicker24hr(sym, binanceTestnet);
         const px = parseFloat(d?.lastPrice);
         return px > 0 ? px : null;
       }
@@ -298,7 +314,7 @@ export default function OrderForm({
     const rawSymbol = enableSymbolSearch ? (toFullSymbol(symbolText)) : symbol;
     if (!rawSymbol) return showMsg('✗ Enter a symbol', RED);
     if (isBinance) {
-      if (!binanceConnected) return showMsg('✗ Connect Binance Futures in Settings → Integrations', RED);
+      if (!binanceConnected) return showMsg('✗ Connect Binance in Settings → Integrations', RED);
     } else if (!creds?.apiKey || !creds?.apiSecret) {
       return showMsg('✗ Add Bybit API credentials in Settings → Bybit', RED);
     }
@@ -332,8 +348,41 @@ export default function OrderForm({
     try {
       if (isBinance) {
         if (category === 'spot') {
-          showMsg('✗ Binance spot is not available in this terminal yet.', RED);
-          setPlacing(false);
+          const qtyStr = roundQtyStr(q, symInfo.qtyStep);
+          const finalQty = parseFloat(qtyStr);
+          if (!finalQty || finalQty < symInfo.minQty) {
+            const hint = symInfo.minQty > 0 ? ` (min: ${symInfo.minQty})` : '';
+            showMsg(`✗ Qty too small after rounding${hint}`, RED);
+            setPlacing(false);
+            return;
+          }
+          const refPrice = orderType === 'Limit' ? limitEntry : (livePrice || effEntry);
+          if (symInfo.minNotional > 0 && refPrice > 0 && finalQty * refPrice < symInfo.minNotional) {
+            showMsg(`✗ Order is below Binance Spot's $${symInfo.minNotional} minimum`, RED);
+            setPlacing(false);
+            return;
+          }
+          const result = await api.post('/api/binance/terminal/order', {
+            symbol: rawSymbol,
+            side: dir,
+            orderType,
+            qty: finalQty,
+            price: orderType === 'Limit' ? limitEntry : undefined,
+            market: 'spot',
+          });
+          if (!result?.ok) throw new Error(result?.error || 'Binance spot order failed');
+          showMsg(`✓ Spot order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
+          if (notifyDiscordOnOrder) {
+            api.post('/api/discord/notify/order', {
+              symbol: rawSymbol, side: dir, orderType,
+              price: orderType === 'Limit' ? limitEntry : null,
+              qty: finalQty, sl: 0, tp: 0,
+            }).catch(() => {});
+          }
+          onPlaceOrder?.({
+            ok: true, symbol: rawSymbol, side: dir,
+            qty: Number(result.qty) || finalQty, sl: 0, tp: 0, orderType, market: 'spot',
+          });
           return;
         }
         const qtyStr = roundQtyStr(q, symInfo.qtyStep);
@@ -484,11 +533,9 @@ export default function OrderForm({
 
   return (
     <div className="trd-order-form">
-      <div className={`trd-cat-toggle ${isBinance ? 'single' : ''}`}>
+      <div className="trd-cat-toggle">
         <button type="button" className={`trd-cat-btn ${category === 'linear' ? 'active' : ''}`} onClick={() => onCategoryChange?.('linear')}>Futures</button>
-        {!isBinance && (
-          <button type="button" className={`trd-cat-btn ${isSpot ? 'active' : ''}`} onClick={() => onCategoryChange?.('spot')}>Spot</button>
-        )}
+        <button type="button" className={`trd-cat-btn ${isSpot ? 'active' : ''}`} onClick={() => onCategoryChange?.('spot')}>Spot</button>
       </div>
 
       {enableSymbolSearch && (
@@ -631,7 +678,9 @@ export default function OrderForm({
 
       <div className="trd-summary">
         <div className="trd-sum-row"><span>Cost</span><span>{summary.posVal != null ? `$${summary.posVal.toFixed(2)}` : '—'}</span></div>
-        <div className="trd-sum-row"><span>Margin Required</span><span>{summary.marginReq != null ? `$${summary.marginReq.toFixed(2)}` : '—'}</span></div>
+        {!isSpot && (
+          <div className="trd-sum-row"><span>Margin Required</span><span>{summary.marginReq != null ? `$${summary.marginReq.toFixed(2)}` : '—'}</span></div>
+        )}
         <div className="trd-sum-row"><span>Est. Max Loss</span><span style={{ color: RED }}>{summary.maxLoss != null ? `-$${summary.maxLoss.toFixed(2)}` : '—'}</span></div>
         <div className="trd-sum-row"><span>Est. Profit</span><span style={{ color: GREEN }}>{summary.profit != null ? `+$${summary.profit.toFixed(2)}` : '—'}</span></div>
         <div className="trd-sum-row"><span>R : R</span><span>{summary.rr}</span></div>

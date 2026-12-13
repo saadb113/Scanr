@@ -1035,7 +1035,7 @@ app.delete('/api/binance-store', async (req, res) => {
 async function getBinanceTerminalStore(userId) {
     const doc = await BinanceStore.findOne({ userId });
     if (!doc?.connected || !doc.apiKey || !doc.apiSecret) {
-        throw new Error('Binance is not connected. Add Binance Futures credentials in Settings → Integrations.');
+        throw new Error('Binance is not connected. Add Binance Spot/Futures credentials in Settings → Integrations.');
     }
     const apiKey = credentials.decrypt(doc.apiKey);
     const apiSecret = credentials.decrypt(doc.apiSecret);
@@ -1043,12 +1043,12 @@ async function getBinanceTerminalStore(userId) {
     return { apiKey, apiSecret, testnet: doc.testnet !== false };
 }
 
-async function binanceTerminalRequest(store, method, path, params = {}) {
+async function binanceTerminalRequest(store, method, path, params = {}, market = 'futures') {
     const result = await binanceApi.signedRequest({
         apiKey: store.apiKey,
         apiSecret: store.apiSecret,
         testnet: store.testnet !== false,
-        market: 'futures',
+        market,
         method,
         path,
         params,
@@ -1175,34 +1175,139 @@ app.get('/api/binance/terminal/orders', async (req, res) => {
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
+const BINANCE_USD_STABLES = new Set(['USDT', 'USDC', 'FDUSD', 'DAI', 'TUSD', 'BUSD']);
+
+async function binanceUsdPrice(asset) {
+    if (BINANCE_USD_STABLES.has(asset)) return 1;
+    for (const market of ['spot', 'futures']) {
+        try {
+            const data = await binanceApi.publicRequest({
+                testnet: false,
+                market,
+                path: market === 'spot' ? '/api/v3/ticker/price' : '/fapi/v1/ticker/price',
+                params: { symbol: `${asset}USDT` },
+            });
+            const price = Number(data?.price);
+            if (price > 0) return price;
+        } catch (_) { /* try the next market */ }
+    }
+    return 0;
+}
+
+async function binanceFuturesAssets(store) {
+    const account = await binanceTerminalRequest(store, 'GET', '/fapi/v2/account');
+    const rawAssets = (account.assets || []).filter((asset) => Number(asset.walletBalance) > 0);
+    const coins = await Promise.all(rawAssets.map(async (asset) => {
+        const qty = Number(asset.walletBalance) || 0;
+        const price = await binanceUsdPrice(asset.asset);
+        return {
+            coin: asset.asset,
+            walletBalance: qty,
+            availableToWithdraw: Number(asset.availableBalance) || 0,
+            usdValue: qty * price,
+            markets: ['futures'],
+        };
+    }));
+    coins.sort((a, b) => b.usdValue - a.usdValue);
+    return {
+        equity: Number(account.totalMarginBalance) || Number(account.totalWalletBalance) || 0,
+        available: Number(account.availableBalance) || 0,
+        coins,
+    };
+}
+
+async function binanceSpotAssets(store) {
+    const account = await binanceTerminalRequest(store, 'GET', '/api/v3/account', {}, 'spot');
+    const raw = (account.balances || []).filter((balance) => (
+        (Number(balance.free) || 0) + (Number(balance.locked) || 0) > 0
+    ));
+    const coins = await Promise.all(raw.map(async (balance) => {
+        const free = Number(balance.free) || 0;
+        const locked = Number(balance.locked) || 0;
+        const qty = free + locked;
+        const price = await binanceUsdPrice(balance.asset);
+        return {
+            coin: balance.asset,
+            walletBalance: qty,
+            availableToWithdraw: free,
+            usdValue: qty * price,
+            markets: ['spot'],
+        };
+    }));
+    coins.sort((a, b) => b.usdValue - a.usdValue);
+    const usdt = raw.find((balance) => balance.asset === 'USDT');
+    return {
+        equity: coins.reduce((sum, coin) => sum + (Number(coin.usdValue) || 0), 0),
+        available: Number(usdt?.free) || 0,
+        coins,
+    };
+}
+
+function mergeBinanceCoins(spotCoins = [], futuresCoins = []) {
+    const merged = new Map();
+    for (const [market, list] of [['spot', spotCoins], ['futures', futuresCoins]]) {
+        for (const coin of list) {
+            const row = merged.get(coin.coin) || {
+                coin: coin.coin,
+                walletBalance: 0,
+                availableToWithdraw: 0,
+                usdValue: 0,
+                markets: [],
+            };
+            row.walletBalance += Number(coin.walletBalance) || 0;
+            row.availableToWithdraw += Number(coin.availableToWithdraw) || 0;
+            row.usdValue += Number(coin.usdValue) || 0;
+            if (!row.markets.includes(market)) row.markets.push(market);
+            merged.set(coin.coin, row);
+        }
+    }
+    return [...merged.values()].sort((a, b) => b.usdValue - a.usdValue);
+}
+
 app.get('/api/binance/terminal/assets', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
-        const account = await binanceTerminalRequest(store, 'GET', '/fapi/v2/account');
-        const rawAssets = (account.assets || []).filter((asset) => Number(asset.walletBalance) > 0);
-        const coins = await Promise.all(rawAssets.map(async (asset) => {
-            let usdValue = 0;
-            if (asset.asset === 'USDT') usdValue = Number(asset.walletBalance);
-            else if (asset.asset === 'USDC') usdValue = Number(asset.walletBalance);
-            else {
-                try {
-                    const ticker = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${asset.asset}USDT`);
-                    const price = await ticker.json();
-                    usdValue = Number(asset.walletBalance) * (parseFloat(price.price) || 0);
-                } catch (_) { /* no direct USDT pair — leave at 0 */ }
-            }
-            return {
-                coin: asset.asset,
-                walletBalance: asset.walletBalance,
-                availableToWithdraw: asset.availableBalance,
-                usdValue,
-            };
-        }));
+        const market = String(req.query.market || '').toLowerCase();
+
+        if (market === 'spot') {
+            const spot = await binanceSpotAssets(store);
+            return res.json({ ok: true, market: 'spot', ...spot, spot, futures: null });
+        }
+        if (market === 'futures') {
+            const futures = await binanceFuturesAssets(store);
+            return res.json({ ok: true, market: 'futures', ...futures, spot: null, futures });
+        }
+
+        const [spotResult, futuresResult] = await Promise.allSettled([
+            binanceSpotAssets(store),
+            binanceFuturesAssets(store),
+        ]);
+        const spot = spotResult.status === 'fulfilled' ? spotResult.value : null;
+        const futures = futuresResult.status === 'fulfilled' ? futuresResult.value : null;
+        if (!spot && !futures) {
+            const reasons = [
+                spotResult.status === 'rejected' ? `Spot: ${spotResult.reason?.message}` : '',
+                futuresResult.status === 'rejected' ? `Futures: ${futuresResult.reason?.message}` : '',
+            ].filter(Boolean).join(' · ');
+            throw new Error(reasons || 'Could not load Binance balances.');
+        }
+        if (spot && futures) {
+            await BinanceStore.updateOne(
+                { userId: req.appUserId },
+                { $set: { scope: 'spot_futures' } },
+            ).catch(() => {});
+        }
         res.json({
             ok: true,
-            coins,
-            equity: Number(account.totalMarginBalance) || Number(account.totalWalletBalance) || 0,
-            available: Number(account.availableBalance) || 0,
+            coins: mergeBinanceCoins(spot?.coins || [], futures?.coins || []),
+            equity: (spot?.equity || 0) + (futures?.equity || 0),
+            available: (spot?.available || 0) + (futures?.available || 0),
+            spot,
+            futures,
+            errors: {
+                spot: spotResult.status === 'rejected' ? (spotResult.reason?.message || 'Spot unavailable') : '',
+                futures: futuresResult.status === 'rejected' ? (futuresResult.reason?.message || 'Futures unavailable') : '',
+            },
         });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
@@ -1298,14 +1403,54 @@ app.post('/api/binance/terminal/order', async (req, res) => {
         const marginMode = body.marginMode === 'CROSS' ? 'CROSSED' : 'ISOLATED';
         const sl = Number(body.sl) || 0;
         const tp = Number(body.tp) || 0;
+        const market = body.market === 'spot' || body.category === 'spot' ? 'spot' : 'futures';
         if (!symbol || !(qty > 0)) return res.status(400).json({ ok: false, error: 'Symbol and quantity are required.' });
         if (orderType === 'LIMIT' && !(price > 0)) return res.status(400).json({ ok: false, error: 'Limit price is required.' });
 
-        const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+        const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false, market);
         const qtyStr = binanceApi.roundDownToStep(qty, filters.stepSize);
         const finalQty = Number(qtyStr);
         if (!(finalQty > 0) || finalQty < filters.minQty) {
             return res.status(400).json({ ok: false, error: `Quantity is too small (min ${filters.minQty}).` });
+        }
+
+        if (market === 'spot') {
+            let refPrice = price;
+            if (!(refPrice > 0)) {
+                for (const testnet of [store.testnet !== false, false]) {
+                    try {
+                        const ticker = await binanceApi.publicRequest({
+                            testnet,
+                            market: 'spot',
+                            path: '/api/v3/ticker/price',
+                            params: { symbol },
+                        });
+                        refPrice = Number(ticker?.price) || 0;
+                        if (refPrice > 0) break;
+                    } catch (_) { /* try mainnet */ }
+                }
+            }
+            if (filters.minNotional > 0 && refPrice > 0 && finalQty * refPrice < filters.minNotional) {
+                return res.status(400).json({ ok: false, error: `Order is below Binance Spot's $${filters.minNotional} minimum.` });
+            }
+
+            const spotParams = {
+                symbol, side, type: orderType, quantity: qtyStr, newOrderRespType: 'RESULT',
+            };
+            if (orderType === 'LIMIT') {
+                spotParams.price = binanceApi.roundToTick(price, filters.tickSize);
+                spotParams.timeInForce = 'GTC';
+            }
+            const order = await binanceTerminalRequest(store, 'POST', '/api/v3/order', spotParams, 'spot');
+            const executedQty = Number(order.executedQty) || finalQty;
+            const quoteQty = Number(order.cummulativeQuoteQty) || 0;
+            const avgPrice = executedQty > 0 && quoteQty > 0
+                ? quoteQty / executedQty
+                : (Number(order.price) || refPrice || 0);
+            return res.json({
+                ok: true, market: 'spot', orderId: order.orderId,
+                qty: executedQty, price: avgPrice, quoteQty,
+            });
         }
 
         try {
@@ -1668,15 +1813,24 @@ app.get('/api/challenge/:id/daily-pnl', async (req, res) => {
 });
 
 // ── Dashboard summary ──────────────────────────────────────────
-async function dashBybitReq(creds, method, path, params = {}) {
+async function dashBybitReq(creds, method, path, params = {}, body = null) {
     const crypto = require('crypto');
     const base   = creds.env === 'testnet' ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
     const ts     = Date.now().toString();
     const recv   = '20000';
     const qs     = new URLSearchParams(params).toString();
-    const sign   = crypto.createHmac('sha256', creds.apiSecret).update(ts + creds.apiKey + recv + qs).digest('hex');
+    const bodyText = body ? JSON.stringify(body) : '';
+    const sign   = crypto.createHmac('sha256', creds.apiSecret).update(ts + creds.apiKey + recv + qs + bodyText).digest('hex');
     const r = await fetch(`${base}${path}${qs ? '?' + qs : ''}`, {
-        headers: { 'X-BAPI-API-KEY': creds.apiKey, 'X-BAPI-SIGN': sign, 'X-BAPI-TIMESTAMP': ts, 'X-BAPI-RECV-WINDOW': recv },
+        method,
+        headers: {
+            'X-BAPI-API-KEY': creds.apiKey,
+            'X-BAPI-SIGN': sign,
+            'X-BAPI-TIMESTAMP': ts,
+            'X-BAPI-RECV-WINDOW': recv,
+            ...(bodyText ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: bodyText || undefined,
     });
     return r.json();
 }
@@ -1939,6 +2093,50 @@ app.get('/api/dashboard/orders', async (req, res) => {
         res.json({ ok: true, orders });
     } catch(e) { res.status(500).json({ ok: false, error: e.message }); }
 });
+
+// Dashboard position actions. Closing/moving protection from the dashboard must
+// not expose exchange secrets to the browser, so both actions are signed here.
+app.post('/api/dashboard/close-position', async (req, res) => {
+    try {
+        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+        const exchange = req.body?.exchange === 'binance' ? 'binance' : 'bybit';
+        if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
+        const store = await strategyBot.getExecutionStore(req.appUserId, exchange);
+        if (!store) {
+            return res.status(400).json({
+                ok: false,
+                error: `${exchange === 'binance' ? 'Binance' : 'Bybit'} credentials are not configured.`,
+            });
+        }
+        const result = await strategyBot.closeExternalPosition(req.appUserId, symbol, store);
+        if (!result?.closed) {
+            return res.status(400).json({ ok: false, error: `No open ${exchange === 'binance' ? 'Binance' : 'Bybit'} position for ${symbol}.` });
+        }
+        res.json({ ok: true, symbol, exchange, price: result.price || 0 });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/dashboard/protection', async (req, res) => {
+    try {
+        const creds = await getDashCreds(req.appUserId);
+        if (!creds) return res.status(400).json({ ok: false, error: 'Bybit credentials are not configured.' });
+        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+        const sl = Number(req.body?.sl) || 0;
+        const tp = Number(req.body?.tp) || 0;
+        if (!symbol || (!(sl > 0) && !(tp > 0))) {
+            return res.status(400).json({ ok: false, error: 'Enter a stop loss or take profit.' });
+        }
+        const body = { category: 'linear', symbol, positionIdx: 0 };
+        if (sl > 0) { body.stopLoss = String(sl); body.slTriggerBy = 'MarkPrice'; }
+        if (tp > 0) { body.takeProfit = String(tp); body.tpTriggerBy = 'MarkPrice'; }
+        const result = await dashBybitReq(creds, 'POST', '/v5/position/trading-stop', {}, body);
+        if (result.retCode !== 0) {
+            return res.status(400).json({ ok: false, error: result.retMsg || 'Could not update TP/SL.' });
+        }
+        res.json({ ok: true });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
 // ═══════════════════════════════════════════════════════════════
 app.get('/api/autopilot/status', async (req, res) => {
     try { res.json(await autopilot.getStatus(req.appUserId)); }

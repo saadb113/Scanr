@@ -5,7 +5,7 @@ import { useConfirm } from '../../../components/ConfirmDialog';
 
 const CARDS = [
   { id: 'bybit', icon: 'fa-bolt', name: 'Bybit', group: 'Exchanges', desc: 'Derivatives trading' },
-  { id: 'binance', icon: 'fa-coins', name: 'Binance Futures', group: 'Exchanges', desc: 'USDⓈ-M futures' },
+  { id: 'binance', icon: 'fa-coins', name: 'Binance', group: 'Exchanges', desc: 'Spot + USDⓈ-M futures' },
   { id: 'discord', icon: 'fa-comment-dots', name: 'Discord', group: 'Alerts', desc: 'Trade alerts in a channel' },
   { id: 'telegram', icon: 'fa-paper-plane', name: 'Telegram', group: 'Alerts', desc: 'Alerts in your chat' },
   { id: 'tradingview', icon: 'fa-satellite-dish', name: 'TradingView', group: 'Automation', desc: 'Webhook signals' },
@@ -256,7 +256,7 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
         <div className="int-exchange-row">
           <select className="int-select" value={exchange} onChange={(e) => saveExchange(e.target.value)}>
             <option value="bybit">Bybit</option>
-            <option value="binance">Binance Futures</option>
+            <option value="binance">Binance</option>
           </select>
           {exchangeMsg && <span className={`int-inline-msg ${exchangeMsg.ok ? 'ok' : 'bad'}`}>{exchangeMsg.text}</span>}
         </div>

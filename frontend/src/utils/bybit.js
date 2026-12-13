@@ -151,6 +151,22 @@ export async function fetchBinanceExchangeInfo(symbol, testnet = false) {
   return r.json();
 }
 
+function binanceSpotBase(testnet = false) {
+  return testnet ? 'https://demo-api.binance.com' : 'https://api.binance.com';
+}
+
+export async function fetchBinanceSpotExchangeInfo(symbol, testnet = false) {
+  const r = await fetch(`${binanceSpotBase(testnet)}/api/v3/exchangeInfo?symbol=${symbol}`);
+  if (!r.ok) throw new Error(`spot exchangeInfo fetch failed (${r.status})`);
+  return r.json();
+}
+
+export async function fetchBinanceSpotTicker24hr(symbol, testnet = false) {
+  const r = await fetch(`${binanceSpotBase(testnet)}/api/v3/ticker/24hr?symbol=${symbol}`);
+  if (!r.ok) throw new Error(`spot ticker fetch failed (${r.status})`);
+  return r.json();
+}
+
 export async function fetchBinanceKlines(symbol, interval, limit = 100, testnet = false) {
   const r = await fetch(`${binanceFapiBase(testnet)}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
   if (!r.ok) throw new Error(`klines fetch failed (${r.status})`);

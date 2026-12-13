@@ -10,7 +10,6 @@ export default function BinanceModal({ open, onClose, onSaved }) {
   const { confirm } = useConfirm();
   const [config, setConfig] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState('api');
   const [testnet, setTestnet] = useState(true);
   const [apiKey, setApiKey] = useState('');
   const [apiSecret, setApiSecret] = useState('');
@@ -34,7 +33,6 @@ export default function BinanceModal({ open, onClose, onSaved }) {
 
   useEffect(() => {
     if (!open) return;
-    setTab('api');
     setApiKey('');
     setApiSecret('');
     load();
@@ -44,7 +42,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
     setTesting(true);
     setMsg(null);
     try {
-      const body = { testnet, scope: 'futures' };
+      const body = { testnet, scope: 'spot_futures' };
       if (apiKey || apiSecret) {
         body.apiKey = apiKey;
         body.apiSecret = apiSecret;
@@ -69,7 +67,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
         apiKey,
         apiSecret,
         testnet,
-        scope: 'futures',
+        scope: 'spot_futures',
       });
       setConfig(data.binance || null);
       setApiKey('');
@@ -124,57 +122,9 @@ export default function BinanceModal({ open, onClose, onSaved }) {
           <div className="binance-exchange-row">
             <span className="binance-logo" aria-hidden="true">◆</span>
             <span className="binance-exchange-name">Binance</span>
-            <span className="binance-chevron" aria-hidden="true">⌄</span>
           </div>
 
-          <div className="binance-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'fast'}
-              className={`binance-tab${tab === 'fast' ? ' active' : ''}`}
-              onClick={() => setTab('fast')}
-            >
-              ⚡ Fast connect
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'api'}
-              className={`binance-tab${tab === 'api' ? ' active' : ''}`}
-              onClick={() => setTab('api')}
-            >
-              API key
-            </button>
-          </div>
-
-          {tab === 'fast' ? (
-            <div className="binance-fast-panel">
-              <div className="binance-steps">
-                <div className="binance-step">
-                  <span className="binance-step-num">1</span>
-                  <span>Click “Connect with Binance”.</span>
-                </div>
-                <div className="binance-step">
-                  <span className="binance-step-num">2</span>
-                  <span>Log in to your Binance account and confirm access.</span>
-                </div>
-                <div className="binance-step">
-                  <span className="binance-step-num">3</span>
-                  <span>Scanr receives a read + trade key automatically.</span>
-                </div>
-              </div>
-              <div className="binance-fast-note">
-                Fast connect uses Binance’s <strong>Link &amp; Trade Fast API</strong>. It requires Binance
-                partner approval (entity KYB, OAuth security review and a Client ID). Scanr is not approved
-                for that program yet, so use <strong>API key</strong> below.
-              </div>
-              <button type="button" className="binance-cta" disabled>
-                Fast connect requires Binance approval
-              </button>
-            </div>
-          ) : (
-            <div className="binance-api-panel">
+          <div className="binance-api-panel">
               <div className="binance-steps">
                 <div className="binance-step">
                   <span className="binance-step-num">1</span>
@@ -187,7 +137,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
                   <span>
                     {testnet
                       ? <>Open your profile → <strong>Demo Trading API</strong> → <strong>Create API</strong>.</>
-                      : <>Create a <strong>System generated</strong> key, enable <strong>Read</strong> and <strong>Futures</strong>, and leave <strong>Withdrawals off</strong>.</>}
+                      : <>Create a <strong>System generated</strong> key, enable <strong>Read</strong>, <strong>Spot</strong> and <strong>Futures</strong>, and leave <strong>Withdrawals off</strong>.</>}
                   </span>
                 </div>
                 <div className="binance-step">
@@ -210,7 +160,7 @@ export default function BinanceModal({ open, onClose, onSaved }) {
                     <span className="binance-connected-dot" />
                     <strong>Connected</strong>
                     <span className="binance-connected-meta">
-                      {config.apiKeyMasked || '••••'} · Futures · {config.testnet !== false ? 'Demo' : 'Live'}
+                      {config.apiKeyMasked || '••••'} · {config.scope === 'spot_futures' ? 'Spot + Futures' : config.scope === 'spot' ? 'Spot' : 'Futures'} · {config.testnet !== false ? 'Demo' : 'Live'}
                     </span>
                   </div>
                   <button type="button" className="binance-disconnect" onClick={disconnect} disabled={saving}>
@@ -268,17 +218,14 @@ export default function BinanceModal({ open, onClose, onSaved }) {
               </div>
 
               <div className="binance-footnote">
-                One API key/secret pair works for Spot and Futures permissions. Scanr only uses
-                <strong> Futures</strong>, so no separate Spot key is needed.
+                One API key/secret pair can trade <strong>Spot and Futures</strong>. Enable Read and
+                trading permissions for both markets; the terminal uses the same key.
                 {testnet
-                  ? <> Futures testnet is now <strong>Binance Demo Trading</strong> at demo.binance.com.
-                    Create the key under <strong>Profile → Demo Trading API</strong>. Live Binance keys
-                    do not work in Demo Trading.</>
-                  : <> Enable <strong>Read</strong> and <strong>Futures</strong> on the key and never enable
-                    withdrawals. Futures keys may also require the Scanr server IP to be whitelisted.</>}
+                  ? <> Demo Trading uses the same key for Spot and Futures at demo.binance.com.</>
+                  : <> Never enable withdrawals. Live keys may also require the Scanr server IP
+                    to be whitelisted.</>}
               </div>
-            </div>
-          )}
+          </div>
 
           {loading && <div className="binance-loading">Loading Binance settings…</div>}
           {msg && (

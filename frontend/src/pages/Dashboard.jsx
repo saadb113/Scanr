@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { createPortal } from 'react-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api/client';
 import CoinIcon, { coinBase } from '../components/CoinIcon';
+import { useConfirm } from '../components/ConfirmDialog';
+import ModifyPositionModal from '../components/trading/ModifyPositionModal';
+import '../components/trading/trading.css';
 
 // Dashboard — design-v5/dashboard.html, wired to the live account APIs.
 // Every value is real: balances from the exchange summary, positions/orders
@@ -341,6 +345,8 @@ function AllocationDonut({ rows, total }) {
 
 export default function Dashboard() {
   const { user } = useAuth();
+  const navigate = useNavigate();
+  const { confirm } = useConfirm();
   const [summary, setSummary] = useState(null);
   const [summaryError, setSummaryError] = useState('');
   const [futures, setFutures] = useState(null);
@@ -358,10 +364,15 @@ export default function Dashboard() {
   const [topCoins, setTopCoins] = useState([]);
   const [posPage, setPosPage] = useState(1);
   const [posView, setPosView] = useState('open');
+  const [historyPage, setHistoryPage] = useState(1);
   const [botTrades, setBotTrades] = useState([]);
   const [exchangeTrades, setExchangeTrades] = useState([]);
   const [exchangeDaily, setExchangeDaily] = useState({});
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [positionMenu, setPositionMenu] = useState(null);
+  const [editingPosition, setEditingPosition] = useState(null);
+  const [closingPositions, setClosingPositions] = useState(false);
+  const [positionMsg, setPositionMsg] = useState(null);
 
   const loadSummary = useCallback(async () => {
     try {
@@ -420,6 +431,10 @@ export default function Dashboard() {
       else setBinance((prev) => (prev?.connected ? prev : { connected: false }));
     }
   }, []);
+
+  const refreshPositions = useCallback(async () => {
+    await Promise.allSettled([loadSummary(), loadFutures(), loadOrders(), loadBinance()]);
+  }, [loadSummary, loadFutures, loadOrders, loadBinance]);
 
   useEffect(() => {
     loadSummary(); loadFutures(); loadOrders(); loadStrategies(); loadPerformance(); loadCalendar(); loadBinance();
@@ -504,6 +519,94 @@ export default function Dashboard() {
   const connected = binanceConnected || bybitConnected;
   const exchangeName = binanceConnected ? 'Binance' : bybitConnected ? 'Bybit' : '';
   const positions = binanceConnected ? (binancePositions || []) : (futures?.positions || []);
+
+  function openPositionMenu(event, position) {
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const menuWidth = 190;
+    const menuHeight = 132;
+    const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
+    const top = Math.min(window.innerHeight - menuHeight - 8, rect.bottom + 6);
+    setPositionMenu({
+      key: `${position.symbol}-${position.side}`,
+      position,
+      top,
+      left,
+    });
+  }
+
+  async function closeOnePosition(position) {
+    if (!position || closingPositions) return;
+    const ok = await confirm({
+      title: `Close ${position.symbol}?`,
+      message: `Send a market close for your ${position.symbol} position? This executes immediately and cannot be undone.`,
+      confirmLabel: 'Close position',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setClosingPositions(true);
+    setPositionMsg(null);
+    try {
+      const result = await api.post('/api/dashboard/close-position', {
+        symbol: position.symbol,
+        exchange: binanceConnected ? 'binance' : 'bybit',
+      });
+      if (result?.ok === false) throw new Error(result?.error || 'Close failed');
+      setPositionMsg({ tone: 'ok', text: `${position.symbol} close order sent` });
+      await refreshPositions();
+    } catch (error) {
+      setPositionMsg({ tone: 'bad', text: error.message || 'Close failed' });
+    } finally {
+      setClosingPositions(false);
+    }
+  }
+
+  async function closeAllPositions() {
+    if (!positions.length || closingPositions) return;
+    const ok = await confirm({
+      title: `Close all ${positions.length} position${positions.length === 1 ? '' : 's'}?`,
+      message: 'Market close orders are sent for every open position at the current price. This cannot be undone.',
+      confirmLabel: 'Close all',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setClosingPositions(true);
+    setPositionMsg(null);
+    let closed = 0;
+    const errors = [];
+    for (const position of positions) {
+      try {
+        const result = await api.post('/api/dashboard/close-position', {
+          symbol: position.symbol,
+          exchange: binanceConnected ? 'binance' : 'bybit',
+        });
+        if (result?.ok === false) throw new Error(result?.error || 'Close failed');
+        closed += 1;
+      } catch (error) {
+        errors.push(`${position.symbol}: ${error.message}`);
+      }
+    }
+    setClosingPositions(false);
+    setPositionMsg(errors.length
+      ? { tone: 'bad', text: `Closed ${closed}. ${errors.join(' · ')}` }
+      : { tone: 'ok', text: `Close orders sent for ${closed} position${closed === 1 ? '' : 's'}` });
+    await refreshPositions();
+  }
+
+  useEffect(() => {
+    if (!positionMenu) return undefined;
+    const close = () => setPositionMenu(null);
+    document.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      document.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [positionMenu]);
+
   const openPnl = useMemo(
     () => positions.reduce((sum, p) => sum + num(p.unrealisedPnl), 0),
     [positions],
@@ -540,19 +643,24 @@ export default function Dashboard() {
       stamp: t.closedAt || t.openedAt,
     }));
     return [...openRows, ...exchangeRows, ...botRows]
-      .sort((a, b) => (Number(b.stamp) || 0) - (Number(a.stamp) || 0))
-      .slice(0, 10);
+      .sort((a, b) => (Number(b.stamp) || 0) - (Number(a.stamp) || 0));
   }, [positions, exchangeTrades, botTrades]);
 
-  // Binance futures equity is the official account figure. Its asset list can
-  // also contain spot-only balances (USDC/BTC); those are not part of the
-  // futures margin, so allocation falls back to the futures collateral (USDT)
-  // whenever the asset sum does not match equity.
-  const assetsTotal = coins.reduce((sum, c) => sum + num(c.usdValue), 0);
+  const totalHistoryPages = Math.max(1, Math.ceil(historyTrades.length / 10));
+  const historyPageSafe = Math.min(historyPage, totalHistoryPages);
+  const pageHistory = historyTrades.slice((historyPageSafe - 1) * 10, historyPageSafe * 10);
+
+  useEffect(() => {
+    if (posView === 'history') setHistoryPage(1);
+    else setPosPage(1);
+  }, [posView]);
+
+  // Binance returns spot + futures balances together. The hero total and
+  // allocation use both; futures-only figures still drive margin usage.
   const total = binanceConnected ? num(binanceAssets?.equity) : num(balance?.total);
   const available = binanceConnected ? num(binanceAssets?.available) : num(balance?.available);
-  const displayCoins = binanceConnected && assetsTotal > total * 1.05
-    ? coins.filter((c) => c.coin === 'USDT')
+  const displayCoins = binanceConnected
+    ? (coins || []).filter((c) => num(c.usdValue) > 0)
     : coins;
 
   const pnlCalendar = useMemo(() => {
@@ -611,9 +719,11 @@ export default function Dashboard() {
     return (stable / (displayCoins.reduce((s, c) => s + num(c.usdValue), 0) || 1)) * 100;
   })();
 
+  const marginEquity = binanceConnected ? num(binanceAssets?.futures?.equity) : num(balance?.total);
+  const marginAvailable = binanceConnected ? num(binanceAssets?.futures?.available) : num(balance?.available);
   const margins = {
-    used: Math.max(0, total - available),
-    usedPct: total > 0 ? (Math.max(0, total - available) / total) * 100 : 0,
+    used: Math.max(0, marginEquity - marginAvailable),
+    usedPct: marginEquity > 0 ? (Math.max(0, marginEquity - marginAvailable) / marginEquity) * 100 : 0,
   };
 
   const daily = useMemo(() => {
@@ -796,7 +906,7 @@ export default function Dashboard() {
               <div className="card-title">Allocation</div>
               <div className="card-sub">
                 {allocation.length
-                  ? (binanceConnected ? 'Futures collateral' : `Across ${allocation.length} asset${allocation.length === 1 ? '' : 's'}`)
+                  ? (binanceConnected ? 'Spot + futures' : `Across ${allocation.length} asset${allocation.length === 1 ? '' : 's'}`)
                   : 'No balance yet'}
               </div>
             </div>
@@ -852,10 +962,18 @@ export default function Dashboard() {
                 <button type="button" className={posView === 'open' ? 'active' : ''} onClick={() => setPosView('open')}>Open</button>
                 <button type="button" className={posView === 'history' ? 'active' : ''} onClick={() => setPosView('history')}>History</button>
               </div>
-              <Link className="btn btn-sm btn-ghost" to="/terminal">Close all</Link>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={closeAllPositions}
+                disabled={!positions.length || closingPositions}
+              >
+                {closingPositions ? 'Closing…' : 'Close all'}
+              </button>
               <Link className="btn btn-sm" to="/terminal">Manage<i className="fa-solid fa-chevron-right" /></Link>
             </div>
           </div>
+          {positionMsg && <div className={`positions-msg ${positionMsg.tone}`}>{positionMsg.text}</div>}
           {posView === 'history' ? (
           <div className="table-wrap" style={{ paddingBottom: 8 }}>
             {historyLoading ? (
@@ -869,7 +987,7 @@ export default function Dashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {historyTrades.map((t, index) => {
+                  {pageHistory.map((t, index) => {
                     const side = String(t.side || '').toUpperCase();
                     const isLong = side === 'LONG' || side === 'BUY';
                     const pnl = num(t.pnl);
@@ -946,7 +1064,16 @@ export default function Dashboard() {
                         </span>
                       </td>
                       <td className="r mono dim">{p.liqPrice ? fmtPrice(p.liqPrice) : '—'}</td>
-                      <td className="r"><Link className="icon-btn" to="/terminal" aria-label="Manage position"><i className="fa-solid fa-ellipsis" /></Link></td>
+                      <td className="r">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={`Actions for ${p.symbol}`}
+                          onClick={(event) => openPositionMenu(event, p)}
+                        >
+                          <i className="fa-solid fa-ellipsis" />
+                        </button>
+                      </td>
                     </tr>
                   );
                 })}
@@ -962,6 +1089,18 @@ export default function Dashboard() {
               to="/terminal"
               preview={<PreviewPositions />}
             />
+          )}
+          {posView === 'history' && historyTrades.length > 10 && (
+            <div className="positions-pager">
+              <span>
+                {(historyPageSafe - 1) * 10 + 1}–{Math.min(historyPageSafe * 10, historyTrades.length)} of {historyTrades.length}
+              </span>
+              <div>
+                <button type="button" disabled={historyPageSafe <= 1} onClick={() => setHistoryPage(historyPageSafe - 1)}>Prev</button>
+                <span>Page {historyPageSafe} / {totalHistoryPages}</span>
+                <button type="button" disabled={historyPageSafe >= totalHistoryPages} onClick={() => setHistoryPage(historyPageSafe + 1)}>Next</button>
+              </div>
+            </div>
           )}
           {posView === 'open' && positions.length > 10 && (
             <div className="positions-pager">
@@ -1090,6 +1229,55 @@ export default function Dashboard() {
           </div>
         </section>
       </div>
+
+      {positionMenu && createPortal(
+        <div className="pos-menu-backdrop" onClick={() => setPositionMenu(null)}>
+          <div
+            className="pos-menu"
+            style={{ top: positionMenu.top, left: positionMenu.left }}
+            role="menu"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="dropdown-item"
+              role="menuitem"
+              onClick={() => { const p = positionMenu.position; setPositionMenu(null); setEditingPosition(p); }}
+            >
+              <i className="fa-solid fa-shield-halved" />Edit TP/SL
+            </button>
+            <button
+              type="button"
+              className="dropdown-item"
+              role="menuitem"
+              onClick={() => { const p = positionMenu.position; setPositionMenu(null); navigate(`/terminal?symbol=${p.symbol}`); }}
+            >
+              <i className="fa-solid fa-arrow-up-right-from-square" />Open terminal
+            </button>
+            <button
+              type="button"
+              className="dropdown-item danger"
+              role="menuitem"
+              onClick={() => { const p = positionMenu.position; setPositionMenu(null); closeOnePosition(p); }}
+            >
+              <i className="fa-solid fa-xmark" />Close position
+            </button>
+          </div>
+        </div>,
+        document.body,
+      )}
+
+      <ModifyPositionModal
+        open={Boolean(editingPosition)}
+        position={editingPosition}
+        category="linear"
+        exchange={binanceConnected ? 'binance' : 'bybit'}
+        creds={null}
+        clockOffset={0}
+        serverSide
+        onClose={() => setEditingPosition(null)}
+        onSaved={refreshPositions}
+      />
     </div>
   );
 }

@@ -215,12 +215,10 @@ function TerminalContent() {
     const account = accounts.find((item) => item.id === id);
     if (!account) return;
     await selectAccount(id);
-    if (account.exchange === 'binance') setCategory('linear');
     setActiveTab('positions');
   }
 
   function changeCategory(next) {
-    if (exchange === 'binance' && next === 'spot') return;
     setCategory(next);
   }
 
@@ -518,7 +516,6 @@ function TerminalContent() {
         <OrderForm
           symbol={symbol}
           onSymbolChange={setSymbol}
-          enableSymbolSearch
           category={category}
           onCategoryChange={changeCategory}
           creds={creds}

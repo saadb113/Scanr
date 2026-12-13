@@ -9,7 +9,9 @@ const BASES = {
         futures: 'https://fapi.binance.com',
     },
     testnet: {
-        spot: 'https://testnet.binance.vision',
+        // Binance Demo Trading hosts both Spot and USDⓈ-M Futures. This is a
+        // different environment from the standalone Spot Testnet.
+        spot: 'https://demo-api.binance.com',
         // Binance retired the old futures testnet UI; Demo Trading uses this API host.
         futures: 'https://demo-fapi.binance.com',
     },
@@ -67,27 +69,29 @@ async function publicRequest({ testnet = false, market = 'futures', path, params
     }
 }
 
-async function getExchangeFilters(symbol, testnet = false) {
-    const key = `${testnet ? 'demo' : 'live'}:${symbol}`;
+async function getExchangeFilters(symbol, testnet = false, market = 'futures') {
+    const key = `${testnet ? 'demo' : 'live'}:${market}:${symbol}`;
     const cached = _filterCache.get(key);
     if (cached && Date.now() - cached.cachedAt < FILTER_TTL_MS) return cached.value;
 
     const data = await publicRequest({
         testnet,
-        market: 'futures',
-        path: '/fapi/v1/exchangeInfo',
+        market,
+        path: market === 'spot' ? '/api/v3/exchangeInfo' : '/fapi/v1/exchangeInfo',
         params: { symbol },
     });
     const info = data.symbols?.find((item) => item.symbol === symbol) || data.symbols?.[0];
     if (!info) throw new Error(`Binance symbol ${symbol} not found.`);
     const lot = info.filters.find((filter) => filter.filterType === 'LOT_SIZE') || {};
     const price = info.filters.find((filter) => filter.filterType === 'PRICE_FILTER') || {};
-    const notional = info.filters.find((filter) => filter.filterType === 'MIN_NOTIONAL') || {};
+    const notional = info.filters.find((filter) => filter.filterType === 'NOTIONAL')
+        || info.filters.find((filter) => filter.filterType === 'MIN_NOTIONAL')
+        || {};
     const value = {
         stepSize: Number(lot.stepSize) || 0.001,
         minQty: Number(lot.minQty) || Number(lot.stepSize) || 0.001,
         tickSize: Number(price.tickSize) || 0.1,
-        minNotional: Number(notional.notional) || 5,
+        minNotional: Number(notional.minNotional ?? notional.notional) || 5,
     };
     _filterCache.set(key, { value, cachedAt: Date.now() });
     return value;

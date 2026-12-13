@@ -1047,6 +1047,24 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display); color: var(--text-pri
 .v5-dashboard .history-table td { white-space: nowrap; }
 .v5-dashboard .positions-card .empty-split { flex: 1; }
 .v5-dashboard .positions-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 22px 24px 12px; }
+.v5-dashboard .positions-msg { margin: 0 24px 10px; padding: 8px 10px; border-radius: 8px; font-size: 11px; border: 1px solid var(--border-default); }
+.v5-dashboard .positions-msg.ok { color: var(--bull-500); background: var(--bull-bg); border-color: var(--bull-border); }
+.v5-dashboard .positions-msg.bad { color: var(--bear-500); background: var(--bear-bg); border-color: var(--bear-border); }
+.pos-menu-backdrop { position: fixed; inset: 0; z-index: 1300; }
+.pos-menu {
+  position: fixed; min-width: 190px; padding: 5px; z-index: 1301;
+  background: var(--bg-overlay); border: 1px solid var(--border-strong);
+  border-radius: 12px; box-shadow: var(--shadow-xl);
+}
+.pos-menu .dropdown-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 10px; border: none; border-radius: 8px; background: none;
+  color: var(--text-secondary); font-size: 12px; text-align: left; cursor: pointer;
+}
+.pos-menu .dropdown-item i { width: 14px; color: var(--text-tertiary); }
+.pos-menu .dropdown-item:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.pos-menu .dropdown-item.danger { color: var(--bear-500); }
+.v5-dashboard .positions-card .tbl tbody tr:hover { background: transparent; }
 .v5-dashboard .pos-side { font: 600 9.5px var(--font-mono); letter-spacing: .06em; padding: 4px 7px; border-radius: 6px; }
 .v5-dashboard .pos-side.long { background: var(--bull-bg); color: var(--bull-500); }
 .v5-dashboard .pos-side.short { background: var(--bear-bg); color: var(--bear-500); }

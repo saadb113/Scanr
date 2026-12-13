@@ -4,7 +4,7 @@ import { bybitRequest } from '../../utils/bybit';
 
 // Ported from bytOpenModify()/bytSubmitModify() (and coin-detail's
 // cdOpenModify/cdSubmitModify, which is functionally identical).
-export default function ModifyPositionModal({ open, position, category, exchange = 'bybit', creds, clockOffset, onClose, onSaved }) {
+export default function ModifyPositionModal({ open, position, category, exchange = 'bybit', creds, clockOffset, onClose, onSaved, serverSide = false }) {
   const [sl, setSl] = useState('');
   const [tp, setTp] = useState('');
   const [msg, setMsg] = useState(null);
@@ -21,6 +21,23 @@ export default function ModifyPositionModal({ open, position, category, exchange
 
   async function submit() {
     if (!sl && !tp) { setMsg({ text: 'Enter SL or TP to update', color: 'var(--accent-amber)' }); return; }
+    if (serverSide) {
+      try {
+        const res = await api.post(
+          exchange === 'binance' ? '/api/binance/terminal/protection' : '/api/dashboard/protection',
+          { symbol: position.symbol, sl, tp },
+        );
+        if (res?.ok) {
+          setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
+          setTimeout(() => { onSaved?.(); onClose(); }, 900);
+        } else {
+          setMsg({ text: `✗ ${res?.error || 'Update failed'}`, color: 'var(--accent-red)' });
+        }
+      } catch (e) {
+        setMsg({ text: `✗ ${e.message}`, color: 'var(--accent-red)' });
+      }
+      return;
+    }
     if (exchange === 'binance') {
       try {
         const res = await api.post('/api/binance/terminal/protection', { symbol: position.symbol, sl, tp });
