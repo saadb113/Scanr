@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import PremiumGate from '../components/PremiumGate';
 import OrderForm from '../components/trading/OrderForm';
 import TerminalChart from '../components/trading/TerminalChart';
+import TradingViewChart from '../components/trading/TradingViewChart';
 import PositionsList from '../components/trading/PositionsList';
 import OrdersList from '../components/trading/OrdersList';
 import AssetsList from '../components/trading/AssetsList';
@@ -70,6 +71,10 @@ function TerminalContent() {
   const [aiLimitModalOpen, setAiLimitModalOpen] = useState(false);
   const [ticker, setTicker] = useState(null);
   const [livePositions, setLivePositions] = useState([]);
+  const [liveRefresh, setLiveRefresh] = useState(0);
+  const [chartMode, setChartMode] = useState(() => {
+    try { return localStorage.getItem('scanr-chart-mode') || 'scanr'; } catch { return 'scanr'; }
+  });
   const [sideTab, setSideTab] = useState('trade');
   const [bottomOpen, setBottomOpen] = useState(false);
   const [coinPickerOpen, setCoinPickerOpen] = useState(false);
@@ -153,14 +158,42 @@ function TerminalContent() {
       }
     };
     load();
-    const id = setInterval(load, 10000);
+    const id = setInterval(load, 5000);
     return () => { cancelled = true; clearInterval(id); };
-  }, [exchange, category, binanceConnected, creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset]);
+  }, [exchange, category, binanceConnected, creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, liveRefresh]);
+
+  useEffect(() => {
+    try { localStorage.setItem('scanr-chart-mode', chartMode); } catch { /* ignore */ }
+  }, [chartMode]);
+
+  useEffect(() => {
+    const refresh = () => setLiveRefresh((value) => value + 1);
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, []);
 
   const chartPosition = useMemo(() => {
     const current = String(symbol || '').toUpperCase();
     return livePositions.find((p) => String(p.symbol).toUpperCase() === current) || null;
   }, [livePositions, symbol]);
+
+  async function updateChartProtection({ sl, tp }) {
+    if (!chartPosition) throw new Error('No open position on this symbol.');
+    if (exchange === 'binance') {
+      const result = await api.post('/api/binance/terminal/protection', {
+        symbol: chartPosition.symbol, sl, tp,
+      });
+      if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
+    } else {
+      const body = { category: 'linear', symbol: chartPosition.symbol, positionIdx: 0 };
+      if (Number(sl) > 0) { body.stopLoss = String(sl); body.slTriggerBy = 'MarkPrice'; }
+      if (Number(tp) > 0) { body.takeProfit = String(tp); body.tpTriggerBy = 'MarkPrice'; }
+      const result = await bybitRequest(creds, 'POST', '/v5/position/trading-stop', null, body, clockOffset);
+      if (result.retCode !== 0) throw new Error(result.retMsg || 'Could not update SL/TP');
+    }
+    setLiveRefresh((value) => value + 1);
+    showToast('SL/TP updated');
+  }
 
   function openTab(tab) {
     setActiveTab(tab);
@@ -359,17 +392,30 @@ function TerminalContent() {
 
       <div className="term-top-layout">
         <div className="term-chart-col">
-          <TerminalChart
-            symbol={symbol}
-            exchange={exchange}
-            category={category}
-            testnet={exchange === 'binance' ? binanceTestnet : creds?.env === 'testnet'}
-            position={chartPosition}
-          />
+          <div className="term-chart-modebar">
+            <div className="term-chart-mode" role="group" aria-label="Chart mode">
+              <button type="button" className={chartMode === 'scanr' ? 'active' : ''} onClick={() => setChartMode('scanr')}>Scanr</button>
+              <button type="button" className={chartMode === 'tradingview' ? 'active' : ''} onClick={() => setChartMode('tradingview')}>TradingView</button>
+            </div>
+          </div>
+          {chartMode === 'scanr' ? (
+            <TerminalChart
+              symbol={symbol}
+              exchange={exchange}
+              category={category}
+              testnet={exchange === 'binance' ? binanceTestnet : creds?.env === 'testnet'}
+              position={chartPosition}
+              onUpdateProtection={updateChartProtection}
+            />
+          ) : (
+            <TradingViewChart symbol={symbol} exchange={exchange} category={category} />
+          )}
           {((exchange === 'binance' && binanceTestnet) || (exchange === 'bybit' && creds?.env === 'testnet')) && (
             <div className="term-demo-note">
               <i className="fa-solid fa-circle-info" />
-              Chart and orders use {exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.
+              {chartMode === 'tradingview'
+                ? `TradingView shows live market data. Orders execute on ${exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.`
+                : `Chart and orders use ${exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.`}
             </div>
           )}
         </div>
@@ -407,7 +453,10 @@ function TerminalContent() {
                 onStopAutopilot={() => autopilot.stop()}
                 onModify={(p) => setModifyPosition(p)}
                 onCountChange={setPosCount}
-                onClosed={(text, isErr) => showToast((isErr ? '✗ ' : '✓ ') + text)}
+                onClosed={(text, isErr) => {
+                  showToast((isErr ? '✗ ' : '✓ ') + text);
+                  setLiveRefresh((value) => value + 1);
+                }}
               />
             </div>
           )}
