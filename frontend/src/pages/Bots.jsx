@@ -931,7 +931,7 @@ function BotsContent() {
       const result = await api.post(`/api/strategy/close-trade/${confirm.trade._id}`);
       if (result && result.ok === false) throw new Error(result.error || 'Could not close the position');
       setConfirm(null);
-      showToast('Close order sent');
+      showToast(result?.alreadyClosed ? 'Position was already closed on the exchange' : 'Close order sent');
       await refreshAll();
     } catch (error) {
       setConfirmError(error.message || 'Could not close the position');

@@ -126,6 +126,8 @@ router.delete('/bot/logs', async (req, res) => {
 // GET /api/strategy/bot/trades — all bot trades for user (all strategies)
 router.get('/bot/trades', async (req, res) => {
     try {
+        // Heal trades closed by exchange TP/SL while the bot was stopped.
+        await bot.reconcileOpenTrades(req.session.userId, { throttleMs: 15000 });
         const trades = await BotTrade.find({ userId: req.session.userId })
             .sort({ openedAt: -1 }).limit(500).lean();
         res.json({ ok: true, trades });
@@ -174,6 +176,10 @@ router.get('/bot/positions', async (req, res) => {
             if (openTrade) strategy = await Strategy.findById(openTrade.strategyId).lean();
         }
         if (!strategy) return res.json({ ok: true, positions: [], exchange: null });
+
+        // If the bot stopped before its exchange TP/SL filled, the trade is
+        // still marked open locally. Reconcile before returning positions.
+        await bot.reconcileOpenTrades(userId, { throttleMs: 15000 });
 
         const exchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
         const store = await bot.getExecutionStore(userId, exchange, strategy.exchangeAccount);
@@ -260,7 +266,7 @@ router.post('/', async (req, res) => {
 router.post('/close-trade/:tradeId', async (req, res) => {
     try {
         const updated = await bot.closeTradeManually(req.session.userId, req.params.tradeId);
-        res.json({ ok: true, trade: updated });
+        res.json({ ok: true, trade: updated, alreadyClosed: Boolean(updated?.conditionsMet?.alreadyClosed) });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 

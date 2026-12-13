@@ -2182,6 +2182,112 @@ async function checkClosedTrades(userId, store, strategyId, market = null) {
     }
 }
 
+// Reconcile open trades that the exchange already closed (TP/SL, liquidation or
+// a manual exchange close) while the local bot was stopped. Without this, a
+// drawdown stop leaves a stale open trade and the Bots page shows a position
+// that no longer exists. Only closes a trade when the exchange returns an
+// actual closing fill, so an API outage can never fabricate an exit/PnL.
+const _reconcileAt = new Map();
+const _reconcileInFlight = new Map();
+
+async function _reconcileOpenTradesNow(userId) {
+    const openTrades = await BotTrade.find({ userId, status: 'open' }).lean();
+    if (!openTrades.length) return { checked: 0, closed: 0, trades: [] };
+
+    const strategyIds = [...new Set(openTrades.map((trade) => String(trade.strategyId)))];
+    const strategies = await Strategy.find({ _id: { $in: strategyIds }, userId }).lean().catch(() => []);
+    const strategyById = new Map(strategies.map((strategy) => [String(strategy._id), strategy]));
+
+    // Group by execution account so one positions request covers every trade
+    // that shares the same store.
+    const groups = new Map();
+    for (const trade of openTrades) {
+        const strategy = strategyById.get(String(trade.strategyId));
+        const exchange = trade.exchange || strategy?.exchange || 'bybit';
+        const account = strategy?.exchangeAccount || '';
+        const key = `${exchange}:${account}`;
+        if (!groups.has(key)) groups.set(key, { exchange, account, trades: [] });
+        groups.get(key).trades.push(trade);
+    }
+
+    let closedCount = 0;
+    const closedTrades = [];
+
+    for (const group of groups.values()) {
+        const store = await getExecutionStore(userId, group.exchange, group.account).catch(() => null);
+        if (!store) continue;
+
+        let positions;
+        try {
+            positions = await getExchangePositions(store);
+        } catch (_) {
+            // Exchange unavailable: keep the trades open rather than guessing.
+            continue;
+        }
+        const openSymbols = new Set(positions.map((position) => String(position.symbol).toUpperCase()));
+
+        for (const trade of group.trades) {
+            if (openSymbols.has(String(trade.symbol).toUpperCase())) continue;
+
+            const actual = await getActualCloseResult(store, trade);
+            if (!actual) continue; // no verified closing fill — leave untouched
+
+            let pnl = Number(actual.pnl);
+            if (!Number.isFinite(pnl)) {
+                pnl = (actual.exitPrice - trade.entryPrice)
+                    * (trade.quantity || 0.01)
+                    * (trade.side === 'LONG' ? 1 : -1);
+            }
+            if (!Number.isFinite(pnl)) pnl = 0;
+
+            const closeType = resolveCloseType(trade, actual.exitPrice);
+            const conditionsMet = {
+                ...(trade.conditionsMet || {}),
+                closeSource: 'exchange',
+                reconciled: true,
+            };
+            await BotTrade.findByIdAndUpdate(trade._id, {
+                status: 'closed',
+                exitPrice: actual.exitPrice,
+                closedAt: actual.closedAt || new Date(),
+                pnl,
+                conditionsMet,
+            });
+            const action = closeType === 'sl_hit' ? 'SL hit' : closeType === 'tp_hit' ? 'TP hit' : 'Closed';
+            addLog(userId, 'trade', `${trade.symbol} ${action} @ ${actual.exitPrice} | PnL: ${pnl.toFixed(4)} USDT (reconciled)`);
+            emit(userId, 'strategy:trade_closed', {
+                symbol: trade.symbol, type: closeType, pnl, exitPrice: actual.exitPrice,
+            });
+            closedTrades.push({
+                id: String(trade._id), symbol: trade.symbol, closeType, exitPrice: actual.exitPrice, pnl,
+            });
+            closedCount += 1;
+        }
+    }
+
+    return { checked: openTrades.length, closed: closedCount, trades: closedTrades };
+}
+
+// Public reconciler. Throttled callers (API polls) can pass throttleMs; the
+// in-flight guard stops two tabs/requests from reconciling the same user twice.
+async function reconcileOpenTrades(userId, { throttleMs = 0 } = {}) {
+    const key = String(userId);
+    if (throttleMs > 0) {
+        const last = _reconcileAt.get(key) || 0;
+        if (Date.now() - last < throttleMs) {
+            return { checked: 0, closed: 0, trades: [], skipped: true };
+        }
+    }
+    if (_reconcileInFlight.has(key)) return _reconcileInFlight.get(key);
+
+    if (throttleMs > 0) _reconcileAt.set(key, Date.now());
+    const task = _reconcileOpenTradesNow(userId)
+        .catch(() => ({ checked: 0, closed: 0, trades: [] }))
+        .finally(() => _reconcileInFlight.delete(key));
+    _reconcileInFlight.set(key, task);
+    return task;
+}
+
 // Close an open strategy position and update the local trade/PnL record.
 // Returns true when the position was actually closed (or alerted in alert-only
 // mode), false when the exchange close failed and the trade should be retried.
@@ -2823,22 +2929,20 @@ async function closeTradeManually(userId, tradeId) {
 
     let exitPrice = trade.entryPrice;
     let closeResult = null;
+    let alreadyClosed = false;
 
     if (store) {
-        if (store.exchange === 'binance') {
-            closeResult = await closeExternalPosition(userId, trade.symbol, store);
-            if (!closeResult.closed) throw new Error('No matching Binance position found.');
-        } else {
-            // Place market close order
-            const closeSide = trade.side === 'LONG' ? 'Sell' : 'Buy';
-            const closeRes  = await bybitRequest(store.apiKey, store.apiSecret, store.env,
-                'POST', '/v5/order/create', {
-                    category: 'linear', symbol: trade.symbol,
-                    side: closeSide, orderType: 'Market',
-                    qty: String(trade.quantity || 0.01),
-                    timeInForce: 'GTC', reduceOnly: true,
-                });
-            if (closeRes.retCode !== 0) throw new Error(closeRes.retMsg);
+        closeResult = await closeExternalPosition(userId, trade.symbol, store);
+        if (!closeResult.closed) {
+            // The exchange TP/SL (or a manual exchange close) already closed
+            // this position. Reconcile the record instead of failing, otherwise
+            // the stale trade can never be cleared from the Bots page.
+            const existingFill = await getActualCloseResult(store, trade);
+            if (!existingFill) {
+                throw new Error('This position is no longer open on the exchange, and no closing fill was found. Refresh and try again.');
+            }
+            alreadyClosed = true;
+            closeResult = { closed: true, alreadyClosed: true, price: existingFill.exitPrice };
         }
     }
 
@@ -2864,7 +2968,11 @@ async function closeTradeManually(userId, tradeId) {
     }
     if (!Number.isFinite(pnl)) pnl = 0;
     const source = actual ? 'exchange' : 'estimated';
-    const conditionsMet = { ...(trade.conditionsMet || {}), closeSource: source };
+    const conditionsMet = {
+        ...(trade.conditionsMet || {}),
+        closeSource: source,
+        ...(alreadyClosed ? { alreadyClosed: true } : {}),
+    };
     const closedAt = actual?.closedAt || new Date();
     const updated = await BotTrade.findByIdAndUpdate(
         trade._id,
@@ -2872,10 +2980,11 @@ async function closeTradeManually(userId, tradeId) {
         { new: true },
     ).lean();
 
-    addLog(userId, 'trade', `${trade.symbol} manually closed @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT${source === 'exchange' ? '' : ' (estimated)'}`);
-    notifyManualClose(userId, trade.symbol);
+    addLog(userId, 'trade', `${trade.symbol} ${alreadyClosed ? 'already closed on exchange' : 'manually closed'} @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT${source === 'exchange' ? '' : ' (estimated)'}`);
+    if (!alreadyClosed) notifyManualClose(userId, trade.symbol);
 
-    // Discord manual close notification
+    // Discord manual close notification (skip reconciliation of an exchange exit)
+    if (alreadyClosed) return updated;
     const pnlPct = (trade.entryPrice && trade.quantity)
         ? pnl / (trade.entryPrice * trade.quantity) * 100
         : null;
@@ -2903,7 +3012,7 @@ async function closeTradeManually(userId, tradeId) {
 }
 
 module.exports = {
-    setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually,
+    setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually, reconcileOpenTrades,
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
     getExecutionStore, getExchangePositions,
     __test: {

@@ -2791,6 +2791,20 @@ connectDB()
             await autopilot.resumeOnBoot();
             await dayAgent.resumeOnBoot();
             await strategyBot.resumeActiveBots();
+
+            // Exchange TP/SL can close a position after a strategy has stopped
+            // (max drawdown, manual stop). Keep the local records accurate even
+            // when no scan cycle is running.
+            const reconcileBotTrades = async () => {
+                try {
+                    const userIds = await BotTrade.distinct('userId', { status: 'open' });
+                    for (const userId of userIds) {
+                        await strategyBot.reconcileOpenTrades(userId, { throttleMs: 60000 });
+                    }
+                } catch (_) { /* exchange/DB hiccup — retry next minute */ }
+            };
+            reconcileBotTrades();
+            setInterval(reconcileBotTrades, 60000);
         }
         setInterval(checkPriceAlerts, 30000);
     })
