@@ -697,10 +697,8 @@
   padding-right: 3px;
   scrollbar-width: thin;
 }
-/* Positions live in the wider main column, so all four stats fit in one row. */
-.bots-main .bots-trade-stats {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
+.bots-side .bots-positions .bots-panel-head { flex-wrap: wrap; }
+.bots-side .bots-positions .bots-tabs { margin-left: auto; }
 .bots-account-chip {
   display: inline-flex;
   align-items: center;

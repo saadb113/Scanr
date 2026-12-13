@@ -1189,6 +1189,10 @@ function BotsContent() {
             </section>
           )}
 
+          <BotPerformance trades={trades} strategies={strategies} />
+        </div>
+
+        <aside className="bots-side">
           <section className="bots-panel bots-positions">
             <div className="bots-panel-head">
               <div>
@@ -1353,10 +1357,6 @@ function BotsContent() {
             )}
           </section>
 
-          <BotPerformance trades={trades} strategies={strategies} />
-        </div>
-
-        <aside className="bots-side">
           <section className="bots-panel bots-activity">
             <div className="bots-panel-head">
               <div>
