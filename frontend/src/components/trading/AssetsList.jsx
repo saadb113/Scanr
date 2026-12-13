@@ -3,21 +3,40 @@ import { api } from '../../api/client';
 import CoinIcon from '../CoinIcon';
 import { bybitRequest } from '../../utils/bybit';
 
+function fmtUsd(value) {
+  return `$${Number(value || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
 // Wallet balances tab. Ported from bytLoadAssets()/cdLoadAssets() — Terminal
 // shows every non-zero coin; Coin-Detail (via `filterToSymbols`) narrows the
 // table to just the current pair's base asset + USDT and adds sell buttons.
-export default function AssetsList({ creds, exchange = 'bybit', clockOffset, filterToSymbols = null, onSell, onCountChange }) {
-  const [state, setState] = useState({ loading: true, error: null, coins: [] });
+export default function AssetsList({ creds, exchange = 'bybit', category = 'linear', clockOffset, filterToSymbols = null, onSell, onCountChange }) {
+  const [state, setState] = useState({ loading: true, error: null, coins: [], note: '' });
 
   const load = useCallback(async () => {
     if (exchange === 'binance') {
       try {
-        const data = await api.get('/api/binance/terminal/assets');
-        const coins = data?.coins || [];
-        setState({ loading: false, error: null, coins });
+        const market = category === 'spot' ? 'spot' : 'futures';
+        const data = await api.get(`/api/binance/terminal/assets?market=${market}`);
+        let coins = category === 'spot'
+          ? (data?.spot?.coins || data?.coins || [])
+          : (data?.futures?.coins || data?.coins || []);
+        let note = '';
+        if (category !== 'spot') {
+          const equity = Number(data?.futures?.equity) || 0;
+          const sum = coins.reduce((total, coin) => total + (parseFloat(coin.usdValue) || 0), 0);
+          if (coins.length && sum > equity * 1.05) {
+            const extra = coins.filter((coin) => coin.coin !== 'USDT' && (parseFloat(coin.usdValue) || 0) > 0);
+            coins = coins.filter((coin) => coin.coin === 'USDT');
+            if (extra.length) {
+              note = `Futures wallet also holds ${extra.map((coin) => `${coin.coin} ${fmtUsd(coin.usdValue)}`).join(' · ')} — not counted toward futures equity.`;
+            }
+          }
+        }
+        setState({ loading: false, error: null, coins, note });
         onCountChange?.(coins.length);
       } catch (e) {
-        setState({ loading: false, error: e.message, coins: [] });
+        setState({ loading: false, error: e.message, coins: [], note: '' });
       }
       return;
     }
@@ -40,7 +59,7 @@ export default function AssetsList({ creds, exchange = 'bybit', clockOffset, fil
       setState({ loading: false, error: e.message, coins: [] });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, filterToSymbols?.join(','), exchange]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, filterToSymbols?.join(','), exchange, category]);
 
   useEffect(() => {
     load();
@@ -56,6 +75,7 @@ export default function AssetsList({ creds, exchange = 'bybit', clockOffset, fil
   const totalUSD = state.coins.reduce((s, c) => s + parseFloat(c.usdValue || 0), 0);
 
   return (
+    <>
     <div style={{ overflowX: 'auto' }}>
       <table className="trd-assets-table">
         <thead>
@@ -103,5 +123,7 @@ export default function AssetsList({ creds, exchange = 'bybit', clockOffset, fil
         </tbody>
       </table>
     </div>
+    {state.note && <div className="trd-assets-note">{state.note}</div>}
+    </>
   );
 }

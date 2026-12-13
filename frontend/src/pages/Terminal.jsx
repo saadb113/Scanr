@@ -444,8 +444,8 @@ function TerminalContent() {
           )}
           {activeTab === 'assets' && (
             <div className="trd-page">
-              <div className="term-page-head"><span>Bybit wallet balances</span></div>
-              <AssetsList key={`${exchange}-assets`} exchange={exchange} creds={creds} clockOffset={clockOffset} />
+              <div className="term-page-head"><span>{exchange === 'binance' ? `Binance ${category === 'spot' ? 'spot' : 'futures'} balances` : 'Bybit wallet balances'}</span></div>
+              <AssetsList key={`${exchange}-${category}-assets`} exchange={exchange} creds={creds} clockOffset={clockOffset} category={category} />
             </div>
           )}
           {activeTab === 'history' && (

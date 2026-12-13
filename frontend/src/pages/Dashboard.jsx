@@ -670,6 +670,9 @@ export default function Dashboard() {
   const futuresAllocCoins = futuresRawCoins.length && futuresRawSum > futuresEquity * 1.05
     ? futuresRawCoins.filter((coin) => coin.coin === 'USDT')
     : futuresRawCoins;
+  const futuresExtraCoins = futuresRawCoins.filter((coin) => (
+    num(coin.usdValue) > 0 && !futuresAllocCoins.some((kept) => kept.coin === coin.coin)
+  ));
 
   const mergedAllocCoins = (() => {
     if (!binanceConnected) return coins || [];
@@ -694,7 +697,7 @@ export default function Dashboard() {
     : allocMarket === 'spot'
       ? (binanceAssets?.spot?.coins || [])
       : allocMarket === 'futures'
-        ? futuresRawCoins
+        ? futuresAllocCoins
         : mergedAllocCoins;
   const displayCoins = allocCoins.filter((c) => num(c.usdValue) > 0);
   const allocationTotal = displayCoins.reduce((sum, coin) => sum + num(coin.usdValue), 0);
@@ -944,7 +947,7 @@ export default function Dashboard() {
               <div className="card-sub">
                 {allocation.length
                   ? (binanceConnected
-                      ? (allocMarket === 'spot' ? 'Spot assets' : allocMarket === 'futures' ? 'Futures wallet' : 'Spot + futures')
+                      ? (allocMarket === 'spot' ? 'Spot assets' : allocMarket === 'futures' ? 'Futures collateral' : 'Spot + futures')
                       : `Across ${allocation.length} asset${allocation.length === 1 ? '' : 's'}`)
                   : 'No balance yet'}
               </div>
@@ -956,7 +959,7 @@ export default function Dashboard() {
               <div className="seg alloc-market" role="group" aria-label="Allocation market">
                 <button type="button" className={allocMarket === 'all' ? 'active' : ''} onClick={() => setAllocMarket('all')}>All</button>
                 <button type="button" className={allocMarket === 'spot' ? 'active' : ''} onClick={() => setAllocMarket('spot')} disabled={!binanceAssets?.spot} title="Spot wallet assets">Spot</button>
-                <button type="button" className={allocMarket === 'futures' ? 'active' : ''} onClick={() => setAllocMarket('futures')} disabled={!binanceAssets?.futures} title="Futures wallet assets">Futures</button>
+                <button type="button" className={allocMarket === 'futures' ? 'active' : ''} onClick={() => setAllocMarket('futures')} disabled={!binanceAssets?.futures} title="Futures margin assets">Futures</button>
               </div>
             )}
             <div className="alloc-body">
@@ -978,9 +981,9 @@ export default function Dashboard() {
                 {!allocation.length && <div className="tiny dim">No assets yet.</div>}
               </div>
             </div>
-            {binanceConnected && allocMarket === 'futures' && (
+            {binanceConnected && allocMarket === 'futures' && futuresExtraCoins.length > 0 && (
               <div className="alloc-note">
-                Futures wallet balances. Binance counts USDT toward futures margin; USDC/BTC are visible but excluded from futures equity.
+                Futures wallet also holds {futuresExtraCoins.map((coin) => `${coin.coin} ${fmtCompact(coin.usdValue)}`).join(' · ')} — not counted toward futures equity.
               </div>
             )}
             <div className="row-between" style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>

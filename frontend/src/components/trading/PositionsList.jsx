@@ -29,20 +29,13 @@ export default function PositionsList({
   const [state, setState] = useState({ loading: true, error: null, positions: [], spotCoins: [] });
 
   const load = useCallback(async () => {
+    if (category === 'spot') {
+      setState({ loading: false, error: null, positions: [], spotCoins: [] });
+      onCountChange?.(0);
+      return;
+    }
     if (exchange === 'binance') {
       try {
-        if (category === 'spot') {
-          const data = await api.get('/api/binance/terminal/assets?market=spot');
-          const coins = (data?.spot?.coins || data?.coins || []).map((c) => ({
-            coin: c.coin,
-            walletBalance: String(c.walletBalance ?? 0),
-            availableToWithdraw: String(c.availableToWithdraw ?? c.walletBalance ?? 0),
-            usdValue: String(c.usdValue ?? 0),
-          }));
-          setState({ loading: false, error: null, positions: [], spotCoins: coins });
-          onCountChange?.(coins.length);
-          return;
-        }
         const data = await api.get('/api/binance/terminal/positions');
         const positions = data?.positions || [];
         setState({ loading: false, error: null, positions, spotCoins: [] });
@@ -58,14 +51,6 @@ export default function PositionsList({
       return;
     }
     try {
-      if (category === 'spot') {
-        const r = await bybitRequest(creds, 'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }, null, clockOffset);
-        if (r.retCode !== 0) { setState({ loading: false, error: r.retMsg, positions: [], spotCoins: [] }); return; }
-        const coins = (r.result?.list?.[0]?.coin || []).filter((c) => c.coin !== 'USDT' && parseFloat(c.walletBalance) > 0);
-        setState({ loading: false, error: null, positions: [], spotCoins: coins });
-        onCountChange?.(coins.length);
-        return;
-      }
       const r = await bybitRequest(creds, 'GET', '/v5/position/list', { category: 'linear', settleCoin: 'USDT' }, null, clockOffset);
       if (r.retCode !== 0) { setState({ loading: false, error: r.retMsg, positions: [], spotCoins: [] }); return; }
       const pos = (r.result?.list || []).filter((p) => parseFloat(p.size) > 0);
@@ -114,33 +99,7 @@ export default function PositionsList({
   if (state.error) return <div className="trd-empty trd-error">✗ {state.error}</div>;
 
   if (category === 'spot') {
-    if (!state.spotCoins.length) return <div className="trd-empty">No spot holdings</div>;
-    return (
-      <>
-        {state.spotCoins.map((c) => {
-          const bal = parseFloat(c.walletBalance);
-          const uval = parseFloat(c.usdValue) || 0;
-          const avail = parseFloat(c.availableToWithdraw) || bal;
-          return (
-            <div key={c.coin} className="trd-pos-card" style={{ borderLeft: '3px solid var(--accent-bull)' }}>
-              <div className="trd-pos-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <CoinIcon symbol={c.coin} size={22} />
-                  <span className="trd-pos-sym">{c.coin}</span>
-                  <span className="trd-pos-side long">SPOT</span>
-                </div>
-                <div style={{ fontWeight: 700, color: 'var(--accent-bull)', fontFamily: 'var(--font-mono)' }}>~${uval.toFixed(2)}</div>
-              </div>
-              <div className="trd-pos-grid">
-                <div className="trd-pos-item"><div className="trd-pos-label">Balance</div><div className="trd-pos-val">{bal.toFixed(6)}</div></div>
-                <div className="trd-pos-item"><div className="trd-pos-label">Available</div><div className="trd-pos-val">{avail.toFixed(6)}</div></div>
-                <div className="trd-pos-item"><div className="trd-pos-label">USD Value</div><div className="trd-pos-val" style={{ color: 'var(--accent-bull)' }}>${uval.toFixed(2)}</div></div>
-              </div>
-            </div>
-          );
-        })}
-      </>
-    );
+    return <div className="trd-empty">No open positions — spot holdings are in the Assets tab.</div>;
   }
 
   if (!state.positions.length) return <div className="trd-empty">No open positions</div>;
