@@ -358,6 +358,7 @@ export default function Dashboard() {
   const [strategies, setStrategies] = useState([]);
   const [performance, setPerformance] = useState({ bot: {}, backtest: {} });
   const [perfMode, setPerfMode] = useState('bot');
+  const [allocMarket, setAllocMarket] = useState('all');
   const [calendar, setCalendar] = useState({});
   const [range, setRange] = useState('30D');
   const [coinMode, setCoinMode] = useState('gainers');
@@ -655,13 +656,48 @@ export default function Dashboard() {
     else setPosPage(1);
   }, [posView]);
 
-  // Binance returns spot + futures balances together. The hero total and
-  // allocation use both; futures-only figures still drive margin usage.
+  // Binance returns spot + futures balances together. The hero total stays
+  // combined; the allocation card can switch between All / Spot / Futures.
+  // Futures USDC/BTC can be shown by the wallet but are not part of Binance's
+  // futures margin total, so fall back to the counted collateral (USDT) when
+  // the asset values exceed the official equity.
   const total = binanceConnected ? num(binanceAssets?.equity) : num(balance?.total);
   const available = binanceConnected ? num(binanceAssets?.available) : num(balance?.available);
-  const displayCoins = binanceConnected
-    ? (coins || []).filter((c) => num(c.usdValue) > 0)
-    : coins;
+
+  const futuresRawCoins = binanceAssets?.futures?.coins || [];
+  const futuresRawSum = futuresRawCoins.reduce((sum, coin) => sum + num(coin.usdValue), 0);
+  const futuresEquity = num(binanceAssets?.futures?.equity);
+  const futuresAllocCoins = futuresRawCoins.length && futuresRawSum > futuresEquity * 1.05
+    ? futuresRawCoins.filter((coin) => coin.coin === 'USDT')
+    : futuresRawCoins;
+
+  const mergedAllocCoins = (() => {
+    if (!binanceConnected) return coins || [];
+    const merged = new Map();
+    for (const [market, list] of [
+      ['spot', binanceAssets?.spot?.coins || []],
+      ['futures', futuresAllocCoins],
+    ]) {
+      for (const coin of list) {
+        const row = merged.get(coin.coin) || { coin: coin.coin, walletBalance: 0, usdValue: 0, markets: [] };
+        row.walletBalance += num(coin.walletBalance);
+        row.usdValue += num(coin.usdValue);
+        if (!row.markets.includes(market)) row.markets.push(market);
+        merged.set(coin.coin, row);
+      }
+    }
+    return [...merged.values()];
+  })();
+
+  const allocCoins = !binanceConnected
+    ? (coins || [])
+    : allocMarket === 'spot'
+      ? (binanceAssets?.spot?.coins || [])
+      : allocMarket === 'futures'
+        ? futuresAllocCoins
+        : mergedAllocCoins;
+  const displayCoins = allocCoins.filter((c) => num(c.usdValue) > 0);
+  const allocationTotal = displayCoins.reduce((sum, coin) => sum + num(coin.usdValue), 0);
 
   const pnlCalendar = useMemo(() => {
     if (!exchangeDaily || !Object.keys(exchangeDaily).length) return calendar || {};
@@ -709,6 +745,7 @@ export default function Dashboard() {
       name: c.coin,
       usd: num(c.usdValue),
       pct: (num(c.usdValue) / totalUsd) * 100,
+      markets: c.markets || [],
     }));
     if (rest > 0) rows.push({ name: 'Other', usd: rest, pct: (rest / totalUsd) * 100 });
     return rows;
@@ -906,20 +943,34 @@ export default function Dashboard() {
               <div className="card-title">Allocation</div>
               <div className="card-sub">
                 {allocation.length
-                  ? (binanceConnected ? 'Spot + futures' : `Across ${allocation.length} asset${allocation.length === 1 ? '' : 's'}`)
+                  ? (binanceConnected
+                      ? (allocMarket === 'spot' ? 'Spot assets' : allocMarket === 'futures' ? 'Futures collateral' : 'Spot + futures')
+                      : `Across ${allocation.length} asset${allocation.length === 1 ? '' : 's'}`)
                   : 'No balance yet'}
               </div>
             </div>
             <Link className="card-link" to="/terminal">Manage<i className="fa-solid fa-chevron-right" /></Link>
           </div>
           <div className="card-body">
+            {binanceConnected && (
+              <div className="seg alloc-market" role="group" aria-label="Allocation market">
+                <button type="button" className={allocMarket === 'all' ? 'active' : ''} onClick={() => setAllocMarket('all')}>All</button>
+                <button type="button" className={allocMarket === 'spot' ? 'active' : ''} onClick={() => setAllocMarket('spot')} disabled={!binanceAssets?.spot} title="Spot wallet assets">Spot</button>
+                <button type="button" className={allocMarket === 'futures' ? 'active' : ''} onClick={() => setAllocMarket('futures')} disabled={!binanceAssets?.futures} title="Futures margin assets">Futures</button>
+              </div>
+            )}
             <div className="alloc-body">
-              <AllocationDonut rows={allocation} total={total} />
+              <AllocationDonut rows={allocation} total={allocationTotal} />
               <div className="alloc-legend">
                 {allocation.map((row, i) => (
                   <div className="alloc-row" key={row.name}>
                     <i style={{ background: ALLOC_COLORS[i % ALLOC_COLORS.length] }} />
-                    <span className="n">{row.name}</span>
+                    <span className="n">
+                      {row.name}
+                      {allocMarket === 'all' && row.markets?.length > 0 && (
+                        <em className="alloc-mk">{row.markets.map((m) => (m === 'spot' ? 'S' : 'F')).join('+')}</em>
+                      )}
+                    </span>
                     <span className="p">{row.pct.toFixed(1)}%</span>
                     <span className="a">{fmtCompact(row.usd)}</span>
                   </div>
