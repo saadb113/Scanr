@@ -117,8 +117,10 @@ export default function OrderForm({
     (async () => {
       try {
         let data;
+        let usedSpotInfo = false;
         if (isBinance && category === 'spot') {
           data = await fetchBinanceSpotExchangeInfo(symbol, binanceTestnet).catch(() => null);
+          usedSpotInfo = Boolean(data);
           if (!data) data = await fetchBinanceExchangeInfo(symbol, binanceTestnet).catch(() => null);
         } else {
           data = await fetchBinanceExchangeInfo(symbol, isBinance && binanceTestnet);
@@ -136,7 +138,9 @@ export default function OrderForm({
           qtyStep: parseFloat(lot.stepSize || '0.001') || 0.001,
           minQty: parseFloat(lot.minQty || '0') || 0,
           tickSize: parseFloat(pf.tickSize || '0') || 0,
-          minNotional: parseFloat(notional.minNotional ?? notional.notional ?? '0') || 0,
+          minNotional: category === 'spot'
+            ? (usedSpotInfo ? (parseFloat(notional.minNotional ?? notional.notional ?? '0') || 5) : 5)
+            : (parseFloat(notional.minNotional ?? notional.notional ?? '0') || 0),
         });
         setLev((v) => Math.max(1, Math.min(v, maxLev)));
       } catch { /* ignore — chart/order still usable, just no bounds info */ }
