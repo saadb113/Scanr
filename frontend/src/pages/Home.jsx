@@ -126,17 +126,12 @@ export default function Home() {
             <FadeIn className="feature-card">
               <span className="fc-icon">🔍</span>
               <h3>Smart Scanner</h3>
-              <p>Scan 100+ coins simultaneously with RSI, MACD, divergence detection and hard filter setup finder. Find high quality setups in seconds.</p>
+              <p>Scan 100+ coins simultaneously with RSI, MACD and divergence detection. Find high quality setups in seconds.</p>
             </FadeIn>
             <FadeIn className="feature-card">
               <span className="fc-icon">🧑‍💻</span>
               <h3>No-Code Strategy Builder</h3>
               <p>Build your own trading bot using drag and drop blocks — no coding required. Set conditions, actions, and let the bot trade automatically on Bybit.</p>
-            </FadeIn>
-            <FadeIn className="feature-card">
-              <span className="fc-icon">📊</span>
-              <h3>Setup Finder</h3>
-              <p>Hard filter scanner finds only the highest quality tradeable setups using volume, ATR, trend alignment, and RSI confluence filters.</p>
             </FadeIn>
           </div>
         </div>

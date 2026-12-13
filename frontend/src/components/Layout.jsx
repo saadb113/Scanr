@@ -5,8 +5,8 @@ import { api } from '../api/client';
 import './AppShell.css';
 
 // v5 floating navigation. Primary tabs mirror the design; every existing
-// destination (Bots, Setups, Challenges, Calendar, Settings, Admin) lives in
-// the More panel or the profile menu, so no feature loses its door.
+// destination (Bots, Challenges, Settings, Admin) lives in the More panel or
+// the profile menu, so no feature loses its door.
 const PRIMARY_LINKS = [
   { to: '/dashboard', label: 'Overview' },
   { to: '/scanner', label: 'Scanner' },
@@ -18,9 +18,7 @@ const PRIMARY_LINKS = [
 const MORE_LINKS = [
   { to: '/copilot', label: 'Scanr Copilot', icon: 'fa-wand-magic-sparkles' },
   { to: '/bots', label: 'Bots', icon: 'fa-robot' },
-  { to: '/setups', label: 'Setups', icon: 'fa-crosshairs' },
   { to: '/challenge', label: 'Challenges', icon: 'fa-trophy' },
-  { to: '/calendar', label: 'Calendar', icon: 'fa-calendar-days' },
   { to: '/settings', label: 'Settings', icon: 'fa-gear' },
 ];
 

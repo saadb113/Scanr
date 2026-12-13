@@ -2151,27 +2151,6 @@ app.post('/api/autopilot/stop', async (req, res) => {
     catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ── Scan Setups ────────────────────────────────────────────────
-const setupsScanRunning = new Set();
-app.post('/api/scan/setups', async (req, res) => {
-    const uid = req.appUserId;
-    if (setupsScanRunning.has(uid)) return res.json({ ok: false, error: 'Scan already in progress' });
-    try {
-        const { runHardFilterScan } = require('./coinScanner');
-        const agDoc = await AgentSettings.findOne({ userId: uid }).lean();
-        setupsScanRunning.add(uid);
-        res.json({ ok: true });
-        runHardFilterScan(agDoc || {}, (event, data) => {
-            io.to(uid).emit(event, data);
-        }, uid).catch(e => {
-            io.to(uid).emit('setups:done', { error: e.message, candidates: [] });
-        }).finally(() => { setupsScanRunning.delete(uid); });
-    } catch (e) {
-        setupsScanRunning.delete(uid);
-        res.status(500).json({ error: e.message });
-    }
-});
-
 // ═══════════════════════════════════════════════════════════════
 //  DISCORD INTEGRATION
 // ═══════════════════════════════════════════════════════════════

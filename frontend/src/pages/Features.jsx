@@ -7,7 +7,6 @@ const GROUPS = [
     icon: '🔍', title: 'Scanner', subtitle: 'Real-time multi-coin signal detection', alt: false,
     items: [
       { icon: '🔍', title: 'Real-time Coin Scanner', body: 'Scan 100+ coins simultaneously. See RSI, MACD, divergences, and signals on live canvas charts.' },
-      { icon: '📊', title: 'Setup Finder', body: 'Hard filter scanner finds only the highest quality tradeable setups using volume, ATR, trend alignment, and RSI confluence filters.' },
       { icon: '🧭', title: 'Multi-timeframe Analysis', body: 'View 4H, 1H, and 5m charts in one click. Understand the full picture before entering.' },
     ],
   },
@@ -30,7 +29,6 @@ const GROUPS = [
   {
     icon: '📅', title: 'Tracking', subtitle: 'Performance, discipline, and challenge monitoring', alt: true,
     items: [
-      { icon: '📅', title: 'PnL Calendar', body: 'See every trading day visualized. Green days, red days, track your consistency over time.' },
       { icon: '🏆', title: 'Prop Firm Challenge', body: 'Track your funded account challenge progress. Daily drawdown meter, profit target progress, pass/fail status in real time.' },
     ],
   },

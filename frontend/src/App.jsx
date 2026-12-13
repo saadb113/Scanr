@@ -7,7 +7,6 @@ import Register from './pages/Register';
 import Dashboard from './pages/Dashboard';
 import ChallengeList from './pages/ChallengeList';
 import ChallengeDetail from './pages/ChallengeDetail';
-import PnlCalendar from './pages/PnlCalendar';
 import LicenseActivate from './pages/LicenseActivate';
 import Suspended from './pages/Suspended';
 import Terms from './pages/Terms';
@@ -19,7 +18,6 @@ import SetupGuide from './pages/SetupGuide';
 import Home from './pages/Home';
 import Admin from './pages/admin/Admin';
 import Settings from './pages/settings/Settings';
-import Setups from './pages/Setups';
 import Strategy from './pages/Strategy';
 import Strategies from './pages/Strategies';
 import Bots from './pages/Bots';
@@ -65,14 +63,6 @@ export default function App() {
             }
           />
           <Route
-            path="/calendar"
-            element={
-              <ProtectedRoute>
-                <PnlCalendar />
-              </ProtectedRoute>
-            }
-          />
-          <Route
             path="/license"
             element={
               <ProtectedRoute withLayout={false}>
@@ -108,14 +98,6 @@ export default function App() {
             element={
               <ProtectedRoute>
                 <Settings />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/setups"
-            element={
-              <ProtectedRoute>
-                <Setups />
               </ProtectedRoute>
             }
           />

@@ -26,7 +26,7 @@ const CoinChartModal = lazy(() => import('../components/scanner/CoinChartModal')
 //     was swallowed by its try/catch. We fetch Binance's public futures API
 //     directly from the browser instead (frontend/src/utils/bybit.js's
 //     fetchBinanceKlines), the same fix already applied for Terminal/
-//     Coin-Detail/Setups/Strategy — this actually RESTORES working data
+//     Coin-Detail/Strategy — this actually RESTORES working data
 //     instead of reproducing the (fully broken) production behavior.
 //
 // Scanner v2 layout: design-v2/scanner.html mirrored with the real data flow —

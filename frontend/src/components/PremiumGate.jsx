@@ -5,7 +5,7 @@ import './PremiumGate.css';
 
 // Wraps a premium-only page's content. Free-tier users see a locked overlay
 // instead (ports the vanilla enforcePremiumAccess()/showPremiumOverlay() pattern
-// from public/js/session-check.js, used by setups/strategy/terminal/calendar.html).
+// from public/js/session-check.js, used by scanner/strategy/terminal pages).
 export default function PremiumGate({ children }) {
   const { user } = useAuth();
   const navigate = useNavigate();

@@ -105,7 +105,6 @@ export default function SetupGuide() {
               <li>Go to the <strong>Scanner</strong> page</li>
               <li>Cards will load showing all your coins with live signals</li>
               <li>Look for Bull Div, Bear Div, OB, OS signals</li>
-              <li>Or click <strong>Scan Setups</strong> for filtered, high-quality opportunities</li>
             </ul>
           </div>
         </FadeIn>
