@@ -210,6 +210,10 @@ const StrategySchema = new mongoose.Schema({
     dailyDrawdownLimit:  { type: Number, default: 50 },
     // Lifetime closed-trade drawdown cap for this strategy (USD). 0 = off.
     maxDrawdownLimit:    { type: Number, default: 0 },
+    // Start of the current deployment run. The max-drawdown guardrail only
+    // counts closed trades from this point, so redeploying a stopped bot gets
+    // a fresh budget instead of immediately inheriting the previous run's DD.
+    runStartedAt:        { type: Date, default: null },
     // How many symbols this bot may hold at the same time. One position per
     // symbol; 1 keeps the old one-at-a-time behaviour.
     maxConcurrentPositions: { type: Number, default: 1 },

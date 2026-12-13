@@ -413,7 +413,11 @@ router.post('/:id/activate', async (req, res) => {
     try {
         const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
-        const result = await bot.startBot(req.session.userId, req.params.id);
+        // Starting a stopped bot is a new deployment and gets a fresh max-DD
+        // budget. Restarting a running bot to apply settings keeps the run.
+        const result = await bot.startBot(req.session.userId, req.params.id, {
+            resetDrawdown: !s.isActive,
+        });
         res.json(result);
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });

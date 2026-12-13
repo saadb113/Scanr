@@ -1889,13 +1889,13 @@ function BotsContent() {
                         </div>
                         <small className={deployValidation.maxDdError ? 'bots-field-error' : ''}>
                           {deployValidation.maxDdError
-                            || 'Lifetime closed-trade drawdown cap. 0 turns it off.'}
+                            || 'Drawdown cap for this deployment. Redeploying resets it. 0 turns it off.'}
                         </small>
                       </label>
 
                       <div className="bots-field bots-field-note">
                         <span>Risk rules</span>
-                        <small>Daily drawdown resets at midnight PKT. Max drawdown is lifetime closed-trade peak-to-trough.</small>
+                        <small>Daily drawdown resets at midnight PKT. Max drawdown is per deployment and resets when you deploy again.</small>
                       </div>
                     </div>
                   </div>

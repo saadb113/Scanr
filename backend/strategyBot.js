@@ -2406,11 +2406,13 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
             bot.warnedTradesLimit = false;
         }
 
-        // Guardrail: lifetime max drawdown for this strategy (closed trades).
+        // Guardrail: max drawdown for the current deployment run (closed trades).
         const maxDrawdownLimit = Number(strategy.maxDrawdownLimit) || 0;
         if (maxDrawdownLimit > 0) {
+            const runStartedAt = strategy.runStartedAt ? new Date(strategy.runStartedAt) : new Date(0);
             const closedTrades = await BotTrade.find({
                 userId, strategyId: bot.strategyId, status: { $ne: 'open' },
+                closedAt: { $gte: runStartedAt },
             }).sort({ closedAt: 1 }).select('pnl').lean();
             let equity = 0;
             let peak = 0;
@@ -2422,7 +2424,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                 if (dd > drawdown) drawdown = dd;
             }
             if (drawdown >= maxDrawdownLimit) {
-                addLog(userId, 'warn', `Max drawdown reached: $${drawdown.toFixed(2)} / $${maxDrawdownLimit} — stopping bot`);
+                addLog(userId, 'warn', `Max drawdown reached for this deployment: $${drawdown.toFixed(2)} / $${maxDrawdownLimit} — stopping bot`);
                 await stopBot(userId);
                 return;
             }
@@ -2830,12 +2832,18 @@ async function pollCandle(userId) {
 
 const starting = new Set(); // guard against concurrent startBot calls
 
-async function startBot(userId, strategyId) {
+async function startBot(userId, strategyId, { resetDrawdown = false } = {}) {
     if (starting.has(userId)) return { ok: true };
     starting.add(userId);
     try {
+        const previous = await Strategy.findById(strategyId).lean();
         await stopBot(userId);
-        await Strategy.findByIdAndUpdate(strategyId, { isActive: true });
+        // A deliberate deploy of a stopped bot starts a new drawdown budget.
+        // Auto-resume after a server restart keeps the existing run baseline.
+        const runStartedAt = resetDrawdown
+            ? new Date()
+            : (previous?.runStartedAt ? new Date(previous.runStartedAt) : new Date(0));
+        await Strategy.findByIdAndUpdate(strategyId, { isActive: true, runStartedAt });
 
         const strategy = await Strategy.findById(strategyId).lean();
 
@@ -2852,7 +2860,8 @@ async function startBot(userId, strategyId) {
         if (_ddl > 0) addLog(userId, 'info', `Daily drawdown limit: $${_ddl}`);
         else          addLog(userId, 'info', `Daily drawdown limit: off`);
         const _mdd    = Number(strategy?.maxDrawdownLimit) || 0;
-        if (_mdd > 0) addLog(userId, 'info', `Max drawdown limit: $${_mdd}`);
+        if (_mdd > 0) addLog(userId, 'info', `Max drawdown limit: $${_mdd} for this deployment`);
+        if (resetDrawdown) addLog(userId, 'info', 'Drawdown budget reset for this deployment');
 
         // Discord bot start notification
         getStrategyBotWebhook(userId).then(wh => {
