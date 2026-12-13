@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 const fmtSigned = (value) => {
   const n = Number(value) || 0;
@@ -36,15 +36,29 @@ export default function BotPerformance({ trades = [], strategies = [] }) {
   const options = useMemo(() => {
     const counts = new Map();
     for (const trade of trades) {
+      if (trade.status === 'open') continue;
       const id = String(trade.strategyId || '');
       if (id) counts.set(id, (counts.get(id) || 0) + 1);
     }
-    return [...strategyMap.entries()].map(([id, name]) => ({
-      id,
-      name,
-      count: counts.get(id) || 0,
-    }));
+    return [...strategyMap.entries()]
+      .map(([id, name]) => ({
+        id,
+        name,
+        count: counts.get(id) || 0,
+      }))
+      .filter((option) => option.count > 0);
   }, [strategyMap, trades]);
+
+  const closedTradeCount = useMemo(
+    () => trades.filter((trade) => trade.status !== 'open').length,
+    [trades],
+  );
+
+  useEffect(() => {
+    if (selectedId !== 'all' && !options.some((option) => option.id === selectedId)) {
+      setSelectedId('all');
+    }
+  }, [options, selectedId]);
 
   const filtered = useMemo(() => {
     const list = selectedId === 'all'
@@ -142,7 +156,7 @@ export default function BotPerformance({ trades = [], strategies = [] }) {
             onChange={(event) => setSelectedId(event.target.value)}
             aria-label="Bot performance strategy"
           >
-            <option value="all">All strategies ({trades.length})</option>
+            <option value="all">All strategies ({closedTradeCount})</option>
             {options.map((option) => (
               <option key={option.id} value={option.id}>{option.name} ({option.count})</option>
             ))}
