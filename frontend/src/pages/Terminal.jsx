@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import PremiumGate from '../components/PremiumGate';
 import OrderForm from '../components/trading/OrderForm';
-import PositionChart from '../components/trading/PositionChart';
+import TerminalChart from '../components/trading/TerminalChart';
 import PositionsList from '../components/trading/PositionsList';
 import OrdersList from '../components/trading/OrdersList';
 import AssetsList from '../components/trading/AssetsList';
@@ -13,7 +13,6 @@ import ModifyOrderModal from '../components/trading/ModifyOrderModal';
 import { useExchangeAccounts } from '../hooks/useExchangeAccounts';
 import { useAutopilot } from '../hooks/useAutopilot';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
-import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
 import { api, API_BASE } from '../api/client';
 import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
@@ -83,21 +82,7 @@ function TerminalContent() {
   const [paDir, setPaDir] = useState('above');
   const [paErr, setPaErr] = useState(null);
 
-  const chartRef = useRef(null);
   const coinPickerRef = useRef(null);
-  const tvOptions = useMemo(() => ({
-    autosize: true,
-    exchange: exchange === 'binance' ? 'BINANCE' : 'BYBIT',
-    suffix: category === 'linear' ? '.P' : '',
-    interval: '5',
-    withdateranges: false,
-    // The page owns the active coin so the header, ticket and orders can never
-    // drift away from the chart. The picker below the strip changes both.
-    allow_symbol_change: false,
-  }), [exchange, category]);
-  // The terminal owns the active coin: the strip picker, order form and chart
-  // all read the same `symbol`, so orders always land on the chart's coin.
-  useTradingViewWidget(chartRef, symbol, tvOptions);
 
   const coinMatches = useMemo(() => {
     const q = coinQuery.toUpperCase().replace('USDT', '').trim();
@@ -174,8 +159,7 @@ function TerminalContent() {
 
   const chartPosition = useMemo(() => {
     const current = String(symbol || '').toUpperCase();
-    const match = livePositions.find((p) => String(p.symbol).toUpperCase() === current);
-    return match || livePositions[0] || null;
+    return livePositions.find((p) => String(p.symbol).toUpperCase() === current) || null;
   }, [livePositions, symbol]);
 
   function openTab(tab) {
@@ -374,20 +358,18 @@ function TerminalContent() {
       </div>
 
       <div className="term-top-layout">
-        <div className={`term-chart-col${chartPosition ? ' has-position' : ''}`}>
-          <div id="termTvChart" ref={chartRef} className="term-tv-chart" />
-          {chartPosition && (
-            <PositionChart
-              position={chartPosition}
-              exchange={exchange}
-              testnet={exchange === 'binance' ? binanceTestnet : creds?.env === 'testnet'}
-            />
-          )}
+        <div className="term-chart-col">
+          <TerminalChart
+            symbol={symbol}
+            exchange={exchange}
+            category={category}
+            testnet={exchange === 'binance' ? binanceTestnet : creds?.env === 'testnet'}
+            position={chartPosition}
+          />
           {((exchange === 'binance' && binanceTestnet) || (exchange === 'bybit' && creds?.env === 'testnet')) && (
             <div className="term-demo-note">
               <i className="fa-solid fa-circle-info" />
-              Chart shows live market data. Orders execute on
-              {' '}{exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.
+              Chart and orders use {exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.
             </div>
           )}
         </div>

@@ -173,6 +173,12 @@ export async function fetchBinanceKlines(symbol, interval, limit = 100, testnet 
   return r.json();
 }
 
+export async function fetchBinanceSpotKlines(symbol, interval, limit = 100, testnet = false) {
+  const r = await fetch(`${binanceSpotBase(testnet)}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+  if (!r.ok) throw new Error(`spot klines fetch failed (${r.status})`);
+  return r.json();
+}
+
 // Public Bybit ticker (mainnet or demo) for the selected account's market.
 export async function fetchBybitTicker(symbol, testnet = false) {
   const base = testnet ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
