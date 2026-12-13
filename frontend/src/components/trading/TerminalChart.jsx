@@ -181,10 +181,16 @@ export default function TerminalChart({
       try {
         let rows;
         if (exchange === 'binance') {
-          const data = category === 'spot'
-            ? await fetchBinanceSpotKlines(symbol, tf.binance, 300, Boolean(testnet))
-            : await fetchBinanceKlines(symbol, tf.binance, 300, Boolean(testnet));
-          rows = normaliseBinance(data);
+          if (category === 'spot') {
+            try {
+              rows = normaliseBinance(await fetchBinanceSpotKlines(symbol, tf.binance, 300, Boolean(testnet)));
+            } catch {
+              // Demo Spot can be blocked by CORS; futures prices are the same market.
+              rows = normaliseBinance(await fetchBinanceKlines(symbol, tf.binance, 300, Boolean(testnet)));
+            }
+          } else {
+            rows = normaliseBinance(await fetchBinanceKlines(symbol, tf.binance, 300, Boolean(testnet)));
+          }
         } else {
           rows = await fetchBybitKlines(symbol, tf.bybit, 300, Boolean(testnet));
         }
