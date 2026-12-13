@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import CoinIcon from '../components/CoinIcon';
+import BotPerformance from '../components/bots/BotPerformance';
 import PremiumGate from '../components/PremiumGate';
 import './Bots.css';
 
@@ -1358,6 +1359,8 @@ function BotsContent() {
               )
             )}
           </section>
+
+          <BotPerformance trades={trades} strategies={strategies} />
         </div>
 
         <aside className="bots-side">
