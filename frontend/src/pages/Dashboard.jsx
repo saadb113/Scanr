@@ -350,6 +350,8 @@ export default function Dashboard() {
   const [binancePositions, setBinancePositions] = useState(null);
   const [binanceOrders, setBinanceOrders] = useState(null);
   const [strategies, setStrategies] = useState([]);
+  const [performance, setPerformance] = useState({ bot: {}, backtest: {} });
+  const [perfMode, setPerfMode] = useState('bot');
   const [calendar, setCalendar] = useState({});
   const [range, setRange] = useState('30D');
   const [coinMode, setCoinMode] = useState('gainers');
@@ -383,6 +385,12 @@ export default function Dashboard() {
       setStrategies(list);
     } catch { /* empty */ }
   }, []);
+  const loadPerformance = useCallback(async () => {
+    try {
+      const d = await api.get('/api/strategy/performance');
+      setPerformance({ bot: d?.bot || {}, backtest: d?.backtest || {} });
+    } catch { /* keep the last snapshot */ }
+  }, []);
   const loadCalendar = useCallback(async () => {
     try {
       const d = await api.get('/api/pnl-calendar');
@@ -414,12 +422,13 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
-    loadSummary(); loadFutures(); loadOrders(); loadStrategies(); loadCalendar(); loadBinance();
+    loadSummary(); loadFutures(); loadOrders(); loadStrategies(); loadPerformance(); loadCalendar(); loadBinance();
     const a = setInterval(loadSummary, 15000);
     const b = setInterval(loadCalendar, 60000);
     const c = setInterval(loadBinance, 20000);
-    return () => { clearInterval(a); clearInterval(b); clearInterval(c); };
-  }, [loadSummary, loadFutures, loadOrders, loadStrategies, loadCalendar, loadBinance]);
+    const d = setInterval(loadPerformance, 60000);
+    return () => { clearInterval(a); clearInterval(b); clearInterval(c); clearInterval(d); };
+  }, [loadSummary, loadFutures, loadOrders, loadStrategies, loadPerformance, loadCalendar, loadBinance]);
 
   // Manual Binance terminal trades + daily P&L, used by the history tab and
   // the equity curve. Loaded once, then refreshed every minute.
@@ -1002,14 +1011,29 @@ export default function Dashboard() {
           <div className="card-head">
             <div>
               <div className="card-title">Strategy performance</div>
-              <div className="card-sub">Saved strategies · latest</div>
+              <div className="card-sub">Saved strategies · {perfMode === 'bot' ? 'bot results' : 'latest backtest'}</div>
             </div>
             <Link className="card-link" to="/strategies">All strategies<i className="fa-solid fa-chevron-right" /></Link>
           </div>
           <div className="card-body" style={{ paddingTop: 10 }}>
+            <div className="strategy-perf-tabs">
+              <div className="seg" role="group" aria-label="Strategy performance source">
+                <button type="button" className={perfMode === 'bot' ? 'active' : ''} onClick={() => setPerfMode('bot')}>Bot</button>
+                <button type="button" className={perfMode === 'backtest' ? 'active' : ''} onClick={() => setPerfMode('backtest')}>Backtest</button>
+              </div>
+            </div>
             {strategies.slice(0, 4).map((s) => {
               const coins = Array.isArray(s.coins) ? s.coins : [];
               const tf = String(s.timeframe || '1d').toUpperCase();
+              const source = perfMode === 'bot' ? performance.bot : performance.backtest;
+              const stats = source[String(s._id)] || null;
+              const trades = Number(stats?.trades) || 0;
+              const net = Number(stats?.netPnl) || 0;
+              const winRate = Number(stats?.winRate);
+              const state = !trades ? '' : net > 0 ? 'up' : net < 0 ? 'down' : '';
+              const hint = perfMode === 'bot'
+                ? (stats?.lastClosedAt ? `Last closed ${new Date(stats.lastClosedAt).toLocaleDateString()}` : 'No closed bot trades yet')
+                : (stats?.symbol ? `${stats.symbol} · ${String(stats.timeframe || '').toUpperCase()} · ${new Date(stats.createdAt).toLocaleDateString()}` : 'No completed backtest yet');
               return (
                 <div className="row-between strategy-perf-row" key={s._id || s.name}>
                   <div className="row gap-10">
@@ -1020,9 +1044,11 @@ export default function Dashboard() {
                     </div>
                   </div>
                   <div className="watch-spark spark-empty" aria-hidden="true" />
-                  <div className="ta-right">
-                    <div className="num" style={{ fontSize: 13 }}>—</div>
-                    <div className="tiny dim">no trades</div>
+                  <div className="ta-right" title={hint}>
+                    <div className={`num ${state}`} style={{ fontSize: 13 }}>{trades ? fmtPnl(net) : '—'}</div>
+                    <div className="tiny dim">
+                      {trades ? `${trades} trade${trades === 1 ? '' : 's'}${Number.isFinite(winRate) ? ` · ${winRate.toFixed(0)}% win` : ''}` : 'no trades'}
+                    </div>
                   </div>
                 </div>
               );

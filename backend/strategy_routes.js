@@ -3,7 +3,7 @@
 const express    = require('express');
 const router     = express.Router();
 const bot        = require('./strategyBot');
-const { Strategy, BotTrade, BotLog } = require('./models');
+const { Strategy, BotTrade, BotLog, StrategyBacktest } = require('./models');
 
 const VALID_TIMEFRAMES = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d']);
 
@@ -66,6 +66,73 @@ router.get('/', async (req, res) => {
 });
 
 // Note: specific named routes must come before /:id
+// GET /api/strategy/performance — per-strategy bot results and latest backtest
+router.get('/performance', async (req, res) => {
+    try {
+        const userId = req.session.userId;
+        const strategies = await Strategy.find({ userId })
+            .select('_id name coins timeframe isActive updatedAt')
+            .sort({ updatedAt: -1 })
+            .lean();
+        const ids = strategies.map((s) => String(s._id));
+
+        const botRows = ids.length ? await BotTrade.aggregate([
+            { $match: { userId, strategyId: { $in: ids }, status: { $ne: 'open' } } },
+            {
+                $group: {
+                    _id: '$strategyId',
+                    trades: { $sum: 1 },
+                    wins: { $sum: { $cond: [{ $gt: ['$pnl', 0] }, 1, 0] } },
+                    netPnl: { $sum: '$pnl' },
+                    lastClosedAt: { $max: '$closedAt' },
+                },
+            },
+        ]) : [];
+
+        const bot = {};
+        for (const row of botRows) {
+            const trades = Number(row.trades) || 0;
+            const wins = Number(row.wins) || 0;
+            bot[String(row._id)] = {
+                trades,
+                wins,
+                winRate: trades ? Math.round((wins / trades) * 10000) / 100 : 0,
+                netPnl: Math.round((Number(row.netPnl) || 0) * 100) / 100,
+                lastClosedAt: row.lastClosedAt || null,
+            };
+        }
+
+        const runs = ids.length ? await StrategyBacktest.find({
+            userId, strategyId: { $in: ids }, status: 'complete',
+        })
+            .sort({ createdAt: -1 })
+            .select('strategyId stats symbol timeframe dateFrom dateTo createdAt completedAt')
+            .lean() : [];
+
+        const backtest = {};
+        for (const run of runs) {
+            const id = String(run.strategyId);
+            if (backtest[id]) continue; // newest completed run only
+            const stats = run.stats || {};
+            backtest[id] = {
+                runId: String(run._id),
+                trades: Number(stats.totalTrades) || 0,
+                winRate: Number(stats.winRate) || 0,
+                netPnl: Number(stats.netPnl) || 0,
+                returnPct: Number(stats.returnPct) || 0,
+                maxDrawdownPct: Number(stats.maxDrawdownPct) || 0,
+                symbol: run.symbol,
+                timeframe: run.timeframe,
+                dateFrom: run.dateFrom,
+                dateTo: run.dateTo,
+                createdAt: run.completedAt || run.createdAt,
+            };
+        }
+
+        res.json({ ok: true, strategies, bot, backtest });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
 // GET /api/strategy/bot/status
 router.get('/bot/status', (req, res) => {
     res.json({ ok: true, ...bot.getStatus(req.session.userId) });

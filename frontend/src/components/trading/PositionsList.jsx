@@ -161,10 +161,10 @@ export default function PositionsList({
             <div className="trd-pos-grid">
               <div className="trd-pos-item"><div className="trd-pos-label">Cost (USDT)</div><div className="trd-pos-val">${posVal.toFixed(2)}</div></div>
               <div className="trd-pos-item"><div className="trd-pos-label">Margin Used</div><div className="trd-pos-val">${margin.toFixed(2)}</div></div>
-              <div className="trd-pos-item"><div className="trd-pos-label">Avg Entry</div><div className="trd-pos-val">{avgPrice.toFixed(4)}</div></div>
-              <div className="trd-pos-item"><div className="trd-pos-label">Mark Price</div><div className="trd-pos-val">{parseFloat(p.markPrice).toFixed(4)}</div></div>
-              <div className="trd-pos-item"><div className="trd-pos-label">Stop Loss</div><div className="trd-pos-val" style={{ color: 'var(--accent-red)' }}>{parseFloat(p.stopLoss) > 0 ? parseFloat(p.stopLoss).toFixed(4) : '—'}</div></div>
-              <div className="trd-pos-item"><div className="trd-pos-label">Take Profit</div><div className="trd-pos-val" style={{ color: 'var(--accent-bull)' }}>{parseFloat(p.takeProfit) > 0 ? parseFloat(p.takeProfit).toFixed(4) : '—'}</div></div>
+              <div className="trd-pos-item"><div className="trd-pos-label">Avg Entry</div><div className="trd-pos-val">{avgPrice.toFixed(2)}</div></div>
+              <div className="trd-pos-item"><div className="trd-pos-label">Mark Price</div><div className="trd-pos-val">{parseFloat(p.markPrice).toFixed(2)}</div></div>
+              <div className="trd-pos-item"><div className="trd-pos-label">Stop Loss</div><div className="trd-pos-val" style={{ color: 'var(--accent-red)' }}>{parseFloat(p.stopLoss) > 0 ? parseFloat(p.stopLoss).toFixed(2) : '—'}</div></div>
+              <div className="trd-pos-item"><div className="trd-pos-label">Take Profit</div><div className="trd-pos-val" style={{ color: 'var(--accent-bull)' }}>{parseFloat(p.takeProfit) > 0 ? parseFloat(p.takeProfit).toFixed(2) : '—'}</div></div>
             </div>
             <div className="trd-pos-actions">
               <button type="button" className="trd-act-btn modify" onClick={() => onModify?.(p)}>Modify SL/TP</button>

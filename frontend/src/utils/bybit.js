@@ -167,6 +167,27 @@ export async function fetchBybitTicker(symbol, testnet = false) {
   return data.result?.list?.[0] || null;
 }
 
+// Public Bybit candles, oldest-first and lightweight-charts ready. Bybit
+// returns newest-first rows: [start, open, high, low, close, volume, turnover].
+export async function fetchBybitKlines(symbol, interval = '5', limit = 160, testnet = false) {
+  const base = testnet ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
+  const r = await fetch(`${base}/v5/market/kline?category=linear&symbol=${symbol}&interval=${interval}&limit=${limit}`);
+  if (!r.ok) throw new Error(`Bybit klines fetch failed (${r.status})`);
+  const data = await r.json();
+  if (data?.retCode !== 0) throw new Error(data?.retMsg || 'Bybit klines failed');
+  return (data.result?.list || [])
+    .map((row) => ({
+      time: Math.floor(Number(row[0]) / 1000),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+    }))
+    .filter((candle) => candle.time > 0 && Number.isFinite(candle.close))
+    .sort((a, b) => a.time - b.time);
+}
+
 // ── Backtest page: a real historical window, not just "the last N candles" ──
 // Binance's /fapi/v1/klines caps each response at 1000 rows, so pulling a
 // multi-week/month replay window means paginating with startTime/endTime and

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import PremiumGate from '../components/PremiumGate';
 import OrderForm from '../components/trading/OrderForm';
+import PositionChart from '../components/trading/PositionChart';
 import PositionsList from '../components/trading/PositionsList';
 import OrdersList from '../components/trading/OrdersList';
 import AssetsList from '../components/trading/AssetsList';
@@ -16,7 +17,7 @@ import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
 import { api, API_BASE } from '../api/client';
 import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
-import { TF_LABELS, fetchBinanceTicker24hr, fetchBybitTicker } from '../utils/bybit';
+import { TF_LABELS, fetchBinanceTicker24hr, fetchBybitTicker, bybitRequest } from '../utils/bybit';
 import '../components/trading/trading.css';
 import './Terminal.css';
 
@@ -69,6 +70,7 @@ function TerminalContent() {
   const [aiTf, setAiTf] = useState('1');
   const [aiLimitModalOpen, setAiLimitModalOpen] = useState(false);
   const [ticker, setTicker] = useState(null);
+  const [livePositions, setLivePositions] = useState([]);
   const [sideTab, setSideTab] = useState('trade');
   const [bottomOpen, setBottomOpen] = useState(false);
   const [coinPickerOpen, setCoinPickerOpen] = useState(false);
@@ -137,6 +139,45 @@ function TerminalContent() {
     return () => { cancelled = true; clearInterval(id); };
   }, [symbol, exchange, binanceTestnet, creds?.env]);
 
+  // The chart's position overlay needs the live position list even when the
+  // Positions tab is not mounted (PositionsList owns its own polling there).
+  useEffect(() => {
+    if (category !== 'linear') { setLivePositions([]); return undefined; }
+    if (exchange === 'binance' && !binanceConnected) { setLivePositions([]); return undefined; }
+    if (exchange === 'bybit' && !creds?.apiKey) { setLivePositions([]); return undefined; }
+
+    let cancelled = false;
+    const load = async () => {
+      try {
+        let positions = [];
+        if (exchange === 'binance') {
+          const data = await api.get('/api/binance/terminal/positions');
+          positions = data?.positions || [];
+        } else {
+          const r = await bybitRequest(
+            creds, 'GET', '/v5/position/list',
+            { category: 'linear', settleCoin: 'USDT' }, null, clockOffset,
+          );
+          if (r.retCode === 0) {
+            positions = (r.result?.list || []).filter((p) => parseFloat(p.size) > 0);
+          }
+        }
+        if (!cancelled) setLivePositions(positions);
+      } catch {
+        if (!cancelled) setLivePositions([]);
+      }
+    };
+    load();
+    const id = setInterval(load, 10000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [exchange, category, binanceConnected, creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset]);
+
+  const chartPosition = useMemo(() => {
+    const current = String(symbol || '').toUpperCase();
+    const match = livePositions.find((p) => String(p.symbol).toUpperCase() === current);
+    return match || livePositions[0] || null;
+  }, [livePositions, symbol]);
+
   function openTab(tab) {
     setActiveTab(tab);
     setBottomOpen(true);
@@ -190,6 +231,7 @@ function TerminalContent() {
     if (bootRef.current.prefill) {
       const p = bootRef.current.prefill;
       setApplySignal({ nonce: Date.now(), entry: p.entry, sl: p.sl, tp: p.tp, dir: p.dir });
+      setSideTab('trade');
     }
     ai.fetchUsage();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -263,6 +305,7 @@ function TerminalContent() {
     if (!ai.result) return;
     const r = ai.result;
     setApplySignal({ nonce: Date.now(), entry: +r.entry || 0, sl: +r.sl || 0, tp: +r.tp || 0, dir: (r.direction || '').toUpperCase() });
+    setSideTab('trade');
   }
 
   const symBase = symbol.replace('USDT', '');
@@ -333,8 +376,15 @@ function TerminalContent() {
       </div>
 
       <div className="term-top-layout">
-        <div className="term-chart-col">
+        <div className={`term-chart-col${chartPosition ? ' has-position' : ''}`}>
           <div id="termTvChart" ref={chartRef} className="term-tv-chart" />
+          {chartPosition && (
+            <PositionChart
+              position={chartPosition}
+              exchange={exchange}
+              testnet={exchange === 'binance' ? binanceTestnet : creds?.env === 'testnet'}
+            />
+          )}
           {((exchange === 'binance' && binanceTestnet) || (exchange === 'bybit' && creds?.env === 'testnet')) && (
             <div className="term-demo-note">
               <i className="fa-solid fa-circle-info" />
