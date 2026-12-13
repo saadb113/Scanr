@@ -247,13 +247,6 @@ function strategyAccountId(strategy, accounts, bybitStore) {
   return accounts.find((account) => account.exchange === 'bybit')?.id || '';
 }
 
-function strategyAccountLabel(strategy, accounts, bybitStore) {
-  const accountId = strategyAccountId(strategy, accounts, bybitStore);
-  const account = accounts.find((item) => item.id === accountId);
-  if (account) return account.label;
-  return accounts.length ? 'Choose account' : 'Alert-only';
-}
-
 function executionInfo(strategy, accounts, bybitStore) {
   if (!strategy) return { connected: false, exchange: 'Exchange', label: 'Alert-only', accountId: '' };
   const accountId = strategyAccountId(strategy, accounts, bybitStore);
@@ -1364,92 +1357,6 @@ function BotsContent() {
         </div>
 
         <aside className="bots-side">
-          <section className="bots-panel bots-strategies">
-            <div className="bots-panel-head">
-              <div>
-                <h3>Your strategies</h3>
-                <p>Deploy any saved rule set. One bot runs at a time.</p>
-              </div>
-              <span className="bots-pill">{strategies.length} saved</span>
-            </div>
-
-            {coreLoading ? (
-              <div className="bots-loading"><i className="fa-solid fa-circle-notch bots-spin" /> Loading strategies…</div>
-            ) : strategies.length === 0 ? (
-              <div className="bots-empty">
-                <i className="fa-solid fa-diagram-project" />
-                <strong>No strategies yet</strong>
-                <span>Build a strategy first, then come back here to put it on autopilot.</span>
-                <button type="button" className="bots-btn primary" onClick={() => navigate('/strategy')}>
-                  <i className="fa-solid fa-plus" />Open strategy builder
-                </button>
-              </div>
-            ) : (
-              <div className="bots-strategy-list">
-                {sortedStrategies.map((strategy) => {
-                  const meta = strategyMeta(strategy);
-                  const isRunning = running && String(strategy._id) === activeId;
-                  const accountLabel = strategyAccountLabel(strategy, accounts, bybitStore);
-                  return (
-                    <article key={strategy._id} className={`bots-strategy${isRunning ? ' is-running' : ''}`}>
-                      <span className={`bots-strategy-icon ${meta.short ? 'short' : meta.entry ? 'long' : 'neutral'}`}>
-                        <i className={`fa-solid ${meta.short ? 'fa-arrow-trend-down' : meta.entry ? 'fa-arrow-trend-up' : 'fa-diagram-project'}`} />
-                      </span>
-                      <div className="bots-strategy-copy">
-                        <div className="bots-strategy-title">
-                          <h4>{strategy.name || 'Untitled strategy'}</h4>
-                          {isRunning && <span className="bots-running-tag"><i />Running</span>}
-                        </div>
-                        <div className="bots-strategy-meta">
-                          <span><i className="fa-solid fa-coins" />{pairLabel(strategy.coins)}</span>
-                          <span><i className="fa-solid fa-clock" />{meta.timeframe}</span>
-                          <span>
-                            <i className="fa-solid fa-bolt" />
-                            {meta.entry ? `${meta.direction}${meta.size ? ` · ${meta.size}` : ''} · ${meta.leverage}×` : 'No entry block'}
-                          </span>
-                          <span>
-                            <i className="fa-solid fa-shield-halved" />
-                            {meta.maxTrades}/day · {meta.maxConcurrent} pos · {meta.drawdown ? `${meta.drawdown} daily` : 'no daily DD'}
-                            {meta.maxDrawdown ? ` · ${meta.maxDrawdown} max` : ''}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="bots-strategy-actions">
-                        <button
-                          type="button"
-                          className={`bots-account-chip${accountLabel === 'Alert-only' ? ' is-warn' : accountLabel === 'Choose account' ? ' is-choice' : ''}`}
-                          title="Execution account — click to change"
-                          aria-label={`Change execution account for ${strategy.name || 'strategy'}`}
-                          onClick={() => openDeploy(strategy._id)}
-                        >
-                          <i className="fa-solid fa-server" />{accountLabel}
-                        </button>
-                        <button
-                          type="button"
-                          className="bots-icon-btn"
-                          title="Edit strategy"
-                          aria-label={`Edit ${strategy.name || 'strategy'}`}
-                          onClick={() => navigate(`/strategy?load=${strategy._id}`)}
-                        >
-                          <i className="fa-solid fa-pen" />
-                        </button>
-                        {isRunning ? (
-                          <button type="button" className="bots-btn stop" onClick={openStopConfirm}>
-                            <i className="fa-solid fa-stop" />Stop
-                          </button>
-                        ) : (
-                          <button type="button" className="bots-btn deploy" onClick={() => openDeploy(strategy._id)}>
-                            <i className="fa-solid fa-play" />Deploy
-                          </button>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
           <section className="bots-panel bots-activity">
             <div className="bots-panel-head">
               <div>
