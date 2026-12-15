@@ -1,0 +1,876 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import PremiumGate from '../components/PremiumGate';
+import { api, API_BASE } from '../api/client';
+import { REASON_LABEL, renderChartSnapshotPng, venueLabel } from '../utils/journalChart';
+import './Journal.css';
+
+const EMOTIONS = ['', 'calm', 'confident', 'fomo', 'fear', 'revenge', 'bored', 'greedy'];
+const SOURCE_LABEL = { manual: 'Manual', terminal: 'Auto · terminal', bot: 'Auto · bot' };
+const SHOT_LABEL = { entry: 'Entry chart', exit: 'Exit chart', manual: 'Screenshot' };
+
+// Screenshots live on the backend (/uploads/journal/…). When the frontend is
+// served from its own origin (VITE_API_URL), point the <img> at that origin.
+function shotUrl(url) {
+  const value = String(url || '');
+  if (!value || /^https?:\/\//i.test(value)) return value;
+  return `${API_BASE}${value}`;
+}
+
+function fmtSigned(value) {
+  const n = Number(value) || 0;
+  return `${n > 0 ? '+' : n < 0 ? '−' : ''}$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtDate(value) {
+  if (!value) return '—';
+  return new Date(value).toLocaleString('en-GB', {
+    day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
+  });
+}
+
+function toLocalInput(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+// Reads an image file as a data URL. The backend accepts PNG/JPG/WebP up to
+// 3 MB, so larger pictures (and formats like GIF/BMP the browser can decode)
+// are redrawn as a JPEG that fits instead of being rejected or dropped.
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read that file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not read that image. Use a PNG or JPG screenshot.'));
+    img.src = src;
+  });
+}
+
+async function prepareScreenshot(file) {
+  if (!file) return '';
+  if (!/^image\//.test(file.type || '')) throw new Error('Pick an image file.');
+  const raw = await readFileAsDataUrl(file);
+  const supported = /^data:image\/(png|jpe?g|webp);base64,/i.test(raw);
+  if (supported && file.size <= 2 * 1024 * 1024) return raw;
+
+  const img = await loadImageElement(raw);
+  const width = img.naturalWidth || img.width || 0;
+  const height = img.naturalHeight || img.height || 0;
+  if (!width || !height) throw new Error('Could not read that image.');
+  const scale = Math.min(1, 1920 / Math.max(width, height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  let out = canvas.toDataURL('image/jpeg', 0.86);
+  if (out.length > 3.6 * 1024 * 1024) out = canvas.toDataURL('image/jpeg', 0.72);
+  if (out.length > 3.6 * 1024 * 1024) throw new Error('Image is too large. Crop it or take a smaller screenshot.');
+  return out;
+}
+
+function emptyForm() {
+  return {
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    market: 'futures',
+    orderType: '',
+    status: 'open',
+    entryPrice: '',
+    exitPrice: '',
+    quantity: '',
+    leverage: '1',
+    stopLoss: '',
+    takeProfit: '',
+    openedAt: toLocalInput(new Date()),
+    closedAt: '',
+    pnl: '',
+    fees: '',
+    setup: '',
+    emotion: '',
+    rating: '0',
+    tags: '',
+    mistakes: '',
+    notes: '',
+  };
+}
+
+function entryToForm(trade) {
+  return {
+    symbol: trade.symbol || '',
+    side: trade.side || 'LONG',
+    market: trade.market || 'futures',
+    orderType: trade.orderType || '',
+    status: trade.status || 'open',
+    entryPrice: trade.entryPrice ? String(trade.entryPrice) : '',
+    exitPrice: trade.exitPrice ? String(trade.exitPrice) : '',
+    quantity: trade.quantity ? String(trade.quantity) : '',
+    leverage: String(trade.leverage || 1),
+    stopLoss: trade.stopLoss ? String(trade.stopLoss) : '',
+    takeProfit: trade.takeProfit ? String(trade.takeProfit) : '',
+    openedAt: toLocalInput(trade.openedAt || new Date()),
+    closedAt: trade.closedAt ? toLocalInput(trade.closedAt) : '',
+    pnl: trade.pnl ? String(trade.pnl) : '',
+    fees: trade.fees ? String(trade.fees) : '',
+    setup: trade.setup || '',
+    emotion: trade.emotion || '',
+    rating: String(trade.rating || 0),
+    tags: (trade.tags || []).join(', '),
+    mistakes: trade.mistakes || '',
+    notes: trade.notes || '',
+  };
+}
+
+function JournalContent() {
+  const [trades, setTrades] = useState([]);
+  const [stats, setStats] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [q, setQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [sourceFilter, setSourceFilter] = useState('all');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [selected, setSelected] = useState(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [form, setForm] = useState(emptyForm);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [shot, setShot] = useState(null);
+  const [toast, setToast] = useState('');
+  const fileRef = useRef(null);
+  const toastTimer = useRef(null);
+  const backfilledRef = useRef(new Set());
+  const backfillTriesRef = useRef(new Map());
+  const backfillingRef = useRef(false);
+
+  const showToast = useCallback((message) => {
+    setToast(message);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(''), 2600);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+
+  const load = useCallback(async () => {
+    try {
+      const params = new URLSearchParams();
+      if (statusFilter !== 'all') params.set('status', statusFilter);
+      if (sourceFilter !== 'all') params.set('source', sourceFilter);
+      if (q.trim()) params.set('q', q.trim());
+      if (fromDate) params.set('from', new Date(fromDate).toISOString());
+      if (toDate) params.set('to', new Date(toDate).toISOString());
+      const data = await api.get(`/api/journal${params.toString() ? `?${params}` : ''}`);
+      const list = data.trades || [];
+      setTrades(list);
+      setStats(data.stats || null);
+      // Drop ticks for entries that are no longer in the list (filtered out,
+      // deleted, or closed) so a bulk delete can never hit something unseen.
+      const visible = new Set(list.map((t) => t._id));
+      setSelectedIds((prev) => {
+        const next = new Set([...prev].filter((id) => visible.has(id)));
+        return next.size === prev.size ? prev : next;
+      });
+      // Keep the open detail view in step with the list (closing prices, exit
+      // screenshot, P&L) when a trade closes while the modal is open.
+      setSelected((prev) => (prev ? (list.find((t) => t._id === prev._id) || prev) : prev));
+      setError('');
+    } catch (e) {
+      setError(e.message || 'Could not load your journal.');
+    } finally {
+      setLoading(false);
+    }
+  }, [q, statusFilter, sourceFilter, fromDate, toDate]);
+
+  useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(load, 250);
+    return () => window.clearTimeout(timer);
+  }, [q]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Live: the backend closes auto-journaled trades as the exchange reports
+  // them; poll so the page shows the update without a manual refresh.
+  useEffect(() => {
+    const id = window.setInterval(() => { if (!document.hidden) load(); }, 12000);
+    return () => window.clearInterval(id);
+  }, [load]);
+
+  const refreshTrade = useCallback((updated) => {
+    if (!updated?._id) return;
+    setTrades((prev) => prev.map((t) => (t._id === updated._id ? { ...updated } : t)));
+    setSelected((prev) => (prev && prev._id === updated._id ? { ...updated } : prev));
+  }, []);
+
+  // Auto-journaled trades always get their chart pictures. If the entry
+  // capture failed, or the trade closed while no terminal was open (SL/TP), the
+  // backend has the candles around that moment; draw them into a PNG and attach
+  // it as the entry / exit screenshot — a few per pass.
+  useEffect(() => {
+    if (loading || !trades.length || backfillingRef.current) return;
+    const pending = [];
+    for (const t of trades) {
+      if (!['terminal', 'bot'].includes(t.source)) continue;
+      if (t.status === 'pending') continue; // limit order has not filled yet
+      const kinds = new Set((t.screenshots || []).map((s) => s.kind));
+      if (!kinds.has('entry')) pending.push({ trade: t, kind: 'entry' });
+      if ((t.status === 'closed' || t.status === 'cancelled') && !kinds.has('exit')) pending.push({ trade: t, kind: 'exit' });
+    }
+    const work = pending
+      .filter(({ trade, kind }) => {
+        const key = `${trade._id}:${kind}`;
+        return !backfilledRef.current.has(key) && (backfillTriesRef.current.get(key) || 0) < 4;
+      })
+      .slice(0, 4);
+    if (!work.length) return;
+    backfillingRef.current = true;
+    (async () => {
+      for (const { trade, kind } of work) {
+        const key = `${trade._id}:${kind}`;
+        backfilledRef.current.add(key);
+        try {
+          const chartRes = await api.post(`/api/journal/${trade._id}/chart`, { kind });
+          if (chartRes?.ok && chartRes.chart?.candles?.length) {
+            const png = renderChartSnapshotPng(chartRes.chart);
+            if (png) {
+              const up = await api.post(`/api/journal/${trade._id}/screenshot`, {
+                kind,
+                screenshotDataUrl: png,
+                caption: kind === 'exit' ? 'Chart at close' : 'Chart at entry',
+              });
+              if (up?.ok && up.trade) refreshTrade(up.trade);
+              if (up?.ok) continue;
+            }
+          }
+          // No candles yet → try again on a later refresh (a few times).
+          // A chart the user removed on purpose stays removed.
+          if (/removed/i.test(String(chartRes?.error || ''))) continue;
+          backfilledRef.current.delete(key);
+          backfillTriesRef.current.set(key, (backfillTriesRef.current.get(key) || 0) + 1);
+        } catch {
+          backfilledRef.current.delete(key); // retry on a later refresh
+          backfillTriesRef.current.set(key, (backfillTriesRef.current.get(key) || 0) + 1);
+        }
+      }
+    })().finally(() => { backfillingRef.current = false; });
+  }, [trades, loading, refreshTrade]);
+
+  function openNew() {
+    setEditing(null);
+    setForm(emptyForm());
+    setShot(null);
+    setFormError('');
+    setFormOpen(true);
+  }
+
+  function openEdit(trade) {
+    setEditing(trade);
+    setForm(entryToForm(trade));
+    setShot(null);
+    setFormError('');
+    setSelected(null);
+    setFormOpen(true);
+  }
+
+  function setField(key, value) {
+    setForm((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function calculatePnl() {
+    const entry = Number(form.entryPrice) || 0;
+    const exit = Number(form.exitPrice) || 0;
+    const qty = Number(form.quantity) || 0;
+    if (!entry || !exit || !qty) {
+      setFormError('Fill entry, exit and quantity first.');
+      return;
+    }
+    const direction = form.side === 'SHORT' ? -1 : 1;
+    const fees = Math.abs(Number(form.fees) || 0);
+    // Stored P&L is net of fees (same as auto-journaled trades).
+    const pnl = (exit - entry) * qty * direction - fees;
+    setField('pnl', pnl.toFixed(2));
+    setFormError('');
+  }
+
+  async function readScreenshot(file) {
+    if (!file) { setShot(null); return; }
+    try {
+      setFormError('');
+      setShot(await prepareScreenshot(file));
+    } catch (e) {
+      setShot(null);
+      setFormError(e.message || 'Could not read that image file.');
+    }
+  }
+
+  async function save() {
+    setFormError('');
+    if (!/^[A-Za-z0-9]{2,20}$/.test(form.symbol.trim())) {
+      setFormError('Symbol must look like BTCUSDT.');
+      return;
+    }
+    if (!(Number(form.entryPrice) > 0)) {
+      setFormError('Entry price is required.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const body = {
+        ...form,
+        symbol: form.symbol.trim().toUpperCase(),
+        entryPrice: Number(form.entryPrice) || 0,
+        exitPrice: Number(form.exitPrice) || 0,
+        quantity: Number(form.quantity) || 0,
+        leverage: Number(form.leverage) || 1,
+        stopLoss: Number(form.stopLoss) || 0,
+        takeProfit: Number(form.takeProfit) || 0,
+        pnl: Number(form.pnl) || 0,
+        fees: Number(form.fees) || 0,
+        rating: Number(form.rating) || 0,
+        openedAt: form.openedAt ? new Date(form.openedAt).toISOString() : new Date().toISOString(),
+        closedAt: form.closedAt ? new Date(form.closedAt).toISOString() : null,
+        tags: form.tags,
+      };
+      if (shot) body.screenshotDataUrl = shot;
+      const result = editing
+        ? await api.put(`/api/journal/${editing._id}`, body)
+        : await api.post('/api/journal', body);
+      if (!result?.ok) throw new Error(result?.error || 'Could not save this entry.');
+      setFormOpen(false);
+      setShot(null);
+      showToast(editing ? 'Entry updated' : 'Trade journaled');
+      await load();
+    } catch (e) {
+      setFormError(e.message || 'Could not save this entry.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function remove(trade) {
+    if (!window.confirm(`Delete this ${trade.symbol} entry? Its screenshots go too.`)) return;
+    try {
+      const result = await api.del(`/api/journal/${trade._id}`);
+      if (!result?.ok) throw new Error(result?.error || 'Could not delete.');
+      setSelected(null);
+      setSelectedIds((prev) => {
+        if (!prev.has(trade._id)) return prev;
+        const next = new Set(prev);
+        next.delete(trade._id);
+        return next;
+      });
+      showToast('Entry deleted');
+      await load();
+    } catch (e) {
+      showToast(e.message || 'Could not delete.');
+    }
+  }
+
+  // ── Multi-select + bulk delete ──────────────────────────────────────────
+  function toggleSelect(id) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+
+  function exitSelectMode() {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  }
+
+  const visibleIds = useMemo(() => trades.map((t) => t._id), [trades]);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
+
+  function toggleSelectAll() {
+    setSelectedIds(allVisibleSelected ? new Set() : new Set(visibleIds));
+  }
+
+  // Quick date ranges for the filter bar (local time, minutes precision).
+  function applyPreset(preset) {
+    if (preset === 'all') { setFromDate(''); setToDate(''); return; }
+    const now = new Date();
+    const start = new Date(now);
+    const end = new Date(now);
+    if (preset === 'today') {
+      start.setHours(0, 0, 0, 0);
+    } else {
+      start.setDate(start.getDate() - (preset === '7d' ? 6 : 29));
+      start.setHours(0, 0, 0, 0);
+    }
+    end.setHours(23, 59, 0, 0);
+    setFromDate(toLocalInput(start));
+    setToDate(toLocalInput(end));
+  }
+
+  async function removeSelected() {
+    const ids = [...selectedIds];
+    if (!ids.length || bulkDeleting) return;
+    if (!window.confirm(`Delete ${ids.length} selected journal ${ids.length === 1 ? 'entry' : 'entries'}? Their screenshots go too.`)) return;
+    setBulkDeleting(true);
+    try {
+      const result = await api.post('/api/journal/bulk-delete', { ids });
+      if (!result?.ok) throw new Error(result?.error || 'Could not delete.');
+      exitSelectMode();
+      setSelected(null);
+      showToast(`Deleted ${result.deleted} ${result.deleted === 1 ? 'entry' : 'entries'}`);
+      await load();
+    } catch (e) {
+      showToast(e.message || 'Could not delete.');
+    } finally {
+      setBulkDeleting(false);
+    }
+  }
+
+  async function addScreenshot(trade, file) {
+    if (!file) return;
+    try {
+      const screenshotDataUrl = await prepareScreenshot(file);
+      const result = await api.put(`/api/journal/${trade._id}`, { screenshotDataUrl });
+      if (!result?.ok) throw new Error(result?.error || 'Upload failed.');
+      setSelected(result.trade);
+      showToast('Screenshot added');
+      await load();
+    } catch (e) {
+      showToast(e.message || 'Upload failed.');
+    }
+  }
+
+  async function removeScreenshot(trade, shotId) {
+    try {
+      const result = await api.del(`/api/journal/${trade._id}/screenshot/${shotId}`);
+      if (result?.ok) { setSelected(result.trade); await load(); }
+    } catch (e) {
+      showToast(e.message || 'Could not remove the screenshot.');
+    }
+  }
+
+  const rows = useMemo(() => trades, [trades]);
+
+  return (
+    <div className="journal-page">
+      {toast && <div className="j-toast">{toast}</div>}
+
+      <header className="j-head">
+        <div>
+          <span className="j-eyebrow"><i className="fa-solid fa-book-open" /> Trade journal</span>
+          <h1>Trade <em>journal</em></h1>
+          <p>Every trade, the screenshot, the reason and what you'd do differently. Terminal orders and strategy-bot trades are journaled automatically.</p>
+        </div>
+        <button type="button" className="j-btn primary j-new-btn" onClick={openNew}>
+          <i className="fa-solid fa-plus" /> New entry
+        </button>
+      </header>
+
+      {stats && (
+        <section className="j-stats" aria-label="Journal summary">
+          <div className="j-stat">
+            <span><i className="fa-solid fa-layer-group" /> Trades</span>
+            <strong>{stats.total}</strong>
+            <small>{stats.open} open</small>
+          </div>
+          <div className="j-stat">
+            <span><i className="fa-solid fa-bullseye" /> Win rate</span>
+            <strong>{stats.winRate == null ? '—' : `${stats.winRate}%`}</strong>
+            <small>{stats.wins}W / {stats.losses}L</small>
+          </div>
+          <div className="j-stat">
+            <span><i className="fa-solid fa-chart-line" /> Net P&amp;L</span>
+            <strong className={stats.netPnl > 0 ? 'pos' : stats.netPnl < 0 ? 'neg' : ''}>{fmtSigned(stats.netPnl)}</strong>
+            <small>{stats.closed} closed</small>
+          </div>
+          <div className="j-stat">
+            <span><i className="fa-solid fa-scale-balanced" /> Avg R</span>
+            <strong>{stats.avgR == null ? '—' : stats.avgR}</strong>
+            <small>profit factor {stats.profitFactor ?? '—'}</small>
+          </div>
+          <div className="j-stat">
+            <span><i className="fa-solid fa-trophy" /> Best / worst</span>
+            <strong>{stats.bestTrade == null ? '—' : fmtSigned(stats.bestTrade)}</strong>
+            <small>{stats.worstTrade == null ? '—' : `worst ${fmtSigned(stats.worstTrade)}`}</small>
+          </div>
+        </section>
+      )}
+
+      <div className="j-filters">
+        <div className="j-toolbar">
+          <div className="j-search">
+            <i className="fa-solid fa-magnifying-glass" />
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="Search symbol, setup, notes, tag…"
+              aria-label="Search journal"
+            />
+          </div>
+          <div className="j-selectwrap">
+            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Status">
+              <option value="all">All trades</option>
+              <option value="open">Open</option>
+              <option value="closed">Closed</option>
+            </select>
+          </div>
+          <div className="j-selectwrap">
+            <select value={sourceFilter} onChange={(e) => setSourceFilter(e.target.value)} aria-label="Source">
+              <option value="all">Any source</option>
+              <option value="manual">Manual</option>
+              <option value="terminal">Auto · terminal</option>
+              <option value="bot">Auto · bot</option>
+            </select>
+          </div>
+          <button
+            type="button"
+            className={`j-btn j-select-toggle${selectMode ? ' active' : ''}`}
+            onClick={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
+            disabled={!rows.length && !selectMode}
+          >
+            <i className={`fa-solid ${selectMode ? 'fa-check' : 'fa-list-check'}`} /> {selectMode ? 'Done' : 'Select'}
+          </button>
+        </div>
+
+        <div className="j-daterow">
+          <span className="j-datelabel"><i className="fa-regular fa-calendar" /> Opened</span>
+          <label className="j-date">
+            <span>From</span>
+            <input
+              type="datetime-local"
+              value={fromDate}
+              max={toDate || undefined}
+              onChange={(e) => setFromDate(e.target.value)}
+              aria-label="Opened from date and time"
+            />
+          </label>
+          <label className="j-date">
+            <span>to</span>
+            <input
+              type="datetime-local"
+              value={toDate}
+              min={fromDate || undefined}
+              onChange={(e) => setToDate(e.target.value)}
+              aria-label="Opened to date and time"
+            />
+          </label>
+          {(fromDate || toDate) && (
+            <button type="button" className="j-btn j-btn-sm" onClick={() => { setFromDate(''); setToDate(''); }}>
+              <i className="fa-solid fa-xmark" /> Clear
+            </button>
+          )}
+          <div className="j-presets" role="group" aria-label="Quick date ranges">
+            <button type="button" className="j-chip" onClick={() => applyPreset('today')}>Today</button>
+            <button type="button" className="j-chip" onClick={() => applyPreset('7d')}>7D</button>
+            <button type="button" className="j-chip" onClick={() => applyPreset('30d')}>30D</button>
+            <button type="button" className="j-chip" onClick={() => applyPreset('all')}>All time</button>
+          </div>
+          <span className="j-count">{rows.length} {rows.length === 1 ? 'entry' : 'entries'}</span>
+        </div>
+      </div>
+
+      {selectMode && (
+        <div className="j-bulkbar" role="toolbar" aria-label="Selection actions">
+          <span className="j-bulk-count"><b>{selectedIds.size}</b> selected</span>
+          <button type="button" className="j-btn j-btn-sm" onClick={toggleSelectAll} disabled={!rows.length || bulkDeleting}>
+            {allVisibleSelected ? 'Deselect all' : `Select all (${rows.length})`}
+          </button>
+          <button type="button" className="j-btn j-btn-sm danger" onClick={removeSelected} disabled={!selectedIds.size || bulkDeleting}>
+            <i className="fa-solid fa-trash-can" /> {bulkDeleting ? 'Deleting…' : `Delete selected${selectedIds.size ? ` (${selectedIds.size})` : ''}`}
+          </button>
+        </div>
+      )}
+
+      {error && <div className="j-error">{error}</div>}
+
+      {loading ? (
+        <div className="j-empty">Loading journal…</div>
+      ) : rows.length === 0 ? (
+        <div className="j-empty">
+          <i className="fa-solid fa-book-open" />
+          <strong>No entries yet</strong>
+          <span>Add your first trade, or place one in the terminal — it lands here by itself with a chart screenshot.</span>
+          <button type="button" className="j-btn primary" onClick={openNew}>Journal a trade</button>
+        </div>
+      ) : (
+        <section className="j-list">
+          {rows.map((trade) => {
+            const win = Number(trade.pnl) > 0;
+            const shots = trade.screenshots || [];
+            const thumb = (shots.find((s) => s.kind === 'entry') || shots[0])?.url;
+            const reason = trade.status === 'closed' ? REASON_LABEL[trade.closeReason] : '';
+            const checked = selectedIds.has(trade._id);
+            return (
+              <article
+                key={trade._id}
+                className={`j-card${win ? ' win' : trade.status === 'closed' ? ' loss' : ''}${selectMode ? ' selecting' : ''}${selectMode && checked ? ' selected' : ''}`}
+                onClick={() => (selectMode ? toggleSelect(trade._id) : setSelected(trade))}
+              >
+                {selectMode && (
+                  <span className="j-card-check">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleSelect(trade._id)}
+                      onClick={(e) => e.stopPropagation()}
+                      aria-label={`Select ${trade.symbol} entry`}
+                    />
+                  </span>
+                )}
+                <div className="j-card-shot">
+                  {thumb ? <img src={shotUrl(thumb)} alt={`${trade.symbol} chart`} loading="lazy" /> : <span><i className="fa-regular fa-image" /></span>}
+                </div>
+                <div className="j-card-body">
+                  <div className="j-card-top">
+                    <strong>{trade.symbol}</strong>
+                    <span className={`j-side ${trade.side === 'SHORT' ? 'short' : 'long'}`}>{trade.side}</span>
+                    {trade.leverage > 1 && <span className="j-lev">{trade.leverage}×</span>}
+                    <span className={`j-src ${trade.source}`}>{SOURCE_LABEL[trade.source] || trade.source}</span>
+                    {trade.status === 'open' && <span className="j-open">Open</span>}
+                    {trade.status === 'pending' && <span className="j-pending">Limit · waiting</span>}
+                    {trade.status === 'closed' && reason && <span className={`j-reason ${trade.closeReason}`}>{reason}</span>}
+                    {trade.status === 'cancelled' && <span className="j-reason canceled">Canceled</span>}
+                  </div>
+                  <div className="j-card-line">
+                    <span>{trade.status === 'pending' ? 'Limit' : 'Entry'} <b>{trade.entryPrice || '—'}</b></span>
+                    {trade.status === 'closed' && <span>Exit <b>{trade.exitPrice || '—'}</b></span>}
+                    <span>{fmtDate(trade.status === 'closed' ? trade.closedAt : trade.openedAt)}</span>
+                  </div>
+                  <div className="j-card-foot">
+                    <span className="j-pnl">{trade.status === 'closed' ? fmtSigned(trade.pnl) : trade.status === 'cancelled' ? 'Canceled' : trade.status === 'pending' ? 'Waiting for fill' : 'Running'}</span>
+                    {trade.status === 'closed' && trade.screenshots?.some((s) => s.kind === 'exit') && (
+                      <span className="j-exit-shot"><i className="fa-solid fa-camera" /> exit chart</span>
+                    )}
+                    {trade.rMultiple != null && <span className="j-r">{trade.rMultiple > 0 ? '+' : ''}{trade.rMultiple}R</span>}
+                    {trade.setup && <span className="j-setup">{trade.setup}</span>}
+                    {(trade.tags || []).slice(0, 2).map((tag) => <span key={tag} className="j-tag">{tag}</span>)}
+                    {trade.rating > 0 && <span className="j-stars">{'★'.repeat(trade.rating)}</span>}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      )}
+
+      {selected && (
+        <div className="j-modal-bg" role="dialog" aria-modal="true" onClick={(e) => { if (e.target === e.currentTarget) setSelected(null); }}>
+          <div className="j-modal j-detail">
+            <div className="j-modal-head">
+              <div>
+                <span className="j-eyebrow">{SOURCE_LABEL[selected.source] || selected.source}</span>
+                <h2>{selected.symbol} · {selected.side}{selected.leverage > 1 ? ` · ${selected.leverage}×` : ''}</h2>
+              </div>
+              <button type="button" className="j-close" onClick={() => setSelected(null)} aria-label="Close"><i className="fa-solid fa-xmark" /></button>
+            </div>
+            <div className="j-detail-grid">
+              <div><span>Status</span><b>{selected.status === 'closed' && REASON_LABEL[selected.closeReason] ? `Closed · ${REASON_LABEL[selected.closeReason]}` : selected.status === 'cancelled' ? 'Canceled' : selected.status === 'pending' ? 'Waiting for fill · limit order' : selected.status}</b></div>
+              <div><span>Entry</span><b>{selected.entryPrice || '—'}</b></div>
+              <div><span>Exit</span><b>{selected.exitPrice || '—'}</b></div>
+              <div><span>Qty</span><b>{selected.quantity || '—'}</b></div>
+              <div><span>SL / TP</span><b>{selected.stopLoss || '—'} / {selected.takeProfit || '—'}</b></div>
+              <div><span>P&amp;L (net)</span><b className={Number(selected.pnl) > 0 ? 'pos' : Number(selected.pnl) < 0 ? 'neg' : ''}>{selected.status === 'closed' ? fmtSigned(selected.pnl) : 'Running'}</b></div>
+              <div><span>R</span><b>{selected.rMultiple == null ? '—' : `${selected.rMultiple}R`}</b></div>
+              <div><span>Opened</span><b>{fmtDate(selected.openedAt)}</b></div>
+              <div><span>Closed</span><b>{fmtDate(selected.closedAt)}</b></div>
+              <div><span>Fees</span><b>${(Number(selected.fees) || 0).toFixed(2)}</b></div>
+              <div><span>{selected.exchange ? 'Venue' : 'Setup'}</span><b>{selected.exchange ? `${venueLabel(selected.exchange, selected.venue)}${selected.timeframe ? ` · ${selected.timeframe}` : ''}` : (selected.setup || '—')}</b></div>
+              <div><span>{selected.exchange ? 'Setup' : 'Emotion'}</span><b>{selected.exchange ? (selected.setup || '—') : (selected.emotion || '—')}</b></div>
+              {selected.exchange ? (
+                <div><span>Emotion / grade</span><b>{selected.emotion || '—'}{selected.rating ? ` · ${'★'.repeat(selected.rating)}` : ''}</b></div>
+              ) : (
+                <div><span>Grade</span><b>{selected.rating ? '★'.repeat(selected.rating) : '—'}</b></div>
+              )}
+            </div>
+
+            {(selected.tags || []).length > 0 && (
+              <div className="j-tagrow">{(selected.tags || []).map((tag) => <span key={tag} className="j-tag">{tag}</span>)}</div>
+            )}
+
+            {selected.notes && <div className="j-note"><span>Notes</span><p>{selected.notes}</p></div>}
+            {selected.mistakes && <div className="j-note"><span>Mistakes</span><p>{selected.mistakes}</p></div>}
+
+            <div className="j-shots">
+              <div className="j-shots-head">
+                <span>Screenshots</span>
+                <label className="j-btn">
+                  <i className="fa-solid fa-camera" /> Add
+                  <input type="file" accept="image/*" hidden onChange={(e) => { addScreenshot(selected, e.target.files?.[0]); e.target.value = ''; }} />
+                </label>
+              </div>
+              {(selected.screenshots || []).length === 0 ? (
+                <p className="j-muted">No screenshots on this entry.</p>
+              ) : (
+                <div className="j-shot-grid">
+                  {(selected.screenshots || []).map((s) => (
+                    <figure key={s.id}>
+                      <a href={shotUrl(s.url)} target="_blank" rel="noreferrer"><img src={shotUrl(s.url)} alt={s.caption || 'Trade screenshot'} /></a>
+                      <figcaption>
+                        <span>
+                          <b className={`j-shot-kind ${s.kind}`}>{SHOT_LABEL[s.kind] || 'Screenshot'}</b>
+                          {s.caption && s.caption !== SHOT_LABEL[s.kind] ? ` · ${s.caption}` : ''} · {fmtDate(s.takenAt)}
+                        </span>
+                        <button type="button" onClick={() => removeScreenshot(selected, s.id)} aria-label="Remove screenshot"><i className="fa-solid fa-trash-can" /></button>
+                      </figcaption>
+                    </figure>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="j-modal-foot">
+              <button type="button" className="j-btn danger" onClick={() => remove(selected)}><i className="fa-solid fa-trash-can" /> Delete</button>
+              <div>
+                <button type="button" className="j-btn" onClick={() => setSelected(null)}>Close</button>
+                <button type="button" className="j-btn primary" onClick={() => openEdit(selected)}><i className="fa-solid fa-pen" /> Edit</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {formOpen && (
+        <div className="j-modal-bg" role="dialog" aria-modal="true" onClick={(e) => { if (e.target === e.currentTarget && !saving) setFormOpen(false); }}>
+          <div className="j-modal">
+            <div className="j-modal-head">
+              <div>
+                <span className="j-eyebrow">{editing ? 'Edit entry' : 'New entry'}</span>
+                <h2>{editing ? `${editing.symbol} · ${editing.side}` : 'Journal a trade'}</h2>
+              </div>
+              <button type="button" className="j-close" onClick={() => setFormOpen(false)} aria-label="Close" disabled={saving}><i className="fa-solid fa-xmark" /></button>
+            </div>
+
+            <div className="j-form">
+              <label>Symbol
+                <input value={form.symbol} onChange={(e) => setField('symbol', e.target.value.toUpperCase())} placeholder="BTCUSDT" />
+              </label>
+              <label>Side
+                <select value={form.side} onChange={(e) => setField('side', e.target.value)}>
+                  <option value="LONG">Long</option>
+                  <option value="SHORT">Short</option>
+                </select>
+              </label>
+              <label>Market
+                <select value={form.market} onChange={(e) => setField('market', e.target.value)}>
+                  <option value="futures">Futures</option>
+                  <option value="spot">Spot</option>
+                </select>
+              </label>
+              <label>Status
+                <select value={form.status} onChange={(e) => setField('status', e.target.value)}>
+                  {form.status === 'pending' && <option value="pending">Waiting for fill (limit)</option>}
+                  {form.status === 'cancelled' && <option value="cancelled">Canceled</option>}
+                  <option value="open">Open</option>
+                  <option value="closed">Closed</option>
+                </select>
+              </label>
+
+              <label>Entry price
+                <input type="number" step="any" value={form.entryPrice} onChange={(e) => setField('entryPrice', e.target.value)} />
+              </label>
+              <label>Exit price
+                <input type="number" step="any" value={form.exitPrice} onChange={(e) => setField('exitPrice', e.target.value)} />
+              </label>
+              <label>Quantity
+                <input type="number" step="any" value={form.quantity} onChange={(e) => setField('quantity', e.target.value)} />
+              </label>
+              <label>Leverage
+                <input type="number" min="1" max="125" step="1" value={form.leverage} onChange={(e) => setField('leverage', e.target.value)} />
+              </label>
+
+              <label>Stop loss
+                <input type="number" step="any" value={form.stopLoss} onChange={(e) => setField('stopLoss', e.target.value)} />
+              </label>
+              <label>Take profit
+                <input type="number" step="any" value={form.takeProfit} onChange={(e) => setField('takeProfit', e.target.value)} />
+              </label>
+              <label>Opened
+                <input type="datetime-local" value={form.openedAt} onChange={(e) => setField('openedAt', e.target.value)} />
+              </label>
+              <label>Closed
+                <input type="datetime-local" value={form.closedAt} onChange={(e) => setField('closedAt', e.target.value)} />
+              </label>
+
+              <label className="j-wide">Net P&amp;L (USDT)
+                <div className="j-inline">
+                  <input type="number" step="any" value={form.pnl} onChange={(e) => setField('pnl', e.target.value)} />
+                  <button type="button" className="j-btn" onClick={calculatePnl}>Calculate</button>
+                </div>
+              </label>
+              <label>Fees (USDT)
+                <input type="number" step="any" value={form.fees} onChange={(e) => setField('fees', e.target.value)} />
+              </label>
+
+              <label>Setup / strategy
+                <input value={form.setup} onChange={(e) => setField('setup', e.target.value)} placeholder="e.g. RSI reversal, breakout" />
+              </label>
+              <label>Emotion
+                <select value={form.emotion} onChange={(e) => setField('emotion', e.target.value)}>
+                  {EMOTIONS.map((e) => <option key={e || 'none'} value={e}>{e || '—'}</option>)}
+                </select>
+              </label>
+              <label>Execution grade
+                <select value={form.rating} onChange={(e) => setField('rating', e.target.value)}>
+                  {[0, 1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n ? '★'.repeat(n) : '—'}</option>)}
+                </select>
+              </label>
+              <label>Tags (comma separated)
+                <input value={form.tags} onChange={(e) => setField('tags', e.target.value)} placeholder="breakout, news, plan-followed" />
+              </label>
+
+              <label className="j-wide">What went well / notes
+                <textarea rows={3} value={form.notes} onChange={(e) => setField('notes', e.target.value)} />
+              </label>
+              <label className="j-wide">Mistakes
+                <textarea rows={2} value={form.mistakes} onChange={(e) => setField('mistakes', e.target.value)} />
+              </label>
+
+              <div className="j-wide j-shotpick">
+                <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => readScreenshot(e.target.files?.[0])} />
+                <button type="button" className="j-btn" onClick={() => fileRef.current?.click()}>
+                  <i className="fa-solid fa-camera" /> {shot ? 'Change screenshot' : 'Add screenshot'}
+                </button>
+                {shot && (
+                  <div className="j-shotpreview">
+                    <img src={shot} alt="New entry screenshot" />
+                    <button type="button" onClick={() => setShot(null)}>Remove</button>
+                  </div>
+                )}
+              </div>
+
+              {formError && <div className="j-error j-wide">{formError}</div>}
+            </div>
+
+            <div className="j-modal-foot">
+              <button type="button" className="j-btn" onClick={() => setFormOpen(false)} disabled={saving}>Cancel</button>
+              <button type="button" className="j-btn primary" onClick={save} disabled={saving}>
+                {saving ? 'Saving…' : editing ? 'Save changes' : 'Add to journal'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function Journal() {
+  return (
+    <PremiumGate>
+      <JournalContent />
+    </PremiumGate>
+  );
+}

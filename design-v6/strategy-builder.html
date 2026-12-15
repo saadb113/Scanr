@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Strategy builder · Scanr</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..700;1,9..144,300..700&family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="styles.css"/>
+</head>
+<body class="workspace">
+<div class="shell">
+<div class="main">
+    <header class="topbar">
+      <a class="nav-logo" href="index.html"><span class="nav-mark">S</span><span class="nav-word">scanr</span></a>
+      <nav class="nav-tabs" aria-label="Primary">
+        <a class="nav-tab nav-item" href="dashboard.html">Overview</a>
+        <a class="nav-tab nav-item" href="scanner.html">Scanner</a>
+        <a class="nav-tab nav-item" href="strategies.html">Strategies</a>
+        <a class="nav-tab nav-item" href="strategy-builder.html">Builder</a>
+        <a class="nav-tab nav-item" href="backtesting.html">Backtest</a>
+        <a class="nav-tab nav-item" href="trading-terminal.html">Terminal</a>
+      </nav>
+      <div class="topbar-right" style="margin-left:auto">
+        <span class="status-chip"><i></i>Saved · just now</span>
+        <button class="icon-btn" data-theme-toggle aria-label="Switch theme"></button>
+        <button class="icon-btn" aria-label="Help"><span data-icon="info"></span></button>
+        <button class="avatar" aria-label="Account menu">SA</button>
+      </div>
+    </header>
+
+    <div class="builder-shell">
+      <div class="builder-bar">
+        <a class="icon-btn" href="strategies.html" aria-label="Back to strategies"><span data-icon="chevron-left"></span></a>
+        <div>
+          <div class="row gap-8">
+            <span style="font-size:13.5px;font-weight:600">Swing Breakout 4H</span>
+            <span class="pill up">Live</span>
+          </div>
+          <div class="tiny dim" style="margin-top:3px">BTC, ETH · 4H · version 6 · saved 2 min ago</div>
+        </div>
+        <div class="row gap-4" style="margin-left:8px">
+          <button class="icon-btn" data-toast="Nothing to undo" aria-label="Undo"><span data-icon="chevron-left"></span></button>
+          <button class="icon-btn" data-toast="Nothing to redo" aria-label="Redo"><span data-icon="chevron-right"></span></button>
+        </div>
+        <div class="row gap-8" style="margin-left:auto">
+          <button class="btn btn-sm"><span data-icon="download"></span>Export Pine</button>
+          <button class="btn btn-sm" data-toast="Draft saved"><span data-icon="check"></span>Save draft</button>
+          <a class="btn btn-sm btn-primary" href="backtesting.html"><span data-icon="play"></span>Run backtest</a>
+        </div>
+      </div>
+
+      <div class="builder-body">
+        <!-- palette -->
+        <div class="builder-col left">
+          <div class="palette-group">
+            <div class="palette-title">Conditions<span class="pill">12</span></div>
+            <button class="block-item" draggable="true"><span data-icon="activity"></span>Indicator comparison</button>
+            <button class="block-item" draggable="true"><span data-icon="trending-up"></span>Price above / below</button>
+            <button class="block-item" draggable="true"><span data-icon="candles"></span>Candle pattern</button>
+            <button class="block-item" draggable="true"><span data-icon="gauge"></span>RSI threshold</button>
+            <button class="block-item" draggable="true"><span data-icon="layers"></span>Higher high / lower low</button>
+            <button class="block-item" draggable="true"><span data-icon="branch"></span>IF / ELSE block</button>
+          </div>
+          <div class="palette-group">
+            <div class="palette-title">Filters</div>
+            <button class="block-item" draggable="true"><span data-icon="clock"></span>Trading hours</button>
+            <button class="block-item" draggable="true"><span data-icon="filter"></span>Max trades per day</button>
+            <button class="block-item" draggable="true"><span data-icon="cloud"></span>Trend filter · EMA</button>
+          </div>
+          <div class="palette-group">
+            <div class="palette-title">Actions</div>
+            <button class="block-item" draggable="true"><span data-icon="arrow-up-right"></span>Enter position</button>
+            <button class="block-item" draggable="true"><span data-icon="target"></span>Set stop &amp; target</button>
+            <button class="block-item" draggable="true"><span data-icon="x"></span>Exit position</button>
+          </div>
+          <div class="palette-group">
+            <div class="palette-title">Signals</div>
+            <button class="block-item" draggable="true"><span data-icon="zap"></span>TradingView webhook</button>
+          </div>
+        </div>
+
+        <!-- canvas -->
+        <div class="canvas-col">
+          <div class="canvas-tools">
+            <span class="tiny dim" style="margin-right:auto">Drag blocks from the left · select a block to edit it</span>
+            <button class="icon-btn" aria-label="Zoom out"><span data-icon="minimize"></span></button>
+            <span class="tiny num" style="padding:0 4px">100%</span>
+            <button class="icon-btn" aria-label="Zoom in"><span data-icon="plus"></span></button>
+            <span style="width:1px;height:16px;background:var(--rule-2);margin:0 3px"></span>
+            <button class="icon-btn" aria-label="Fit view"><span data-icon="maximize"></span></button>
+          </div>
+          <div class="builder-canvas">
+          <div class="canvas-inner">
+            <div class="node selected">
+              <div class="node-head">
+                <span class="node-kind">WHEN</span>
+                <div class="node-title">All of these are true</div>
+                <span class="pill" style="margin-left:auto">4 rules</span>
+                <button class="icon-btn" aria-label="Node menu" style="width:26px;height:26px"><span data-icon="more"></span></button>
+              </div>
+              <div class="node-body">
+                <div class="cond"><span data-icon="trending-up"></span><span>Price <b>above</b> EMA 200</span><span class="pill" style="height:18px">4H</span><button class="x" aria-label="Remove"><span data-icon="x" style="width:12px;height:12px"></span></button></div>
+                <div class="cond"><span data-icon="activity"></span><span>Volume <b>≥ 1.5×</b> 20-bar average</span><span class="pill" style="height:18px">4H</span><button class="x" aria-label="Remove"><span data-icon="x" style="width:12px;height:12px"></span></button></div>
+                <div class="cond"><span data-icon="layers"></span><span>Higher high <b>vs</b> previous swing</span><span class="pill" style="height:18px">4H</span><button class="x" aria-label="Remove"><span data-icon="x" style="width:12px;height:12px"></span></button></div>
+                <div class="cond"><span data-icon="clock"></span><span>Session <b>08:00 – 22:00</b> PKT</span><span class="pill" style="height:18px">Filter</span><button class="x" aria-label="Remove"><span data-icon="x" style="width:12px;height:12px"></span></button></div>
+                <button class="node-add"><span data-icon="plus" style="width:12px;height:12px"></span>Add condition</button>
+              </div>
+            </div>
+
+            <div class="connector"><span>AND THEN</span></div>
+
+            <div class="node">
+              <div class="node-head">
+                <span class="node-kind">THEN</span>
+                <div class="node-title">Enter long</div>
+                <span class="pill" style="margin-left:auto">1× margin</span>
+                <button class="icon-btn" aria-label="Node menu" style="width:26px;height:26px"><span data-icon="more"></span></button>
+              </div>
+              <div class="node-body">
+                <div class="cond"><span data-icon="arrow-up-right"></span><span>Buy <b>BTCUSDT</b> · market</span><span class="pill" style="height:18px;margin-left:auto">5,000 USDT</span></div>
+                <div class="cond"><span data-icon="target"></span><span>Stop loss <b>3%</b> · take profit <b>9%</b></span><span class="pill up" style="height:18px;margin-left:auto">1 : 3</span></div>
+              </div>
+            </div>
+
+            <div class="connector"><span>ELSE</span></div>
+
+            <div class="node" style="opacity:.62">
+              <div class="node-head">
+                <span class="node-kind else">ELSE</span>
+                <div class="node-title">Do nothing</div>
+                <button class="icon-btn" aria-label="Node menu" style="width:26px;height:26px"><span data-icon="more"></span></button>
+              </div>
+            </div>
+
+            <button class="node-add" style="margin-top:18px"><span data-icon="plus" style="width:12px;height:12px"></span>Add branch</button>
+          </div>
+
+          </div>
+        </div>
+
+        <!-- inspector -->
+        <div class="builder-col right">
+          <div class="inspector-tabs" data-tabs>
+            <button class="active">Block</button><button>Risk</button><button>Results</button>
+          </div>
+
+          <div class="row gap-8" style="margin-bottom:14px">
+            <span class="pill info">Condition</span>
+            <span class="tiny dim">Volume above average</span>
+          </div>
+
+          <label class="field-label">Comparison</label>
+          <div class="row gap-6" style="margin-bottom:14px">
+            <div class="field field-sm grow"><select><option>Volume ≥ average</option><option>Volume ≤ average</option></select></div>
+          </div>
+
+          <div class="grid" style="grid-template-columns:1fr 1fr;gap:10px">
+            <div>
+              <label class="field-label">Lookback</label>
+              <div class="field field-sm"><input value="20" aria-label="Lookback"/><span class="tiny dim">bars</span></div>
+            </div>
+            <div>
+              <label class="field-label">Multiplier</label>
+              <div class="field field-sm"><input value="1.5" aria-label="Multiplier"/><span class="tiny dim">×</span></div>
+            </div>
+          </div>
+
+          <div class="mt-16">
+            <label class="field-label">Timeframe</label>
+            <div class="seg" data-seg style="width:100%">
+              <button style="flex:1">15m</button><button style="flex:1">1h</button><button class="active" style="flex:1">4h</button><button style="flex:1">1D</button>
+            </div>
+          </div>
+
+          <div class="of-toggle mt-16" style="border-top:1px solid var(--rule);padding-top:14px">
+            <span>Required for entry</span><span class="switch on"></span>
+          </div>
+          <div class="of-toggle"><span>Allow on close only</span><span class="switch"></span></div>
+
+          <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--rule)">
+            <div class="side-title">Position &amp; risk</div>
+            <div class="insp-row"><span class="k">Margin per trade</span><span class="v">5,000 USDT</span></div>
+            <div class="insp-row"><span class="k">Leverage</span><span class="v">1×</span></div>
+            <div class="insp-row"><span class="k">Stop loss</span><span class="v down">3.0%</span></div>
+            <div class="insp-row"><span class="k">Take profit</span><span class="v up">9.0%</span></div>
+            <div class="insp-row" style="border-bottom:0"><span class="k">Risk per trade</span><span class="v">150 USDT</span></div>
+          </div>
+
+          <div style="margin-top:18px;padding:14px;border-radius:12px;background:rgba(139,124,255,.1);border:1px solid rgba(139,124,255,.28)">
+            <div class="row-between">
+              <span class="tiny" style="color:#CFC8FF;font-weight:600">Last backtest</span>
+              <span class="tiny num up">+27.4%</span>
+            </div>
+            <div class="row-between" style="margin-top:8px">
+              <span class="tiny dim">Win rate 61.7% · 142 trades</span>
+              <a class="tiny" href="backtesting.html" style="color:#CFC8FF">View →</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

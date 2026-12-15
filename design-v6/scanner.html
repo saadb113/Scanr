@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Scanner · Scanr</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..700;1,9..144,300..700&family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="styles.css"/>
+</head>
+<body>
+<div class="shell">
+<div class="main">
+    <header class="topbar">
+      <a class="nav-logo" href="index.html"><span class="nav-mark">S</span><span class="nav-word">scanr</span></a>
+      <nav class="nav-tabs" aria-label="Primary">
+        <a class="nav-tab nav-item" href="dashboard.html">Overview</a>
+        <a class="nav-tab nav-item" href="scanner.html">Scanner</a>
+        <a class="nav-tab nav-item" href="strategies.html">Strategies</a>
+        <a class="nav-tab nav-item" href="strategy-builder.html">Builder</a>
+        <a class="nav-tab nav-item" href="backtesting.html">Backtest</a>
+        <a class="nav-tab nav-item" href="trading-terminal.html">Terminal</a>
+      </nav>
+      <button class="topbar-search" data-palette-open aria-label="Search">
+        <span data-icon="search"></span><span>Search markets, strategies…</span>
+        <span class="kbd" style="margin-left:auto">⌘</span><span class="kbd">K</span>
+      </button>
+      <div class="topbar-right">
+        <span class="status-chip"><i></i>LIVE · 42ms</span>
+        <button class="icon-btn" data-theme-toggle aria-label="Switch theme"></button>
+        <button class="icon-btn has-dot" aria-label="Notifications"><span data-icon="bell"></span></button>
+        <button class="avatar" aria-label="Account menu">SA</button>
+      </div>
+    </header>
+
+    <main class="page">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow"><i></i>Market scanner</div>
+          <h1 class="page-title">Find the move <em>before</em> it happens.</h1>
+          <div class="page-sub">
+            <span>1,284 pairs</span><span class="dot"></span><span>4 exchanges</span><span class="dot"></span>
+            <span class="num">refreshed 2s ago</span>
+          </div>
+        </div>
+        <div class="page-actions">
+          <button class="btn"><span data-icon="filter"></span>Filters<span class="pill" style="height:17px">3</span></button>
+          <button class="btn" data-toast="View saved"><span data-icon="star"></span>Save view</button>
+          <a class="btn btn-primary" href="trading-terminal.html">Open terminal<span data-icon="arrow-up-right"></span></a>
+        </div>
+      </div>
+
+      <section class="card" style="margin-bottom:16px">
+        <div class="scan-toolbar">
+          <div class="field">
+            <span data-icon="search"></span>
+            <input type="text" placeholder="Search symbol or name…" aria-label="Search markets"/>
+            <span class="kbd">/</span>
+          </div>
+          <div class="scan-filters">
+            <button class="chip active">All markets</button>
+            <button class="chip"><span data-icon="star"></span>Favourites</button>
+            <button class="chip">Volume &gt; $50M</button>
+            <button class="chip">RSI &lt; 30</button>
+            <button class="chip">Breakout</button>
+          </div>
+        </div>
+        <div class="scan-toolbar" style="border-top:1px solid var(--rule);padding-top:10px;padding-bottom:10px">
+          <div class="seg" data-seg>
+            <button>5m</button><button>15m</button><button>1h</button><button class="active">4h</button><button>1D</button>
+          </div>
+          <span class="tiny dim">Signal timeframe applies to every card and column</span>
+          <span class="scan-count">114 results · 18 match filters</span>
+          <div class="row gap-6">
+            <button class="btn btn-sm btn-ghost"><span data-icon="columns"></span>Columns</button>
+            <button class="btn btn-sm btn-ghost"><span data-icon="refresh"></span>Refresh</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="scan-layout">
+        <section class="card">
+          <div class="table-wrap">
+            <table class="tbl scan-table" data-selectable>
+              <thead>
+                <tr>
+                  <th style="width:30px"></th>
+                  <th>Market</th>
+                  <th class="r">Price</th>
+                  <th class="r">24h</th>
+                  <th class="r">Volume</th>
+                  <th>RSI · 4H</th>
+                  <th>Signal</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="selected">
+                  <td><span class="star on" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon btc">₿</div><div><div class="coin-name">Bitcoin</div><div class="coin-ticker">BTCUSDT · Binance</div></div></div></td>
+                  <td class="r mono strong">94,820.0</td>
+                  <td class="r"><span class="delta up"><span data-icon="arrow-up-right"></span>2.41%</span></td>
+                  <td class="r mono muted">$3.84B</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:68%;background:var(--warn)"></i></div><span>68</span></div></td>
+                  <td><span class="pill accent">Breakout</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon eth">Ξ</div><div><div class="coin-name">Ethereum</div><div class="coin-ticker">ETHUSDT · Binance</div></div></div></td>
+                  <td class="r mono strong">3,241.7</td>
+                  <td class="r"><span class="delta up"><span data-icon="arrow-up-right"></span>1.86%</span></td>
+                  <td class="r mono muted">$1.92B</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:61%;background:var(--warn)"></i></div><span>61</span></div></td>
+                  <td><span class="pill info">Volume spike</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon sol">◎</div><div><div class="coin-name">Solana</div><div class="coin-ticker">SOLUSDT · Binance</div></div></div></td>
+                  <td class="r mono strong">198.24</td>
+                  <td class="r"><span class="delta down"><span data-icon="arrow-down-right"></span>0.74%</span></td>
+                  <td class="r mono muted">$842.1M</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:34%;background:var(--up)"></i></div><span>34</span></div></td>
+                  <td><span class="pill up">Oversold</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon link">L</div><div><div class="coin-name">Chainlink</div><div class="coin-ticker">LINKUSDT · Bybit</div></div></div></td>
+                  <td class="r mono strong">22.860</td>
+                  <td class="r"><span class="delta up"><span data-icon="arrow-up-right"></span>4.12%</span></td>
+                  <td class="r mono muted">$318.4M</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:76%;background:var(--down)"></i></div><span>76</span></div></td>
+                  <td><span class="pill down">Overbought</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon sui">S</div><div><div class="coin-name">Sui</div><div class="coin-ticker">SUIUSDT · Binance</div></div></div></td>
+                  <td class="r mono strong">3.3610</td>
+                  <td class="r"><span class="delta down"><span data-icon="arrow-down-right"></span>1.62%</span></td>
+                  <td class="r mono muted">$186.9M</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:42%;background:var(--muted)"></i></div><span>42</span></div></td>
+                  <td><span class="pill">Neutral</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon avax">A</div><div><div class="coin-name">Avalanche</div><div class="coin-ticker">AVAXUSDT · Binance</div></div></div></td>
+                  <td class="r mono strong">38.420</td>
+                  <td class="r"><span class="delta up"><span data-icon="arrow-up-right"></span>3.08%</span></td>
+                  <td class="r mono muted">$204.2M</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:57%;background:var(--warn)"></i></div><span>57</span></div></td>
+                  <td><span class="pill accent">Breakout</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon" style="background:#F0B90B;color:#1A1500">B</div><div><div class="coin-name">BNB</div><div class="coin-ticker">BNBUSDT · Binance</div></div></div></td>
+                  <td class="r mono strong">642.30</td>
+                  <td class="r"><span class="delta up"><span data-icon="arrow-up-right"></span>0.92%</span></td>
+                  <td class="r mono muted">$1.10B</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:54%;background:var(--warn)"></i></div><span>54</span></div></td>
+                  <td><span class="pill">Neutral</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon" style="background:#6F7390;color:#fff">A</div><div><div class="coin-name">Cosmos</div><div class="coin-ticker">ATOMUSDT · Bybit</div></div></div></td>
+                  <td class="r mono strong">6.8420</td>
+                  <td class="r"><span class="delta down"><span data-icon="arrow-down-right"></span>2.14%</span></td>
+                  <td class="r mono muted">$64.8M</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:27%;background:var(--up)"></i></div><span>27</span></div></td>
+                  <td><span class="pill up">Oversold</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon" style="background:#3B8CFF;color:#fff">F</div><div><div class="coin-name">Filecoin</div><div class="coin-ticker">FILUSDT · Binance</div></div></div></td>
+                  <td class="r mono strong">4.2180</td>
+                  <td class="r"><span class="delta up"><span data-icon="arrow-up-right"></span>1.24%</span></td>
+                  <td class="r mono muted">$41.2M</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:49%;background:var(--muted)"></i></div><span>49</span></div></td>
+                  <td><span class="pill warn">Tight range</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+                <tr>
+                  <td><span class="star" data-icon="star" style="width:15px;height:15px"></span></td>
+                  <td><div class="coin"><div class="coin-icon" style="background:#3AB83A;color:#04140A">E</div><div><div class="coin-name">Ethereum Classic</div><div class="coin-ticker">ETCUSDT · Bybit</div></div></div></td>
+                  <td class="r mono strong">27.940</td>
+                  <td class="r"><span class="delta up"><span data-icon="arrow-up-right"></span>2.66%</span></td>
+                  <td class="r mono muted">$98.6M</td>
+                  <td><div class="rsi"><div class="rsi-bar"><i style="width:63%;background:var(--warn)"></i></div><span>63</span></div></td>
+                  <td><span class="pill info">Volume spike</span></td>
+                  <td><span data-icon="chevron-right" class="dim" style="width:14px;height:14px;display:block"></span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="card-foot">
+            <span>Showing 10 of 114 markets</span>
+            <div class="row gap-6">
+              <button class="btn btn-sm btn-ghost" disabled>Previous</button>
+              <button class="btn btn-sm">Next<span data-icon="chevron-right"></span></button>
+            </div>
+          </div>
+        </section>
+
+        <!-- selected market -->
+        <aside class="detail-panel">
+          <div class="card">
+            <div class="detail-top">
+              <div class="coin-icon btc lg">₿</div>
+              <div class="grow">
+                <div class="coin-name" style="font-size:13.5px">Bitcoin</div>
+                <div class="coin-ticker">BTCUSDT · Binance perp</div>
+              </div>
+              <button class="icon-btn" data-toast="Added to watchlist" aria-label="Add to watchlist"><span data-icon="star"></span></button>
+            </div>
+            <div class="detail-price">
+              <span class="p num">94,820.0</span>
+              <span class="delta up"><span data-icon="arrow-up-right"></span>2.41%</span>
+            </div>
+            <div class="detail-chart">
+              <div class="chart" data-chart="area" data-seed="33" data-n="56" data-start="92600" data-drift="0.3" data-vol="0.7" data-tone="up" data-grad="1" style="height:100%"></div>
+            </div>
+            <div class="detail-grid">
+              <div><div class="k">24h high</div><div class="v">95,410.0</div></div>
+              <div><div class="k">24h low</div><div class="v">91,880.5</div></div>
+              <div><div class="k">24h volume</div><div class="v">$3.84B</div></div>
+              <div><div class="k">Open interest</div><div class="v">$18.2B</div></div>
+              <div><div class="k">Funding · 8h</div><div class="v up">+0.0104%</div></div>
+              <div><div class="k">RSI · 4H</div><div class="v">68.4</div></div>
+            </div>
+            <div style="padding:14px 18px 18px" class="stack gap-8">
+              <div class="row-between"><span class="tiny dim">Signal</span><span class="pill accent">Breakout · 4H</span></div>
+              <div class="row-between"><span class="tiny dim">EMA 200</span><span class="tiny num up">Price above</span></div>
+              <div class="row-between"><span class="tiny dim">Volume vs avg</span><span class="tiny num">1.82×</span></div>
+              <a class="btn btn-primary btn-block" href="trading-terminal.html" style="margin-top:4px">Trade BTC<span data-icon="arrow-up-right"></span></a>
+              <div class="row gap-6">
+                <a class="btn btn-sm grow" href="backtesting.html"><span data-icon="play"></span>Backtest</a>
+                <a class="btn btn-sm grow" href="strategies.html"><span data-icon="layers"></span>Strategy</a>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

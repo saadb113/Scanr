@@ -2,8 +2,9 @@
 
 const https    = require('https');
 const crypto   = require('crypto');
-const { Strategy, BotTrade, BybitStore, BinanceStore, ExternalSignal } = require('./models');
+const { Strategy, BotTrade, BybitStore, BinanceStore, ExternalSignal, CustomIndicator } = require('./models');
 const { Settings, BotLog }               = require('./models');
+const customEngine                       = require('./utils/customIndicators');
 const binanceApi                        = require('./binance');
 const credentials                       = require('./utils/credentials');
 const { sendStrategyBotAlert }            = require('./discordNotifier');
@@ -437,6 +438,9 @@ async function consumeExternalSignal(signal, strategyId) {
 // ── Human-readable block summary ─────────────────────────────
 function blockSummary(block) {
     const p = block.params || {};
+    if (customEngine.isCustomBlockType(block?.type)) {
+        return `Custom Indicator ${p.condition || '>'} ${p.value ?? 0}`;
+    }
     switch (block.type) {
         case 'RSI':           return `RSI(${p.period || 14}) ${p.condition || '<'} ${p.value ?? 30}`;
         case 'RSI_CROSS':     return `RSI cross ${p.direction === 'cross_above' ? 'above' : 'below'} ${p.level ?? 50}`;
@@ -510,7 +514,76 @@ function usesPrecomputed(ind, params) {
     return Object.entries(params).every(([key, value]) => ind.indicatorParams[key] === value);
 }
 
+function customIndicatorIdsFromBlocks(blocks) {
+    const ids = new Set();
+    const visit = (arr) => (arr || []).forEach((block) => {
+        if (block && customEngine.isCustomBlockType(block.type)) {
+            const id = customEngine.customIdFromBlock(block);
+            if (id) ids.add(id);
+        }
+    });
+    visit(blocks);
+    return [...ids];
+}
+
+async function loadCustomIndicatorDefs(userId, ids) {
+    const valid = (ids || []).filter((id) => /^[a-f0-9]{24}$/i.test(id));
+    if (!valid.length) return new Map();
+    try {
+        const docs = await CustomIndicator.find({ userId, _id: { $in: valid } }).lean();
+        return new Map(docs.map((doc) => [String(doc._id), doc]));
+    } catch (_) {
+        return new Map();
+    }
+}
+
+function attachCustomToByTimeframe(byTimeframe, defsById) {
+    if (!byTimeframe || !defsById || !defsById.size) return;
+    const defs = [...defsById.values()];
+    for (const snapshot of Object.values(byTimeframe)) {
+        customEngine.attachCustomIndicators(snapshot, defs, {
+            timeoutMs: customEngine.LIMITS.COMPUTE_TIMEOUT_MS,
+        });
+    }
+}
+
+function evaluateCustomIndicatorBlock(block, ind) {
+    const id = customEngine.customIdFromBlock(block);
+    const entry = ind.customIndicators ? ind.customIndicators[id] : null;
+    const p = block.params || {};
+    const op = p.condition || '>';
+    const thr = Number(p.value ?? 0);
+    const series = entry?.values;
+    const value = Array.isArray(series) && series.length ? series[series.length - 1] : null;
+    const prev = Array.isArray(series) && series.length > 1 ? series[series.length - 2] : null;
+    let result = false;
+    if (entry?.error) {
+        ind._logMsgs?.push(`Custom indicator ${entry.label || id}: ${entry.error} ✗`);
+        return false;
+    }
+    if (value != null && Number.isFinite(value)) {
+        const tol = Math.max(1e-9, Math.abs(thr) * 0.005);
+        switch (op) {
+            case '>': result = value > thr; break;
+            case '<': result = value < thr; break;
+            case '>=': result = value >= thr; break;
+            case '<=': result = value <= thr; break;
+            case '=': result = Math.abs(value - thr) <= tol; break;
+            case 'cross_above': result = prev != null && Number.isFinite(prev) && prev < thr && value >= thr; break;
+            case 'cross_below': result = prev != null && Number.isFinite(prev) && prev > thr && value <= thr; break;
+            case 'rising': result = prev != null && Number.isFinite(prev) && value > prev; break;
+            case 'falling': result = prev != null && Number.isFinite(prev) && value < prev; break;
+            default: result = false;
+        }
+    }
+    ind._logMsgs?.push(`${entry?.label || 'Custom indicator'} ${value != null ? Number(value).toFixed(4) : 'n/a'} ${op} ${thr} ${result ? '✓' : '✗'}`);
+    return result;
+}
+
 function evaluateBlockInternal(block, ind) {
+    if (customEngine.isCustomBlockType(block?.type)) {
+        return evaluateCustomIndicatorBlock(block, ind);
+    }
     switch (block.type) {
         case 'RSI': {
             const op  = block.params.condition || '<';
@@ -2485,6 +2558,12 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
         collectIfActions(ifBlocks, allActionBlocks);
         const { emaPeriods, smaPeriods, mtfTimeframes, indicatorParams } = getNeededPeriods([...allCondBlocks, ...allActionBlocks]);
 
+        // Custom Indicator Builder definitions referenced by this strategy.
+        const customDefsById = await loadCustomIndicatorDefs(
+            userId,
+            customIndicatorIdsFromBlocks([...allCondBlocks, ...allActionBlocks]),
+        );
+
         // ── Position / concurrency guard ──
         // Always read the exchange live. On error → block new entries (safe),
         // but still let the loop manage exits for existing positions.
@@ -2570,6 +2649,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                     sym, signalTimeframes, emaPeriods, smaPeriods, mtfTimeframes, indicatorParams,
                     candlesFetcher, candleCacheKey,
                 );
+                if (customDefsById.size) attachCustomToByTimeframe(byTimeframe, customDefsById);
                 const ind = byTimeframe[tf] || Object.values(byTimeframe)[0];
                 if (!ind) throw new Error('No indicator data returned for the selected timeframes.');
                 ind.byTimeframe = byTimeframe;

@@ -4,6 +4,7 @@ import {
   ColorType, CrosshairMode, LineStyle,
 } from 'lightweight-charts';
 import { fetchBinanceKlines, fetchBinanceSpotKlines, fetchBybitKlines } from '../../utils/bybit';
+import { api } from '../../api/client';
 
 const TF_OPTIONS = [
   { label: '1m', binance: '1m', bybit: '1' },
@@ -21,6 +22,8 @@ const INDICATOR_OPTIONS = [
   { id: 'vwap', label: 'VWAP', color: '#f0b90b' },
   { id: 'volume', label: 'Volume', color: '#8a94a6' },
 ];
+
+const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
 
 const fmt2 = (value) => {
   const n = Number(value);
@@ -131,12 +134,17 @@ export default function TerminalChart({
   const dragRef = useRef(null);
   const fittedRef = useRef(false);
   const indicatorMenuRef = useRef(null);
+  const customSeriesRef = useRef(new Map());
+  const customCandlesRef = useRef([]);
+  const customReqRef = useRef(0);
 
   const [timeframe, setTimeframe] = useState('5m');
   const [loading, setLoading] = useState(true);
   const [chartError, setChartError] = useState('');
   const [activeIndicators, setActiveIndicators] = useState(['ema20', 'ema50', 'volume']);
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
+  const [customIndicators, setCustomIndicators] = useState([]);
+  const [candlesRev, setCandlesRev] = useState(0);
   const [drawTool, setDrawTool] = useState('cursor');
   const [drawingCount, setDrawingCount] = useState(0);
   const [levels, setLevels] = useState({ sl: 0, tp: 0 });
@@ -238,10 +246,20 @@ export default function TerminalChart({
       bollMiddleRef.current = null;
       bollLowerRef.current = null;
       vwapRef.current = null;
+      customSeriesRef.current = new Map();
       priceLinesRef.current = [];
       drawingsRef.current = [];
       fittedRef.current = false;
     };
+  }, []);
+
+  // Saved custom indicators from the Indicator Builder
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/api/indicators')
+      .then((d) => { if (!cancelled) setCustomIndicators(d?.indicators || []); })
+      .catch(() => { /* no custom indicators */ });
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
@@ -271,6 +289,102 @@ export default function TerminalChart({
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
   }, [indicatorsOpen]);
+
+  // ── Custom indicators (Indicator Builder) drawn on the chart ─────────
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return undefined;
+    const activeIds = activeIndicators
+      .filter((id) => typeof id === 'string' && id.startsWith('custom:'))
+      .map((id) => id.slice(7));
+    const removeEntry = (id) => {
+      const old = customSeriesRef.current.get(id);
+      if (!old) return;
+      old.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
+      customSeriesRef.current.delete(id);
+    };
+    for (const [id] of [...customSeriesRef.current.entries()]) {
+      if (!activeIds.includes(id) || !customIndicators.some((x) => String(x._id) === id)) removeEntry(id);
+    }
+    if (!activeIds.length) return undefined;
+    const candles = customCandlesRef.current;
+    if (!candles?.length) return undefined;
+    const list = customIndicators.filter((ind) => activeIds.includes(String(ind._id)));
+    if (!list.length) return undefined;
+    let cancelled = false;
+    const req = ++customReqRef.current;
+
+    const draw = (ind, result) => {
+      const id = String(ind._id);
+      removeEntry(id);
+      const meta = result.meta || {};
+      const color = meta.color || ind.output?.color || '#8b7cff';
+      const lineWidth = Math.max(1, Math.min(4, Number(meta.thickness) || 2));
+      const lineStyle = LW_LINE_STYLE[meta.lineStyle] || LineStyle.Solid;
+      const style = result.style || 'line';
+      const series = [];
+      const baseOpts = {
+        color, lineWidth, lineStyle,
+        priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+      };
+      if (style === 'band') {
+        const upper = chart.addSeries(LineSeries, baseOpts);
+        upper.setData((result.band?.upper?.series || []).map((p) => ({ time: p.time, value: p.value })));
+        const lower = chart.addSeries(LineSeries, baseOpts);
+        lower.setData((result.band?.lower?.series || []).map((p) => ({ time: p.time, value: p.value })));
+        series.push(upper, lower);
+      } else if (style === 'oscillator') {
+        const scaleId = `ci_osc_${id}`;
+        const s = chart.addSeries(LineSeries, { ...baseOpts, priceScaleId: scaleId });
+        try {
+          chart.priceScale(scaleId).applyOptions({ scaleMargins: { top: 0.7, bottom: 0.02 }, borderVisible: false });
+        } catch { /* scale options unavailable */ }
+        s.setData(result.series || []);
+        try {
+          const min = Number(meta.min);
+          const max = Number(meta.max);
+          if (Number.isFinite(min)) s.createPriceLine({ price: min, color: 'rgba(255,255,255,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
+          if (Number.isFinite(max)) s.createPriceLine({ price: max, color: 'rgba(255,255,255,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
+        } catch { /* ignore price lines */ }
+        series.push(s);
+      } else if (style === 'histogram') {
+        const scaleId = `ci_hist_${id}`;
+        const s = chart.addSeries(HistogramSeries, {
+          priceScaleId: scaleId, priceLineVisible: false, lastValueVisible: false, base: 0,
+        });
+        try {
+          chart.priceScale(scaleId).applyOptions({ scaleMargins: { top: 0.7, bottom: 0.02 }, borderVisible: false });
+        } catch { /* scale options unavailable */ }
+        s.setData((result.series || []).map((p) => ({
+          time: p.time, value: p.value,
+          color: p.value >= 0 ? 'rgba(34,197,133,0.85)' : 'rgba(244,73,95,0.85)',
+        })));
+        series.push(s);
+      } else {
+        const s = chart.addSeries(LineSeries, baseOpts);
+        s.setData(result.series || []);
+        series.push(s);
+      }
+      customSeriesRef.current.set(id, { series, style, meta });
+    };
+
+    (async () => {
+      for (const ind of list) {
+        try {
+          const d = await api.post('/api/indicators/preview', {
+            name: ind.name,
+            steps: ind.steps,
+            candles,
+            allowLookAhead: false,
+          });
+          if (cancelled || req !== customReqRef.current) return;
+          if (d?.result) draw(ind, d.result);
+        } catch { /* skip this custom indicator */ }
+      }
+    })();
+
+    return () => { cancelled = true; };
+  }, [activeIndicators, customIndicators, candlesRev]);
 
   useEffect(() => {
     const onKey = (event) => {
@@ -305,6 +419,8 @@ export default function TerminalChart({
         }
         if (cancelled || !candlesRef.current) return;
         const candles = dedupeCandles(rows || []);
+        customCandlesRef.current = candles;
+        setCandlesRev((v) => v + 1);
         candlesRef.current.setData(candles);
         volumeRef.current?.setData(candles.map((candle) => ({
           time: candle.time,
@@ -496,6 +612,13 @@ export default function TerminalChart({
   const isLong = /buy|long/i.test(String(position?.side || ''));
   const pnlAt = (price) => (isLong ? (price - entry) : (entry - price)) * size;
   const legend = INDICATOR_OPTIONS.filter((item) => item.id !== 'volume' && activeIndicators.includes(item.id));
+  const customLegend = customIndicators
+    .filter((ind) => activeIndicators.includes(`custom:${ind._id}`))
+    .map((ind) => ({
+      id: `custom:${ind._id}`,
+      label: ind.output?.label || ind.name,
+      color: ind.output?.color || '#8b7cff',
+    }));
 
   return (
     <div className="term-chart">
@@ -543,6 +666,31 @@ export default function TerminalChart({
                   </button>
                 );
               })}
+              {customIndicators.length > 0 && (
+                <>
+                  <div className="term-chart-ind-head term-chart-ind-custom-head">
+                    <strong>Custom</strong>
+                    <span>Indicator Builder</span>
+                  </div>
+                  {customIndicators.map((ind) => {
+                    const id = `custom:${ind._id}`;
+                    const on = activeIndicators.includes(id);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={on ? 'active' : ''}
+                        onClick={() => toggleIndicator(id)}
+                        title={ind.description || ind.name}
+                      >
+                        <span className="dot" style={{ background: ind.output?.color || '#8b7cff' }} />
+                        {ind.output?.label || ind.name}
+                        {on && <i className="fa-solid fa-check" />}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
             </div>
           )}
         </div>
@@ -563,6 +711,9 @@ export default function TerminalChart({
 
         <div className="term-chart-legend">
           {legend.map((item) => (
+            <span key={item.id} className="ind" style={{ '--ind': item.color }}>{item.label}</span>
+          ))}
+          {customLegend.map((item) => (
             <span key={item.id} className="ind" style={{ '--ind': item.color }}>{item.label}</span>
           ))}
           <span className="term-chart-venue">{venue} · {timeframe}</span>

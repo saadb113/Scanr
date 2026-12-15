@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scanner — Scanr</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <link rel="stylesheet" href="strategy-builder.css" />
+  <link rel="stylesheet" href="scanner.css" />
+  <link rel="stylesheet" href="minimal.css" />
+</head>
+<body class="page-scanner">
+  <div class="app-shell">
+    <aside class="app-rail" aria-label="Primary navigation">
+      <a class="rail-logo" href="index.html" aria-label="Scanr home">S</a>
+      <nav class="rail-nav">
+        <a class="rail-link" href="dashboard.html" title="Dashboard"><i class="fa-solid fa-gauge"></i><span>Dashboard</span></a>
+        <a class="rail-link active" href="scanner.html" title="Scanner"><i class="fa-solid fa-magnifying-glass-chart"></i><span>Scanner</span></a>
+        <a class="rail-link" href="trading-terminal.html" title="Trading Terminal"><i class="fa-solid fa-bolt"></i><span>Trading Terminal</span></a>
+        <a class="rail-link" href="strategies.html" title="Strategies"><i class="fa-solid fa-diagram-project"></i><span>Strategies</span></a>
+        <a class="rail-link" href="backtesting.html" title="Backtesting"><i class="fa-solid fa-clock-rotate-left"></i><span>Backtesting</span></a>
+        <a class="rail-link" href="#" title="Bots"><i class="fa-solid fa-robot"></i><span>Bots</span><em>Soon</em></a>
+        <a class="rail-link" href="#" title="Setups"><i class="fa-solid fa-crosshairs"></i><span>Setups</span></a>
+        <a class="rail-link" href="#" title="Calendar"><i class="fa-solid fa-calendar-days"></i><span>Calendar</span></a>
+      </nav>
+      <div class="rail-bottom">
+        <a class="rail-link" href="#" title="Settings"><i class="fa-solid fa-gear"></i><span>Settings</span></a>
+        <div class="rail-avatar">A</div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="app-topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" type="button" title="Back to dashboard"><i class="fa-solid fa-arrow-left"></i></button>
+          <div class="breadcrumbs">
+            <span>Markets</span>
+            <i class="fa-solid fa-chevron-right"></i>
+            <strong>Scanner</strong>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="save-state" id="feedState"><i class="fa-solid fa-circle-check"></i> Live feed · 3s</span>
+          <button class="icon-btn" type="button" title="Notifications"><i class="fa-regular fa-bell"></i></button>
+          <button class="icon-btn" type="button" title="Help"><i class="fa-regular fa-circle-question"></i></button>
+          <div class="avatar" title="Admin">A</div>
+        </div>
+      </header>
+
+      <main class="scn-page">
+        <!-- Page heading -->
+        <section class="scn-head">
+          <div class="scn-head-copy">
+            <span class="scn-eyebrow"><i class="fa-solid fa-bolt"></i> LIVE MARKET SCANNER</span>
+            <div class="scn-title-row">
+              <h1>Scanner</h1>
+              <span class="scn-board-pill"><strong id="boardCount">12</strong> / 35 cards</span>
+            </div>
+            <p>Every market you follow, one glance. Add perps, switch timeframes, and let the board flag momentum and exhaustion in real time.</p>
+          </div>
+          <div class="scn-head-actions">
+            <div class="scn-live" id="scanState">
+              <span class="scn-pulse"></span>
+              <div><span>Auto refresh</span><strong>Live · 3s</strong></div>
+            </div>
+            <button class="btn ghost" type="button" id="resetBtn"><i class="fa-solid fa-rotate-left"></i> Reset board</button>
+            <button class="btn soft" type="button" id="rescanBtn"><i class="fa-solid fa-radar"></i> Rescan now</button>
+          </div>
+        </section>
+
+        <!-- Board summary -->
+        <section class="scn-overview" aria-label="Board summary">
+          <div class="scn-ov">
+            <span>Advancing</span>
+            <b class="up" id="ovAdvance">0</b>
+            <small id="ovAdvanceNote">of 0 markets</small>
+          </div>
+          <div class="scn-ov">
+            <span>Declining</span>
+            <b class="down" id="ovDecline">0</b>
+            <small id="ovDeclineNote">of 0 markets</small>
+          </div>
+          <div class="scn-ov scn-ov-breadth">
+            <span>Market breadth</span>
+            <b id="ovBreadth">0%</b>
+            <div class="scn-breadth-bar" aria-hidden="true"><i id="ovBreadthUp"></i><i id="ovBreadthDown"></i></div>
+          </div>
+          <div class="scn-ov">
+            <span>Top gainer</span>
+            <b class="up scn-ov-mover"><span id="ovGainerSym">—</span><em id="ovGainerChg">—</em></b>
+            <small id="ovGainerPrice">—</small>
+          </div>
+          <div class="scn-ov">
+            <span>Top loser</span>
+            <b class="down scn-ov-mover"><span id="ovLoserSym">—</span><em id="ovLoserChg">—</em></b>
+            <small id="ovLoserPrice">—</small>
+          </div>
+          <div class="scn-ov">
+            <span>Watchlist</span>
+            <b id="ovWatchlist">0</b>
+            <small>starred markets</small>
+          </div>
+        </section>
+
+        <!-- Controls -->
+        <section class="scn-controls">
+          <div class="scn-search-wrap" id="searchWrap">
+            <div class="scn-search">
+              <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+              <input id="searchInput" type="text" placeholder="Search a market, e.g. SOL or PEPE" autocomplete="off" spellcheck="false" aria-label="Search markets" />
+              <kbd>/</kbd>
+            </div>
+            <div class="scn-search-pop" id="searchPop" hidden>
+              <div class="scn-pop-label"><span>Add at</span><span id="addTfLabel">15m</span></div>
+              <div class="scn-tf-row" id="addTfRow"></div>
+              <div class="scn-pop-label"><span id="resultsLabel">Top markets</span><span id="resultsCount"></span></div>
+              <div class="scn-results" id="searchResults"></div>
+            </div>
+          </div>
+
+          <span class="scn-control-sep" aria-hidden="true"></span>
+
+          <label class="scn-sort" title="Sort cards">
+            <i class="fa-solid fa-arrow-down-wide-short" aria-hidden="true"></i>
+            <select id="sortSelect" aria-label="Sort scanner cards">
+              <option value="manual">Default order</option>
+              <option value="az">A → Z</option>
+              <option value="za">Z → A</option>
+              <option value="change-desc">Change ↓</option>
+              <option value="change-asc">Change ↑</option>
+              <option value="price-desc">Price ↓</option>
+              <option value="price-asc">Price ↑</option>
+              <option value="score-desc">Scan score ↓</option>
+            </select>
+            <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+          </label>
+
+          <div class="scn-seg" id="chartMode" role="group" aria-label="Chart style">
+            <button type="button" data-mode="line" class="active" title="Line chart" aria-pressed="true">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 14.5 7 10l3 2.5 6.5-7" /><path d="M12.5 5.5h4v4" /></svg>
+            </button>
+            <button type="button" data-mode="candle" title="Candlestick chart" aria-pressed="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.5v15M10 2.5v15M15 2.5v15" /><path d="M3.5 6h3v5h-3zM8.5 9h3v5h-3zM13.5 4h3v6h-3z" /></svg>
+            </button>
+          </div>
+
+          <div class="scn-seg scn-density" id="density" role="group" aria-label="Card density">
+            <button type="button" data-density="3" title="Large cards"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h6v6H3zM11 3h6v6h-6zM3 11h6v6H3zM11 11h6v6h-6z" /></svg></button>
+            <button type="button" data-density="4" class="active" title="Default cards"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h3.5v6H3zM8.5 3H12v6H8.5zM14 3h3v6h-3zM3 11h3.5v6H3zM8.5 11H12v6H8.5zM14 11h3v6h-3z" /></svg></button>
+            <button type="button" data-density="5" title="Compact cards"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 3h2.6v6H2.5zM6.6 3h2.6v6H6.6zM10.7 3h2.6v6h-2.6zM14.8 3h2.7v6h-2.7zM2.5 11h2.6v6H2.5zM6.6 11h2.6v6H6.6zM10.7 11h2.6v6h-2.6zM14.8 11h2.7v6h-2.7z" /></svg></button>
+          </div>
+        </section>
+
+        <!-- Filters -->
+        <div class="scn-filterbar">
+          <div class="scn-filters" id="filters" role="group" aria-label="Filter cards"></div>
+          <span class="scn-filterbar-note"><i class="fa-solid fa-up-down-left-right" aria-hidden="true"></i> Drag cards to reorder · click any card for detail</span>
+        </div>
+
+        <!-- Board -->
+        <section class="scn-grid" id="grid" data-density="4" data-chart-mode="line" aria-label="Market cards"></section>
+
+        <div class="scn-empty" id="empty" hidden>
+          <i class="fa-regular fa-chart-bar" aria-hidden="true"></i>
+          <strong>No cards match this view</strong>
+          <span id="emptyNote">Add a market from the search bar above, or switch filters.</span>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Coin detail -->
+  <div class="modal-backdrop" id="detailModal" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+    <div class="modal-card scn-modal">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="scn-coin scn-coin-lg" id="detailCoin">BTC</span>
+          <div>
+            <span class="scn-modal-eyebrow" id="detailEyebrow">PERPETUAL · 15m</span>
+            <h2 id="detailTitle">BTC/USDT</h2>
+          </div>
+        </div>
+        <button class="icon-btn modal-close" type="button" id="detailClose" title="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+
+      <div class="modal-body">
+        <div class="scn-detail-top">
+          <div class="scn-detail-price-wrap">
+            <b class="scn-detail-price" id="detailPrice">—</b>
+            <span class="scn-chg" id="detailChange">—</span>
+          </div>
+          <div class="scn-detail-tfs" id="detailTfs" role="group" aria-label="Timeframe"></div>
+        </div>
+
+        <div class="scn-detail-chart">
+          <canvas id="detailCanvas"></canvas>
+          <div class="scn-detail-legend">
+            <span><i class="scn-legend-line"></i>Price</span>
+            <span><i class="scn-legend-line ema20"></i>EMA 20</span>
+            <span><i class="scn-legend-line ema50"></i>EMA 50</span>
+          </div>
+          <div class="scn-detail-watermark">SCANR · DEMO FEED</div>
+        </div>
+
+        <div class="scn-detail-stats" id="detailStats"></div>
+        <div class="scn-detail-note" id="detailNote">
+          <i class="fa-solid fa-bolt" aria-hidden="true"></i>
+          <span>Market detail</span>
+        </div>
+      </div>
+
+      <footer class="modal-foot">
+        <button class="btn ghost danger-ghost" type="button" id="detailRemove"><i class="fa-regular fa-trash-can"></i> Remove card</button>
+        <div class="foot-right">
+          <button class="btn ghost" type="button" id="detailStar"><i class="fa-regular fa-star"></i> Watch</button>
+          <a class="btn primary" id="detailTerminal" href="trading-terminal.html"><i class="fa-solid fa-bolt"></i> Open in terminal</a>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <div class="scn-toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="scanner.js"></script>
+</body>
+</html>
+
+

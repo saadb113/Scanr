@@ -19,8 +19,10 @@ import Home from './pages/Home';
 import Admin from './pages/admin/Admin';
 import Settings from './pages/settings/Settings';
 import Strategy from './pages/Strategy';
+import IndicatorBuilder from './pages/IndicatorBuilder';
 import Strategies from './pages/Strategies';
 import Bots from './pages/Bots';
+import Journal from './pages/Journal';
 import StrategyAI from './pages/StrategyAI';
 import Backtest from './pages/Backtest';
 import Terminal from './pages/Terminal';
@@ -118,10 +120,34 @@ export default function App() {
             }
           />
           <Route
+            path="/journal"
+            element={
+              <ProtectedRoute>
+                <Journal />
+              </ProtectedRoute>
+            }
+          />
+          <Route
             path="/strategy"
             element={
               <ProtectedRoute>
                 <Strategy />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/indicators"
+            element={
+              <ProtectedRoute>
+                <IndicatorBuilder />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/indicator-builder"
+            element={
+              <ProtectedRoute>
+                <IndicatorBuilder />
               </ProtectedRoute>
             }
           />

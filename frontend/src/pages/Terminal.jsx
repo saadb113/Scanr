@@ -18,6 +18,9 @@ import { api, API_BASE } from '../api/client';
 import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import { TF_LABELS, fetchBinanceTicker24hr, fetchBybitTicker, bybitRequest } from '../utils/bybit';
+import {
+  activeTerminalTimeframe, captureLiveTerminalChartPng, fetchSnapshotCandles, renderChartSnapshotPng,
+} from '../utils/journalChart';
 import '../components/trading/trading.css';
 import './Terminal.css';
 
@@ -193,6 +196,7 @@ function TerminalContent() {
     }
     setLiveRefresh((value) => value + 1);
     showToast('SL/TP updated');
+    api.post('/api/journal/sync', { symbol: chartPosition.symbol }).catch(() => {});
   }
 
   function openTab(tab) {
@@ -227,6 +231,176 @@ function TerminalContent() {
     setToast(text);
     setTimeout(() => setToast((t) => (t === text ? null : t)), 5000);
   }
+
+  // Chart screenshot for a new journal entry. The live Scanr chart is grabbed
+  // straight from its canvases; when the terminal is on the TradingView chart
+  // (an iframe browser security keeps us out of) we draw a candle snapshot for
+  // the same symbol and timeframe instead, so every order still gets a picture.
+  async function chartPngForOrder(result, chartInfo) {
+    const live = captureLiveTerminalChartPng();
+    if (live) return live;
+    try {
+      const candles = await fetchSnapshotCandles({
+        exchange: chartInfo.exchange,
+        market: chartInfo.market,
+        testnet: chartInfo.testnet,
+        symbol: result.symbol,
+        timeframe: chartInfo.timeframe,
+        limit: 160,
+      });
+      if (!candles.length) return '';
+      return renderChartSnapshotPng({
+        kind: 'entry',
+        symbol: result.symbol,
+        side: result.side === 'Sell' ? 'SHORT' : 'LONG',
+        exchange: chartInfo.exchange,
+        venue: chartInfo.venue,
+        market: chartInfo.market,
+        timeframe: chartInfo.timeframe,
+        candles,
+        entryPrice: Number(result.price) || 0,
+        stopLoss: Number(result.sl) || 0,
+        takeProfit: Number(result.tp) || 0,
+        entryTime: new Date().toISOString(),
+        capturedAt: new Date().toISOString(),
+      });
+    } catch {
+      return '';
+    }
+  }
+
+  // Auto-journal: every order placed from the terminal becomes a journal entry
+  // with its details and a chart screenshot. Failing to journal never blocks
+  // or fails the order itself.
+  async function autoJournalOrder(result) {
+    if (!result?.ok) return;
+    try {
+      const timeframe = activeTerminalTimeframe();
+      const isTestnet = exchange === 'binance' ? Boolean(binanceTestnet) : creds?.env === 'testnet';
+      const market = result.market === 'spot' || result.category === 'spot' ? 'spot' : 'futures';
+      const chartInfo = {
+        exchange,
+        market,
+        testnet: isTestnet,
+        venue: isTestnet ? 'demo' : 'live',
+        timeframe,
+      };
+      // A limit order is journaled as "pending" until it fills — its entry
+      // chart and screenshot belong to the fill, not to the moment it was
+      // placed, so nothing is captured now. Market orders get their entry
+      // chart picture right away.
+      const isLimit = String(result.orderType || '').toLowerCase() === 'limit';
+      const screenshotDataUrl = isLimit ? '' : await chartPngForOrder(result, chartInfo);
+      const res = await api.post('/api/journal/auto', {
+        symbol: result.symbol,
+        side: result.side === 'Sell' ? 'SHORT' : 'LONG',
+        market,
+        exchange,
+        venue: chartInfo.venue,
+        timeframe,
+        orderType: result.orderType || '',
+        status: isLimit ? 'pending' : 'open',
+        entryPrice: Number(result.price) || 0,
+        quantity: Number(result.qty) || 0,
+        leverage: Number(result.leverage) || 1,
+        stopLoss: Number(result.sl) || 0,
+        takeProfit: Number(result.tp) || 0,
+        openedAt: new Date().toISOString(),
+        orderId: result.orderId || '',
+        setup: 'Terminal order',
+        notes: isLimit
+          ? 'Auto-journaled when the limit order was placed. Entry details and chart are saved when it fills.'
+          : 'Auto-journaled when the order was placed in the terminal.',
+        screenshotDataUrl,
+      });
+      if (res?.ok) {
+        showToast(isLimit
+          ? `Journaled ${result.symbol} limit order — waiting for fill`
+          : `Journaled ${result.symbol}${screenshotDataUrl ? ' with chart screenshot' : ''}`);
+      }
+    } catch { /* journaling is best-effort */ }
+  }
+
+  // Ask the server to reconcile the journal with the exchange right away; the
+  // 15s background pass does the same thing on its own.
+  function syncJournalSoon(symbolToSync) {
+    const run = () => { api.post('/api/journal/sync', symbolToSync ? { symbol: symbolToSync } : {}).catch(() => {}); };
+    setTimeout(run, 1600);
+    setTimeout(run, 5000);
+  }
+
+  // A position that was live a moment ago is gone (or flipped): SL, TP,
+  // liquidation or a manual close on the exchange closed it. Grab the chart
+  // as it looks right now for the exit screenshot, attach it, then sync.
+  async function handlePositionClosed(sym, prevSide) {
+    try {
+      const side = /buy|long/i.test(String(prevSide)) ? 'LONG' : 'SHORT';
+      let screenshotDataUrl = '';
+      if (String(sym).toUpperCase() === String(symbol).toUpperCase()) {
+        screenshotDataUrl = captureLiveTerminalChartPng();
+      }
+      if (screenshotDataUrl) {
+        await api.post('/api/journal/attach-exit-shot', {
+          symbol: sym,
+          side,
+          screenshotDataUrl,
+          timeframe: activeTerminalTimeframe(),
+          caption: 'Chart at close',
+        }).catch(() => {});
+      }
+      const res = await api.post('/api/journal/sync', { symbol: sym }).catch(() => null);
+      if (res?.updated?.length) showToast(`Journal updated: ${sym} closed`);
+    } catch { /* best effort — the journal page backfills the exit chart */ }
+  }
+
+  // For a manual "Close All": capture the chart while the position is still
+  // open on screen, then hand it to the journal entry as its exit screenshot.
+  function handlePositionClosing(info) {
+    if (!info || info.label !== 'all') return;
+    if (String(info.symbol).toUpperCase() !== String(symbol).toUpperCase()) return;
+    const screenshotDataUrl = captureLiveTerminalChartPng();
+    if (!screenshotDataUrl) return;
+    api.post('/api/journal/attach-exit-shot', {
+      symbol: info.symbol,
+      side: /buy|long/i.test(String(info.side)) ? 'LONG' : 'SHORT',
+      screenshotDataUrl,
+      timeframe: activeTerminalTimeframe(),
+      caption: 'Chart at close',
+    }).catch(() => {});
+  }
+
+  // Watch the live position list (polled every 5s above) for positions that
+  // disappear between polls — that is a stop-loss, take-profit or liquidation.
+  const prevPositionsRef = useRef(new Map());
+  const positionContextRef = useRef('');
+  useEffect(() => {
+    const context = `${exchange}|${category}|${binanceTestnet ? 'demo' : 'live'}|${creds?.apiKey || ''}`;
+    const prev = prevPositionsRef.current;
+    if (positionContextRef.current && positionContextRef.current !== context) {
+      prev.clear(); // account / market switched — not a close
+      positionContextRef.current = context;
+      return;
+    }
+    positionContextRef.current = context;
+
+    const next = new Map();
+    const sideNow = new Map();
+    for (const p of livePositions || []) {
+      const sym = String(p.symbol).toUpperCase();
+      next.set(`${sym}:${p.side}`, p);
+      sideNow.set(sym, p.side);
+    }
+    const closed = [];
+    for (const [, p] of prev) {
+      const sym = String(p.symbol).toUpperCase();
+      const now = sideNow.get(sym);
+      if (now === undefined || String(now) !== String(p.side)) closed.push(p);
+    }
+    prev.clear();
+    for (const [k, v] of next) prev.set(k, v);
+    for (const p of closed) handlePositionClosed(p.symbol, p.side);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [livePositions]);
 
   async function changeAccount(id) {
     const account = accounts.find((item) => item.id === id);
@@ -453,9 +627,11 @@ function TerminalContent() {
                 onStopAutopilot={() => autopilot.stop()}
                 onModify={(p) => setModifyPosition(p)}
                 onCountChange={setPosCount}
+                onBeforeClose={handlePositionClosing}
                 onClosed={(text, isErr) => {
                   showToast((isErr ? '✗ ' : '✓ ') + text);
                   setLiveRefresh((value) => value + 1);
+                  if (!isErr) syncJournalSoon();
                 }}
               />
             </div>
@@ -559,7 +735,10 @@ function TerminalContent() {
           autopilotMode="inline"
           notifyDiscordOnOrder
           onAutopilotStarted={(snapshot) => { autopilot.start(snapshot); openTab('autopilot'); }}
-          onPlaceOrder={(result) => openTab(result?.orderType === 'Limit' ? 'orders' : 'positions')}
+          onPlaceOrder={(result) => {
+            openTab(result?.orderType === 'Limit' ? 'orders' : 'positions');
+            autoJournalOrder(result);
+          }}
           applySignal={applySignal}
         />
         ) : (

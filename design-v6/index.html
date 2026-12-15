@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Design v6 · Scanr</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..700;1,9..144,300..700&family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="styles.css"/>
+</head>
+<body>
+<div class="shell">
+<div class="main">
+    <header class="topbar">
+      <a class="nav-logo" href="index.html"><span class="nav-mark">S</span><span class="nav-word">scanr</span></a>
+      <nav class="nav-tabs" aria-label="Primary">
+        <a class="nav-tab nav-item" href="dashboard.html">Overview</a>
+        <a class="nav-tab nav-item" href="scanner.html">Scanner</a>
+        <a class="nav-tab nav-item" href="strategies.html">Strategies</a>
+        <a class="nav-tab nav-item" href="strategy-builder.html">Builder</a>
+        <a class="nav-tab nav-item" href="backtesting.html">Backtest</a>
+        <a class="nav-tab nav-item" href="trading-terminal.html">Terminal</a>
+      </nav>
+      <button class="topbar-search" data-palette-open aria-label="Search">
+        <span data-icon="search"></span><span>Jump to a page…</span>
+        <span class="kbd" style="margin-left:auto">⌘</span><span class="kbd">K</span>
+      </button>
+      <div class="topbar-right">
+        <span class="status-chip"><i></i>PROTOTYPE</span>
+        <button class="icon-btn" data-theme-toggle aria-label="Switch theme"></button>
+        <button class="avatar" aria-label="Account menu">SA</button>
+      </div>
+    </header>
+
+    <main class="page">
+      <section class="guide-hero">
+        <div class="eyebrow"><i></i>Scanr · Design v6 · December 2026</div>
+        <h1>The market, on paper.<br/><em>Ledger.</em></h1>
+        <p>A warm, ink-on-paper trading desk. Fraunces headlines, Geist Mono figures, ruled tables, a live market tape and one vermilion accent. Seven screens rebuilt like a financial publication, not a dashboard.</p>
+        <div class="guide-meta">
+          <span class="pill">Ink by default</span>
+          <span class="pill">Paper theme</span>
+          <span class="pill">Serif display</span>
+          <span class="pill">Market tape</span>
+          <span class="pill">One accent</span>
+        </div>
+      </section>
+
+      <section style="margin-bottom:36px">
+        <div class="section-head">
+          <div>
+            <h2>Six screens</h2>
+            <p>Each page solves one job. Click through in order, or use ⌘K anywhere.</p>
+          </div>
+          <span class="tiny dim">01 — 06</span>
+        </div>
+        <div class="grid g-12">
+          <a class="card page-tile col-4" href="dashboard.html">
+            <span class="no">01 / OVERVIEW</span>
+            <h3>Your book at a glance</h3>
+            <p>Equity curve, allocation, open risk and daily P&amp;L — one screen, no scrolling to find the answer.</p>
+            <span class="go">Open overview<span data-icon="arrow-right"></span></span>
+          </a>
+          <a class="card page-tile col-4" href="scanner.html">
+            <span class="no">02 / SCANNER</span>
+            <h3>Scan without noise</h3>
+            <p>Every row is a decision: price, volume, RSI and one plain-English signal. The detail panel keeps you in place.</p>
+            <span class="go">Open scanner<span data-icon="arrow-right"></span></span>
+          </a>
+          <a class="card page-tile col-4" href="strategy-builder.html">
+            <span class="no">03 / BUILDER</span>
+            <h3>Rules as building blocks</h3>
+            <p>When, then, else — a canvas that reads top to bottom. Palette left, rules centre, the exact settings right.</p>
+            <span class="go">Open builder<span data-icon="arrow-right"></span></span>
+          </a>
+          <a class="card page-tile col-4" href="backtesting.html">
+            <span class="no">04 / BACKTESTING</span>
+            <h3>Replay the market</h3>
+            <p>Candles, entry and stop on the chart, results and every trade beside it. Transport controls where your hands expect them.</p>
+            <span class="go">Open backtesting<span data-icon="arrow-right"></span></span>
+          </a>
+          <a class="card page-tile col-4" href="trading-terminal.html">
+            <span class="no">05 / TERMINAL</span>
+            <h3>Chart, book, ticket — one view</h3>
+            <p>No switching tabs to place an order. Depth on the left of the ticket, positions underneath, risk always visible.</p>
+            <span class="go">Open terminal<span data-icon="arrow-right"></span></span>
+          </a>
+          <a class="card page-tile col-4" href="strategies.html">
+            <span class="no">06 / LIBRARY</span>
+            <h3>Proof before money</h3>
+            <p>A live strategy, its evidence and its recent runs — with drafts and paused ideas clearly separated.</p>
+            <span class="go">Open strategies<span data-icon="arrow-right"></span></span>
+          </a>
+        </div>
+      </section>
+
+      <section style="margin-bottom:36px">
+        <div class="section-head">
+          <div>
+            <h2>Four rules behind it</h2>
+            <p>What changed in v6, and why it feels calmer.</p>
+          </div>
+        </div>
+        <div class="grid g-12">
+          <div class="card card-pad col-3">
+            <div class="pill accent">01</div>
+            <h3 style="margin-top:14px;font-size:15px">Ink, not glass</h3>
+            <p class="principle-copy">Surfaces are opaque paper and warm ink. No blur, no aurora, no glow. Depth comes from rules, spacing and type — the way a printed page earns it.</p>
+          </div>
+          <div class="card card-pad col-3">
+            <div class="pill accent">02</div>
+            <h3 style="margin-top:14px;font-size:15px">One vermilion accent</h3>
+            <p class="principle-copy">The accent marks the active tab, the stat rules, focus and links. Green and red stay reserved for money, so P&amp;L never competes with chrome.</p>
+          </div>
+          <div class="card card-pad col-3">
+            <div class="pill accent">03</div>
+            <h3 style="margin-top:14px;font-size:15px">Serif over mono</h3>
+            <p class="principle-copy">Fraunces carries the headlines and card titles; Geist Mono carries every figure. The two voices are impossible to confuse, even at a glance.</p>
+          </div>
+          <div class="card card-pad col-3">
+            <div class="pill accent">04</div>
+            <h3 style="margin-top:14px;font-size:15px">Masthead and tape</h3>
+            <p class="principle-copy">A publication-style masthead and a live market tape replace the floating nav. Orientation first, navigation second — and the tape disappears on the execution screens.</p>
+          </div>
+        </div>
+      </section>
+
+      <section style="margin-bottom:36px">
+        <div class="section-head">
+          <div>
+            <h2>Foundations</h2>
+            <p>The tokens and components every page shares.</p>
+          </div>
+        </div>
+        <div class="grid g-12">
+          <div class="card card-pad col-7">
+            <div class="card-title">Colour</div>
+            <div class="card-sub" style="margin-bottom:14px">Warm ink by default, paper on demand. Colour is information.</div>
+            <div class="swatches">
+              <div class="swatch"><div class="c" style="background:#14110D"></div><div class="l"><div class="n">Ink canvas</div><div class="h">#14110D</div></div></div>
+              <div class="swatch"><div class="c" style="background:#1B1712"></div><div class="l"><div class="n">Surface</div><div class="h">#1B1712</div></div></div>
+              <div class="swatch"><div class="c" style="background:#FF5A36"></div><div class="l"><div class="n">Vermilion</div><div class="h">#FF5A36</div></div></div>
+              <div class="swatch"><div class="c" style="background:#C9A45E"></div><div class="l"><div class="n">Gold</div><div class="h">#C9A45E</div></div></div>
+              <div class="swatch"><div class="c" style="background:#5BD99C"></div><div class="l"><div class="n">Long / up</div><div class="h">#5BD99C</div></div></div>
+              <div class="swatch"><div class="c" style="background:#FF7A6A"></div><div class="l"><div class="n">Short / down</div><div class="h">#FF7A6A</div></div></div>
+              <div class="swatch"><div class="c" style="background:#F4EDDF"></div><div class="l"><div class="n">Ink text</div><div class="h">#F4EDDF</div></div></div>
+              <div class="swatch"><div class="c" style="background:#F2EDE3"></div><div class="l"><div class="n">Paper</div><div class="h">#F2EDE3</div></div></div>
+              <div class="swatch"><div class="c" style="background:#221D16"></div><div class="l"><div class="n">Surface 2</div><div class="h">#221D16</div></div></div>
+              <div class="swatch"><div class="c" style="background:#A2937C"></div><div class="l"><div class="n">Muted</div><div class="h">#A2937C</div></div></div>
+              <div class="swatch"><div class="c" style="background:#3A332A"></div><div class="l"><div class="n">Rule</div><div class="h">#3A332A</div></div></div>
+              <div class="swatch"><div class="c" style="background:#FBF8F1"></div><div class="l"><div class="n">Paper sheet</div><div class="h">#FBF8F1</div></div></div>
+            </div>
+          </div>
+
+          <div class="card card-pad col-5">
+            <div class="card-title">Type</div>
+            <div class="card-sub">Fraunces for display, Geist for interface, Geist Mono for data.</div>
+            <div style="margin-top:8px">
+              <div class="type-row"><span class="tag">DISPLAY 50/400</span><span class="sample" style="font-family:var(--serif);font-size:42px;font-weight:400">Portfolio</span></div>
+              <div class="type-row"><span class="tag">ITALIC 50/400</span><span class="sample" style="font-family:var(--serif);font-style:italic;font-size:42px;color:var(--accent)">Ledger</span></div>
+              <div class="type-row"><span class="tag">TITLE 18/400</span><span class="sample" style="font-family:var(--serif);font-size:19px">Open positions</span></div>
+              <div class="type-row"><span class="tag">BODY 14/400</span><span class="sample" style="font-size:14px">Rules you can test before risking money.</span></div>
+              <div class="type-row"><span class="tag">LABEL 9.5/500</span><span class="sample" style="font-family:var(--mono);font-size:9.5px;font-weight:500;letter-spacing:.14em;text-transform:uppercase">TOTAL EQUITY</span></div>
+              <div class="type-row" style="border-bottom:0"><span class="tag">MONO 30/400</span><span class="sample num" style="font-size:30px">$50,304.19</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section style="margin-bottom:36px">
+        <div class="section-head">
+          <div>
+            <h2>Components</h2>
+            <p>One primary action per view. Everything else is quiet.</p>
+          </div>
+        </div>
+        <div class="card card-pad">
+          <div class="component-grid">
+            <div>
+              <div class="tiny dim" style="margin-bottom:10px">Buttons</div>
+              <div class="row gap-8" style="flex-wrap:wrap">
+                <button class="btn btn-primary">Primary<span data-icon="arrow-up-right"></span></button>
+                <button class="btn">Secondary</button>
+                <button class="btn btn-ghost">Ghost</button>
+                <button class="btn btn-danger">Close position</button>
+              </div>
+            </div>
+            <div>
+              <div class="tiny dim" style="margin-bottom:10px">Status</div>
+              <div class="row gap-6" style="flex-wrap:wrap">
+                <span class="pill up">Long</span>
+                <span class="pill down">Short</span>
+                <span class="pill accent">Breakout</span>
+                <span class="pill info">Paper</span>
+                <span class="pill warn">Draft</span>
+                <span class="pill">Neutral</span>
+              </div>
+            </div>
+            <div>
+              <div class="tiny dim" style="margin-bottom:10px">Inputs</div>
+              <div class="field" style="width:220px"><span data-icon="search"></span><input value="BTCUSDT" aria-label="Demo input"/><span class="kbd">/</span></div>
+            </div>
+            <div>
+              <div class="tiny dim" style="margin-bottom:10px">Range</div>
+              <div class="seg" data-seg><button>1D</button><button>7D</button><button class="active">30D</button><button>1Y</button></div>
+            </div>
+            <div>
+              <div class="tiny dim" style="margin-bottom:10px">Switches</div>
+              <div class="row gap-14">
+                <span class="switch on"></span><span class="switch"></span>
+              </div>
+            </div>
+            <div>
+              <div class="tiny dim" style="margin-bottom:10px">Keyboard</div>
+              <span class="kbd">⌘</span> <span class="kbd">K</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section style="margin-bottom:24px">
+        <div class="section-head">
+          <div>
+            <h2>What changed from v5</h2>
+            <p>Same seven screens; a completely different surface.</p>
+          </div>
+        </div>
+        <div class="card">
+          <div class="compare">
+            <div class="compare-row compare-head"><span>v5 · Aurora</span><span>v6 · Ledger</span></div>
+            <div class="compare-row"><span>Cool glass over a purple aurora</span><span>Warm ink and paper, no blur or glow</span></div>
+            <div class="compare-row"><span>Floating navigation pill</span><span>Publication masthead plus a market tape</span></div>
+            <div class="compare-row"><span>Iris → cyan gradient accent</span><span>One vermilion accent</span></div>
+            <div class="compare-row"><span>Geist with Instrument Serif</span><span>Fraunces display over Geist Mono</span></div>
+            <div class="compare-row"><span>Bento tiles on tinted glass</span><span>Ledger cells with a rule at the top</span></div>
+            <div class="compare-row"><span>Charts with gradient strokes</span><span>Ink lines, flat fills, ruled grids</span></div>
+            <div class="compare-row" style="border-bottom:0"><span>Market data only inside pages</span><span>A tape across the top of every desk page</span></div>
+          </div>
+        </div>
+      </section>
+
+      <footer class="row-between" style="padding:18px 2px 8px;color:var(--dim);font-size:11px">
+        <span>Scanr Design v6 · Ledger · built as static HTML/CSS/JS</span>
+        <span class="num">Updated 10 Dec 2026</span>
+      </footer>
+    </main>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

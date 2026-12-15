@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Scanner · Scanr</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="styles.css"/>
+</head>
+<body>
+<div class="shell">
+<div class="main">
+    <header class="topbar">
+      <a class="nav-logo" href="index.html"><span class="nav-mark">S</span><span class="nav-word">scanr</span></a>
+      <nav class="nav-tabs" aria-label="Primary">
+        <a class="nav-tab nav-item" href="dashboard.html">Overview</a>
+        <a class="nav-tab nav-item" href="scanner.html">Scanner</a>
+        <a class="nav-tab nav-item" href="strategies.html">Strategies</a>
+        <a class="nav-tab nav-item" href="strategy-builder.html">Builder</a>
+        <a class="nav-tab nav-item" href="backtesting.html">Backtest</a>
+        <a class="nav-tab nav-item" href="trading-terminal.html">Terminal</a>
+      </nav>
+      <button class="topbar-search" data-palette-open aria-label="Search">
+        <span data-icon="search"></span><span>Search markets, strategies…</span>
+        <span class="kbd" style="margin-left:auto">⌘</span><span class="kbd">K</span>
+      </button>
+      <div class="topbar-right">
+        <span class="status-chip"><i></i>LIVE · 42ms</span>
+        <button class="icon-btn" data-theme-toggle aria-label="Switch theme"></button>
+        <button class="icon-btn has-dot" aria-label="Notifications"><span data-icon="bell"></span></button>
+        <button class="avatar" aria-label="Account menu">SA</button>
+      </div>
+    </header>
+
+    <main class="page">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow"><i></i>Market scanner</div>
+          <h1 class="page-title">Find the move <em>before</em> it happens.</h1>
+          <div class="page-sub">
+            <span>1,284 pairs</span><span class="dot"></span><span>4 exchanges</span><span class="dot"></span>
+            <span class="num">refreshed 2s ago</span>
+          </div>
+        </div>
+        <div class="page-actions">
+          <button class="btn"><span data-icon="filter"></span>Filters<span class="pill" style="height:17px">3</span></button>
+          <button class="btn" data-toast="View saved"><span data-icon="star"></span>Save view</button>
+          <a class="btn btn-primary" href="trading-terminal.html">Open terminal<span data-icon="arrow-up-right"></span></a>
+        </div>
+      </div>
+
+      <section class="card scan-bar">
+        <div class="scan-toolbar">
+          <label class="field field-sm" style="width:280px">
+            <span data-icon="search"></span>
+            <input type="text" placeholder="Search symbol…" aria-label="Search markets" data-scan-search autocomplete="off" spellcheck="false"/>
+            <span class="kbd">/</span>
+          </label>
+
+          <select class="scan-sort" aria-label="Sort cards" data-scan-sort>
+            <option value="manual">Sort: Default (manual)</option>
+            <option value="az">Sort: A → Z</option>
+            <option value="za">Sort: Z → A</option>
+            <option value="price-hi">Sort: Price high → low</option>
+            <option value="price-lo">Sort: Price low → high</option>
+          </select>
+
+          <div class="scan-mode" role="group" aria-label="Chart style">
+            <button type="button" class="scan-mode-btn active" data-chart-mode="line" aria-label="Line chart" aria-pressed="true" title="Line chart">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 14.5 7 10l3 2.5 6.5-7"/><path d="M12.5 5.5h4v4"/></svg>
+            </button>
+            <button type="button" class="scan-mode-btn" data-chart-mode="candle" aria-label="Candlestick chart" aria-pressed="false" title="Candlestick chart">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.5v15M10 2.5v15M15 2.5v15"/><path d="M3.5 6h3v5h-3zM8.5 9h3v5h-3zM13.5 4h3v6h-3z"/></svg>
+            </button>
+          </div>
+
+          <div class="scan-legend">
+            <span><i style="background:var(--up)"></i>Bullish</span>
+            <span><i style="background:var(--down)"></i>Bearish</span>
+          </div>
+        </div>
+
+        <div class="scan-bar-foot">
+          <button type="button" class="chip active" data-scan-filter="all">All <span class="chip-count" data-count-all>12</span></button>
+          <button type="button" class="chip" data-scan-filter="watchlist"><span data-icon="star"></span>Watchlist <span class="chip-count" data-count-watch>4</span></button>
+          <span class="tiny dim" style="margin-left:4px">Click a card to expand · drag to reorder · timeframe on each card</span>
+          <span class="scan-count"><b data-scan-count>12</b> of 1,284 markets</span>
+          <button class="btn btn-sm btn-ghost" data-scan-refresh><span data-icon="refresh"></span>Refresh</button>
+        </div>
+      </section>
+
+      <div class="scan-grid" data-cell-grid data-mode="line">
+        <article class="scan-card" data-scan-card data-symbol="BTCUSDT" data-sym="BTC" data-price="94820" data-base-seed="12" data-seed="12" data-start="94820" data-tone="up" data-change="+2.41" data-vol="$3.84B" data-high="95,410.0" data-low="91,880.5" data-watch="1" data-search="btcusdt bitcoin btc">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">BTC<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="BTC timeframe">
+                  <option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+2.41%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">94,820.0</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist active" aria-label="Remove from watchlist" aria-pressed="true" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="ETHUSDT" data-sym="ETH" data-price="3241.7" data-base-seed="23" data-seed="23" data-start="3241" data-tone="up" data-change="+1.86" data-vol="$1.92B" data-high="3,286.4" data-low="3,142.0" data-watch="1" data-search="ethusdt ethereum eth">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">ETH<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="ETH timeframe">
+                  <option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+1.86%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">3,241.7</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist active" aria-label="Remove from watchlist" aria-pressed="true" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="SOLUSDT" data-sym="SOL" data-price="198.24" data-base-seed="31" data-seed="31" data-start="198.24" data-tone="down" data-change="-0.74" data-vol="$842.1M" data-high="204.10" data-low="193.62" data-watch="1" data-search="solusdt solana sol">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">SOL<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="SOL timeframe">
+                  <option>1m</option><option>5m</option><option>15m</option><option selected>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg down">-0.74%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">198.24</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist active" aria-label="Remove from watchlist" aria-pressed="true" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="LINKUSDT" data-sym="LINK" data-price="22.86" data-base-seed="44" data-seed="44" data-start="21.9" data-tone="up" data-change="+4.12" data-vol="$318.4M" data-high="23.04" data-low="21.82" data-watch="1" data-search="linkusdt chainlink link">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">LINK<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="LINK timeframe">
+                  <option>1m</option><option>5m</option><option>15m</option><option>1h</option><option selected>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+4.12%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">22.860</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist active" aria-label="Remove from watchlist" aria-pressed="true" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="SUIUSDT" data-sym="SUI" data-price="3.361" data-base-seed="55" data-seed="55" data-start="3.42" data-tone="down" data-change="-1.62" data-vol="$186.9M" data-high="3.44" data-low="3.29" data-watch="0" data-search="suiusdt sui">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">SUI<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="SUI timeframe">
+                  <option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg down">-1.62%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">3.3610</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="AVAXUSDT" data-sym="AVAX" data-price="38.42" data-base-seed="66" data-seed="66" data-start="37.3" data-tone="up" data-change="+3.08" data-vol="$204.2M" data-high="38.91" data-low="36.84" data-watch="0" data-search="avaxusdt avalanche avax">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">AVAX<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="AVAX timeframe">
+                  <option>1m</option><option>5m</option><option>15m</option><option selected>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+3.08%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">38.420</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="BNBUSDT" data-sym="BNB" data-price="642.3" data-base-seed="77" data-seed="77" data-start="636.4" data-tone="up" data-change="+0.92" data-vol="$1.10B" data-high="648.2" data-low="632.1" data-watch="0" data-search="bnbusdt bnb binance coin">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">BNB<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="BNB timeframe">
+                  <option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+0.92%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">642.30</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="ATOMUSDT" data-sym="ATOM" data-price="6.842" data-base-seed="88" data-seed="88" data-start="6.99" data-tone="down" data-change="-2.14" data-vol="$64.8M" data-high="7.02" data-low="6.79" data-watch="0" data-search="atomusdt cosmos atom">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">ATOM<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="ATOM timeframe">
+                  <option>1m</option><option>5m</option><option>15m</option><option>1h</option><option selected>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg down">-2.14%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">6.8420</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="FILUSDT" data-sym="FIL" data-price="4.218" data-base-seed="97" data-seed="97" data-start="4.16" data-tone="up" data-change="+1.24" data-vol="$41.2M" data-high="4.27" data-low="4.11" data-watch="0" data-search="filusdt filecoin fil">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">FIL<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="FIL timeframe">
+                  <option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+1.24%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">4.2180</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="ETCUSDT" data-sym="ETC" data-price="27.94" data-base-seed="19" data-seed="19" data-start="27.2" data-tone="up" data-change="+2.66" data-vol="$98.6M" data-high="28.12" data-low="26.94" data-watch="0" data-search="etcusdt ethereum classic etc">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">ETC<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="ETC timeframe">
+                  <option>1m</option><option>5m</option><option>15m</option><option>1h</option><option>4h</option><option selected>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+2.66%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">27.940</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="DOGEUSDT" data-sym="DOGE" data-price="0.3821" data-base-seed="28" data-seed="28" data-start="0.378" data-tone="up" data-change="+0.54" data-vol="$612.4M" data-high="0.3912" data-low="0.3721" data-watch="0" data-search="dogeusdt dogecoin doge">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">DOGE<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="DOGE timeframe">
+                  <option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg up">+0.54%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">0.38210</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <article class="scan-card" data-scan-card data-symbol="XRPUSDT" data-sym="XRP" data-price="2.418" data-base-seed="39" data-seed="39" data-start="2.47" data-tone="down" data-change="-1.02" data-vol="$1.02B" data-high="2.49" data-low="2.38" data-watch="0" data-search="xrpusdt ripple xrp">
+          <header class="cell-head">
+            <div class="cell-ident">
+              <span class="cell-sym">XRP<small>USDT</small></span>
+              <span class="cell-tf-wrap">
+                <select class="cell-tf" aria-label="XRP timeframe">
+                  <option>1m</option><option>5m</option><option>15m</option><option selected>1h</option><option>4h</option><option>1D</option>
+                </select>
+              </span>
+            </div>
+            <span class="cell-chg down">-1.02%</span>
+          </header>
+          <div class="cell-price-row"><span class="cell-price num">2.4180</span></div>
+          <div class="cell-chart" data-cell-chart></div>
+          <div class="cell-actions">
+            <button type="button" class="cell-action zoom" data-zoom="1" aria-label="Zoom chart out" title="Zoom out"><span data-icon="zoom-out"></span></button>
+            <button type="button" class="cell-action zoom" data-zoom="-1" aria-label="Zoom chart in" title="Zoom in"><span data-icon="zoom-in"></span></button>
+            <button type="button" class="cell-action watchlist" aria-label="Add to watchlist" aria-pressed="false" title="Watchlist"><span data-icon="star"></span></button>
+            <a class="cell-action terminal" href="trading-terminal.html" aria-label="Open in terminal" title="Open in terminal"><span data-icon="arrow-up-right"></span></a>
+            <button type="button" class="cell-action remove" aria-label="Remove card" title="Remove card"><span data-icon="x"></span></button>
+            <button type="button" class="cell-action info" aria-label="View details" title="View details"><span data-icon="info"></span></button>
+          </div>
+        </article>
+
+        <button type="button" class="scan-add" data-scan-add>
+          <span data-icon="plus"></span>
+          <span><strong>Add market</strong><br/><span class="tiny dim">Search any of 1,284 pairs</span></span>
+        </button>
+      </div>
+
+      <div class="scan-empty" data-scan-empty hidden>
+        <span data-icon="radar"></span>
+        <strong>No markets match</strong>
+        <span class="tiny dim">Try another symbol or clear the filter.</span>
+      </div>
+    </main>
+
+    <!-- expanded market -->
+    <div class="scan-modal" data-scan-modal aria-hidden="true">
+      <div class="scan-modal-card" role="dialog" aria-modal="true" aria-label="Market detail">
+        <header class="scan-modal-head">
+          <div class="scan-modal-ident">
+            <span class="scan-modal-sym" data-modal-sym>BTC</span>
+            <span class="scan-modal-ticker" data-modal-ticker>BTCUSDT · Binance perp</span>
+          </div>
+          <div class="row gap-8">
+            <span class="scan-modal-tf" data-modal-tf>15m</span>
+            <button type="button" class="icon-btn" data-modal-close aria-label="Close"><span data-icon="x"></span></button>
+          </div>
+        </header>
+        <div class="scan-modal-price">
+          <span class="num" data-modal-price>94,820.0</span>
+          <span class="delta" data-modal-change><span data-icon="arrow-up-right"></span>2.41%</span>
+        </div>
+        <div class="scan-modal-chart" data-modal-chart></div>
+        <div class="scan-modal-grid">
+          <div><div class="k">24h high</div><div class="v" data-modal-high>—</div></div>
+          <div><div class="k">24h low</div><div class="v" data-modal-low>—</div></div>
+          <div><div class="k">24h volume</div><div class="v" data-modal-vol>—</div></div>
+          <div><div class="k">Open interest</div><div class="v" data-modal-oi>—</div></div>
+          <div><div class="k">Funding · 8h</div><div class="v up">+0.0104%</div></div>
+          <div><div class="k">RSI · 4H</div><div class="v" data-modal-rsi>—</div></div>
+        </div>
+        <div class="scan-modal-actions">
+          <a class="btn btn-primary grow" href="trading-terminal.html" data-modal-trade>Trade<span data-icon="arrow-up-right"></span></a>
+          <a class="btn grow" href="backtesting.html"><span data-icon="play"></span>Backtest</a>
+          <a class="btn grow" href="strategies.html"><span data-icon="layers"></span>Strategy</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

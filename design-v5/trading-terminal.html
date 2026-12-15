@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Trading terminal · Scanr</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="styles.css"/>
+</head>
+<body>
+<div class="shell">
+<div class="main">
+    <header class="topbar">
+      <a class="nav-logo" href="index.html"><span class="nav-mark">S</span><span class="nav-word">scanr</span></a>
+      <nav class="nav-tabs" aria-label="Primary">
+        <a class="nav-tab nav-item" href="dashboard.html">Overview</a>
+        <a class="nav-tab nav-item" href="scanner.html">Scanner</a>
+        <a class="nav-tab nav-item" href="strategies.html">Strategies</a>
+        <a class="nav-tab nav-item" href="strategy-builder.html">Builder</a>
+        <a class="nav-tab nav-item" href="backtesting.html">Backtest</a>
+        <a class="nav-tab nav-item" href="trading-terminal.html">Terminal</a>
+      </nav>
+      <div class="topbar-right" style="margin-left:auto">
+        <span class="status-chip"><i></i>LIVE · 42ms</span>
+        <button class="icon-btn" data-theme-toggle aria-label="Switch theme"></button>
+        <button class="icon-btn has-dot" aria-label="Notifications"><span data-icon="bell"></span></button>
+        <button class="avatar" aria-label="Account menu">SA</button>
+      </div>
+    </header>
+
+    <div class="term-shell">
+      <div class="term-top">
+        <div class="instrument">
+          <div class="coin-icon btc">₿</div>
+          <div class="instrument-name">BTCUSDT</div>
+          <span class="instrument-tf">PERP</span>
+        </div>
+        <div class="quote">
+          <span class="p num">94,820.0</span>
+          <span class="c up">+2.41%</span>
+          <span class="tiny dim">+2,236.5</span>
+        </div>
+        <div class="mkt-stats">
+          <div><div class="k">24h high</div><div class="v">95,410.0</div></div>
+          <div><div class="k">24h low</div><div class="v">91,880.5</div></div>
+          <div><div class="k">24h vol</div><div class="v">$3.84B</div></div>
+          <div><div class="k">OI</div><div class="v">$18.2B</div></div>
+          <div><div class="k">Funding / 8h</div><div class="v up">+0.0104%</div></div>
+        </div>
+        <div class="row gap-8" style="margin-left:auto">
+          <button class="btn btn-sm"><span data-icon="sliders"></span>Layout</button>
+          <button class="btn btn-sm">Demo · $50,304<span data-icon="chevron-down"></span></button>
+        </div>
+      </div>
+
+      <div class="term-body">
+        <!-- chart -->
+        <div class="term-chart">
+          <div class="term-chart-top">
+            <div class="tf-tabs">
+              <button>1m</button><button>5m</button><button>15m</button><button>1h</button><button class="active">4h</button><button>1D</button>
+            </div>
+            <span style="width:1px;height:16px;background:rgba(255,255,255,.07)"></span>
+            <button class="chip" style="height:24px;font-size:10.5px">Candles<span data-icon="chevron-down" style="width:10px;height:10px"></span></button>
+            <button class="chip" style="height:24px;font-size:10.5px">Indicators<span class="pill" style="height:16px">3</span></button>
+            <span class="pill accent" style="margin-left:auto">Swing Breakout · long</span>
+            <button class="icon-btn" aria-label="Full screen"><span data-icon="maximize"></span></button>
+          </div>
+          <div class="term-chart-main">
+            <div class="bt-legend" style="left:14px;top:10px">
+              <span>EMA 200 <b>91,240</b></span>
+              <span>EMA 50 <b>93,680</b></span>
+              <span style="color:var(--cyan)">Entry <b>94,300</b></span>
+            </div>
+            <div class="chart" data-chart="candles" data-seed="23" data-n="110" data-start="90800" data-vol="0.75" data-levels="entry:94300,tp:96200,sl:93400" style="height:100%;position:absolute;inset:0"></div>
+          </div>
+          <div class="term-chart-foot">
+            <div><div class="k">Open</div><div class="v">94,120.0</div></div>
+            <div><div class="k">High</div><div class="v">95,010.5</div></div>
+            <div><div class="k">Low</div><div class="v">93,640.0</div></div>
+            <div><div class="k">Close</div><div class="v">94,820.0</div></div>
+          </div>
+        </div>
+
+        <!-- order book -->
+        <div class="book" data-book data-mid="94820" data-tick="4.5" data-rows="9" data-seed="9"></div>
+
+        <!-- order form -->
+        <div class="order-panel">
+          <div class="order-tabs">
+            <button class="buy active">Buy / Long</button>
+            <button class="sell">Sell / Short</button>
+          </div>
+
+          <div class="order-form">
+            <div class="seg" data-seg style="width:100%">
+              <button class="active" style="flex:1">Market</button><button style="flex:1">Limit</button><button style="flex:1">Stop</button>
+            </div>
+
+            <div class="of-row"><span>Market order</span><span>Mark 94,820.0</span></div>
+
+            <div>
+              <div class="of-row" style="margin-bottom:6px"><span>Size</span><span>Available 18,240.55</span></div>
+              <div class="of-input"><input value="0.052" aria-label="Size"/><span class="suffix">BTC</span></div>
+            </div>
+
+            <div class="of-slider">
+              <button>25%</button><button>50%</button><button>75%</button><button>100%</button>
+            </div>
+
+            <div class="of-row"><span>Order value</span><span class="num of-strong">$4,930.64</span></div>
+
+            <div>
+              <div class="of-row" style="margin-bottom:6px"><span>Leverage</span><span>Isolated</span></div>
+              <div class="of-slider lev" data-seg>
+                <button>1×</button><button class="active">3×</button><button>5×</button><button>10×</button>
+              </div>
+            </div>
+
+            <div class="of-row"><span>Reduce only</span><span class="switch" aria-label="Reduce only"></span></div>
+            <div class="of-row"><span>Margin required</span><span class="num of-strong">$1,643.55</span></div>
+            <div class="of-row"><span>Est. liq. price</span><span class="num">64,480.0</span></div>
+
+            <div class="order-grow" aria-hidden="true"></div>
+
+            <button class="tpsl-row" data-toast="TP / SL editor">
+              <span>Take profit / stop</span>
+              <span class="num" style="color:var(--ink-2)">96,200 · 93,400</span>
+              <span data-icon="chevron-right"></span>
+            </button>
+
+            <button class="btn btn-success btn-block order-submit" data-toast="Demo order placed · long BTC">Buy / Long BTC</button>
+
+            <div class="order-meta"><span>Fee 0.04% · $1.97</span><span>Cross margin · 3×</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- positions -->
+      <div class="term-bottom collapsed" data-term-dock>
+        <div class="term-dock-bar">
+          <div class="tabs" data-tabs style="border-bottom:0;flex:1">
+            <button class="active">Positions<span class="count">3</span></button>
+            <button>Open orders<span class="count">2</span></button>
+            <button>Order history</button>
+            <button>Trade history</button>
+          </div>
+          <span class="term-dock-pnl num up">+$115.37</span>
+          <button class="btn btn-sm btn-ghost"><span data-icon="x"></span>Close all</button>
+          <button type="button" class="term-dock-toggle" data-dock-toggle aria-expanded="false" aria-label="Show positions" title="Show positions"><span data-icon="chevron-down"></span></button>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl tbl-compact">
+            <thead>
+              <tr><th>Market</th><th>Side</th><th class="r">Size</th><th class="r">Entry</th><th class="r">Mark</th><th class="r">Liq.</th><th class="r">P&amp;L</th><th class="r">TP / SL</th><th></th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><div class="coin"><div class="coin-icon btc" style="width:24px;height:24px;flex-basis:24px;font-size:9px">₿</div><div><div class="coin-name" style="font-size:12px">BTCUSDT</div><div class="coin-ticker">3× isolated</div></div></div></td>
+                <td><span class="pos-side long">LONG</span></td>
+                <td class="r mono">0.052</td><td class="r mono muted">94,300.0</td><td class="r mono">94,820.0</td>
+                <td class="r mono dim">64,480.0</td>
+                <td class="r mono up">+$27.04<span class="delta up" style="display:block;font-size:10px">+0.55%</span></td>
+                <td class="r"><span class="tiny up">96,200</span> <span class="dim">/</span> <span class="tiny down">93,400</span></td>
+                <td class="r"><button class="icon-btn" aria-label="Position menu"><span data-icon="more"></span></button></td>
+              </tr>
+              <tr>
+                <td><div class="coin"><div class="coin-icon eth" style="width:24px;height:24px;flex-basis:24px;font-size:9px">Ξ</div><div><div class="coin-name" style="font-size:12px">ETHUSDT</div><div class="coin-ticker">2× isolated</div></div></div></td>
+                <td><span class="pos-side long">LONG</span></td>
+                <td class="r mono">0.850</td><td class="r mono muted">3,182.4</td><td class="r mono">3,241.7</td>
+                <td class="r mono dim">2,418.0</td>
+                <td class="r mono up">+$50.41<span class="delta up" style="display:block;font-size:10px">+1.86%</span></td>
+                <td class="r"><span class="tiny up">3,340</span> <span class="dim">/</span> <span class="tiny down">3,080</span></td>
+                <td class="r"><button class="icon-btn" aria-label="Position menu"><span data-icon="more"></span></button></td>
+              </tr>
+              <tr>
+                <td><div class="coin"><div class="coin-icon sol" style="width:24px;height:24px;flex-basis:24px;font-size:9px">◎</div><div><div class="coin-name" style="font-size:12px">SOLUSDT</div><div class="coin-ticker">2× isolated</div></div></div></td>
+                <td><span class="pos-side short">SHORT</span></td>
+                <td class="r mono">12.00</td><td class="r mono muted">201.40</td><td class="r mono">198.24</td>
+                <td class="r mono dim">246.80</td>
+                <td class="r mono up">+$37.92<span class="delta up" style="display:block;font-size:10px">+1.57%</span></td>
+                <td class="r"><span class="tiny up">186.0</span> <span class="dim">/</span> <span class="tiny down">212.0</span></td>
+                <td class="r"><button class="icon-btn" aria-label="Position menu"><span data-icon="more"></span></button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -13,6 +13,25 @@ const LOG_FILTERS = [
   { value: 'all', label: 'All activity' },
 ];
 
+const HISTORY_PAGE_SIZE = 20;
+const LOG_HISTORY_PAGE_SIZE = 50;
+
+function csvCell(value) {
+  const text = value == null ? '' : String(value);
+  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function tradeResult(trade) {
+  const exit = Number(trade.exitPrice);
+  const sl = Number(trade.sl);
+  const tp = Number(trade.tp);
+  const isLong = !/sell|short/i.test(String(trade.side || ''));
+  if (!Number.isFinite(exit) || exit <= 0) return { label: 'Closed', tone: '' };
+  if (sl > 0 && (isLong ? exit <= sl : exit >= sl)) return { label: 'SL', tone: 'neg' };
+  if (tp > 0 && (isLong ? exit >= tp : exit <= tp)) return { label: 'TP', tone: 'pos' };
+  return { label: 'Closed', tone: '' };
+}
+
 const POPULAR_COINS = [
   'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'ADAUSDT',
   'AVAXUSDT', 'LINKUSDT', 'SUIUSDT', 'TONUSDT', 'TRXUSDT', 'DOTUSDT', 'LTCUSDT',
@@ -329,6 +348,13 @@ function BotsContent() {
   const [confirmError, setConfirmError] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyStrategyId, setHistoryStrategyId] = useState('all');
+  const [logHistoryOpen, setLogHistoryOpen] = useState(false);
+  const [logQuery, setLogQuery] = useState('');
+  const [logPage, setLogPage] = useState(1);
 
   const toastTimerRef = useRef(null);
 
@@ -469,16 +495,18 @@ function BotsContent() {
   }, [running, hasOpenTrades]);
 
   useEffect(() => {
-    const locked = deployOpen || Boolean(confirm);
+    const locked = deployOpen || Boolean(confirm) || historyOpen || logHistoryOpen;
     document.body.classList.toggle('modal-open', locked);
     return () => document.body.classList.remove('modal-open');
-  }, [deployOpen, confirm]);
+  }, [deployOpen, confirm, historyOpen, logHistoryOpen]);
 
   useEffect(() => {
-    if (!deployOpen && !confirm) return undefined;
+    if (!deployOpen && !confirm && !historyOpen && !logHistoryOpen) return undefined;
     function onKey(event) {
       if (event.key !== 'Escape' || actionBusy) return;
       if (deployOpen) setDeployOpen(false);
+      if (historyOpen) setHistoryOpen(false);
+      if (logHistoryOpen) setLogHistoryOpen(false);
       if (confirm) {
         setConfirm(null);
         setConfirmError('');
@@ -486,7 +514,7 @@ function BotsContent() {
     }
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [deployOpen, confirm, actionBusy]);
+  }, [deployOpen, confirm, historyOpen, logHistoryOpen, actionBusy]);
 
   const sortedStrategies = useMemo(() => {
     const list = [...strategies];
@@ -581,6 +609,45 @@ function BotsContent() {
     [trades],
   );
 
+  const strategyName = useCallback((id) => (
+    strategies.find((strategy) => String(strategy._id) === String(id))?.name || 'Deleted strategy'
+  ), [strategies]);
+
+  const historyTrades = useMemo(() => {
+    const scoped = historyStrategyId === 'all'
+      ? closedTrades
+      : closedTrades.filter((trade) => String(trade.strategyId) === historyStrategyId);
+    const query = historyQuery.trim().toLowerCase();
+    if (!query) return scoped;
+    return scoped.filter((trade) => {
+      const name = strategyName(trade.strategyId).toLowerCase();
+      return String(trade.symbol || '').toLowerCase().includes(query)
+        || name.includes(query)
+        || String(trade.side || '').toLowerCase().includes(query)
+        || String(trade.closedAt || '').slice(0, 10).includes(query);
+    });
+  }, [closedTrades, historyQuery, historyStrategyId, strategyName]);
+
+  const historyPageCount = Math.max(1, Math.ceil(historyTrades.length / HISTORY_PAGE_SIZE));
+  const historyPageRows = historyTrades.slice(
+    (historyPage - 1) * HISTORY_PAGE_SIZE,
+    historyPage * HISTORY_PAGE_SIZE,
+  );
+  const historyStats = useMemo(() => {
+    const net = historyTrades.reduce((sum, trade) => sum + (Number(trade.pnl) || 0), 0);
+    const fees = historyTrades.reduce((sum, trade) => sum + (Number(trade.fees) || 0), 0);
+    const wins = historyTrades.filter((trade) => Number(trade.pnl) > 0).length;
+    return { net, fees, wins, losses: historyTrades.length - wins };
+  }, [historyTrades]);
+
+  useEffect(() => {
+    setHistoryPage(1);
+  }, [historyQuery]);
+
+  useEffect(() => {
+    if (historyPage > historyPageCount) setHistoryPage(historyPageCount);
+  }, [historyPage, historyPageCount]);
+
   const tradesToday = useMemo(
     () => trades.filter((trade) => new Date(trade.openedAt || 0).getTime() >= dayStart).length,
     [trades, dayStart],
@@ -602,12 +669,59 @@ function BotsContent() {
     return Math.round((wins / closedToday.length) * 100);
   }, [closedToday]);
 
-  const visibleLogs = useMemo(() => {
+  // The live-bot card is about the running strategy, not every strategy on the
+  // account. The overview strip above stays account-wide.
+  const activeStrategyKey = String(activeId || runningStrategy?._id || '');
+  const activeTradesToday = useMemo(
+    () => (activeStrategyKey
+      ? trades.filter((trade) => (
+        String(trade.strategyId) === activeStrategyKey
+        && new Date(trade.openedAt || 0).getTime() >= dayStart
+      )).length
+      : 0),
+    [trades, activeStrategyKey, dayStart],
+  );
+  const activeClosedToday = useMemo(
+    () => (activeStrategyKey
+      ? closedToday.filter((trade) => String(trade.strategyId) === activeStrategyKey)
+      : []),
+    [closedToday, activeStrategyKey],
+  );
+  const activePnl = useMemo(
+    () => activeClosedToday.reduce((sum, trade) => sum + (Number(trade.pnl) || 0), 0),
+    [activeClosedToday],
+  );
+
+  const filteredLogs = useMemo(() => {
     const list = logFilter === 'all' ? logs : keyLogs;
     return [...list]
-      .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0))
-      .slice(0, 80);
+      .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
   }, [logs, keyLogs, logFilter]);
+
+  const visibleLogs = useMemo(() => filteredLogs.slice(0, 80), [filteredLogs]);
+
+  const logHistoryList = useMemo(() => {
+    const query = logQuery.trim().toLowerCase();
+    if (!query) return filteredLogs;
+    return filteredLogs.filter((log) => (
+      String(log.message || '').toLowerCase().includes(query)
+      || String(log.level || '').toLowerCase().includes(query)
+    ));
+  }, [filteredLogs, logQuery]);
+
+  const logHistoryPageCount = Math.max(1, Math.ceil(logHistoryList.length / LOG_HISTORY_PAGE_SIZE));
+  const logHistoryRows = logHistoryList.slice(
+    (logPage - 1) * LOG_HISTORY_PAGE_SIZE,
+    logPage * LOG_HISTORY_PAGE_SIZE,
+  );
+
+  useEffect(() => {
+    setLogPage(1);
+  }, [logQuery]);
+
+  useEffect(() => {
+    if (logPage > logHistoryPageCount) setLogPage(logHistoryPageCount);
+  }, [logPage, logHistoryPageCount]);
 
   const keyEventCount = keyLogs.length;
 
@@ -752,7 +866,7 @@ function BotsContent() {
     : execution.exchange;
   const confirmLogCount = confirm?.ids?.length || 0;
   const maxToday = runningMeta?.maxTrades || 3;
-  const tradeMeter = Math.min(100, Math.round((tradesToday / Math.max(1, maxToday)) * 100));
+  const tradeMeter = Math.min(100, Math.round((activeTradesToday / Math.max(1, maxToday)) * 100));
   const drawdownLabel = [
     runningMeta?.drawdown ? `$${runningMeta.drawdown} daily DD` : 'No daily DD',
     runningMeta?.maxDrawdown ? `$${runningMeta.maxDrawdown} max DD` : null,
@@ -811,6 +925,47 @@ function BotsContent() {
   function openCloseConfirm(trade) {
     setConfirmError('');
     setConfirm({ type: 'close', trade });
+  }
+
+  function openHistory(strategyId = 'all') {
+    // Called from a click handler could pass the event; only a real id scopes it.
+    setHistoryStrategyId(typeof strategyId === 'string' && strategyId ? strategyId : 'all');
+    setHistoryQuery('');
+    setHistoryPage(1);
+    setHistoryOpen(true);
+  }
+
+  function openLogHistory() {
+    setLogQuery('');
+    setLogPage(1);
+    setLogHistoryOpen(true);
+  }
+
+  function downloadHistoryCsv() {
+    const header = [
+      'Closed at', 'Opened at', 'Strategy', 'Symbol', 'Side',
+      'Entry', 'Exit', 'SL', 'TP', 'Quantity', 'Leverage', 'Fees', 'Net PnL', 'Result',
+    ];
+    const rows = historyTrades.map((trade) => {
+      const result = tradeResult(trade).label;
+      return [
+        trade.closedAt || '', trade.openedAt || '', strategyName(trade.strategyId),
+        trade.symbol || '', trade.side || '', trade.entryPrice ?? '', trade.exitPrice ?? '',
+        trade.sl ?? '', trade.tp ?? '', trade.quantity ?? '', trade.leverage ?? 1,
+        trade.fees ?? 0, Number(trade.pnl) || 0, result,
+      ].map(csvCell).join(',');
+    });
+    const blob = new Blob([`\uFEFF${[header.join(','), ...rows].join('\n')}`], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `scanr-trade-history-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   }
 
   function startLogSelection() {
@@ -1091,7 +1246,7 @@ function BotsContent() {
                     </div>
                     <div className="bots-run-stat">
                       <span>Trades today</span>
-                      <strong>{tradesToday}<em> / {maxToday}</em></strong>
+                      <strong>{activeTradesToday}<em> / {maxToday}</em></strong>
                       <div className="bots-meter" aria-hidden="true">
                         <span style={{ width: `${tradeMeter}%` }} />
                       </div>
@@ -1107,8 +1262,8 @@ function BotsContent() {
                     </div>
                     <div className="bots-run-stat">
                       <span>Today&apos;s P&amp;L</span>
-                      <strong className={pnlClass(closedTodayPnl)}>{fmtSignedMoney(closedTodayPnl)}</strong>
-                      <small>{closedToday.length} closed trade{closedToday.length === 1 ? '' : 's'} today</small>
+                      <strong className={pnlClass(activePnl)}>{fmtSignedMoney(activePnl)}</strong>
+                      <small>{activeClosedToday.length} closed trade{activeClosedToday.length === 1 ? '' : 's'} today</small>
                     </div>
                   </div>
 
@@ -1189,7 +1344,11 @@ function BotsContent() {
             </section>
           )}
 
-          <BotPerformance trades={trades} strategies={strategies} />
+          <BotPerformance
+            trades={trades}
+            strategies={strategies}
+            onViewAll={openHistory}
+          />
         </div>
 
         <aside className="bots-side">
@@ -1301,11 +1460,12 @@ function BotsContent() {
               )
             ) : (
               closedTrades.length ? (
+                <>
                 <div className="bots-trades">
                   {closedTrades.slice(0, 6).map((trade) => {
                     const pnl = Number(trade.pnl) || 0;
                     return (
-                      <article key={trade._id} className="bots-trade">
+                      <article key={trade._id} className="bots-trade is-closed">
                         <div className="bots-trade-top">
                           <strong>{trade.symbol}</strong>
                           <span className={`bots-trade-side ${/sell|short/i.test(String(trade.side || '')) ? 'short' : 'long'}`}>
@@ -1313,40 +1473,23 @@ function BotsContent() {
                           </span>
                           <div className="bots-trade-pnl-box">
                             <strong className={pnlClass(pnl)}>{fmtSignedMoney(pnl)}</strong>
-                            <small>Realized</small>
                           </div>
                         </div>
 
-                        <div className="bots-trade-stats">
-                          <div className="bots-trade-stat">
-                            <span>Entry</span>
-                            <strong>${fmtPrice(trade.entryPrice)}</strong>
-                          </div>
-                          <div className="bots-trade-stat">
-                            <span>Exit</span>
-                            <strong>${fmtPrice(trade.exitPrice)}</strong>
-                          </div>
-                          <div className="bots-trade-stat">
-                            <span>Quantity</span>
-                            <strong>{trade.quantity ?? '—'}</strong>
-                          </div>
-                          <div className="bots-trade-stat">
-                            <span>Leverage</span>
-                            <strong>{Number(trade.leverage) || 1}×</strong>
-                          </div>
-                        </div>
-
-                        <div className="bots-trade-foot">
-                          <span className="bots-trade-live">
-                            Closed {fmtDateTime(trade.closedAt)}
-                            <span className="dot" />
-                            <span>{timeAgo(trade.closedAt, now)}</span>
-                          </span>
+                        <div className="bots-trade-meta">
+                          <span>{fmtPrice(trade.entryPrice)} → {fmtPrice(trade.exitPrice)}</span>
+                          <span>{fmtDateTime(trade.closedAt)}</span>
                         </div>
                       </article>
                     );
                   })}
                 </div>
+                <button type="button" className="bots-history-open" onClick={() => openHistory('all')}>
+                  <i className="fa-solid fa-clock-rotate-left" />
+                  View all {closedTrades.length} closed trades
+                  <i className="fa-solid fa-arrow-right" />
+                </button>
+                </>
               ) : (
                 <div className="bots-empty compact">
                   <i className="fa-solid fa-clock-rotate-left" />
@@ -1417,7 +1560,7 @@ function BotsContent() {
                 </>
               ) : (
                 <>
-                  <span>{visibleLogs.length} event{visibleLogs.length === 1 ? '' : 's'}</span>
+                  <span>{filteredLogs.length} event{filteredLogs.length === 1 ? '' : 's'}</span>
                   <div className="bots-activity-actions">
                     <button
                       type="button"
@@ -1453,6 +1596,7 @@ function BotsContent() {
                 </span>
               </div>
             ) : (
+              <>
               <div className="bots-feed">
                 {visibleLogs.map((log) => {
                   const meta = logMeta(log.level);
@@ -1487,6 +1631,12 @@ function BotsContent() {
                   );
                 })}
               </div>
+              <button type="button" className="bots-history-open" onClick={openLogHistory}>
+                <i className="fa-solid fa-list-ul" />
+                View all {filteredLogs.length} events
+                <i className="fa-solid fa-arrow-right" />
+              </button>
+              </>
             )}
           </section>
         </aside>
@@ -1727,7 +1877,7 @@ function BotsContent() {
                         />
                         <small className={deployValidation.scanError ? 'bots-field-error' : ''}>
                           {deployValidation.scanError
-                            || '30s = 30 seconds · 1m = 1 minute · 1h = 1 hour · 1d = 1 day.'}
+                            || '30s · 1m · 1h · 1d — signals execute when the strategy timeframe closes.'}
                         </small>
                       </label>
 
@@ -1856,6 +2006,260 @@ function BotsContent() {
                           ? 'Switch bot'
                           : 'Deploy bot'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {historyOpen && (
+        <div
+          className="bots-modal-bg"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setHistoryOpen(false);
+          }}
+        >
+          <div className="bots-modal history" role="dialog" aria-modal="true" aria-labelledby="tradeHistoryTitle">
+            <div className="bots-modal-head">
+              <span className="bots-modal-icon"><i className="fa-solid fa-clock-rotate-left" /></span>
+              <div>
+                <span className="bots-modal-eyebrow">
+                  {historyStrategyId === 'all' ? 'All strategies' : strategyName(historyStrategyId)}
+                </span>
+                <h3 id="tradeHistoryTitle">Trade history</h3>
+              </div>
+              <button
+                type="button"
+                className="bots-modal-close"
+                aria-label="Close trade history"
+                onClick={() => setHistoryOpen(false)}
+              >
+                <i className="fa-solid fa-xmark" />
+              </button>
+            </div>
+
+            <div className="bots-modal-body bots-history-body">
+              <div className="bots-history-tools">
+                <label className="bots-history-search">
+                  <i className="fa-solid fa-magnifying-glass" />
+                  <input
+                    type="search"
+                    value={historyQuery}
+                    onChange={(event) => setHistoryQuery(event.target.value)}
+                    placeholder="Search symbol, strategy or date…"
+                    aria-label="Search trade history"
+                  />
+                </label>
+                <div className="bots-history-summary">
+                  <span><strong>{historyTrades.length}</strong> trades</span>
+                  <span><b className="pos">{historyStats.wins}</b> win</span>
+                  <span><b className="neg">{historyStats.losses}</b> loss</span>
+                  <span>Fees ${historyStats.fees.toFixed(2)}</span>
+                  <span className={historyStats.net >= 0 ? 'pos' : 'neg'}>
+                    Net {fmtSignedMoney(historyStats.net)}
+                  </span>
+                </div>
+              </div>
+
+              {historyTrades.length ? (
+                <>
+                  <div className="bots-history-table-wrap">
+                    <table className="bots-history-table">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Closed</th>
+                          <th>Strategy</th>
+                          <th>Symbol</th>
+                          <th>Side</th>
+                          <th className="num">Entry</th>
+                          <th className="num">Exit</th>
+                          <th className="num">SL</th>
+                          <th className="num">TP</th>
+                          <th className="num">Fees</th>
+                          <th className="num">Net P&amp;L</th>
+                          <th>Result</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {historyPageRows.map((trade, index) => {
+                          const pnl = Number(trade.pnl) || 0;
+                          const isShort = /sell|short/i.test(String(trade.side || ''));
+                          const result = tradeResult(trade);
+                          return (
+                            <tr key={trade._id}>
+                              <td className="muted">{(historyPage - 1) * HISTORY_PAGE_SIZE + index + 1}</td>
+                              <td className="muted">{fmtDateTime(trade.closedAt)}</td>
+                              <td className="strategy">{strategyName(trade.strategyId)}</td>
+                              <td className="symbol">{trade.symbol}</td>
+                              <td>
+                                <span className={`bots-trade-side ${isShort ? 'short' : 'long'}`}>
+                                  {isShort ? 'Short' : 'Long'}
+                                </span>
+                              </td>
+                              <td className="num">{fmtPrice(trade.entryPrice)}</td>
+                              <td className="num">{fmtPrice(trade.exitPrice)}</td>
+                              <td className="num neg">{Number(trade.sl) > 0 ? fmtPrice(trade.sl) : '—'}</td>
+                              <td className="num pos">{Number(trade.tp) > 0 ? fmtPrice(trade.tp) : '—'}</td>
+                              <td className="num muted">${(Number(trade.fees) || 0).toFixed(2)}</td>
+                              <td className={`num ${pnl >= 0 ? 'pos' : 'neg'}`}>{fmtSignedMoney(pnl)}</td>
+                              <td><span className={`bots-history-result ${result.tone}`}>{result.label}</span></td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="bots-history-pager">
+                    <span>
+                      Showing {(historyPage - 1) * HISTORY_PAGE_SIZE + 1}
+                      {' '}–{Math.min(historyPage * HISTORY_PAGE_SIZE, historyTrades.length)}
+                      {' '}of {historyTrades.length}
+                    </span>
+                    <div>
+                      <button
+                        type="button"
+                        className="bots-log-action"
+                        onClick={() => setHistoryPage((page) => Math.max(1, page - 1))}
+                        disabled={historyPage <= 1}
+                      >
+                        <i className="fa-solid fa-chevron-left" />Prev
+                      </button>
+                      <span className="bots-history-page">Page {historyPage} of {historyPageCount}</span>
+                      <button
+                        type="button"
+                        className="bots-log-action"
+                        onClick={() => setHistoryPage((page) => Math.min(historyPageCount, page + 1))}
+                        disabled={historyPage >= historyPageCount}
+                      >
+                        Next<i className="fa-solid fa-chevron-right" />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="bots-empty compact">
+                  <i className="fa-solid fa-clock-rotate-left" />
+                  <strong>No trades match</strong>
+                  <span>Try a different symbol, strategy or date.</span>
+                </div>
+              )}
+            </div>
+
+            <div className="bots-modal-foot">
+              <button type="button" className="btn" onClick={() => setHistoryOpen(false)}>Close</button>
+              <button
+                type="button"
+                className="bots-btn"
+                onClick={downloadHistoryCsv}
+                disabled={!historyTrades.length}
+              >
+                <i className="fa-solid fa-download" />Download CSV
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {logHistoryOpen && (
+        <div
+          className="bots-modal-bg"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setLogHistoryOpen(false);
+          }}
+        >
+          <div className="bots-modal logs" role="dialog" aria-modal="true" aria-labelledby="logHistoryTitle">
+            <div className="bots-modal-head">
+              <span className="bots-modal-icon"><i className="fa-solid fa-list-ul" /></span>
+              <div>
+                <span className="bots-modal-eyebrow">
+                  {logFilter === 'key' ? 'Key events' : 'All activity'}
+                </span>
+                <h3 id="logHistoryTitle">Activity history</h3>
+              </div>
+              <button
+                type="button"
+                className="bots-modal-close"
+                aria-label="Close activity history"
+                onClick={() => setLogHistoryOpen(false)}
+              >
+                <i className="fa-solid fa-xmark" />
+              </button>
+            </div>
+
+            <div className="bots-modal-body bots-history-body">
+              <div className="bots-history-tools">
+                <label className="bots-history-search">
+                  <i className="fa-solid fa-magnifying-glass" />
+                  <input
+                    type="search"
+                    value={logQuery}
+                    onChange={(event) => setLogQuery(event.target.value)}
+                    placeholder="Search activity…"
+                    aria-label="Search activity history"
+                  />
+                </label>
+                <div className="bots-history-summary">
+                  <span><strong>{logHistoryList.length}</strong> events</span>
+                </div>
+              </div>
+
+              {logHistoryList.length ? (
+                <>
+                  <div className="bots-log-history">
+                    {logHistoryRows.map((log) => {
+                      const meta = logMeta(log.level);
+                      return (
+                        <div
+                          className="bots-log-history-row"
+                          key={String(log._id || `${log.timestamp}-${log.message}`)}
+                        >
+                          <time>{fmtDateTime(log.timestamp)}</time>
+                          <span className={`bots-log-level ${log.level}`}>{meta.label}</span>
+                          <p>{log.message}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="bots-history-pager">
+                    <span>
+                      Showing {(logPage - 1) * LOG_HISTORY_PAGE_SIZE + 1}
+                      {' '}–{Math.min(logPage * LOG_HISTORY_PAGE_SIZE, logHistoryList.length)}
+                      {' '}of {logHistoryList.length}
+                    </span>
+                    <div>
+                      <button
+                        type="button"
+                        className="bots-log-action"
+                        onClick={() => setLogPage((page) => Math.max(1, page - 1))}
+                        disabled={logPage <= 1}
+                      >
+                        <i className="fa-solid fa-chevron-left" />Prev
+                      </button>
+                      <span className="bots-history-page">Page {logPage} of {logHistoryPageCount}</span>
+                      <button
+                        type="button"
+                        className="bots-log-action"
+                        onClick={() => setLogPage((page) => Math.min(logHistoryPageCount, page + 1))}
+                        disabled={logPage >= logHistoryPageCount}
+                      >
+                        Next<i className="fa-solid fa-chevron-right" />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="bots-empty compact">
+                  <i className="fa-solid fa-list-ul" />
+                  <strong>No events match</strong>
+                  <span>Try a different search.</span>
+                </div>
+              )}
+            </div>
+
+            <div className="bots-modal-foot">
+              <button type="button" className="btn" onClick={() => setLogHistoryOpen(false)}>Close</button>
             </div>
           </div>
         </div>

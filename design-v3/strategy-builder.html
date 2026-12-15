@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Strategy Builder — Scanr</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <link rel="stylesheet" href="strategy-builder.css" />
+  <link rel="stylesheet" href="minimal.css" />
+</head>
+<body class="page-builder">
+  <div class="app-shell">
+    <aside class="app-rail" aria-label="Primary navigation">
+      <a class="rail-logo" href="#" aria-label="Scanr home">S</a>
+      <nav class="rail-nav">
+        <a class="rail-link" href="dashboard.html" title="Dashboard"><i class="fa-solid fa-gauge"></i><span>Dashboard</span></a>
+        <a class="rail-link" href="scanner.html" title="Scanner"><i class="fa-solid fa-magnifying-glass-chart"></i><span>Scanner</span></a>
+        <a class="rail-link" href="trading-terminal.html" title="Trading Terminal"><i class="fa-solid fa-bolt"></i><span>Trading Terminal</span></a>
+        <a class="rail-link active" href="strategies.html" title="Strategies"><i class="fa-solid fa-diagram-project"></i><span>Strategies</span></a>
+        <a class="rail-link" href="backtesting.html" title="Backtesting"><i class="fa-solid fa-clock-rotate-left"></i><span>Backtesting</span></a>
+        <a class="rail-link" href="#" title="Bots"><i class="fa-solid fa-robot"></i><span>Bots</span><em>Soon</em></a>
+        <a class="rail-link" href="#" title="Setups"><i class="fa-solid fa-crosshairs"></i><span>Setups</span></a>
+        <a class="rail-link" href="#" title="Calendar"><i class="fa-solid fa-calendar-days"></i><span>Calendar</span></a>
+      </nav>
+      <div class="rail-bottom">
+        <a class="rail-link" href="#" title="Settings"><i class="fa-solid fa-gear"></i><span>Settings</span></a>
+        <div class="rail-avatar">A</div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="app-topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="backBtn" type="button" title="Back to strategies"><i class="fa-solid fa-arrow-left"></i></button>
+          <div class="breadcrumbs">
+            <span>Strategies</span>
+            <i class="fa-solid fa-chevron-right"></i>
+            <strong>Strategy Builder</strong>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="switch-strategy">
+            <i class="fa-solid fa-layer-group"></i>
+            <select id="switchStrategy" aria-label="Switch strategy">
+              <option>RSI Oversold Bounce · SOL</option>
+              <option>MACD Trend Rider · ETH</option>
+              <option>RSI Mean Reversion · SOL</option>
+            </select>
+            <i class="fa-solid fa-chevron-down"></i>
+          </div>
+          <span class="save-state" id="saveState"><i class="fa-solid fa-cloud-check"></i> Saved</span>
+          <button class="icon-btn" type="button" title="Notifications"><i class="fa-regular fa-bell"></i></button>
+          <button class="icon-btn" type="button" title="Help"><i class="fa-regular fa-circle-question"></i></button>
+          <div class="avatar" title="Admin">A</div>
+        </div>
+      </header>
+
+      <main class="builder">
+        <section class="builder-toolbar">
+          <div class="strategy-name-wrap">
+            <div class="name-input-wrap">
+              <input id="strategyName" value="RSI Oversold Bounce · SOL" aria-label="Strategy name" />
+              <button class="name-edit" type="button" title="Rename"><i class="fa-solid fa-pen"></i></button>
+            </div>
+            <span class="draft-pill"><i></i> Draft</span>
+          </div>
+          <div class="builder-actions">
+            <button class="btn compact ghost" id="newStrategy" type="button"><i class="fa-solid fa-plus"></i> New</button>
+            <button class="btn compact ghost" id="previewStrategy" type="button"><i class="fa-regular fa-eye"></i> Preview</button>
+            <a class="btn compact ghost" href="strategy-builder-v2.html"><i class="fa-solid fa-diagram-project"></i> Canvas</a>
+            <button class="btn compact soft" id="backtestBtn" type="button"><i class="fa-solid fa-flask"></i> Backtest</button>
+            <button class="btn compact ghost" id="pineBtn" type="button"><i class="fa-solid fa-code"></i> Pine Script</button>
+            <button class="btn compact primary" id="saveBtn" type="button"><i class="fa-solid fa-floppy-disk"></i> Save</button>
+          </div>
+        </section>
+
+        <section class="workspace">
+          <aside class="library" id="libraryPanel">
+            <div class="library-head">
+              <div>
+                <span class="eyebrow">BLOCK LIBRARY</span>
+                <h2>Building blocks</h2>
+              </div>
+              <span class="library-count" id="libraryCount">0</span>
+            </div>
+            <div class="search-box">
+              <i class="fa-solid fa-magnifying-glass"></i>
+              <input id="blockSearch" type="search" placeholder="Search blocks…" aria-label="Search blocks" />
+              <kbd>/</kbd>
+            </div>
+            <div class="category-filter" id="categoryFilter"></div>
+            <div class="library-body" id="libraryBody"></div>
+            <div class="library-foot">
+              <i class="fa-regular fa-lightbulb"></i>
+              <span>Drag a block onto the canvas, or click <strong>+</strong> to choose a zone.</span>
+            </div>
+          </aside>
+
+          <section class="canvas-panel">
+            <div class="canvas-toolbar">
+              <div class="canvas-title">
+                <span class="canvas-dot"></span>
+                <strong>Strategy logic</strong>
+                <span class="canvas-sub">Filters → IF → Actions</span>
+              </div>
+              <div class="canvas-tools">
+                <button class="tool-btn" id="fitBtn" type="button" title="Fit view"><i class="fa-solid fa-expand"></i></button>
+                <button class="tool-btn" id="autoLayoutBtn" type="button" title="Auto layout"><i class="fa-solid fa-wand-magic-sparkles"></i></button>
+                <button class="tool-btn" id="clearBtn" type="button" title="Clear canvas"><i class="fa-regular fa-trash-can"></i></button>
+              </div>
+            </div>
+            <div class="canvas" id="canvas">
+              <div class="canvas-glow"></div>
+              <div class="flow" id="flow"></div>
+            </div>
+            <div class="canvas-status">
+              <span><i class="fa-solid fa-circle-check"></i> <strong id="canvasStatusText">All rules valid</strong></span>
+              <span><i class="fa-solid fa-keyboard"></i> Drag to reorder · Click a block to edit · <kbd>/</kbd> to search</span>
+            </div>
+          </section>
+
+          <aside class="inspector">
+            <div class="inspector-head">
+              <span class="eyebrow">OVERVIEW</span>
+              <h2>Strategy health</h2>
+            </div>
+
+            <div class="health-card">
+              <div class="health-ring" id="healthRing" style="--pct: 0">
+                <span id="healthPct">0%</span>
+              </div>
+              <div class="health-copy">
+                <strong id="healthTitle">Let's get started</strong>
+                <p id="healthText">Add an entry action to begin building your strategy.</p>
+              </div>
+            </div>
+
+            <div class="inspector-card">
+              <div class="card-title">
+                <span><i class="fa-solid fa-shield-halved"></i> Risk preview</span>
+                <span class="mini-pill">Paper</span>
+              </div>
+              <div class="risk-grid">
+                <div><span>Direction</span><strong id="riskDirection">—</strong></div>
+                <div><span>Margin</span><strong id="riskMargin">—</strong></div>
+                <div><span>Leverage</span><strong id="riskLeverage">—</strong></div>
+                <div><span>Stop loss</span><strong id="riskSl">—</strong></div>
+                <div><span>Take profit</span><strong id="riskTp">—</strong></div>
+                <div><span>R : R</span><strong id="riskRr">—</strong></div>
+              </div>
+            </div>
+
+            <div class="inspector-card">
+              <div class="card-title">
+                <span><i class="fa-solid fa-list-check"></i> Validation</span>
+                <span class="mini-pill" id="validationPill">0 / 4</span>
+              </div>
+              <ul class="checklist" id="checklist"></ul>
+            </div>
+
+            <div class="inspector-tip">
+              <i class="fa-solid fa-wand-magic-sparkles"></i>
+              <div>
+                <strong>Pro tip</strong>
+                <p>Click any block on the canvas to fine-tune its parameters. Use the library search to find indicators fast.</p>
+              </div>
+            </div>
+          </aside>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Edit block modal -->
+  <div class="modal-backdrop" id="editModal" aria-hidden="true">
+    <div class="modal-card edit-modal" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon" id="editModalIcon"><i class="fa-solid fa-sliders"></i></span>
+          <div>
+            <span class="eyebrow" id="editModalCategory">INDICATOR</span>
+            <h2 id="editModalTitle">Edit block</h2>
+          </div>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="editModal" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body" id="editModalBody"></div>
+      <div class="modal-preview" id="editPreview"></div>
+      <footer class="modal-foot">
+        <button class="btn danger-ghost" id="deleteBlockBtn" type="button"><i class="fa-regular fa-trash-can"></i> Delete block</button>
+        <div class="foot-right">
+          <button class="btn ghost" type="button" data-close="editModal">Cancel</button>
+          <button class="btn primary" id="applyEditBtn" type="button"><i class="fa-solid fa-check"></i> Apply changes</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Choose destination modal -->
+  <div class="modal-backdrop" id="zoneModal" aria-hidden="true">
+    <div class="modal-card compact" role="dialog" aria-modal="true" aria-labelledby="zoneModalTitle">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-blue"><i class="fa-solid fa-arrow-down-wide-short"></i></span>
+          <div>
+            <span class="eyebrow">ADD BLOCK</span>
+            <h2 id="zoneModalTitle">Where should this block go?</h2>
+          </div>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="zoneModal" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body">
+        <div class="zone-options" id="zoneOptions"></div>
+      </div>
+      <footer class="modal-foot">
+        <span class="foot-hint"><i class="fa-regular fa-lightbulb"></i> You can also drag the block directly onto a zone.</span>
+        <button class="btn ghost" type="button" data-close="zoneModal">Cancel</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Browse blocks for a zone modal -->
+  <div class="modal-backdrop" id="pickerModal" aria-hidden="true">
+    <div class="modal-card compact" role="dialog" aria-modal="true" aria-labelledby="pickerTitle">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-indigo"><i class="fa-solid fa-plus"></i></span>
+          <div>
+            <span class="eyebrow">BLOCK PICKER</span>
+            <h2 id="pickerTitle">Add a block</h2>
+          </div>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="pickerModal" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body">
+        <div class="search-box picker-search">
+          <i class="fa-solid fa-magnifying-glass"></i>
+          <input id="pickerSearch" type="search" placeholder="Search compatible blocks…" />
+        </div>
+        <div class="picker-list" id="pickerList"></div>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn ghost" type="button" data-close="pickerModal">Cancel</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Strategy preview modal -->
+  <div class="modal-backdrop" id="previewModal" aria-hidden="true">
+    <div class="modal-card compact" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-violet"><i class="fa-regular fa-eye"></i></span>
+          <div>
+            <span class="eyebrow">PLAIN ENGLISH</span>
+            <h2 id="previewTitle">Strategy preview</h2>
+          </div>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="previewModal" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body" id="previewBody"></div>
+      <footer class="modal-foot">
+        <span class="foot-hint"><i class="fa-solid fa-shield-halved"></i> Paper trading only in this prototype.</span>
+        <button class="btn primary" type="button" data-close="previewModal">Looks good</button>
+      </footer>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+  <script src="strategy-builder.js"></script>
+</body>
+</html>
+
+

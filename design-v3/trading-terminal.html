@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trading Terminal — Scanr</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <link rel="stylesheet" href="strategy-builder.css" />
+  <link rel="stylesheet" href="trading-terminal.css" />
+  <link rel="stylesheet" href="minimal.css" />
+</head>
+<body class="page-terminal">
+  <div class="app-shell">
+    <aside class="app-rail" aria-label="Primary navigation">
+      <a class="rail-logo" href="index.html" aria-label="Scanr home">S</a>
+      <nav class="rail-nav">
+        <a class="rail-link" href="dashboard.html" title="Dashboard"><i class="fa-solid fa-gauge"></i><span>Dashboard</span></a>
+        <a class="rail-link" href="scanner.html" title="Scanner"><i class="fa-solid fa-magnifying-glass-chart"></i><span>Scanner</span></a>
+        <a class="rail-link active" href="trading-terminal.html" title="Trading Terminal"><i class="fa-solid fa-bolt"></i><span>Trading Terminal</span></a>
+        <a class="rail-link" href="strategies.html" title="Strategies"><i class="fa-solid fa-diagram-project"></i><span>Strategies</span></a>
+        <a class="rail-link" href="backtesting.html" title="Backtesting"><i class="fa-solid fa-clock-rotate-left"></i><span>Backtesting</span></a>
+        <a class="rail-link" href="#" title="Bots"><i class="fa-solid fa-robot"></i><span>Bots</span><em>Soon</em></a>
+        <a class="rail-link" href="#" title="Setups"><i class="fa-solid fa-crosshairs"></i><span>Setups</span></a>
+        <a class="rail-link" href="#" title="Calendar"><i class="fa-solid fa-calendar-days"></i><span>Calendar</span></a>
+      </nav>
+      <div class="rail-bottom">
+        <a class="rail-link" href="#" title="Settings"><i class="fa-solid fa-gear"></i><span>Settings</span></a>
+        <div class="rail-avatar">A</div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="app-topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" type="button" title="Back to dashboard"><i class="fa-solid fa-arrow-left"></i></button>
+          <div class="breadcrumbs">
+            <span>Trade</span>
+            <i class="fa-solid fa-chevron-right"></i>
+            <strong>Trading Terminal</strong>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="save-state" id="feedState"><i class="fa-solid fa-circle-check"></i> Live data</span>
+          <button class="icon-btn" type="button" title="Notifications"><i class="fa-regular fa-bell"></i></button>
+          <button class="icon-btn" type="button" title="Help"><i class="fa-regular fa-circle-question"></i></button>
+          <div class="avatar" title="Admin">A</div>
+        </div>
+      </header>
+
+      <main class="tt-page">
+        <!-- Market strip -->
+        <section class="tt-strip" aria-label="Market summary">
+          <div class="tt-symbol-wrap">
+            <button class="tt-symbol-btn" id="symbolBtn" type="button" aria-haspopup="listbox" aria-expanded="false">
+              <span class="tt-coin" id="stripCoin">SOL</span>
+              <span class="tt-symbol-copy">
+                <strong id="stripSymbol">SOL/USDT</strong>
+                <small id="stripVenue">Bybit · Perpetual</small>
+              </span>
+              <i class="fa-solid fa-chevron-down"></i>
+            </button>
+            <div class="tt-symbol-pop" id="symbolPop" hidden>
+              <div class="tt-symbol-search">
+                <i class="fa-solid fa-magnifying-glass"></i>
+                <input id="symbolSearch" type="search" placeholder="Search markets…" autocomplete="off" />
+                <kbd>/</kbd>
+              </div>
+              <div class="tt-symbol-list" id="symbolList" role="listbox"></div>
+            </div>
+          </div>
+
+          <span class="tt-scan" id="scanChip"><i class="fa-solid fa-bolt"></i> Scan <b id="scanScore">82</b></span>
+
+          <div class="tt-strip-stats">
+            <div class="tt-stat tt-stat-price"><span>Last price</span><b id="stripPrice">142.35</b></div>
+            <div class="tt-stat"><span>24h change</span><b class="up" id="stripChange">+3.42%</b></div>
+            <div class="tt-stat"><span>24h volume</span><b id="vol24">$248.6M</b></div>
+            <div class="tt-stat tt-stat-secondary"><span>Mark price</span><b id="markPrice">142.31</b></div>
+            <div class="tt-stat tt-stat-secondary"><span>Funding / 8h</span><b class="up" id="fundingRate">+0.0100%</b><small id="fundingTimer">01:45:59</small></div>
+          </div>
+
+          <div class="tt-strip-right">
+            <div class="switch-strategy tt-account">
+              <span class="tt-conn-dot"></span>
+              <select id="accountSelect" aria-label="Trading account">
+                <option value="bybit-main">Bybit · Main</option>
+                <option value="bybit-test">Bybit · Testnet</option>
+                <option value="binance-main">Binance · Futures</option>
+              </select>
+              <i class="fa-solid fa-chevron-down"></i>
+            </div>
+            <a class="tt-manage" href="#">Manage</a>
+          </div>
+        </section>
+
+        <!-- Workspace: chart + tray + order sidebar -->
+        <section class="tt-workspace">
+          <section class="tt-center">
+            <section class="tt-chart" id="chartPanel">
+              <header class="tt-chart-head">
+                <div class="tt-chart-ident">
+                  <span class="tt-live-dot"></span>
+                  <strong id="chartSymbol">SOL/USDT</strong>
+                  <span class="tt-venue-pill" id="chartVenue">Bybit · Perp</span>
+                  <span class="tt-scan-mini" id="chartScan"><i class="fa-solid fa-bolt"></i> 82</span>
+                  <span class="tt-setup-pill" id="setupPill">Oversold bounce</span>
+                </div>
+                <div class="tt-chart-tools">
+                  <div class="tt-tf" id="tfGroup">
+                    <button type="button" data-tf="1m">1m</button>
+                    <button type="button" data-tf="5m" class="active">5m</button>
+                    <button type="button" data-tf="15m">15m</button>
+                    <button type="button" data-tf="1h">1h</button>
+                    <button type="button" data-tf="4h">4h</button>
+                    <button type="button" data-tf="1D">1D</button>
+                  </div>
+                  <button class="tt-chip active" id="emaToggle" type="button" title="Toggle EMAs">EMA</button>
+                  <button class="tt-chip active" id="volToggle" type="button" title="Toggle volume">Vol</button>
+                  <button class="tt-icon-btn" id="expandChart" type="button" title="Expand chart"><i class="fa-solid fa-expand"></i></button>
+                </div>
+              </header>
+              <div class="tt-chart-body" id="chartBody">
+                <canvas id="priceChart"></canvas>
+                <div class="tt-legend" id="chartLegend">
+                  <span class="tt-legend-sym" id="legendSymbol">SOL/USDT · 5m</span>
+                  <span>O <b id="legendO">—</b></span>
+                  <span>H <b id="legendH">—</b></span>
+                  <span>L <b id="legendL">—</b></span>
+                  <span>C <b id="legendC">—</b></span>
+                  <span class="tt-legend-ema">EMA 20</span>
+                  <span class="tt-legend-ema2">EMA 50</span>
+                </div>
+                <div class="tt-chart-watermark">SCANR · DEMO FEED</div>
+              </div>
+            </section>
+
+            <section class="tt-dock collapsed" id="dock">
+              <div class="tt-dock-tabs" id="dockTabs">
+                <button type="button" class="tt-dock-tab active" data-pane="positions">Positions <span class="tt-badge" id="posCount">2</span></button>
+                <button type="button" class="tt-dock-tab" data-pane="orders">Open orders <span class="tt-badge" id="ordCount">2</span></button>
+                <button type="button" class="tt-dock-tab" data-pane="assets">Assets</button>
+                <button type="button" class="tt-dock-tab" data-pane="autopilot">Autopilot <span class="tt-badge tt-badge-on" id="autoBadge">ON</span></button>
+                <button type="button" class="tt-dock-tab" data-pane="alerts">Alerts <span class="tt-badge" id="alertCount">1</span></button>
+                <div class="tt-dock-right">
+                  <button class="tt-icon-btn" id="dockToggle" type="button" title="Expand panel"><i class="fa-solid fa-chevron-up"></i></button>
+                </div>
+              </div>
+              <div class="tt-dock-body" id="dockBody">
+                <div class="tt-dock-pane active" data-pane="positions">
+                  <table class="tt-table tt-table-positions">
+                    <thead>
+                      <tr><th>Symbol</th><th>Side</th><th class="col-size">Size</th><th class="col-entry">Entry</th><th class="col-mark">Mark</th><th class="col-liq">Liq.</th><th>PnL</th><th class="col-tpsl">TP / SL</th><th></th></tr>
+                    </thead>
+                    <tbody id="positionsBody"></tbody>
+                  </table>
+                  <div class="tt-empty" id="positionsEmpty" hidden>No open positions. Place an order to get started.</div>
+                </div>
+
+                <div class="tt-dock-pane" data-pane="orders">
+                  <table class="tt-table tt-table-orders">
+                    <thead>
+                      <tr><th>Symbol</th><th>Type</th><th>Side</th><th>Price</th><th class="col-cost">Cost</th><th>Filled</th><th class="col-placed">Placed</th><th></th></tr>
+                    </thead>
+                    <tbody id="ordersBody"></tbody>
+                  </table>
+                  <div class="tt-empty" id="ordersEmpty" hidden>No open orders.</div>
+                </div>
+
+                <div class="tt-dock-pane" data-pane="assets">
+                  <div class="tt-assets" id="assetsGrid"></div>
+                </div>
+
+                <div class="tt-dock-pane" data-pane="autopilot">
+                  <div class="tt-auto-card" id="autoCard">
+                    <div class="tt-auto-head">
+                      <div><span class="eyebrow">ACTIVE AUTOPILOT</span><h3 id="autoTitle">SOL/USDT · Long 10×</h3></div>
+                      <span class="tt-auto-status" id="autoStatus">Running</span>
+                    </div>
+                    <div class="tt-auto-grid">
+                      <div><span>Entry</span><b id="autoEntry">138.20</b></div>
+                      <div><span>Stop loss</span><b class="down" id="autoSl">134.80</b></div>
+                      <div><span>TP 1</span><b class="up" id="autoTp1">145.00</b></div>
+                      <div><span>TP 2</span><b class="up" id="autoTp2">149.20</b></div>
+                      <div><span>Trailing</span><b id="autoTrail">1.2%</b></div>
+                      <div><span>Unrealised</span><b class="up" id="autoPnl">+$184.20</b></div>
+                    </div>
+                    <div class="tt-auto-progress">
+                      <div class="tt-auto-track"><span id="autoFill" style="width:46%"></span></div>
+                      <div class="tt-auto-marks"><span>SL</span><span>Entry</span><span>TP1</span><span>TP2</span></div>
+                    </div>
+                    <div class="tt-auto-foot">
+                      <span><i class="fa-solid fa-bolt"></i> Next: move stop to entry when TP1 fills</span>
+                      <button class="btn compact danger-ghost" id="stopAutoBtn" type="button"><i class="fa-solid fa-stop"></i> Stop autopilot</button>
+                    </div>
+                  </div>
+                  <div class="tt-empty" id="autoEmpty" hidden>No autopilot running. Start one from a position with SL and TP set.</div>
+                </div>
+
+                <div class="tt-dock-pane" data-pane="alerts">
+                  <div class="tt-alert-form">
+                    <div class="tt-field"><label>Symbol</label><input class="tt-input" id="alertSymbol" value="SOL" /></div>
+                    <div class="tt-field"><label>Target price</label><input class="tt-input" id="alertPrice" type="number" step="any" placeholder="0.00" /></div>
+                    <div class="tt-field"><label>Direction</label>
+                      <div class="tt-dir-toggle" id="alertDir">
+                        <button type="button" class="active" data-dir="above">Above</button>
+                        <button type="button" data-dir="below">Below</button>
+                      </div>
+                    </div>
+                    <button class="btn compact soft tt-alert-add" id="addAlertBtn" type="button"><i class="fa-solid fa-plus"></i> Set alert</button>
+                  </div>
+                  <div class="tt-alert-list" id="alertList"></div>
+                </div>
+              </div>
+            </section>
+          </section>
+
+          <aside class="tt-ticket" aria-label="Order ticket">
+            <div class="tt-ticket-tabs" id="ticketTabs">
+              <button type="button" class="active" data-ticket="trade">Trade</button>
+              <button type="button" data-ticket="signal">Signal <i class="tt-tab-dot"></i></button>
+              <button type="button" data-ticket="ai">AI Analysis</button>
+            </div>
+
+            <div class="tt-ticket-pane active" data-pane="trade">
+              <div class="tt-ticket-scroll">
+                <div class="tt-field tt-symbol-field">
+                  <label for="ticketSymbolSelect">Symbol</label>
+                  <select class="tt-select tt-symbol-select" id="ticketSymbolSelect"></select>
+                </div>
+
+                <div class="tt-available">
+                  <span>Available <em class="tt-env" id="envBadge">LIVE</em></span>
+                  <span><b id="availableBalance">$12,480.50</b> USDT</span>
+                </div>
+
+                <div class="tt-side-toggle" id="sideToggle">
+                  <button type="button" class="long active" data-side="long">▲ LONG</button>
+                  <button type="button" class="short" data-side="short">▼ SHORT</button>
+                </div>
+
+                <div class="tt-order-type" id="orderType">
+                  <button type="button" class="active" data-type="limit">Limit</button>
+                  <button type="button" data-type="market">Market</button>
+                </div>
+
+                <label class="tt-input-label" id="priceLabel">Price (USDT)</label>
+                <div class="tt-input-row">
+                  <input class="tt-input" id="priceInput" type="number" step="0.01" value="142.35" />
+                  <button class="tt-input-tag" id="midBtn" type="button">Mid</button>
+                </div>
+
+                <div class="tt-label-row"><label for="costInput">Amount (USDT cost)</label><span>≈ <b id="qtyHint">0.0000</b> <span id="qtyUnit">SOL</span></span></div>
+                <div class="tt-input-row">
+                  <input class="tt-input" id="costInput" type="number" step="any" placeholder="0.00" value="1000" />
+                  <span class="tt-input-suffix">USDT</span>
+                </div>
+                <div class="tt-pct-row" id="pctRow">
+                  <button type="button" data-pct="0.25">25%</button>
+                  <button type="button" data-pct="0.5">50%</button>
+                  <button type="button" data-pct="0.75">75%</button>
+                  <button type="button" data-pct="1">100%</button>
+                </div>
+
+                <div class="tt-label-row"><label for="levInput">Leverage</label><span class="tt-lev-max">Max 50×</span></div>
+                <div class="tt-lev-row">
+                  <input class="tt-range" id="levRange" type="range" min="1" max="50" value="10" />
+                  <input class="tt-lev-input" id="levInput" type="number" min="1" max="50" value="10" />
+                  <span>×</span>
+                </div>
+
+                <div class="tt-bracket">
+                  <div class="tt-bracket-field">
+                    <div class="tt-bracket-head">
+                      <label for="slInput">Stop loss</label>
+                      <div class="tt-mode-tog" data-mode-for="sl">
+                        <button type="button" class="active" data-mode="price">$</button>
+                        <button type="button" data-mode="pnl">PnL</button>
+                      </div>
+                    </div>
+                    <input class="tt-input sl" id="slInput" type="number" step="0.01" placeholder="Price" value="138.90" />
+                    <em class="tt-bracket-est" id="slEst">—</em>
+                  </div>
+                  <div class="tt-bracket-field">
+                    <div class="tt-bracket-head">
+                      <label for="tpInput">Take profit</label>
+                      <div class="tt-mode-tog" data-mode-for="tp">
+                        <button type="button" class="active" data-mode="price">$</button>
+                        <button type="button" data-mode="pnl">PnL</button>
+                      </div>
+                    </div>
+                    <input class="tt-input tp" id="tpInput" type="number" step="0.01" placeholder="Price" value="149.20" />
+                    <em class="tt-bracket-est" id="tpEst">—</em>
+                  </div>
+                </div>
+
+                <div class="tt-mini-row">
+                  <label class="tt-check"><input type="checkbox" id="reduceOnly" /> Reduce only</label>
+                  <select class="tt-select" id="marginMode" aria-label="Margin mode"><option>Isolated</option><option>Cross</option></select>
+                </div>
+
+                <div class="tt-summary">
+                  <div><span>Cost</span><b id="sumCost">—</b></div>
+                  <div><span>Margin required</span><b id="sumMargin">—</b></div>
+                  <div><span>Max loss</span><b class="down" id="sumLoss">—</b></div>
+                  <div><span>Est. profit</span><b class="up" id="sumProfit">—</b></div>
+                  <div><span>Risk : reward</span><b id="sumRR">—</b></div>
+                  <div><span>Liq. price</span><b id="sumLiq">—</b></div>
+                </div>
+              </div>
+
+              <div class="tt-submit-wrap">
+                <button class="tt-submit long" id="placeBtn" type="button">▲ Place LONG Order</button>
+                <span class="tt-hotkey"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
+              </div>
+            </div>
+
+            <div class="tt-ticket-pane" data-pane="signal">
+              <div class="tt-signal-scroll">
+                <div class="tt-signal-head">
+                  <div class="tt-score-ring">
+                    <svg viewBox="0 0 44 44" aria-hidden="true">
+                      <circle cx="22" cy="22" r="19" class="tt-ring-bg"></circle>
+                      <circle cx="22" cy="22" r="19" class="tt-ring-fill" id="signalRing"></circle>
+                    </svg>
+                    <b id="signalScore">82</b>
+                  </div>
+                  <div class="tt-signal-title">
+                    <span class="eyebrow">SCANNER SIGNAL</span>
+                    <h3 id="signalTitle">Oversold bounce</h3>
+                    <small id="signalMeta">SOL/USDT · 5m · 2 min ago</small>
+                  </div>
+                </div>
+
+                <div class="tt-signal-tags" id="signalTags">
+                  <span>RSI 27.8</span><span>Volume 2.4×</span><span>EMA reclaim</span><span>4h bullish</span>
+                </div>
+
+                <div class="tt-levels">
+                  <div><span>Entry</span><b id="sigEntry">142.35</b></div>
+                  <div><span>Stop loss</span><b class="down" id="sigSl">138.90</b></div>
+                  <div><span>Take profit 1</span><b class="up" id="sigTp1">146.80</b></div>
+                  <div><span>Take profit 2</span><b class="up" id="sigTp2">149.20</b></div>
+                </div>
+
+                <div class="tt-rr">
+                  <div class="tt-rr-head"><span>Risk / reward</span><b id="sigRR">1 : 2.1</b></div>
+                  <div class="tt-rr-bar"><span class="risk" style="width:32%"></span><span class="reward" style="width:68%"></span></div>
+                  <div class="tt-rr-note">Risking 1.0% of equity · 10× isolated</div>
+                </div>
+
+                <p class="tt-signal-note">Price reclaimed the 20 EMA after tagging the lower Bollinger Band while volume expanded 2.4×. The 4h trend filter is still bullish, so the scanner favours a long continuation.</p>
+
+                <div class="tt-signal-actions">
+                  <button class="btn primary" id="useSignalBtn" type="button"><i class="fa-solid fa-bolt"></i> Use signal</button>
+                  <a class="btn ghost" href="strategy-builder.html"><i class="fa-solid fa-diagram-project"></i> View strategy</a>
+                </div>
+              </div>
+            </div>
+
+            <div class="tt-ticket-pane" data-pane="ai">
+              <div class="tt-ai-scroll">
+                <span class="eyebrow">SCANR AI</span>
+                <h3 class="tt-ai-title">Market analysis</h3>
+                <p class="tt-ai-copy">Get an entry, stop and target from the latest candles. Analysis is informational, not financial advice.</p>
+
+                <label class="tt-input-label" for="aiTf">Timeframe</label>
+                <div class="tt-ai-tf">
+                  <select class="tt-select" id="aiTf">
+                    <option value="1m">1 minute</option>
+                    <option value="5m" selected>5 minutes</option>
+                    <option value="15m">15 minutes</option>
+                    <option value="1h">1 hour</option>
+                    <option value="4h">4 hours</option>
+                  </select>
+                  <span class="tt-ai-usage">AI 3 / 10 today</span>
+                </div>
+
+                <button class="btn ghost tt-ai-run" id="aiRunBtn" type="button"><i class="fa-solid fa-wand-magic-sparkles"></i> Analyze with AI</button>
+
+                <div class="tt-ai-result" id="aiResult" hidden>
+                  <div class="tt-ai-result-head">
+                    <span class="tt-ai-dir long" id="aiDir">▲ LONG</span>
+                    <span class="tt-ai-conf" id="aiConf">74% confidence</span>
+                  </div>
+                  <div class="tt-ai-metrics">
+                    <div><span>Entry</span><b id="aiEntry">—</b></div>
+                    <div><span>Stop</span><b id="aiSl">—</b></div>
+                    <div><span>Target</span><b id="aiTp">—</b></div>
+                    <div><span>R : R</span><b id="aiRR">—</b></div>
+                  </div>
+                  <p class="tt-ai-reason" id="aiReason"></p>
+                  <button class="btn soft tt-ai-apply" id="aiApplyBtn" type="button"><i class="fa-solid fa-bolt"></i> Apply to ticket</button>
+                </div>
+
+                <div class="tt-ai-foot"><i class="fa-solid fa-shield-halved"></i> Scanr AI never places orders automatically.</div>
+              </div>
+            </div>
+          </aside>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Close position modal -->
+  <div class="modal-backdrop" id="closeModal" aria-hidden="true">
+    <div class="modal-card compact" role="dialog" aria-modal="true" aria-labelledby="closeTitle">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-red"><i class="fa-solid fa-right-from-bracket"></i></span>
+          <div><span class="eyebrow">CLOSE POSITION</span><h2 id="closeTitle">Close position?</h2></div>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="closeModal" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body">
+        <p class="tt-modal-copy" id="closeCopy">A market order will close the position at the best available price.</p>
+        <div class="tt-modal-grid">
+          <div><span>Position size</span><b id="closeSize">—</b></div>
+          <div><span>Unrealised PnL</span><b id="closePnl">—</b></div>
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn ghost" type="button" data-close="closeModal">Cancel</button>
+        <button class="btn tt-danger" id="confirmCloseBtn" type="button"><i class="fa-solid fa-right-from-bracket"></i> Close position</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Modify position modal -->
+  <div class="modal-backdrop" id="modifyModal" aria-hidden="true">
+    <div class="modal-card compact" role="dialog" aria-modal="true" aria-labelledby="modifyTitle">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-amber"><i class="fa-solid fa-sliders"></i></span>
+          <div><span class="eyebrow">RISK MANAGEMENT</span><h2 id="modifyTitle">Modify SL / TP</h2></div>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="modifyModal" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body">
+        <div class="tt-modal-grid tt-modal-grid-inputs">
+          <div class="tt-field"><label for="modalSl">Stop loss</label><input class="tt-input" id="modalSl" type="number" step="0.01" /></div>
+          <div class="tt-field"><label for="modalTp">Take profit</label><input class="tt-input" id="modalTp" type="number" step="0.01" /></div>
+        </div>
+        <div class="tt-modal-hint" id="modifyHint">Stop must sit below entry for a long and above entry for a short.</div>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn ghost" type="button" data-close="modifyModal">Cancel</button>
+        <button class="btn primary" id="saveModifyBtn" type="button"><i class="fa-solid fa-check"></i> Save changes</button>
+      </footer>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+  <script src="trading-terminal.js"></script>
+</body>
+</html>
+
+

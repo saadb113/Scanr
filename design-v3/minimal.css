@@ -1,0 +1,237 @@
+/* ==========================================================================
+   SCANR — MINIMAL PASS
+   A calmer layer loaded after each page stylesheet. It removes secondary
+   metrics, badges and chrome, widens the breathing room, and keeps only the
+   information needed for the primary task on each screen.
+   ========================================================================== */
+
+/* Shared chrome: keep context and status, drop redundant icons */
+.topbar-right .icon-btn { display: none !important; }
+.page-dashboard .save-state,
+.page-strategies .save-state,
+.page-backtesting .save-state { display: none !important; }
+
+/* ==========================================================================
+   Dashboard — portfolio, open positions and a watchlist
+   ========================================================================== */
+.page-dashboard .dsh-clock,
+.page-dashboard .dsh-icon-btn,
+.page-dashboard .dsh-metrics,
+.page-dashboard .dsh-allocation,
+.page-dashboard .dsh-section,
+.page-dashboard .dsh-market-stats,
+.page-dashboard .dsh-market-tabs,
+.page-dashboard .dsh-chart-legend,
+.page-dashboard .dsh-sim,
+.page-dashboard .dsh-panel-foot,
+.page-dashboard .dsh-margin-stat,
+.page-dashboard .dsh-positions .dsh-tabs { display: none !important; }
+
+.page-dashboard .dsh-eyebrow { display: none !important; }
+.page-dashboard .dsh-page { max-width: 1560px; padding: 24px 28px 42px; }
+.page-dashboard .dsh-head { padding-bottom: 20px; }
+.page-dashboard .dsh-head-copy h1 { margin-top: 0; font-size: 32px; }
+.page-dashboard .dsh-head-copy p { font-size: 12px; }
+.page-dashboard .dsh-top-grid { grid-template-columns: 1fr !important; gap: 14px; }
+.page-dashboard .dsh-bottom-grid { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) !important; gap: 14px; margin-top: 14px; }
+.page-dashboard .dsh-chart-wrap { height: 300px; }
+.page-dashboard .dsh-equity-row { padding-top: 14px; }
+.page-dashboard .dsh-equity-row strong { font-size: 30px; }
+.page-dashboard .dsh-panel-head { padding: 15px 17px; }
+.page-dashboard .dsh-portfolio-foot { grid-template-columns: 1fr 1fr !important; padding: 12px 17px 14px; }
+.page-dashboard .dsh-table th,
+.page-dashboard .dsh-table td { padding: 10px 14px; }
+.page-dashboard #positionTable th:nth-child(4),
+.page-dashboard #positionTable td:nth-child(4),
+.page-dashboard #positionTable th:nth-child(5),
+.page-dashboard #positionTable td:nth-child(5) { display: none !important; }
+.page-dashboard .dsh-market-row:nth-child(n+5) { display: none !important; }
+.page-dashboard .dsh-market-list { padding: 2px 14px 10px; }
+.page-dashboard .dsh-quick, .page-dashboard .dsh-section { display: none !important; }
+.page-dashboard .dsh-panel { border-radius: 16px; }
+
+/* ==========================================================================
+   Scanner — market board without the summary strip and duplicate badges
+   ========================================================================== */
+.page-scanner .scn-head-actions,
+.page-scanner .scn-overview,
+.page-scanner .scn-board-pill,
+.page-scanner .scn-filterbar-note,
+.page-scanner .scn-density,
+.page-scanner .scn-legend,
+.page-scanner .scn-score,
+.page-scanner .scn-price-vol,
+.page-scanner .scn-venue,
+.page-scanner .scn-chart-mark { display: none !important; }
+
+.page-scanner .scn-filter[data-filter="gainers"],
+.page-scanner .scn-filter[data-filter="losers"],
+.page-scanner .scn-filter[data-filter="volatile"] { display: none !important; }
+
+.page-scanner .scn-page { max-width: 1600px; padding: 24px 28px 42px; }
+.page-scanner .scn-eyebrow { display: none !important; }
+.page-scanner .scn-head { padding-bottom: 16px; }
+.page-scanner .scn-title-row h1 { font-size: 30px; }
+.page-scanner .scn-head-copy p { max-width: 560px; font-size: 12px; }
+.page-scanner .scn-controls { padding: 9px; margin-bottom: 12px; }
+.page-scanner .scn-search-wrap { max-width: 520px; }
+.page-scanner .scn-filterbar { margin-bottom: 14px; }
+.page-scanner .scn-grid[data-density] { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; gap: 14px; }
+.page-scanner .scn-card { min-height: 310px; border-radius: 16px; }
+.page-scanner .scn-card-price { padding: 10px 0 7px; }
+.page-scanner .scn-price { font-size: 19px; }
+.page-scanner .scn-card-chart { min-height: 150px; }
+
+@media (max-width: 1180px) {
+  .page-scanner .scn-grid[data-density] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+}
+@media (max-width: 760px) {
+  .page-scanner .scn-grid[data-density] { grid-template-columns: 1fr !important; }
+  .page-dashboard .dsh-bottom-grid { grid-template-columns: 1fr !important; }
+  .page-dashboard .dsh-page { padding: 16px 14px 30px; }
+}
+
+/* ==========================================================================
+   Strategies — remove the decorative signal preview and duplicate card stats
+   ========================================================================== */
+.page-strategies .stg-signal { display: none !important; }
+.page-strategies .stg-hero { grid-template-columns: 1fr !important; padding: 36px 38px; }
+.page-strategies .stg-hero::after { display: none; }
+.page-strategies .stg-hero-copy { max-width: 760px; }
+.page-strategies .stg-hero-copy p { max-width: 560px; }
+.page-strategies .stg-page { max-width: 1600px; padding: 24px 28px 42px; }
+.page-strategies .stg-section { margin-top: 30px; }
+.page-strategies .stg-section > .stg-eyebrow { display: none !important; }
+.page-strategies .stg-filters [data-filter="tested"],
+.page-strategies .stg-filters [data-filter="untested"],
+.page-strategies .stg-kicker,
+.page-strategies .stg-status,
+.page-strategies .stg-perf-label { display: none !important; }
+.page-strategies .stg-stats { grid-template-columns: 1fr 1fr !important; }
+.page-strategies .stg-stats > div:nth-child(1),
+.page-strategies .stg-stats > div:nth-child(3) { display: none !important; }
+.page-strategies .stg-stats > div:nth-child(2) { padding-left: 0; border-left: 0; }
+.page-strategies .stg-card h3 { margin-top: 8px; }
+.page-strategies .stg-card { border-radius: 16px; }
+.page-strategies .stg-card-foot { height: 43px; }
+.page-strategies .stg-section-actions { gap: 10px; }
+
+@media (max-width: 920px) {
+  .page-strategies .stg-hero { padding: 26px 24px; }
+}
+
+/* ==========================================================================
+   Backtesting — modes and sessions first, secondary analytics folded away
+   ========================================================================== */
+.page-backtesting .btk-summary,
+.page-backtesting .btk-mode-note,
+.page-backtesting .btk-chips,
+.page-backtesting .btk-history,
+.page-backtesting .btk-dd-chart,
+.page-backtesting .btk-diag,
+.page-backtesting .btk-session-card .btk-mode-pill { display: none !important; }
+
+.page-backtesting .btk-page { max-width: 1600px; padding: 24px 28px 42px; }
+.page-backtesting .btk-head > .btk-head-copy > .btk-eyebrow,
+.page-backtesting .btk-sessions .btk-eyebrow { display: none !important; }
+.page-backtesting .btk-ws-title-line .btk-mode-pill { display: none !important; }
+.page-backtesting .btk-ws-stats { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; }
+.page-backtesting .btk-ws-stat:nth-child(5),
+.page-backtesting .btk-ws-stat:nth-child(6) { display: none !important; }
+.page-backtesting .btk-dock-tabs button[data-dock="journal"] { display: none !important; }
+.page-backtesting .btk-res-stat:nth-child(4),
+.page-backtesting .btk-res-stat:nth-child(5),
+.page-backtesting .btk-res-stat:nth-child(7),
+.page-backtesting .btk-res-stat:nth-child(8) { display: none !important; }
+.page-backtesting .btk-modes { grid-template-columns: 1fr 1fr !important; gap: 12px; }
+.page-backtesting .btk-head h1 { font-size: 30px; }
+.page-backtesting .btk-sessions { margin-top: 28px; }
+.page-backtesting .btk-session-grid { gap: 14px; }
+.page-backtesting .btk-session-card { border-radius: 16px; }
+.page-backtesting .btk-card-details { grid-template-columns: 1fr 1fr !important; }
+.page-backtesting .btk-card-detail:nth-child(1),
+.page-backtesting .btk-card-detail:nth-child(4) { display: none !important; }
+.page-backtesting .btk-res-charts { grid-template-columns: 1fr !important; }
+.page-backtesting .btk-equity-chart canvas { height: 210px; }
+.page-backtesting .btk-res-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.page-backtesting .btk-warning { margin-top: 12px; }
+.page-backtesting .btk-config { border-radius: 16px; }
+.page-backtesting .btk-results { border-radius: 16px; }
+
+@media (max-width: 720px) {
+  .page-backtesting .btk-modes { grid-template-columns: 1fr !important; }
+}
+
+/* ==========================================================================
+   Strategy builder — fewer words in the library and inspector
+   ========================================================================== */
+.page-builder .block-chip .block-copy small,
+.page-builder .library-foot,
+.page-builder .library-head .eyebrow,
+.page-builder .inspector-tip { display: none !important; }
+.page-builder .block-chip { min-height: 40px; }
+
+/* ==========================================================================
+   Terminal — focus on price, chart and a clean order ticket
+   ========================================================================== */.page-terminal .tt-scan,
+.page-terminal .tt-stat-secondary,
+.page-terminal .tt-manage,
+.page-terminal .tt-scan-mini,
+.page-terminal .tt-setup-pill,
+.page-terminal .tt-chart-tools .tt-chip,
+.page-terminal .tt-legend span:not(.tt-legend-sym),
+.page-terminal .tt-ticket-tabs,
+.page-terminal .tt-ticket-pane[data-pane="signal"],
+.page-terminal .tt-ticket-pane[data-pane="ai"],
+.page-terminal .tt-pct-row,
+.page-terminal .tt-mini-row,
+.page-terminal .tt-hotkey,
+.page-terminal .tt-bracket-est,
+.page-terminal .tt-dock-tab[data-pane="assets"],
+.page-terminal .tt-dock-tab[data-pane="autopilot"],
+.page-terminal .tt-dock-tab[data-pane="alerts"] { display: none !important; }
+
+.page-terminal .tt-strip-stats .tt-stat:nth-child(3) { display: none !important; }
+.page-terminal .tt-summary {
+  display: grid !important;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.page-terminal .tt-summary > div:nth-child(2),
+.page-terminal .tt-summary > div:nth-child(4),
+.page-terminal .tt-summary > div:nth-child(5),
+.page-terminal .tt-summary > div:nth-child(6) { display: none !important; }
+
+.page-terminal .tt-page { padding: 14px 18px; }
+.page-terminal .tt-workspace { grid-template-columns: minmax(0, 1fr) 340px; gap: 12px; }
+.page-terminal .tt-strip { flex-basis: 64px; gap: 22px; }
+.page-terminal .tt-strip-stats { gap: 34px; }
+.page-terminal .tt-chart-head { flex-basis: 48px; }
+.page-terminal .tt-chart-panel { border-radius: 16px; }
+.page-terminal .tt-ticket { border-radius: 16px; }
+.page-terminal .tt-ticket-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 16px;
+}
+.page-terminal .tt-ticket-scroll > * { margin-top: 0; margin-bottom: 0; }
+.page-terminal .tt-ticket .tt-field { margin-bottom: 0; }
+.page-terminal .tt-submit-wrap { padding: 10px 15px 13px; }
+.page-terminal .tt-dock { height: 39px; }
+.page-terminal .tt-dock.collapsed { height: 39px; }
+.page-terminal .tt-dock-tabs { gap: 6px; }
+
+@media (max-width: 1100px) {
+  .page-terminal .tt-workspace { grid-template-columns: minmax(0, 1fr) 320px; }
+}
+@media (max-width: 900px) {
+  .page-terminal .tt-workspace { grid-template-columns: 1fr !important; }
+}
+@media (max-height: 800px) {
+  .page-terminal .tt-ticket-scroll { gap: 6px; padding: 12px 14px; }
+  .page-terminal .tt-summary { display: none !important; }
+}

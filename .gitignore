@@ -16,3 +16,8 @@ frontend/public/__audit_login.html
 # frontend/.env holds no secrets — just a committed default (empty) for
 # VITE_API_URL so local/CI builds resolve correctly without one.
 !frontend/.env
+
+# Runtime uploads and local debug artifacts
+backend/uploads/
+analysis/
+

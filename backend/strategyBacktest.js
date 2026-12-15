@@ -34,7 +34,8 @@ const {
 } = require('./utils/indicators');
 
 const bot = require('./strategyBot');
-const { StrategyBacktest } = require('./models');
+const { StrategyBacktest, CustomIndicator } = require('./models');
+const customEngine = require('./utils/customIndicators');
 
 const {
     evaluateConditionBlocks,
@@ -342,6 +343,20 @@ function getSnapshot(data, time, ctx) {
         trendMtf,
     });
 
+    // Attach custom indicator values at this bar (full-history series).
+    if (data.customIndicators) {
+        snapshot.customIndicators = {};
+        for (const [id, entry] of Object.entries(data.customIndicators)) {
+            const values = entry.values || [];
+            snapshot.customIndicators[id] = {
+                values: [idx > 0 ? values[idx - 1] : null, values[idx]],
+                isBoolean: entry.isBoolean,
+                meta: entry.meta,
+                label: entry.label,
+            };
+        }
+    }
+
     // Overwrite the window-seeded values with the full-history ones.
     const hist = data.history;
     if (hist) {
@@ -488,6 +503,41 @@ async function prepareData(strategy, config) {
             series.history = buildHistorySeries(series.candles, emaPeriods, smaPeriods, rsiPeriods);
             // Keep the legacy single-series field for the primary RSI period.
             series.history.rsi = series.history.rsiByPeriod[indicatorParams.rsiPeriod || 14];
+        }
+    }
+
+    // Custom Indicator Builder series referenced by condition blocks.
+    const customIds = [...new Set(conditionBlocks
+        .filter((b) => customEngine.isCustomBlockType(b?.type))
+        .map((b) => customEngine.customIdFromBlock(b))
+        .filter(Boolean))];
+    if (customIds.length && strategy.userId) {
+        let customDefs = [];
+        try {
+            customDefs = await CustomIndicator.find({
+                userId: strategy.userId,
+                _id: { $in: customIds.filter((id) => /^[a-f0-9]{24}$/i.test(id)) },
+            }).lean();
+        } catch (_) { customDefs = []; }
+        if (!customDefs.length) {
+            warnings.push('This strategy references custom indicators that could not be loaded.');
+        }
+        for (const def of customDefs) {
+            for (const series of data.values()) {
+                if (!series.candles.length) continue;
+                if (!series.customIndicators) series.customIndicators = {};
+                try {
+                    const computed = customEngine.computeForCondition(def, series.candles, {
+                        allowLookAhead: false,
+                        timeoutMs: customEngine.LIMITS.COMPUTE_TIMEOUT_MS,
+                    });
+                    series.customIndicators[String(def._id)] = {
+                        ...computed, label: def.name,
+                    };
+                } catch (err) {
+                    warnings.push(`Custom indicator "${def.name}" skipped: ${err.message}`);
+                }
+            }
         }
     }
 

@@ -610,4 +610,90 @@ module.exports = {
     StrategyBacktest: mongoose.model('StrategyBacktest', StrategyBacktestSchema),
     TradingViewWebhook: mongoose.model('TradingViewWebhook', TradingViewWebhookSchema),
     ExternalSignal:   mongoose.model('ExternalSignal',   ExternalSignalSchema),
+
+    // Trading journal: one record per trade a trader logs by hand, or that the
+    // terminal journals automatically when an order is placed.
+    JournalTrade: mongoose.model('JournalTrade', new mongoose.Schema({
+        userId:      { type: String, required: true, index: true },
+        source:      { type: String, enum: ['manual', 'terminal', 'bot'], default: 'manual' },
+        symbol:      { type: String, required: true, uppercase: true, trim: true },
+        side:        { type: String, enum: ['LONG', 'SHORT'], required: true },
+        market:      { type: String, default: 'futures' },   // futures | spot
+        orderType:   { type: String, default: '' },          // Market | Limit
+        // pending = a limit order still waiting for its entry fill
+        status:      { type: String, enum: ['pending', 'open', 'closed', 'cancelled'], default: 'open' },
+        exchange:    { type: String, default: '' },          // binance | bybit
+        venue:       { type: String, default: '' },          // demo | live
+        timeframe:   { type: String, default: '5m' },        // chart timeframe at entry
+        closeReason: { type: String, default: '' },          // SL | TP | manual | liquidation | canceled | other
+        closeOrderId:{ type: String, default: '' },
+        filledAt:    { type: Date, default: null },          // when the entry actually filled
+        botTradeId:  { type: String, default: '' },          // one journal entry per strategy-bot trade
+        exitChart:   { type: mongoose.Schema.Types.Mixed, default: null }, // candles captured at close
+        entryChart:  { type: mongoose.Schema.Types.Mixed, default: null }, // candles captured at entry
+        syncedAt:    { type: Date, default: null },
+        entryPrice:  { type: Number, default: 0 },
+        exitPrice:   { type: Number, default: 0 },
+        quantity:    { type: Number, default: 0 },
+        leverage:    { type: Number, default: 1 },
+        stopLoss:    { type: Number, default: 0 },
+        takeProfit:  { type: Number, default: 0 },
+        openedAt:    { type: Date, default: Date.now },
+        closedAt:    { type: Date, default: null },
+        pnl:         { type: Number, default: 0 },
+        fees:        { type: Number, default: 0 },
+        rMultiple:   { type: Number, default: null },
+        setup:       { type: String, default: '' },
+        emotion:     { type: String, default: '' },
+        rating:      { type: Number, default: 0 },
+        tags:        [{ type: String }],
+        mistakes:    { type: String, default: '' },
+        notes:       { type: String, default: '' },
+        screenshots: [{
+            id:      { type: String, required: true },
+            url:     { type: String, required: true },
+            kind:    { type: String, default: 'entry' },
+            caption: { type: String, default: '' },
+            takenAt: { type: Date, default: Date.now },
+        }],
+        // Chart kinds ('entry' / 'exit') the user deleted on purpose, so the
+        // page never draws the auto chart screenshot again for that entry.
+        dismissedCharts: [{ type: String }],
+        orderId:     { type: String, default: '' },
+        strategyId:  { type: String, default: '' },
+    }, { timestamps: true })
+        .index({ userId: 1, openedAt: -1 })
+        // One journal entry per strategy-bot trade, enforced by the database so
+        // two sync passes can never journal the same bot trade twice.
+        .index({ userId: 1, botTradeId: 1 }, {
+            unique: true,
+            partialFilterExpression: { botTradeId: { $gt: '' } },
+            name: 'userId_1_botTradeId_1_unique',
+        })
+        // One auto-journal entry per terminal order id (retries / racing
+        // requests can never duplicate the same order).
+        .index({ userId: 1, orderId: 1 }, {
+            unique: true,
+            partialFilterExpression: { orderId: { $gt: '' } },
+            name: 'userId_1_orderId_1_unique',
+        })),
+
+    // Auto-journal entries the user deleted on purpose (a strategy-bot trade
+    // would otherwise be mirrored again by the next sync pass).
+    JournalDismissal: mongoose.model('JournalDismissal', new mongoose.Schema({
+        userId: { type: String, required: true, index: true },
+        kind:   { type: String, default: 'bot' },
+        refId:  { type: String, required: true },
+    }, { timestamps: true }).index({ userId: 1, kind: 1, refId: 1 }, { unique: true })),
+
+    // Custom Indicator Builder: user-defined pipeline of transform steps ending
+    // in one Output block. Steps are the builder's own JSON definition.
+    CustomIndicator: mongoose.model('CustomIndicator', new mongoose.Schema({
+        userId:      { type: String, required: true, index: true },
+        name:        { type: String, required: true, trim: true, maxlength: 80 },
+        description: { type: String, default: '', maxlength: 400 },
+        icon:        { type: String, default: '', maxlength: 8 },
+        steps:       { type: [mongoose.Schema.Types.Mixed], default: [] },
+        isActive:    { type: Boolean, default: true },
+    }, { timestamps: true }).index({ userId: 1, name: 1 })),
 };

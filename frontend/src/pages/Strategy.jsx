@@ -464,8 +464,67 @@ const BLOCK_DEFS = {
   },
 };
 
-const LIB_CATEGORIES = ['INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'LOGIC'];
+// ── Custom Indicator Builder blocks ─────────────────────────────────────
+// Saved custom indicators are registered dynamically as condition blocks
+// (type `CUSTOM:<mongoId>`) so they can be dropped into filters, IF conditions
+// and exit conditions just like built-in RSI / MACD blocks.
+const CUSTOM_BLOCK_PREFIX = 'CUSTOM:';
+const customIndicatorMeta = {};
+
+function registerCustomIndicatorBlocks(indicators) {
+  Object.keys(BLOCK_DEFS).forEach((key) => {
+    if (key.startsWith(CUSTOM_BLOCK_PREFIX)) delete BLOCK_DEFS[key];
+  });
+  Object.keys(customIndicatorMeta).forEach((key) => { delete customIndicatorMeta[key]; });
+  (indicators || []).forEach((ind) => {
+    const id = String(ind._id || '');
+    if (!id) return;
+    const label = ind.name || 'Custom Indicator';
+    const icon = String(ind.icon || '').trim() || '📈';
+    const pineLines = String(ind.pineScript || '').split('\n').filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return false;
+      if (trimmed.startsWith('//@version')) return false;
+      if (/^indicator\(/.test(trimmed)) return false;
+      if (/^(plot|hline|fill)\(/.test(trimmed)) return false;
+      return true;
+    });
+    customIndicatorMeta[id] = {
+      name: label,
+      outputVar: ind.pineOutputVar || `custom_${id.replace(/[^a-z0-9]/gi, '')}`,
+      bodyLines: pineLines,
+    };
+    BLOCK_DEFS[`${CUSTOM_BLOCK_PREFIX}${id}`] = {
+      label,
+      icon,
+      category: 'CUSTOM',
+      zones: ['filters', 'conditions'],
+      defaults: { condition: '>', value: 0 },
+      params: [
+        {
+          key: 'condition', label: 'Condition', type: 'select',
+          options: [
+            { value: '>', label: 'Value >' },
+            { value: '<', label: 'Value <' },
+            { value: '>=', label: 'Value ≥' },
+            { value: '<=', label: 'Value ≤' },
+            { value: '=', label: 'Value =' },
+            { value: 'cross_above', label: 'Crosses above' },
+            { value: 'cross_below', label: 'Crosses below' },
+            { value: 'rising', label: 'Rising' },
+            { value: 'falling', label: 'Falling' },
+          ],
+        },
+        { key: 'value', label: 'Compare Value', type: 'number', min: -1000000000, max: 1000000000, step: 'any' },
+      ],
+      summary: (p) => `${label} ${p?.condition || '>'} ${p?.value ?? 0}`,
+    };
+  });
+}
+
+const LIB_CATEGORIES = ['CUSTOM', 'INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'LOGIC'];
 const CATEGORY_ICONS = {
+  CUSTOM: 'fa-wand-magic-sparkles',
   INDICATORS: 'fa-chart-line',
   SIGNALS: 'fa-bolt',
   'PRICE ACTION': 'fa-chart-simple',
@@ -475,6 +534,7 @@ const CATEGORY_ICONS = {
   LOGIC: 'fa-code-branch',
 };
 const CATEGORY_TONES = {
+  CUSTOM: 'blue',
   INDICATORS: 'violet',
   SIGNALS: 'blue',
   'PRICE ACTION': 'amber',
@@ -773,7 +833,19 @@ function pineOp(op) { return op === '=' ? '==' : op; }
 // ── Pine Script generator — ported from public/js/strategy.js (reads the
 // passed-in name/canvas instead of the DOM). ──
 function blockToPine(block) {
-  const p = block.params;
+  const p = block.params || {};
+  if (String(block.type || '').startsWith(CUSTOM_BLOCK_PREFIX)) {
+    const id = block.type.slice(CUSTOM_BLOCK_PREFIX.length);
+    const meta = customIndicatorMeta[id];
+    const varName = meta?.outputVar || `custom_${id.replace(/[^a-z0-9]/gi, '')}`;
+    const op = p.condition || '>';
+    const value = Number(p.value ?? 0) || 0;
+    if (op === 'cross_above') return `ta.crossover(${varName}, ${value})`;
+    if (op === 'cross_below') return `ta.crossunder(${varName}, ${value})`;
+    if (op === 'rising') return `${varName} > ${varName}[1]`;
+    if (op === 'falling') return `${varName} < ${varName}[1]`;
+    return `${varName} ${pineOp(op)} ${value}`;
+  }
   const mt = p.maType || 'EMA';
   const pfx = mt === 'SMA' ? 'sma' : 'ema';
   switch (block.type) {
@@ -984,6 +1056,15 @@ function generatePineScript(name, canvas) {
   L.push(`strategy("${name}", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=1)`);
   L.push('');
   L.push('// ── Indicators ──');
+  const customBlockIds = [...new Set(allCondBlocks
+    .filter((b) => String(b.type || '').startsWith(CUSTOM_BLOCK_PREFIX))
+    .map((b) => b.type.slice(CUSTOM_BLOCK_PREFIX.length)))];
+  for (const id of customBlockIds) {
+    const meta = customIndicatorMeta[id];
+    if (!meta) continue;
+    L.push(`// Custom indicator: ${meta.name}`);
+    for (const line of meta.bodyLines) L.push(line);
+  }
   if (usesRSI || usesRSICross) {
     const p = allCondBlocks.find((b) => b.type === 'RSI' || b.type === 'RSI_CROSS')?.params.period || 14;
     L.push(`rsiVal = ta.rsi(close, ${p})`);
@@ -1449,6 +1530,7 @@ function StrategyContent() {
   const [legacyNotice, setLegacyNotice] = useState(false);
   const [currentStrategyId, setCurrentStrategyId] = useState(null);
   const [strategies, setStrategies] = useState([]);
+  const [customIndicators, setCustomIndicators] = useState([]);
 
   // ── Block edit modal ──
   const [editingBlock, setEditingBlock] = useState(null); // { zoneKey, blockId, type }
@@ -1490,6 +1572,20 @@ function StrategyContent() {
   useEffect(() => {
     loadStrategies();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Saved custom indicators become a "CUSTOM" category in the block palette.
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/api/indicators')
+      .then((d) => {
+        if (cancelled) return;
+        const list = d?.indicators || [];
+        registerCustomIndicatorBlocks(list);
+        setCustomIndicators(list);
+      })
+      .catch(() => { /* no custom indicators available */ });
+    return () => { cancelled = true; };
   }, []);
 
   // ── Auto-scroll canvas while dragging a block near the viewport edge ──
@@ -2029,7 +2125,9 @@ function StrategyContent() {
       map[cat] = Object.entries(BLOCK_DEFS).filter(([, def]) => def.category === cat);
     });
     return map;
-  }, []);
+    // customIndicators triggers recompute after registerCustomIndicatorBlocks()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customIndicators]);
 
   // Library search + category filter (mirrors the design-v3 block library).
   const visibleLibrary = useMemo(() => {
@@ -2189,6 +2287,9 @@ function StrategyContent() {
           </button>
           <button type="button" className="strat-btn ghost" onClick={openBacktest}>
             <i className="fa-solid fa-flask" /> Backtest
+          </button>
+          <button type="button" className="strat-btn ghost" onClick={() => navigate('/indicators')}>
+            <i className="fa-solid fa-chart-line" /> Indicator Builder
           </button>
           <button type="button" className="strat-btn ghost" onClick={() => setPineOpen(true)}>
             <i className="fa-solid fa-code" /> Pine

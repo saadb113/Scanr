@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Backtesting — Scanr</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <link rel="stylesheet" href="strategy-builder.css" />
+  <link rel="stylesheet" href="backtesting.css" />
+  <link rel="stylesheet" href="minimal.css" />
+</head>
+<body class="page-backtesting">
+  <div class="app-shell">
+    <aside class="app-rail" aria-label="Primary navigation">
+      <a class="rail-logo" href="index.html" aria-label="Scanr home">S</a>
+      <nav class="rail-nav">
+        <a class="rail-link" href="dashboard.html" title="Dashboard"><i class="fa-solid fa-gauge"></i><span>Dashboard</span></a>
+        <a class="rail-link" href="scanner.html" title="Scanner"><i class="fa-solid fa-magnifying-glass-chart"></i><span>Scanner</span></a>
+        <a class="rail-link" href="trading-terminal.html" title="Trading Terminal"><i class="fa-solid fa-bolt"></i><span>Trading Terminal</span></a>
+        <a class="rail-link" href="strategies.html" title="Strategies"><i class="fa-solid fa-diagram-project"></i><span>Strategies</span></a>
+        <a class="rail-link active" href="backtesting.html" title="Backtesting"><i class="fa-solid fa-clock-rotate-left"></i><span>Backtesting</span></a>
+        <a class="rail-link" href="#" title="Bots"><i class="fa-solid fa-robot"></i><span>Bots</span><em>Soon</em></a>
+        <a class="rail-link" href="#" title="Setups"><i class="fa-solid fa-crosshairs"></i><span>Setups</span></a>
+        <a class="rail-link" href="#" title="Calendar"><i class="fa-solid fa-calendar-days"></i><span>Calendar</span></a>
+      </nav>
+      <div class="rail-bottom">
+        <a class="rail-link" href="#" title="Settings"><i class="fa-solid fa-gear"></i><span>Settings</span></a>
+        <div class="rail-avatar">A</div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="app-topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" type="button" title="Back to dashboard"><i class="fa-solid fa-arrow-left"></i></button>
+          <div class="breadcrumbs">
+            <span>Workspace</span>
+            <i class="fa-solid fa-chevron-right"></i>
+            <strong id="crumb">Backtesting</strong>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="save-state" id="saveState"><i class="fa-solid fa-circle-check"></i> All changes saved</span>
+          <button class="icon-btn" type="button" title="Notifications"><i class="fa-regular fa-bell"></i></button>
+          <button class="icon-btn" type="button" title="Help"><i class="fa-regular fa-circle-question"></i></button>
+          <div class="avatar" title="Admin">A</div>
+        </div>
+      </header>
+
+      <main class="btk-page">
+        <!-- ══════════════════════════════════════════════════════════════
+             HUB
+             ══════════════════════════════════════════════════════════════ -->
+        <section class="btk-view" id="hubView">
+          <header class="btk-head">
+            <div class="btk-head-copy">
+              <span class="btk-eyebrow"><i class="fa-solid fa-flask" aria-hidden="true"></i> REPLAY THE MARKET</span>
+              <h1>Backtesting</h1>
+              <p>Practice trades and evaluate strategies against revealed historical candles &mdash; without risking real funds.</p>
+            </div>
+            <div class="btk-head-actions">
+              <span class="btk-paper-pill"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Virtual funds only</span>
+              <button class="btn primary" type="button" id="newSessionBtn"><i class="fa-solid fa-plus" aria-hidden="true"></i> New backtest session</button>
+            </div>
+          </header>
+
+          <div class="btk-modes">
+            <button class="btk-mode" type="button" id="manualModeBtn">
+              <span class="btk-mode-icon"><i class="fa-solid fa-hand-pointer" aria-hidden="true"></i></span>
+              <span class="btk-mode-copy"><strong>Manual replay</strong><small>You decide when to enter and exit, candle by candle.</small></span>
+              <i class="fa-solid fa-arrow-right btk-mode-arrow" aria-hidden="true"></i>
+            </button>
+            <button class="btk-mode violet" type="button" id="strategyModeBtn">
+              <span class="btk-mode-icon"><i class="fa-solid fa-diagram-project" aria-hidden="true"></i></span>
+              <span class="btk-mode-copy"><strong>Strategy replay</strong><small>Scanr rules trade automatically through history.</small></span>
+              <i class="fa-solid fa-arrow-right btk-mode-arrow" aria-hidden="true"></i>
+            </button>
+            <div class="btk-mode-note"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i><span>Virtual balances only<br />No real orders</span></div>
+          </div>
+
+          <section class="btk-summary" aria-label="Backtesting activity">
+            <div class="btk-sum-card"><span><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Total sessions</span><b id="sumSessions">0</b><small>Across replay modes</small></div>
+            <div class="btk-sum-card"><span><i class="fa-solid fa-circle-check" aria-hidden="true"></i> Completed</span><b id="sumCompleted">0</b><small>Available for review</small></div>
+            <div class="btk-sum-card"><span><i class="fa-solid fa-arrow-right-arrow-left" aria-hidden="true"></i> Simulated trades</span><b id="sumTrades">0</b><small>Closed positions</small></div>
+            <div class="btk-sum-card"><span><i class="fa-solid fa-chart-line" aria-hidden="true"></i> Aggregate P&amp;L</span><b id="sumPnl">$0.00</b><small>All sessions &middot; USDT</small></div>
+          </section>
+
+          <section class="btk-sessions">
+            <div class="btk-section-head">
+              <div>
+                <span class="btk-eyebrow">SESSIONS</span>
+                <div class="btk-section-title"><h2>Your sessions</h2><span class="btk-count" id="sessionCount">0 sessions</span></div>
+                <p>Pick up where you left off or review a completed replay.</p>
+              </div>
+            </div>
+
+            <div class="btk-toolbar">
+              <div class="btk-chips" id="statusChips" role="group" aria-label="Filter by status"></div>
+              <div class="btk-toolbar-right">
+                <label class="btk-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="text" id="sessionSearch" placeholder="Search name or pair…" autocomplete="off" aria-label="Search sessions" /></label>
+                <label class="btk-select"><i class="fa-solid fa-coins" aria-hidden="true"></i><select id="pairFilter" aria-label="Filter by pair"></select><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></label>
+                <label class="btk-select"><i class="fa-solid fa-arrow-down-wide-short" aria-hidden="true"></i><select id="sortSelect" aria-label="Sort sessions"><option value="updated">Recently updated</option><option value="created">Recently created</option><option value="best">Best performing</option><option value="worst">Worst performing</option></select><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></label>
+              </div>
+            </div>
+
+            <div class="btk-session-grid" id="sessionGrid"></div>
+            <div class="btk-empty" id="sessionEmpty" hidden>
+              <i class="fa-solid fa-filter-circle-xmark" aria-hidden="true"></i>
+              <strong>No sessions match this view</strong>
+              <span>Try another search or clear the filters.</span>
+              <button class="btn ghost compact" type="button" id="clearSessionFilters">Clear filters</button>
+            </div>
+          </section>
+
+          <p class="btk-foot"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> All activity here is simulated. Historical candles come from Binance and no live order is ever placed.</p>
+        </section>
+
+        <!-- ══════════════════════════════════════════════════════════════
+             REPLAY WORKSPACE
+             ══════════════════════════════════════════════════════════════ -->
+        <section class="btk-view" id="replayView" hidden>
+          <header class="btk-ws-head">
+            <button class="btk-back" type="button" id="backToHub"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i></button>
+            <div class="btk-ws-title">
+              <div class="btk-ws-title-line">
+                <span class="btk-mode-pill"><i class="fa-solid fa-hand-pointer" aria-hidden="true"></i> Manual replay</span>
+                <span class="btk-status-pill in-progress" id="wsStatus"><i class="fa-solid fa-circle" aria-hidden="true"></i> In progress</span>
+                <h1 id="wsTitle">Backtest session</h1>
+              </div>
+              <p id="wsMeta">BTCUSDT &middot; Binance &middot; 15m</p>
+            </div>
+            <div class="btk-ws-actions">
+              <button class="btn ghost compact" type="button" id="wsResetBtn"><i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Reset</button>
+              <button class="btn soft compact" type="button" id="wsEndBtn"><i class="fa-solid fa-flag-checkered" aria-hidden="true"></i> End session</button>
+            </div>
+          </header>
+
+          <section class="btk-ws-stats" id="wsStats">
+            <div class="btk-ws-stat"><span>Virtual balance</span><strong id="wsBalance">$0.00</strong></div>
+            <div class="btk-ws-stat"><span>Equity</span><strong id="wsEquity">$0.00</strong></div>
+            <div class="btk-ws-stat"><span>Net P&amp;L</span><strong id="wsNet">$0.00</strong></div>
+            <div class="btk-ws-stat"><span>ROI</span><strong id="wsRoi">0.00%</strong></div>
+            <div class="btk-ws-stat"><span>Win rate</span><strong id="wsWin">—</strong></div>
+            <div class="btk-ws-stat"><span>Trades</span><strong id="wsTrades">0</strong></div>
+          </section>
+
+          <div class="btk-ws-grid">
+            <div class="btk-ws-main">
+              <section class="btk-chart-panel">
+                <header class="btk-chart-head">
+                  <div class="btk-pair-title">
+                    <span class="btk-live-dot"></span>
+                    <strong id="wsSymbol">BTCUSDT</strong>
+                    <span class="btk-pair-sub">Binance &middot; Perpetual</span>
+                    <span class="btk-replay-pill"><i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i> Replay</span>
+                  </div>
+                  <div class="btk-chart-tools">
+                    <span class="btk-tf-pill" id="wsTf">15m</span>
+                    <span class="btk-ind-pill"><i class="fa-solid fa-chart-line" aria-hidden="true"></i> EMA 50</span>
+                    <span class="btk-ind-pill">Vol</span>
+                  </div>
+                </header>
+                <div class="btk-chart-body">
+                  <canvas id="replayChart"></canvas>
+                  <div class="btk-chart-legend" id="priceLegend">
+                    <span class="sym" id="legendSym">BTCUSDT · 15m</span>
+                    <span>O <b id="legendO">—</b></span>
+                    <span>H <b id="legendH">—</b></span>
+                    <span>L <b id="legendL">—</b></span>
+                    <span>C <b id="legendC">—</b></span>
+                    <span class="ema">EMA 50</span>
+                  </div>
+                  <div class="btk-watermark">SCANR &middot; REPLAY</div>
+                </div>
+                <footer class="btk-chart-foot">
+                  <span id="revealedLabel"><i class="fa-solid fa-eye" aria-hidden="true"></i> 0 of 0 candles revealed</span>
+                  <span id="replayDate">—</span>
+                </footer>
+              </section>
+
+              <section class="btk-playbar" aria-label="Replay controls">
+                <button class="btk-play-btn" type="button" id="rewindBtn" title="Back to start"><i class="fa-solid fa-backward-fast" aria-hidden="true"></i></button>
+                <button class="btk-play-btn" type="button" id="stepBackBtn" title="Previous candle"><i class="fa-solid fa-backward-step" aria-hidden="true"></i></button>
+                <button class="btk-play-btn primary" type="button" id="playBtn" title="Play"><i class="fa-solid fa-play" aria-hidden="true"></i></button>
+                <button class="btk-play-btn" type="button" id="stepFwdBtn" title="Next candle"><i class="fa-solid fa-forward-step" aria-hidden="true"></i></button>
+                <div class="btk-play-sep"></div>
+                <div class="btk-play-readout"><strong id="playDate">—</strong><span id="playProgress">0 / 0 candles</span></div>
+                <input class="btk-range" type="range" id="playRange" min="0" max="0" value="0" aria-label="Replay position" />
+                <div class="btk-speed" id="speedGroup" role="group" aria-label="Playback speed">
+                  <button type="button" data-speed="1" class="active">1x</button>
+                  <button type="button" data-speed="2">2x</button>
+                  <button type="button" data-speed="5">5x</button>
+                  <button type="button" data-speed="10">10x</button>
+                </div>
+              </section>
+
+              <section class="btk-dock">
+                <div class="btk-dock-tabs">
+                  <button type="button" class="active" data-dock="trades">Trades <span id="dockTradeCount">0</span></button>
+                  <button type="button" data-dock="session">Session</button>
+                  <button type="button" data-dock="journal">Journal</button>
+                  <span class="btk-dock-right" id="dockCandleInfo">—</span>
+                </div>
+                <div class="btk-dock-panels">
+                  <div class="btk-dock-panel active" data-panel="trades">
+                    <div class="btk-table-wrap">
+                      <table class="btk-table">
+                        <thead><tr><th>Date</th><th>Side</th><th>Entry</th><th>Exit</th><th>Size</th><th>P&amp;L</th><th>R</th><th>Closed</th></tr></thead>
+                        <tbody id="tradeBody"></tbody>
+                      </table>
+                    </div>
+                    <div class="btk-dock-empty" id="tradeEmpty"><i class="fa-solid fa-receipt" aria-hidden="true"></i> No closed trades yet. Place a paper trade to start.</div>
+                  </div>
+                  <div class="btk-dock-panel" data-panel="session">
+                    <div class="btk-session-info" id="sessionInfo"></div>
+                  </div>
+                  <div class="btk-dock-panel" data-panel="journal">
+                    <label class="btk-journal">
+                      <span>Session notes</span>
+                      <textarea id="journalInput" placeholder="What did you see? What would you do differently?"></textarea>
+                    </label>
+                  </div>
+                </div>
+              </section>
+            </div>
+
+            <aside class="btk-ws-side">
+              <section class="btk-order">
+                <header class="btk-order-head"><h2>Place a trade</h2><span class="btk-paper"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i> PAPER</span></header>
+                <div class="btk-order-body">
+                  <div class="btk-side-toggle" id="sideToggle">
+                    <button type="button" class="active long" data-side="long"><i class="fa-solid fa-arrow-trend-up" aria-hidden="true"></i> Long</button>
+                    <button type="button" data-side="short"><i class="fa-solid fa-arrow-trend-down" aria-hidden="true"></i> Short</button>
+                  </div>
+
+                  <label class="btk-field"><span>Size (USDT)</span><input type="number" id="orderSize" min="10" step="10" value="1000" /></label>
+                  <div class="btk-leverage" id="leverageGroup" role="group" aria-label="Leverage">
+                    <button type="button" data-lev="1">1x</button>
+                    <button type="button" data-lev="2">2x</button>
+                    <button type="button" data-lev="5" class="active">5x</button>
+                    <button type="button" data-lev="10">10x</button>
+                    <button type="button" data-lev="20">20x</button>
+                  </div>
+
+                  <div class="btk-order-grid">
+                    <label class="btk-field"><span>Stop loss %</span><input type="number" id="slPct" min="0" step="0.1" placeholder="Optional" /></label>
+                    <label class="btk-field"><span>Take profit %</span><input type="number" id="tpPct" min="0" step="0.1" placeholder="Optional" /></label>
+                  </div>
+
+                  <div class="btk-order-sum"><span>Notional</span><strong id="orderNotional">$5,000.00</strong></div>
+                  <div class="btk-order-sum"><span>Margin</span><strong id="orderMargin">$1,000.00</strong></div>
+                  <div class="btk-order-sum"><span>Fee (est.)</span><strong id="orderFee">$2.00</strong></div>
+                  <div class="btk-order-sum"><span>Max loss</span><strong id="orderMaxLoss">$1,000.00</strong></div>
+
+                  <button class="btk-order-btn" type="button" id="placeOrder"><i class="fa-solid fa-arrow-trend-up" aria-hidden="true"></i> Long BTCUSDT</button>
+
+                  <div class="btk-position" id="openPosition" hidden>
+                    <div class="btk-pos-head"><span id="posSide">Long BTCUSDT</span><strong id="posPnl">$0.00</strong></div>
+                    <div class="btk-pos-grid">
+                      <div><span>Entry</span><b id="posEntry">—</b></div>
+                      <div><span>Mark</span><b id="posMark">—</b></div>
+                      <div><span>Size</span><b id="posSize">—</b></div>
+                      <div><span>Leverage</span><b id="posLev">—</b></div>
+                    </div>
+                    <button class="btk-close-btn" type="button" id="closePosition"><i class="fa-solid fa-xmark" aria-hidden="true"></i> Close position</button>
+                  </div>
+                </div>
+              </section>
+              <section class="btk-side-note"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> Replay orders never reach an exchange. Stops and targets are checked against each revealed candle.</section>
+            </aside>
+          </div>
+        </section>
+
+        <!-- ══════════════════════════════════════════════════════════════
+             STRATEGY BACKTEST
+             ══════════════════════════════════════════════════════════════ -->
+        <section class="btk-view" id="strategyView" hidden>
+          <header class="btk-head btk-head-strategy">
+            <div class="btk-head-copy">
+              <button class="btk-back-inline" type="button" id="strategyBack"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i> All backtests</button>
+              <span class="btk-eyebrow"><i class="fa-solid fa-diagram-project" aria-hidden="true"></i> STRATEGY REPLAY</span>
+              <h1>Test a saved strategy</h1>
+              <p>Replay historical candles through the same rule engine as the live bot. Every entry, exit and stop is simulated.</p>
+            </div>
+            <div class="btk-head-actions">
+              <span class="btk-paper-pill"><i class="fa-solid fa-flask" aria-hidden="true"></i> Simulated run</span>
+              <a class="btn ghost" href="strategies.html"><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Saved strategies</a>
+            </div>
+          </header>
+
+          <div class="btk-strategy-grid">
+            <form class="btk-config" id="strategyForm">
+              <div class="btk-config-head"><h2>Configuration</h2><span>Rules engine</span></div>
+
+              <label class="btk-field"><span>Strategy</span><select id="btStrategy"></select></label>
+
+              <div class="btk-config-grid">
+                <label class="btk-field"><span>Symbol</span><select id="btSymbol"></select></label>
+                <label class="btk-field"><span>Timeframe</span><select id="btTf"></select></label>
+              </div>
+
+              <div class="btk-config-grid">
+                <label class="btk-field"><span>Start date</span><input type="date" id="btStart" value="2026-09-01" /></label>
+                <label class="btk-field"><span>End date</span><input type="date" id="btEnd" value="2026-12-01" /></label>
+              </div>
+
+              <div class="btk-config-grid">
+                <label class="btk-field"><span>Start balance (USDT)</span><input type="number" id="btBalance" value="10000" min="100" step="100" /></label>
+                <label class="btk-field"><span>Sizing</span><select id="btSizing"><option value="fixed">Fixed USDT</option><option value="equity">% of equity</option></select></label>
+              </div>
+
+              <div class="btk-config-grid">
+                <label class="btk-field"><span>Size</span><input type="number" id="btSize" value="5000" min="10" step="10" /></label>
+                <label class="btk-field"><span>Leverage</span><input type="number" id="btLev" value="10" min="1" max="125" step="1" /></label>
+              </div>
+
+              <details class="btk-advanced">
+                <summary>Costs &amp; guardrails</summary>
+                <div class="btk-config-grid">
+                  <label class="btk-field"><span>Fee (% per side)</span><input type="number" id="btFee" value="0.04" min="0" step="0.01" /></label>
+                  <label class="btk-field"><span>Slippage (% per side)</span><input type="number" id="btSlip" value="0.01" min="0" step="0.01" /></label>
+                </div>
+                <div class="btk-config-grid">
+                  <label class="btk-field"><span>Max trades / day</span><input type="number" id="btMaxTrades" value="5" min="1" step="1" /></label>
+                  <label class="btk-field"><span>Daily drawdown limit</span><input type="number" id="btDailyDd" value="0" min="0" step="10" /></label>
+                </div>
+                <label class="btk-field"><span>Both SL + TP in one candle</span><select id="btBoth"><option value="worst">Worst case — stop first</option><option value="nearest">Nearest to open</option><option value="best">Best case — target first</option></select></label>
+                <label class="btk-check"><input type="checkbox" id="btSkip" /><span>Skip SL/TP checks on the entry candle <em>(optimistic)</em></span></label>
+              </details>
+
+              <button class="btk-run-btn" type="submit" id="runBacktest"><i class="fa-solid fa-flask" aria-hidden="true"></i> Run backtest</button>
+              <p class="btk-hint">Simulated only. Candles come from Binance USDT-M futures.</p>
+            </form>
+
+            <section class="btk-results">
+              <div class="btk-res-running" id="resRunning" hidden>
+                <span class="btk-run-orbit"><i class="fa-solid fa-circle-notch fa-spin" aria-hidden="true"></i></span>
+                <h3>Running RSI2 on BTCUSDT</h3>
+                <p>Fetching candles and simulating every rule.</p>
+                <div class="btk-progress"><span id="runProgressBar"></span></div>
+                <small id="runProgressLabel">0%</small>
+              </div>
+
+              <div id="resBody">
+                <header class="btk-res-head">
+                  <div>
+                    <span class="btk-eyebrow">LAST RUN</span>
+                    <h2 id="resName">RSI2</h2>
+                    <p id="resMeta">BTCUSDT &middot; 5m &middot; 1 Sep &ndash; 1 Dec 2026</p>
+                  </div>
+                  <div class="btk-res-actions">
+                    <span class="btk-status-pill completed" id="resStatus"><i class="fa-solid fa-circle" aria-hidden="true"></i> Completed</span>
+                    <a class="btn ghost compact" id="resOpenBuilder" href="strategy-builder.html"><i class="fa-solid fa-pen" aria-hidden="true"></i> Open builder</a>
+                  </div>
+                </header>
+
+                <div class="btk-res-stats" id="resStats"></div>
+
+                <div class="btk-res-charts">
+                  <div class="btk-res-chart btk-equity-chart">
+                    <div class="btk-res-chart-head"><span>Equity curve</span><b id="resNet">+$0.00</b></div>
+                    <canvas id="equityChart"></canvas>
+                  </div>
+                  <div class="btk-res-chart btk-dd-chart">
+                    <div class="btk-res-chart-head"><span>Drawdown</span><b id="resDd">0.00%</b></div>
+                    <canvas id="ddChart"></canvas>
+                  </div>
+                </div>
+
+                <div class="btk-diag" id="resDiag"></div>
+
+                <div class="btk-warning" id="resWarning">
+                  <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                  <div><strong>Entry-candle stops detected</strong><span>93 trades were stopped on their entry candle. A $50 stop on a $50,000 position is only 0.10% away. Widen the stop or skip entry-candle checks.</span></div>
+                </div>
+
+                <details class="btk-rules">
+                  <summary><span><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Rules used for this run</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+                  <div class="btk-rules-body" id="resRules"></div>
+                </details>
+
+                <div class="btk-res-trades">
+                  <div class="btk-res-trades-head"><h3>Recent trades</h3><span id="resTradeCount">—</span></div>
+                  <div class="btk-table-wrap">
+                    <table class="btk-table btk-res-table">
+                      <thead><tr><th>Date</th><th>Side</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Reason</th></tr></thead>
+                      <tbody id="resTradeBody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <section class="btk-history">
+            <div class="btk-history-head"><div><span class="btk-eyebrow">HISTORY</span><h2>Run history</h2></div><span class="btk-count" id="historyCount">0 runs</span></div>
+            <div class="btk-history-list" id="historyList"></div>
+          </section>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ══════════════════════════════════════════════════════════════════
+       CREATE SESSION WIZARD
+       ══════════════════════════════════════════════════════════════════ -->
+  <div class="modal-backdrop" id="wizardModal" role="dialog" aria-modal="true" aria-labelledby="wizardTitle">
+    <div class="modal-card btk-wizard">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-blue"><i class="fa-solid fa-flask" aria-hidden="true"></i></span>
+          <div><span class="btk-modal-eyebrow">SESSION SETUP</span><h2 id="wizardTitle">Create a backtest</h2></div>
+        </div>
+        <button class="icon-btn modal-close" type="button" id="wizardClose" title="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+
+      <div class="btk-stepper" id="wizardStepper">
+        <span class="active"><i>1</i>Mode</span>
+        <span><i>2</i>Market</span>
+        <span><i>3</i>Review</span>
+      </div>
+
+      <div class="modal-body">
+        <div class="btk-wizard-step active" data-step="1">
+          <h3>Choose your replay style</h3>
+          <p>Both use saved sessions and candle-by-candle playback. You can switch later.</p>
+          <div class="btk-wizard-modes">
+            <button type="button" class="selected" data-wizard-mode="manual"><span><i class="fa-solid fa-hand-pointer" aria-hidden="true"></i></span><strong>Manual replay</strong><small>Place every trade yourself, one candle at a time.</small></button>
+            <button type="button" data-wizard-mode="strategy"><span class="violet"><i class="fa-solid fa-diagram-project" aria-hidden="true"></i></span><strong>Strategy replay</strong><small>Let a saved strategy trade the candles automatically.</small></button>
+          </div>
+        </div>
+
+        <div class="btk-wizard-step" data-step="2">
+          <h3>Configure your replay</h3>
+          <p>Set the market and historical window for this session.</p>
+          <label class="btk-field"><span>Session name</span><input type="text" id="wizName" placeholder="e.g. BTC 15m practice" /></label>
+          <div class="btk-config-grid">
+            <label class="btk-field"><span>Symbol</span><select id="wizSymbol"></select></label>
+            <label class="btk-field"><span>Timeframe</span><select id="wizTf"></select></label>
+          </div>
+          <div class="btk-config-grid">
+            <label class="btk-field"><span>Historical from</span><input type="date" id="wizStart" value="2026-10-01" /></label>
+            <label class="btk-field"><span>Start balance (USDT)</span><input type="number" id="wizBalance" value="10000" min="100" step="100" /></label>
+          </div>
+          <div class="btk-wizard-note"><i class="fa-solid fa-circle-info" aria-hidden="true"></i><span>Candles are fetched from Binance. The replay always ends on the latest available bar.</span></div>
+          <label class="btk-check"><input type="checkbox" id="wizVirtual" checked /><span>This session uses virtual funds only</span></label>
+        </div>
+
+        <div class="btk-wizard-step" data-step="3">
+          <h3>Review your session</h3>
+          <p>Everything here can be changed from inside the replay.</p>
+          <div class="btk-review" id="wizardReview"></div>
+          <div class="btk-wizard-note"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i><span>No real order is placed. Historical candles are simulated and results do not guarantee future performance.</span></div>
+        </div>
+      </div>
+
+      <footer class="modal-foot">
+        <button class="btn ghost" type="button" id="wizardBack" hidden><i class="fa-solid fa-arrow-left" aria-hidden="true"></i> Back</button>
+        <span class="foot-hint" id="wizardHint"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Paper trading by default</span>
+        <div class="foot-right">
+          <button class="btn ghost" type="button" id="wizardCancel">Cancel</button>
+          <button class="btn primary" type="button" id="wizardNext">Continue <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></button>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Rename / delete -->
+  <div class="modal-backdrop" id="actionModal" role="dialog" aria-modal="true" aria-labelledby="actionTitle">
+    <div class="modal-card compact btk-action-modal">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-amber" id="actionIcon"><i class="fa-solid fa-pen" aria-hidden="true"></i></span>
+          <div><span class="btk-modal-eyebrow" id="actionEyebrow">SESSION</span><h2 id="actionTitle">Rename session</h2></div>
+        </div>
+        <button class="icon-btn modal-close" type="button" id="actionClose" title="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body">
+        <p class="btk-action-copy" id="actionCopy">Choose a clear name for this replay.</p>
+        <label class="btk-field" id="actionField"><span>Session name</span><input type="text" id="actionInput" maxlength="60" /></label>
+      </div>
+      <footer class="modal-foot">
+        <span class="foot-hint"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Saved to your account</span>
+        <div class="foot-right"><button class="btn ghost" type="button" id="actionCancel">Cancel</button><button class="btn primary" type="button" id="actionConfirm">Save</button></div>
+      </footer>
+    </div>
+  </div>
+
+  <div class="btk-toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="backtesting.js"></script>
+</body>
+</html>
+
+

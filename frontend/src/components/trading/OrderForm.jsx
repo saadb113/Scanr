@@ -386,6 +386,7 @@ export default function OrderForm({
           onPlaceOrder?.({
             ok: true, symbol: rawSymbol, side: dir,
             qty: Number(result.qty) || finalQty, sl: 0, tp: 0, orderType, market: 'spot',
+            price: Number(result.price) || livePrice || 0, orderId: String(result.orderId || ''),
           });
           return;
         }
@@ -417,7 +418,7 @@ export default function OrderForm({
             qty: finalQty, sl: slFinal, tp: tpFinal,
           }).catch(() => {});
         }
-        onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType });
+        onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType, leverage: lev, price: Number(result.price) || livePrice || 0, orderId: String(result.orderId || ''), market: 'futures' });
         return;
       }
 
@@ -520,7 +521,10 @@ export default function OrderForm({
         }
       }
 
-      onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType });
+      onPlaceOrder?.({
+        ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType,
+        leverage: lev, price: orderType === 'Limit' ? limitEntry : (livePrice || effEntry || 0), orderId: String(res.result?.orderId || ''), market: category,
+      });
     } catch (e) {
       showMsg(`✗ ${e.message}`, RED);
     } finally {

@@ -19,6 +19,9 @@ export default defineConfig({
       // proxied through so the link behaves the same in dev as it will once
       // this app is the single deployed origin.
       '/payment': 'http://localhost:3000',
+      // Journal screenshots (and any other uploaded files) are served by the
+      // backend from /uploads — proxy them in dev so <img> tags load.
+      '/uploads': { target: 'http://localhost:3000', changeOrigin: true },
     },
   },
   // Default build.outDir ('dist') — the frontend is deployed on its own

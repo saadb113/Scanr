@@ -18,7 +18,7 @@ const fmtWhen = (value) => {
   });
 };
 
-export default function BotPerformance({ trades = [], strategies = [] }) {
+export default function BotPerformance({ trades = [], strategies = [], onViewAll = null }) {
   const [selectedId, setSelectedId] = useState('all');
 
   const strategyMap = useMemo(() => {
@@ -250,7 +250,14 @@ export default function BotPerformance({ trades = [], strategies = [] }) {
             <div className="bots-perf-trades">
               <div className="bots-perf-trades-head">
                 <span>Recent trades</span>
-                <span>{filtered.length}</span>
+                <div className="bots-perf-trades-head-right">
+                  <span>{filtered.length}</span>
+                  {onViewAll && (
+                    <button type="button" className="bots-perf-viewall" onClick={() => onViewAll(selectedId)}>
+                      View all
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="bots-perf-trade-list">
                 {filtered.slice(0, 8).map((trade) => {
@@ -283,7 +290,14 @@ export default function BotPerformance({ trades = [], strategies = [] }) {
                 })}
               </div>
               {filtered.length > 8 && (
-                <div className="bots-perf-trades-more">+{filtered.length - 8} more in Positions</div>
+                onViewAll ? (
+                  <button type="button" className="bots-perf-trades-more is-link" onClick={() => onViewAll(selectedId)}>
+                    View all {filtered.length} trades
+                    <i className="fa-solid fa-arrow-right" />
+                  </button>
+                ) : (
+                  <div className="bots-perf-trades-more">+{filtered.length - 8} more in Positions</div>
+                )
               )}
             </div>
           </div>

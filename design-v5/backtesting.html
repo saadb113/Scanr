@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Backtesting · Scanr</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="styles.css"/>
+</head>
+<body>
+<div class="shell">
+<div class="main">
+    <header class="topbar">
+      <a class="nav-logo" href="index.html"><span class="nav-mark">S</span><span class="nav-word">scanr</span></a>
+      <nav class="nav-tabs" aria-label="Primary">
+        <a class="nav-tab nav-item" href="dashboard.html">Overview</a>
+        <a class="nav-tab nav-item" href="scanner.html">Scanner</a>
+        <a class="nav-tab nav-item" href="strategies.html">Strategies</a>
+        <a class="nav-tab nav-item" href="strategy-builder.html">Builder</a>
+        <a class="nav-tab nav-item" href="backtesting.html">Backtest</a>
+        <a class="nav-tab nav-item" href="trading-terminal.html">Terminal</a>
+      </nav>
+      <div class="topbar-right" style="margin-left:auto">
+        <span class="pill accent">Replay · paper</span>
+        <button class="icon-btn" data-theme-toggle aria-label="Switch theme"></button>
+        <button class="icon-btn" aria-label="Session settings"><span data-icon="sliders"></span></button>
+        <button class="avatar" aria-label="Account menu">SA</button>
+      </div>
+    </header>
+
+    <div class="bt-shell">
+      <div class="bt-top">
+        <div class="instrument">
+          <div class="coin-icon btc">₿</div>
+          <div>
+            <div class="instrument-name">BTCUSDT</div>
+            <div class="tiny dim">Binance Futures</div>
+          </div>
+          <span class="instrument-tf">4H</span>
+        </div>
+        <div class="quote">
+          <span class="p num">94,820.0</span>
+          <span class="c up">+2.41%</span>
+        </div>
+        <div class="mkt-stats">
+          <div><div class="k">High</div><div class="v">95,410.0</div></div>
+          <div><div class="k">Low</div><div class="v">91,880.5</div></div>
+          <div><div class="k">Volume</div><div class="v">$3.84B</div></div>
+          <div><div class="k">Funding</div><div class="v up">+0.0104%</div></div>
+        </div>
+        <div class="row gap-8" style="margin-left:auto">
+          <button class="btn btn-sm"><span data-icon="download"></span>Export</button>
+          <button class="btn btn-sm btn-primary"><span data-icon="refresh"></span>New session</button>
+        </div>
+      </div>
+
+      <div class="bt-body">
+        <div class="bt-chart-area">
+          <div class="bt-chart">
+            <div class="bt-legend">
+              <span>EMA 200 <b>91,240</b></span>
+              <span>EMA 50 <b>93,680</b></span>
+              <span>Vol <b>1.82×</b></span>
+              <span style="color:var(--cyan)">Entry <b>94,300</b></span>
+            </div>
+            <div class="chart" data-chart="candles" data-seed="17" data-n="96" data-start="91800" data-vol="0.85" data-levels="entry:94300,tp:96200,sl:93400" style="height:100%;position:absolute;inset:0"></div>
+          </div>
+
+          <div class="transport">
+            <button class="icon-btn" aria-label="Previous bar"><span data-icon="skip-back"></span></button>
+            <button class="play-btn" aria-label="Play replay"><span data-icon="play"></span></button>
+            <button class="icon-btn" aria-label="Next bar"><span data-icon="skip-forward"></span></button>
+            <div class="seg" data-seg style="margin-left:6px">
+              <button class="active">1×</button><button>2×</button><button>5×</button><button>10×</button>
+            </div>
+            <div class="scrub">
+              <span class="t">01 Nov</span>
+              <div class="scrub-track"><i></i><b></b></div>
+              <span class="t">10 Dec</span>
+            </div>
+            <div class="row gap-14" style="gap:16px">
+              <div><div class="tiny dim">Session P&amp;L</div><div class="num up" style="font-size:12px;margin-top:2px">+$1,482.20</div></div>
+              <div><div class="tiny dim">Trades</div><div class="num" style="font-size:12px;margin-top:2px">18</div></div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="bt-side">
+          <div class="side-head">
+            <div class="row-between">
+              <div>
+                <div class="side-title">Session summary</div>
+                <div class="tiny dim" style="margin-top:4px">1 Nov – 10 Dec 2026</div>
+              </div>
+              <span class="pill up">+14.82%</span>
+            </div>
+            <div class="num" style="font-size:27px;margin-top:14px;letter-spacing:-.05em">+$1,482.20</div>
+            <div class="tiny dim" style="margin-top:5px">Started with $10,000 paper</div>
+          </div>
+
+          <div class="side-section">
+            <div class="side-title">Results</div>
+            <div class="result-grid">
+              <div><div class="k">Win rate</div><div class="v">61.1%</div></div>
+              <div><div class="k">Profit factor</div><div class="v">1.94</div></div>
+              <div><div class="k">Max drawdown</div><div class="v down">−6.4%</div></div>
+              <div><div class="k">Avg hold</div><div class="v">2.3d</div></div>
+              <div><div class="k">Fees paid</div><div class="v">$18.40</div></div>
+              <div><div class="k">Expectancy</div><div class="v up">+$82.34</div></div>
+            </div>
+          </div>
+
+          <div class="side-section">
+            <div class="row-between">
+              <div class="side-title">Open position</div>
+              <span class="pos-side long">LONG</span>
+            </div>
+            <div class="row-between" style="margin-top:12px">
+              <div><div class="tiny dim">Size</div><div class="num" style="font-size:13px;margin-top:3px">0.420 BTC</div></div>
+              <div class="ta-right"><div class="tiny dim">Unrealised</div><div class="num up" style="font-size:13px;margin-top:3px">+$218.40</div></div>
+            </div>
+            <div class="row-between" style="margin-top:10px">
+              <div><div class="tiny dim">Entry</div><div class="num" style="font-size:11px;margin-top:3px">94,300.0</div></div>
+              <div class="ta-right"><div class="tiny dim">Mark</div><div class="num" style="font-size:11px;margin-top:3px">94,820.0</div></div>
+            </div>
+            <div class="row-between" style="margin-top:10px">
+              <div><div class="tiny dim">Stop</div><div class="num down" style="font-size:11px;margin-top:3px">93,400.0</div></div>
+              <div class="ta-right"><div class="tiny dim">Target</div><div class="num up" style="font-size:11px;margin-top:3px">96,200.0</div></div>
+            </div>
+          </div>
+
+          <div class="side-section">
+            <div class="row-between">
+              <div class="side-title">Trade history</div>
+              <span class="tiny dim">18 filled</span>
+            </div>
+            <div style="margin-top:8px">
+              <div class="trade-item"><span class="dir l">LONG</span><span class="dim">28 Nov</span><span class="px up">+$312.40</span></div>
+              <div class="trade-item"><span class="dir l">LONG</span><span class="dim">24 Nov</span><span class="px down">−$96.20</span></div>
+              <div class="trade-item"><span class="dir l">LONG</span><span class="dim">19 Nov</span><span class="px up">+$428.80</span></div>
+              <div class="trade-item"><span class="dir s">SHORT</span><span class="dim">14 Nov</span><span class="px down">−$61.50</span></div>
+              <div class="trade-item"><span class="dir l">LONG</span><span class="dim">09 Nov</span><span class="px up">+$274.10</span></div>
+              <div class="trade-item"><span class="dir l">LONG</span><span class="dim">03 Nov</span><span class="px up">+$186.60</span></div>
+            </div>
+          </div>
+
+          <div class="side-section" style="border-bottom:0">
+            <div class="side-title">Recent sessions</div>
+            <div class="mini-stat"><span class="k">BTC · 4H · Nov–Dec</span><span class="v up">+14.8%</span></div>
+            <div class="mini-stat"><span class="k">BTC · 4H · Jan–Jun</span><span class="v up">+11.2%</span></div>
+            <div class="mini-stat"><span class="k">ETH · 4H · Jul–Dec</span><span class="v down">−2.1%</span></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

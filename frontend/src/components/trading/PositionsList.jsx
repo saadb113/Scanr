@@ -24,6 +24,7 @@ export default function PositionsList({
   onModify,
   onCountChange,
   onClosed,
+  onBeforeClose,
 }) {
   const { confirm } = useConfirm();
   const [state, setState] = useState({ loading: true, error: null, positions: [], spotCoins: [] });
@@ -76,6 +77,9 @@ export default function PositionsList({
       tone: 'danger',
     });
     if (!ok) return;
+    // Let the terminal grab the chart for the journal's exit screenshot while
+    // the position is still on screen.
+    try { onBeforeClose?.({ symbol: sym, side, qty, label }); } catch { /* journaling is best-effort */ }
     if (exchange === 'binance') {
       try {
         const res = await api.post('/api/binance/terminal/close', { symbol: sym });

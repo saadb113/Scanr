@@ -17,7 +17,9 @@ const PRIMARY_LINKS = [
 
 const MORE_LINKS = [
   { to: '/copilot', label: 'Scanr Copilot', icon: 'fa-wand-magic-sparkles' },
+  { to: '/indicators', label: 'Indicator Builder', icon: 'fa-chart-line' },
   { to: '/bots', label: 'Bots', icon: 'fa-robot' },
+  { to: '/journal', label: 'Journal', icon: 'fa-book-open' },
   { to: '/challenge', label: 'Challenges', icon: 'fa-trophy' },
   { to: '/settings', label: 'Settings', icon: 'fa-gear' },
 ];
@@ -27,6 +29,7 @@ const PALETTE_ACTIONS = [
   { label: 'Open Settings', icon: 'fa-gear', to: '/settings' },
   { label: 'Ask Scanr Copilot', icon: 'fa-wand-magic-sparkles', to: '/copilot' },
   { label: 'Build a strategy', icon: 'fa-diagram-project', to: '/strategy' },
+  { label: 'Build an indicator', icon: 'fa-chart-line', to: '/indicators' },
   { label: 'Backtest a strategy', icon: 'fa-clock-rotate-left', to: '/backtest' },
 ];
 

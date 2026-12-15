@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Strategy Builder V2 — Scanr</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <link rel="stylesheet" href="strategy-builder.css" />
+  <link rel="stylesheet" href="strategy-builder-v2.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="app-rail" aria-label="Primary navigation">
+      <a class="rail-logo" href="#" aria-label="Scanr home">S</a>
+      <nav class="rail-nav">
+        <a class="rail-link" href="dashboard.html" title="Dashboard"><i class="fa-solid fa-gauge"></i><span>Dashboard</span></a>
+        <a class="rail-link" href="scanner.html" title="Scanner"><i class="fa-solid fa-magnifying-glass-chart"></i><span>Scanner</span></a>
+        <a class="rail-link" href="trading-terminal.html" title="Trading Terminal"><i class="fa-solid fa-bolt"></i><span>Trading Terminal</span></a>
+        <a class="rail-link active" href="strategies.html" title="Strategies"><i class="fa-solid fa-diagram-project"></i><span>Strategies</span></a>
+        <a class="rail-link" href="backtesting.html" title="Backtesting"><i class="fa-solid fa-clock-rotate-left"></i><span>Backtesting</span></a>
+        <a class="rail-link" href="#" title="Bots"><i class="fa-solid fa-robot"></i><span>Bots</span><em>Soon</em></a>
+        <a class="rail-link" href="#" title="Setups"><i class="fa-solid fa-crosshairs"></i><span>Setups</span></a>
+        <a class="rail-link" href="#" title="Calendar"><i class="fa-solid fa-calendar-days"></i><span>Calendar</span></a>
+      </nav>
+      <div class="rail-bottom">
+        <a class="rail-link" href="#" title="Settings"><i class="fa-solid fa-gear"></i><span>Settings</span></a>
+        <div class="rail-avatar">A</div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="app-topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="backBtn" type="button" title="Back to strategies"><i class="fa-solid fa-arrow-left"></i></button>
+          <div class="breadcrumbs">
+            <span>Strategies</span>
+            <i class="fa-solid fa-chevron-right"></i>
+            <strong>Strategy Builder V2</strong>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="switch-strategy">
+            <i class="fa-solid fa-layer-group"></i>
+            <select id="switchStrategy" aria-label="Switch strategy">
+              <option>RSI Mean Reversion · SOL</option>
+              <option>MACD Trend Rider · ETH</option>
+              <option>Breakout Hunter · BTC</option>
+            </select>
+            <i class="fa-solid fa-chevron-down"></i>
+          </div>
+          <span class="save-state" id="saveState"><i class="fa-solid fa-cloud-check"></i> Saved</span>
+          <button class="icon-btn" type="button" title="Notifications"><i class="fa-regular fa-bell"></i></button>
+          <button class="icon-btn" type="button" title="Help"><i class="fa-regular fa-circle-question"></i></button>
+          <div class="avatar" title="Admin">A</div>
+        </div>
+      </header>
+
+      <main class="builder v2-builder">
+        <section class="builder-toolbar">
+          <div class="strategy-name-wrap">
+            <div class="name-input-wrap">
+              <input id="strategyName" value="RSI Mean Reversion · SOL" aria-label="Strategy name" />
+              <button class="name-edit" type="button" title="Rename"><i class="fa-solid fa-pen"></i></button>
+            </div>
+            <span class="draft-pill"><i></i> Draft</span>
+          </div>
+          <div class="builder-actions">
+            <a class="btn compact ghost" href="strategy-builder.html"><i class="fa-solid fa-layer-group"></i> Block Builder</a>
+            <button class="btn compact ghost" id="autoLayoutBtn" type="button"><i class="fa-solid fa-wand-magic-sparkles"></i> Auto layout</button>
+            <button class="btn compact soft" id="testRunBtn" type="button"><i class="fa-solid fa-play"></i> Test run</button>
+            <button class="btn compact ghost" id="backtestBtn" type="button"><i class="fa-solid fa-flask"></i> Backtest</button>
+            <button class="btn compact primary" id="saveBtn" type="button"><i class="fa-solid fa-floppy-disk"></i> Save</button>
+          </div>
+        </section>
+
+        <section class="workflow-shell">
+          <aside class="node-library">
+            <div class="node-library-head">
+              <div>
+                <span class="eyebrow">NODE LIBRARY</span>
+                <h2>Add a node</h2>
+              </div>
+              <span class="library-count" id="libraryCount">0</span>
+            </div>
+            <div class="search-box">
+              <i class="fa-solid fa-magnifying-glass"></i>
+              <input id="nodeSearch" type="search" placeholder="Search nodes…" aria-label="Search nodes" />
+              <kbd>/</kbd>
+            </div>
+            <div class="category-filter" id="nodeCategories"></div>
+            <div class="node-library-body" id="nodeLibrary"></div>
+            <div class="library-foot">
+              <i class="fa-regular fa-lightbulb"></i>
+              <span>Drag a node onto the canvas, or click to add it at the center.</span>
+            </div>
+          </aside>
+
+          <section class="canvas-panel v2-canvas-panel">
+            <div class="canvas-toolbar">
+              <div class="canvas-title">
+                <span class="canvas-dot"></span>
+                <strong>Workflow canvas</strong>
+                <span class="canvas-sub">Drag to pan · Scroll to zoom · Drag ports to connect</span>
+              </div>
+              <div class="canvas-tools">
+                <button class="tool-btn" id="addNodeBtn" type="button" title="Add node"><i class="fa-solid fa-plus"></i></button>
+                <button class="tool-btn" id="undoBtn" type="button" title="Undo"><i class="fa-solid fa-rotate-left"></i></button>
+                <button class="tool-btn" id="redoBtn" type="button" title="Redo"><i class="fa-solid fa-rotate-right"></i></button>
+                <button class="tool-btn" id="clearBtn" type="button" title="Clear canvas"><i class="fa-regular fa-trash-can"></i></button>
+              </div>
+            </div>
+
+            <div class="canvas-viewport" id="canvasViewport">
+              <div class="canvas-world" id="canvasWorld">
+                <svg class="edge-layer" id="edgeLayer" width="4000" height="3000" viewBox="0 0 4000 3000" aria-hidden="true">
+                  <defs>
+                    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#6ea2fb"></path></marker>
+                    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4a86f0"></path></marker>
+                    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#22c585"></path></marker>
+                    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f0a93d"></path></marker>
+                    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#a579f5"></path></marker>
+                    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#38bdf8"></path></marker>
+                  </defs>
+                  <g id="edgeGroup"></g>
+                  <path id="tempEdge" class="temp-edge" d=""></path>
+                </svg>
+                <div class="node-layer" id="nodeLayer"></div>
+              </div>
+
+              <div class="canvas-controls">
+                <button class="control-btn" id="zoomOutBtn" type="button" title="Zoom out"><i class="fa-solid fa-minus"></i></button>
+                <button class="control-btn zoom-label" id="zoomLabel" type="button" title="Reset zoom">100%</button>
+                <button class="control-btn" id="zoomInBtn" type="button" title="Zoom in"><i class="fa-solid fa-plus"></i></button>
+                <span class="control-divider"></span>
+                <button class="control-btn" id="fitBtn" type="button" title="Fit view"><i class="fa-solid fa-expand"></i></button>
+              </div>
+
+              <div class="minimap" id="minimap" title="Click to navigate">
+                <div class="minimap-inner" id="minimapInner"></div>
+              </div>
+
+              <div class="canvas-empty-hint" id="emptyHint">
+                <i class="fa-solid fa-arrow-down-wide-short"></i>
+                <strong>Drag a node from the library</strong>
+                <span>Or click a node to place it at the center of the canvas.</span>
+              </div>
+            </div>
+
+            <div class="canvas-status">
+              <span><i class="fa-solid fa-circle-check"></i> <strong id="canvasStatusText">All nodes connected</strong></span>
+              <span><i class="fa-solid fa-layer-group"></i> <b id="nodeCount">0</b> nodes · <b id="edgeCount">0</b> links</span>
+              <span><i class="fa-solid fa-keyboard"></i> Space + drag to pan · Delete to remove</span>
+            </div>
+          </section>
+
+          <aside class="node-inspector" id="nodeInspector"></aside>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Add node modal -->
+  <div class="modal-backdrop" id="nodePickerModal" aria-hidden="true">
+    <div class="modal-card compact" role="dialog" aria-modal="true" aria-labelledby="nodePickerTitle">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon tone-blue"><i class="fa-solid fa-plus"></i></span>
+          <div>
+            <span class="eyebrow">NODE PICKER</span>
+            <h2 id="nodePickerTitle">Add a node</h2>
+          </div>
+        </div>
+        <button class="icon-btn modal-close" type="button" data-close="nodePickerModal" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </header>
+      <div class="modal-body">
+        <div class="search-box picker-search">
+          <i class="fa-solid fa-magnifying-glass"></i>
+          <input id="nodePickerSearch" type="search" placeholder="Search nodes…" />
+        </div>
+        <div class="picker-list" id="nodePickerList"></div>
+      </div>
+      <footer class="modal-foot">
+        <span class="foot-hint"><i class="fa-regular fa-lightbulb"></i> Click a node to add it to the canvas center.</span>
+        <button class="btn ghost" type="button" data-close="nodePickerModal">Cancel</button>
+      </footer>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+  <script src="strategy-builder-v2.js"></script>
+</body>
+</html>
+
+

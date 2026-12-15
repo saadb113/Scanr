@@ -22,12 +22,17 @@ const {
 const autopilot      = require('./autopilot');
 const dayAgent       = require('./dayAgent');
 const strategyRoutes = require('./strategy_routes');
+const indicatorRoutes = require('./indicator_routes');
+const journalRoutes = require('./journal_routes');
+const journalSync  = require('./journal_sync');
+const journalBot   = require('./journal_bot');
 const backtestRoutes = require('./backtest_routes');
 const strategyBacktestRoutes = require('./strategyBacktestRoutes');
 const strategyBot    = require('./strategyBot');
 const tradingViewWebhook = require('./tradingViewWebhook');
 const binanceApi     = require('./binance');
 const credentials    = require('./utils/credentials');
+const { MongoSessionStore, ensureSessionIndexes } = require('./utils/sessionStore');
 const { sendDiscordAlert, orderSummaryEmbed, priceAlertEmbed } = require('./discordNotifier');
 const { sendTelegramMessage, orderSummaryText, priceAlertText } = require('./telegramNotifier');
 const { testAIProvider }                                    = require('./aiAnalysis');
@@ -83,6 +88,9 @@ const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true'
     || (IS_PRODUCTION && process.env.COOKIE_SECURE !== 'false');
 const COOKIE_SAME_SITE = process.env.COOKIE_SAMESITE || (IS_PRODUCTION ? 'none' : 'lax');
 const sessionMW = session({
+    // Persist logins in MongoDB so a backend restart (nodemon, deploy, crash)
+    // does not sign everyone out.
+    store:             new MongoSessionStore(),
     secret:            process.env.SESSION_SECRET || 'monty-fallback-secret',
     resave:            false,
     saveUninitialized: false,
@@ -105,6 +113,7 @@ io.on('connection', socket => {
     if (uid) socket.join(uid);
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+app.use('/uploads', express.static(path.join(__dirname, 'uploads'), { index: false }));
 
 // ── helper: upsert single-user doc ────────────────────────────────────────
 async function upsert(Model, update, uid) {
@@ -634,7 +643,9 @@ app.post('/api/webhook/tradingview/:token', tradingViewWebhook.handleAlert);
 //  ALL OTHER /api/* ROUTES REQUIRE ACTIVE AUTH
 // ═══════════════════════════════════════════════════════════════
 app.use('/api/', requireActiveAuth);
+app.use('/api/indicators', indicatorRoutes);
 app.use('/api/strategy', strategyRoutes);
+app.use('/api/journal', journalRoutes);
 app.use('/api/backtest/strategy', strategyBacktestRoutes);
 app.use('/api/backtest', backtestRoutes);
 
@@ -1497,6 +1508,9 @@ app.post('/api/binance/terminal/order', async (req, res) => {
         }
 
         res.json({ ok: true, orderId: entry.orderId, qty: finalQty, price: entryPrice, sl, tp, protection: protection.length });
+        // The terminal journals this order right after it gets the response;
+        // pick up the exchange's real average fill price and SL/TP shortly after.
+        setTimeout(() => { journalSync.syncUserJournal(req.appUserId).catch(() => {}); }, 3000);
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
@@ -1507,6 +1521,9 @@ app.post('/api/binance/terminal/close', async (req, res) => {
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
         const order = await binanceTerminalClose(store, symbol);
         res.json({ ok: true, order });
+        // Close the matching journal entry once the market order has filled.
+        setTimeout(() => { journalSync.syncUserJournal(req.appUserId, { symbol }).catch(() => {}); }, 1800);
+        setTimeout(() => { journalSync.syncUserJournal(req.appUserId, { symbol }).catch(() => {}); }, 6000);
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
@@ -2879,6 +2896,16 @@ app.post('/api/ai/chat', requireActiveAuth, async (req, res) => {
 //  via `npm run build` in frontend/), serve it with an SPA fallback so
 //  React Router can resolve client-side routes too.
 // ═══════════════════════════════════════════════════════════════
+// Body-parser and other middleware errors come back as JSON (not an HTML
+// error page) so the UI can show a readable message — for example a journal
+// screenshot that is over the 4 MB request limit.
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err?.type === 'entity.too.large') return res.status(413).json({ ok: false, error: 'That file is too large. Use a screenshot under 3 MB.' });
+    if (err?.type === 'entity.parse.failed') return res.status(400).json({ ok: false, error: 'Request body is not valid JSON.' });
+    return res.status(err?.status || 500).json({ ok: false, error: err?.message || 'Server error.' });
+});
+
 const REACT_BUILD = path.join(__dirname, 'public-react');
 const REACT_INDEX = path.join(REACT_BUILD, 'index.html');
 const hasReactBuild = fs.existsSync(REACT_INDEX);
@@ -2948,6 +2975,7 @@ async function checkPriceAlerts() {
 
 connectDB()
     .then(async () => {
+        await ensureSessionIndexes();
         // Drop stale singleton_1 index from AppSettings (leftover from old schema)
         try { await AppSettings.collection.dropIndex('singleton_1'); } catch (_) {}
         await createAdminIfNeeded();
@@ -2984,6 +3012,12 @@ connectDB()
             setInterval(reconcileBotTrades, 60000);
         }
         setInterval(checkPriceAlerts, 30000);
+        // Auto-journaled terminal trades: refresh open entries and close them
+        // with the exchange's real exit fill, P&L and exit chart context.
+        journalSync.startJournalSync(15000);
+        // Strategy-bot trades land in the journal the same way, with entry and
+        // exit chart context drawn as screenshots by the journal page.
+        journalBot.startBotJournalSync(15000);
     })
     .catch(err => {
         console.error('Failed to connect to MongoDB:', err.message);

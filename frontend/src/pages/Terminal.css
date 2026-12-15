@@ -300,6 +300,21 @@
 .term-chart-ind-menu > button.active { color: var(--text-primary); }
 .term-chart-ind-menu > button .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
 .term-chart-ind-menu > button .fa-check { margin-left: auto; color: var(--accent-300); font-size: 9px; }
+.term-chart-ind-menu {
+  max-height: 420px;
+  overflow-y: auto;
+}
+.term-chart-ind-custom-head {
+  margin-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 9px;
+}
+.term-chart-ind-custom-head span {
+  color: var(--text-disabled);
+  font-size: 8.5px;
+  letter-spacing: 0;
+  text-transform: none;
+}
 .term-chart-legend .ind { color: var(--text-tertiary); }
 .term-chart-legend .ind::before {
   content: ''; display: inline-block; width: 10px; height: 2px;
