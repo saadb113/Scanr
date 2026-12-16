@@ -20,6 +20,7 @@ import Admin from './pages/admin/Admin';
 import Settings from './pages/settings/Settings';
 import Strategy from './pages/Strategy';
 import IndicatorBuilder from './pages/IndicatorBuilder';
+import EconomicCalendar from './pages/EconomicCalendar';
 import Strategies from './pages/Strategies';
 import Bots from './pages/Bots';
 import Journal from './pages/Journal';
@@ -148,6 +149,14 @@ export default function App() {
             element={
               <ProtectedRoute>
                 <IndicatorBuilder />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/economic-calendar"
+            element={
+              <ProtectedRoute>
+                <EconomicCalendar />
               </ProtectedRoute>
             }
           />

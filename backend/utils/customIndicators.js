@@ -87,8 +87,6 @@ const BLOCK_DEFS = {
       numParam('k', '%K Period', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['Stochastic'] }),
       numParam('d', '%D Period', { default: 3, min: 1, max: 100, int: true, showFor: ['Stochastic'] }),
       numParam('tenkan', 'Tenkan Period', { default: 9, min: 1, max: 200, int: true, showFor: ['Ichimoku'] }),
-      numParam('kijun', 'Kijun Period', { default: 26, min: 1, max: 200, int: true, showFor: ['Ichimoku'] }),
-      numParam('senkouB', 'Senkou B Period', { default: 52, min: 1, max: 400, int: true, showFor: ['Ichimoku'] }),
     ],
     summary: (p) => {
       const ind = p?.indicator || 'RSI';
@@ -96,7 +94,7 @@ const BLOCK_DEFS = {
       if (ind === 'BB') return `BB(${p?.period ?? 20},${p?.mult ?? 2})`;
       if (ind === 'Stochastic') return `Stochastic(${p?.k ?? 14},${p?.d ?? 3})`;
       if (ind === 'Supertrend') return `Supertrend(${p?.period ?? 10},${p?.mult ?? 3})`;
-      if (ind === 'Ichimoku') return `Ichimoku(${p?.tenkan ?? 9},${p?.kijun ?? 26},${p?.senkouB ?? 52})`;
+      if (ind === 'Ichimoku') return `Ichimoku Tenkan(${p?.tenkan ?? 9})`;
       if (ind === 'OBV') return 'OBV';
       return `${ind}(${p?.period ?? 14})`;
     },
@@ -131,7 +129,7 @@ const BLOCK_DEFS = {
   HMA: {
     label: 'Hull Moving Average', icon: 'fa-solid fa-chart-line', category: 'SMOOTHING',
     inputs: ['input'], defaults: { period: 9 },
-    params: [numParam('period', 'Period', { default: 9, int: true })],
+    params: [numParam('period', 'Period', { default: 9, int: true, min: 2 })],
     summary: (p) => `HMA(${p?.period ?? 9})`,
   },
   SMOOTH: {
@@ -274,7 +272,7 @@ const BLOCK_DEFS = {
   SLOPE: {
     label: 'Derivative / Slope over N bars', icon: 'fa-solid fa-arrow-trend-up', category: 'MOMENTUM',
     inputs: ['input'], defaults: { period: 5 },
-    params: [numParam('period', 'Period', { default: 5, int: true })],
+    params: [numParam('period', 'Period', { default: 5, int: true, min: 2 })],
     summary: (p) => `Slope(${p?.period ?? 5})`,
   },
 
@@ -451,6 +449,13 @@ function validateSteps(steps) {
         if (!allowed.includes(v)) addIssue(step.id, p.key, `${stepLabel(index, step)}: invalid choice for "${p.label}".`);
       }
     }
+    if (step.type === 'CLAMP') {
+      const lo = Number(params.min);
+      const hi = Number(params.max);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && lo > hi) {
+        addIssue(step.id, 'min', `${stepLabel(index, step)}: "Min" must be ≤ "Max".`);
+      }
+    }
     // References
     const inputs = step.inputs || {};
     const req = requiredInputKeys(step);
@@ -532,23 +537,49 @@ function smaSeries(values, period) {
   return out;
 }
 
+// Pine Script ta.ema semantics: the first non-na source value seeds the
+// average (alpha = 2 / (length + 1)). na values are skipped, the average
+// carries on across them and the na bar itself stays null.
 function emaSeries(values, period) {
   const out = new Array(values.length).fill(null);
-  if (period <= 0) return values.slice();
-  const k = 2 / (period + 1);
+  const p = Math.max(1, Math.round(Number(period) || 14));
+  if (p === 1) {
+    for (let i = 0; i < values.length; i += 1) out[i] = values[i] == null ? null : values[i];
+    return out;
+  }
+  const k = 2 / (p + 1);
   let prev = null;
-  let seed = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (v == null) { out[i] = null; continue; }
+    prev = prev == null ? v : v * k + prev * (1 - k);
+    out[i] = prev;
+  }
+  return out;
+}
+
+// Pine Script ta.rma semantics (Wilder's smoothing, alpha = 1 / length):
+// the average is seeded with the SMA of the first `length` non-na values and
+// na values are ignored (the previous average carries on, na bars stay null).
+function rmaSeries(values, period) {
+  const out = new Array(values.length).fill(null);
+  const p = Math.max(1, Math.round(Number(period) || 14));
+  const alpha = 1 / p;
+  let prev = null;
+  let count = 0;
+  let seedSum = 0;
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
     if (v == null) { out[i] = null; continue; }
     if (prev == null) {
-      seed.push(v);
-      if (seed.length === period) {
-        prev = seed.reduce((s, x) => s + x, 0) / period;
+      seedSum += v;
+      count += 1;
+      if (count === p) {
+        prev = seedSum / p;
         out[i] = prev;
       }
     } else {
-      prev = v * k + prev * (1 - k);
+      prev = alpha * v + (1 - alpha) * prev;
       out[i] = prev;
     }
   }
@@ -574,10 +605,13 @@ function wmaSeries(values, period) {
 }
 
 function hmaSeries(values, period) {
-  const half = Math.max(1, Math.round(period / 2));
-  const sqrtP = Math.max(1, Math.round(Math.sqrt(period)));
+  // Pine's ta.hma uses integer division for the half length (9 -> 4) and
+  // math.round for the square-root length.
+  const p = Math.max(2, Math.round(Number(period) || 9));
+  const half = Math.max(1, Math.floor(p / 2));
+  const sqrtP = Math.max(1, Math.round(Math.sqrt(p)));
   const wmaHalf = wmaSeries(values, half);
-  const wmaFull = wmaSeries(values, period);
+  const wmaFull = wmaSeries(values, p);
   const raw = new Array(values.length).fill(null);
   for (let i = 0; i < values.length; i += 1) {
     if (wmaHalf[i] != null && wmaFull[i] != null) raw[i] = 2 * wmaHalf[i] - wmaFull[i];
@@ -599,25 +633,27 @@ function rollingWindow(values, period, reducer) {
   return out;
 }
 
+// Wilder's RSI exactly as Pine's ta.rsi: rma(gain) / rma(loss) where the
+// changes are measured against the previous valid value.
 function rsiSeries(values, period) {
   const out = new Array(values.length).fill(null);
-  if (values.length <= period) return out;
-  let gains = 0;
-  let losses = 0;
-  for (let i = 1; i <= period; i += 1) {
+  const p = Math.max(1, Math.round(Number(period) || 14));
+  const gains = new Array(values.length).fill(null);
+  const losses = new Array(values.length).fill(null);
+  for (let i = 1; i < values.length; i += 1) {
+    if (values[i] == null || values[i - 1] == null) continue;
     const diff = values[i] - values[i - 1];
-    if (diff >= 0) gains += diff; else losses -= diff;
+    gains[i] = diff > 0 ? diff : 0;
+    losses[i] = diff < 0 ? -diff : 0;
   }
-  let avgGain = gains / period;
-  let avgLoss = losses / period;
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
-  for (let i = period + 1; i < values.length; i += 1) {
-    const diff = values[i] - values[i - 1];
-    const gain = diff > 0 ? diff : 0;
-    const loss = diff < 0 ? -diff : 0;
-    avgGain = (avgGain * (period - 1) + gain) / period;
-    avgLoss = (avgLoss * (period - 1) + loss) / period;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  const avgGain = rmaSeries(gains, p);
+  const avgLoss = rmaSeries(losses, p);
+  for (let i = 0; i < values.length; i += 1) {
+    const g = avgGain[i];
+    const l = avgLoss[i];
+    if (g == null || l == null) continue;
+    if (l < 1e-12) out[i] = g < 1e-12 ? null : 100;
+    else out[i] = 100 - 100 / (1 + g / l);
   }
   return out;
 }
@@ -646,8 +682,8 @@ function builtInSeries(indicator, candles, params) {
     case 'SMA': return smaSeries(closes, period);
     case 'EMA': return emaSeries(closes, period);
     case 'ATR': {
-      const tr = trueRangeSeries(candles);
-      return emaSeries(tr, period);
+      // ta.atr = RMA (Wilder, alpha 1/length, SMA-seeded) of true range.
+      return rmaSeries(trueRangeSeries(candles), period);
     }
     case 'MACD': {
       const fast = Math.max(1, Math.round(Number(params.fast) || 12));
@@ -677,13 +713,16 @@ function builtInSeries(indicator, candles, params) {
         let hi = -Infinity;
         let lo = Infinity;
         for (let j = i - kP + 1; j <= i; j += 1) { hi = Math.max(hi, highs[j]); lo = Math.min(lo, lows[j]); }
-        raw[i] = hi === lo ? 50 : ((closes[i] - lo) / (hi - lo)) * 100;
+        // Pine's ta.stoch divides by (highest - lowest); a flat window is na.
+        raw[i] = hi === lo ? null : ((closes[i] - lo) / (hi - lo)) * 100;
       }
       return smaSeries(raw, dP);
     }
     case 'ADX': {
-      const tr = trueRangeSeries(candles);
-      const atr = emaSeries(tr, period);
+      // Same algorithm as Pine's ta.dmi(period, period).get(2) (ADX output):
+      // RMA-smoothed +DM / -DM divided by RMA-smoothed true range gives DI+/DI-,
+      // then DX is RMA-smoothed for the ADX line.
+      const atr = rmaSeries(trueRangeSeries(candles), period);
       const plusDM = new Array(n).fill(null);
       const minusDM = new Array(n).fill(null);
       for (let i = 1; i < n; i += 1) {
@@ -692,34 +731,53 @@ function builtInSeries(indicator, candles, params) {
         plusDM[i] = up > down && up > 0 ? up : 0;
         minusDM[i] = down > up && down > 0 ? down : 0;
       }
-      const pdi = new Array(n).fill(null);
-      const mdi = new Array(n).fill(null);
+      const smoothPlus = rmaSeries(plusDM, period);
+      const smoothMinus = rmaSeries(minusDM, period);
+      const dx = new Array(n).fill(null);
       for (let i = 0; i < n; i += 1) {
-        if (atr[i] && atr[i] > 0 && plusDM[i] != null && minusDM[i] != null) {
-          pdi[i] = (plusDM[i] / atr[i]) * 100;
-          mdi[i] = (minusDM[i] / atr[i]) * 100;
-        }
+        if (atr[i] == null || !(atr[i] > 0) || smoothPlus[i] == null || smoothMinus[i] == null) continue;
+        const pdi = (smoothPlus[i] / atr[i]) * 100;
+        const mdi = (smoothMinus[i] / atr[i]) * 100;
+        const sum = pdi + mdi;
+        dx[i] = sum === 0 ? 0 : (Math.abs(pdi - mdi) / sum) * 100;
       }
-      const dx = pdi.map((p, i) => (p != null && mdi[i] != null && p + mdi[i] !== 0 ? (Math.abs(p - mdi[i]) / (p + mdi[i])) * 100 : null));
-      return emaSeries(dx, period);
+      return rmaSeries(dx, period);
     }
     case 'Supertrend': {
+      // Mirrors TradingView's ta.supertrend(factor, atrPeriod): ATR is an RMA,
+      // bands ratchet unless the previous close breaks them, and the trend only
+      // flips when the close crosses the opposite band.
       const mult = Number(params.mult) || 3;
-      const atr = emaSeries(trueRangeSeries(candles), period);
+      const atr = rmaSeries(trueRangeSeries(candles), period);
       const out = new Array(n).fill(null);
-      let upper = null;
-      let lower = null;
-      let dir = 1;
+      let upperBand = null;
+      let lowerBand = null;
+      let superTrend = null;
+      let started = false;
       for (let i = 0; i < n; i += 1) {
         if (atr[i] == null) continue;
-        const hl2 = (highs[i] + lows[i]) / 2;
-        const up = hl2 + mult * atr[i];
-        const lo = hl2 - mult * atr[i];
-        upper = upper == null ? up : (up < upper || closes[i - 1] < upper ? up : upper);
-        lower = lower == null ? lo : (lo > lower || closes[i - 1] > lower ? lo : lower);
-        if (closes[i] > upper) dir = 1;
-        else if (closes[i] < lower) dir = -1;
-        out[i] = dir === 1 ? lower : upper;
+        const src = (highs[i] + lows[i]) / 2;
+        const rawUpper = src + mult * atr[i];
+        const rawLower = src - mult * atr[i];
+        const prevUpper = upperBand == null ? 0 : upperBand;
+        const prevLower = lowerBand == null ? 0 : lowerBand;
+        const prevClose = i > 0 ? closes[i - 1] : null;
+        lowerBand = rawLower > prevLower || (prevClose != null && prevClose < prevLower) ? rawLower : prevLower;
+        upperBand = rawUpper < prevUpper || (prevClose != null && prevClose > prevUpper) ? rawUpper : prevUpper;
+        // TV's direction: 1 = down (plot upper band), -1 = up (plot lower band).
+        let dir;
+        if (!started) {
+          // na(atr[1]) on the first ATR-valid bar -> TV starts in the down
+          // direction (upper band).
+          dir = 1;
+        } else if (superTrend === prevUpper) {
+          dir = closes[i] > upperBand ? -1 : 1;
+        } else {
+          dir = closes[i] < lowerBand ? 1 : -1;
+        }
+        superTrend = dir === -1 ? lowerBand : upperBand;
+        out[i] = superTrend;
+        started = true;
       }
       return out;
     }
@@ -733,6 +791,7 @@ function builtInSeries(indicator, candles, params) {
       return midRange(tenkan);
     }
     case 'VWAP': {
+      // Rolling VWAP over the last `period` bars (0 until a full window exists).
       const p = Math.max(1, Math.round(Number(params.period) || 20));
       const out = new Array(n).fill(null);
       let pv = 0; let vol = 0;
@@ -741,7 +800,7 @@ function builtInSeries(indicator, candles, params) {
         pv += tp * volumes[i];
         vol += volumes[i];
         if (i >= p) { const j = i - p; const tpJ = (highs[j] + lows[j] + closes[j]) / 3; pv -= tpJ * volumes[j]; vol -= volumes[j]; }
-        if (vol > 0) out[i] = pv / vol;
+        if (i >= p - 1 && vol > 0) out[i] = pv / vol;
       }
       return out;
     }
@@ -763,9 +822,11 @@ function builtInSeries(indicator, candles, params) {
         let pos = 0; let neg = 0;
         for (let j = i - period + 1; j <= i; j += 1) {
           const flow = tp[j] * volumes[j];
-          if (tp[j] >= tp[j - 1]) pos += flow; else neg += flow;
+          // Matches ta.mfi: unchanged typical price counts toward neither side.
+          if (tp[j] > tp[j - 1]) pos += flow; else if (tp[j] < tp[j - 1]) neg += flow;
         }
-        out[i] = neg === 0 ? 100 : 100 - 100 / (1 + pos / neg);
+        if (neg === 0) out[i] = pos === 0 ? null : 100;
+        else out[i] = 100 - 100 / (1 + pos / neg);
       }
       return out;
     }
@@ -1100,11 +1161,37 @@ function computeIndicator(def, candles, options = {}) {
 
 const cache = new Map();
 
+function fingerprintParts(parts) {
+  let h = 2166136261;
+  for (const part of parts) {
+    const s = String(part ?? '');
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= 31;
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 function cacheKey(def, candles, suffix = '') {
   const first = candles?.[0]?.time || 0;
   const last = candles?.[candles.length - 1]?.time || 0;
   const stamp = def?._id ? `${def._id}:${def.updatedAt || ''}` : 'inline';
-  return `${stamp}|${candles?.length || 0}|${first}|${last}|${suffix}`;
+  // The definition and the actual prices are part of the key: two symbols
+  // share identical candle timestamps/lengths and two inline definitions share
+  // the "inline" stamp, so neither may collide in the cache.
+  const stepsFp = fingerprintParts([JSON.stringify(def?.steps || [])]);
+  let closeSum = 0;
+  let volSum = 0;
+  for (const c of candles || []) { closeSum += Number(c?.close) || 0; volSum += Number(c?.volume) || 0; }
+  const priceFp = fingerprintParts([
+    candles?.[0]?.close, candles?.[candles.length - 1]?.close,
+    candles?.[Math.floor((candles?.length || 1) / 2)]?.close,
+    closeSum.toFixed(8), volSum.toFixed(8),
+  ]);
+  return `${stamp}|${stepsFp}|${candles?.length || 0}|${first}|${last}|${priceFp}|${suffix}`;
 }
 
 function computeIndicatorCached(def, candles, options = {}) {
@@ -1155,62 +1242,130 @@ function pineSeriesVar(id, index) {
   return `s${index + 1}_${String(id || 'x').replace(/[^a-zA-Z0-9_]/g, '')}`;
 }
 
+function pineStr(value) {
+  return `"${String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\\/g, '/').replace(/"/g, "'")}"`;
+}
+
+function pineNumber(value, fallback = 0) {
+  const n = Number(value);
+  return String(Number.isFinite(n) ? n : fallback);
+}
+
+function pineColor(value, fallback = '#8b7cff') {
+  const m = String(value || '').trim().match(/^#([0-9a-fA-F]{6})$/);
+  return `#${(m ? m[1] : fallback.slice(1)).toLowerCase()}`;
+}
+
 function generatePine(def) {
-  const name = String(def?.name || 'Custom Indicator').replace(/"/g, "'");
+  const name = String(def?.name || 'Custom Indicator').replace(/[\r\n]+/g, ' ').replace(/"/g, "'");
   const steps = Array.isArray(def?.steps) ? def.steps : [];
   const validation = validateSteps(steps);
   if (!validation.ok) return `// Invalid indicator definition:\n// ${validation.errors.join('\n// ')}`;
+
+  // Shift-ahead reads future bars. Pine Script cannot reference future bars on
+  // the same timeframe, so this research-only block cannot be exported.
+  const lookAhead = steps.find((s) => s.type === 'SHIFT_AHEAD');
+  if (lookAhead) {
+    return [
+      '//@version=6',
+      `indicator(${pineStr(name)}, overlay=true)`,
+      `// Scanr note: this pipeline uses "Value N bars ahead (Research only)" (Step ${steps.indexOf(lookAhead) + 1}).`,
+      '// Pine Script cannot read future bars, so this research-only pipeline is preview-only in Scanr',
+      '// and cannot be exported to TradingView. Remove the look-ahead block to export it.',
+      'plot(na, "Look-ahead block is research-only and not exportable")',
+    ].join('\n');
+  }
+
   const outputStep = steps[steps.length - 1];
   const outParams = activeParams(outputStep);
-  const overlay = outParams.style === 'line' || outParams.style === 'band';
-  const lines = [];
-  lines.push('//@version=5');
-  lines.push(`indicator("${name}", overlay=${overlay ? 'true' : 'false'})`);
   const varOf = new Map();
+  const boolOf = new Map();
   const refVar = (id) => varOf.get(id) || 'na';
-  const idxOf = new Map(steps.map((s, i) => [s.id, i]));
+  const body = [];
+  let tmpSeq = 0;
+  const tmpName = (prefix) => `${prefix}_${(tmpSeq += 1)}`;
 
+  // Each step becomes one numeric Pine series. Logic blocks are stored as
+  // 1.0 / 0.0 so they can feed math blocks, comparisons and plots exactly the
+  // way the Scanr engine treats booleans.
   steps.forEach((step, i) => {
+    if (step.type === 'OUTPUT') return;
     const p = activeParams(step);
     const v = pineSeriesVar(step.id, i);
     varOf.set(step.id, v);
-    const a = step.inputs?.a ? refVar(step.inputs.a) : 'na';
-    const b = step.inputs?.b ? refVar(step.inputs.b) : 'na';
-    const x = step.inputs?.input ? refVar(step.inputs.input) : 'na';
+    const a = refVar(step.inputs?.a);
+    const b = refVar(step.inputs?.b);
+    const x = refVar(step.inputs?.input);
     const period = Math.max(1, Math.round(Number(p.period) || 14));
+    let boolResult = false;
     let expr = null;
     switch (step.type) {
-      case 'INPUT':
-        expr = ({
+      case 'INPUT': {
+        const src = ({
           open: 'open', high: 'high', low: 'low', close: 'close', volume: 'volume',
           hl2: 'hl2', hlc3: 'hlc3', ohlc4: 'ohlc4',
         })[p.source] || 'close';
-        lines.push(`${v} = ${expr}`);
+        body.push(`${v} = ${src}`);
+        boolOf.set(step.id, false);
         return;
+      }
       case 'BUILTIN': {
         const ind = p.indicator || 'RSI';
         if (ind === 'RSI') expr = `ta.rsi(close, ${period})`;
         else if (ind === 'SMA') expr = `ta.sma(close, ${period})`;
         else if (ind === 'EMA') expr = `ta.ema(close, ${period})`;
         else if (ind === 'ATR') expr = `ta.atr(${period})`;
-        else if (ind === 'MACD') expr = `(ta.ema(close, ${Math.round(Number(p.fast) || 12)}) - ta.ema(close, ${Math.round(Number(p.slow) || 26)}) - ta.ema(ta.ema(close, ${Math.round(Number(p.fast) || 12)}) - ta.ema(close, ${Math.round(Number(p.slow) || 26)}), ${Math.round(Number(p.signal) || 9)}))`;
-        else if (ind === 'BB') expr = `ta.sma(close, ${Math.round(Number(p.period) || 20)}) + ${Number(p.mult) || 2} * ta.stdev(close, ${Math.round(Number(p.period) || 20)})`;
-        else if (ind === 'Stochastic') expr = `ta.sma(ta.stoch(close, high, low, ${Math.round(Number(p.k) || 14)}), ${Math.round(Number(p.d) || 3)})`;
-        else if (ind === 'ADX') expr = `ta.dmi(${period}, ${period}).get(2)`;
-        else if (ind === 'Supertrend') expr = `ta.supertrend(${Number(p.mult) || 3}, ${period}).get(0)`;
-        else if (ind === 'Ichimoku') expr = `(ta.highest(high, ${Math.round(Number(p.tenkan) || 9)}) + ta.lowest(low, ${Math.round(Number(p.tenkan) || 9)})) / 2`;
-        else if (ind === 'VWAP') expr = `ta.vwap(hlc3)`;
-        else if (ind === 'CCI') expr = `ta.cci(close, ${period})`;
-        else if (ind === 'MFI') expr = `ta.mfi(hlc3, ${period})`;
-        else if (ind === 'OBV') expr = `ta.obv`;
+        else if (ind === 'MACD') {
+          const fast = Math.max(1, Math.round(Number(p.fast) || 12));
+          const slow = Math.max(2, Math.round(Number(p.slow) || 26));
+          const sig = Math.max(1, Math.round(Number(p.signal) || 9));
+          const m = tmpName('macd');
+          body.push(`${m} = ta.ema(close, ${fast}) - ta.ema(close, ${slow})`);
+          expr = `(${m} - ta.ema(${m}, ${sig}))`;
+        } else if (ind === 'BB') {
+          expr = `(ta.sma(close, ${period}) + ${pineNumber(p.mult, 2)} * ta.stdev(close, ${period}))`;
+        } else if (ind === 'Stochastic') {
+          const k = Math.max(1, Math.round(Number(p.k) || 14));
+          const d = Math.max(1, Math.round(Number(p.d) || 3));
+          expr = `ta.sma(ta.stoch(close, high, low, ${k}), ${d})`;
+        } else if (ind === 'ADX') {
+          body.push(`[_, _, ${v}] = ta.dmi(${period}, ${period})`);
+          boolOf.set(step.id, false);
+          return;
+        } else if (ind === 'Supertrend') {
+          body.push(`[${v}, _] = ta.supertrend(${pineNumber(p.mult, 2)}, ${period})`);
+          boolOf.set(step.id, false);
+          return;
+        } else if (ind === 'Ichimoku') {
+          const t = Math.max(1, Math.round(Number(p.tenkan) || 9));
+          expr = `((ta.highest(high, ${t}) + ta.lowest(low, ${t})) / 2)`;
+        } else if (ind === 'VWAP') {
+          expr = `(math.sum(hlc3 * volume, ${period}) / math.sum(volume, ${period}))`;
+        } else if (ind === 'CCI') {
+          expr = `ta.cci(hlc3, ${period})`;
+        } else if (ind === 'MFI') {
+          expr = `ta.mfi(hlc3, ${period})`;
+        } else if (ind === 'OBV') {
+          expr = 'ta.obv';
+        }
         break;
       }
-      case 'CONSTANT': lines.push(`${v} = ${Number(p.value) || 0}`); return;
+      case 'CONSTANT':
+        body.push(`${v} = ${pineNumber(p.value, 0)}`);
+        boolOf.set(step.id, false);
+        return;
       case 'SMA': case 'AVG': expr = `ta.sma(${x}, ${period})`; break;
       case 'EMA': expr = `ta.ema(${x}, ${period})`; break;
       case 'WMA': expr = `ta.wma(${x}, ${period})`; break;
-      case 'HMA': expr = `ta.hma(${x}, ${period})`; break;
-      case 'SMOOTH': expr = `ta.ema(${x}, ${Math.max(1, Math.round(2 / Math.max(0.01, Number(p.alpha) || 0.2) - 1))})`; break;
+      case 'HMA': expr = `ta.hma(${x}, ${Math.max(2, Math.round(Number(p.period) || 9))})`; break;
+      case 'SMOOTH': {
+        const alpha = pineNumber(Math.min(1, Math.max(0.01, Number(p.alpha) || 0.2)), 0.2);
+        const carry = tmpName('smooth');
+        body.push(`var float ${carry} = na`);
+        body.push(`${carry} := na(${x}) ? ${carry} : (na(${carry}) ? ${x} : ${alpha} * ${x} + (1 - ${alpha}) * ${carry})`);
+        expr = `(na(${x}) ? na : ${carry})`;
+        break;
+      }
       case 'HIGHEST': expr = `ta.highest(${x}, ${period})`; break;
       case 'LOWEST': expr = `ta.lowest(${x}, ${period})`; break;
       case 'SUM': expr = `math.sum(${x}, ${period})`; break;
@@ -1219,48 +1374,92 @@ function generatePine(def) {
       case 'ADD': expr = `(${a} + ${b})`; break;
       case 'SUBTRACT': expr = `(${a} - ${b})`; break;
       case 'MULTIPLY': expr = `(${a} * ${b})`; break;
-      case 'DIVIDE': expr = `(${a} / ${b})`; break;
+      case 'DIVIDE': expr = `(math.abs(${b}) < 1e-12 ? na : ${a} / ${b})`; break;
       case 'ABS': expr = `math.abs(${x})`; break;
       case 'MIN': expr = `math.min(${a}, ${b})`; break;
       case 'MAX': expr = `math.max(${a}, ${b})`; break;
-      case 'PCT_CHANGE': expr = `((${a} - ${b}) / ${b} * 100)`; break;
-      case 'SHIFT': expr = `${x}[${Math.round(Number(p.offset) || 1)}]`; break;
-      case 'SHIFT_AHEAD': expr = `${x}[${-Math.round(Number(p.offset) || 1)}]`; break;
-      case 'NORMALIZE': expr = `((${x} - ta.lowest(${x}, ${period})) / math.max(1e-12, ta.highest(${x}, ${period}) - ta.lowest(${x}, ${period})) * 100)`; break;
-      case 'ZSCORE': expr = `((${x} - ta.sma(${x}, ${period})) / math.max(1e-12, ta.stdev(${x}, ${period})))`; break;
-      case 'CLAMP': expr = `math.max(${Number(p.min) || 0}, math.min(${Number(p.max) || 100}, ${x}))`; break;
-      case 'ROC': expr = `ta.roc(${x}, ${period})`; break;
-      case 'MOMENTUM': expr = `ta.mom(${x}, ${period})`; break;
-      case 'SLOPE': expr = `(ta.linreg(${x}, ${Math.max(2, period)}, 0) - ta.linreg(${x}, ${Math.max(2, period)}, 1))`; break;
-      case 'CROSS_ABOVE': expr = `ta.crossover(${a}, ${b})`; break;
-      case 'CROSS_BELOW': expr = `ta.crossunder(${a}, ${b})`; break;
-      case 'GREATER_THAN': expr = `(${a} > ${b})`; break;
-      case 'LESS_THAN': expr = `(${a} < ${b})`; break;
-      case 'EQUALS': expr = `math.abs(${a} - ${b}) <= math.max(1e-12, math.abs(${b}) * ${Number(p.tolerance ?? 0.0001)})`; break;
-      case 'OUTPUT': {
-        if (p.style === 'band') {
-          const upper = refVar(step.inputs?.upper);
-          const lower = refVar(step.inputs?.lower);
-          lines.push(`pUp = plot(${upper}, "${String(p.label || name)} Upper", color=color.new(color.from_gradient(0, 1, 0, 0), 0))`);
-          lines.push(`pLo = plot(${lower}, "${String(p.label || name)} Lower", color=color.new(#${String(p.color || '#8b7cff').replace('#', '')}, 0))`);
-          lines.push(`fill(pUp, pLo, color=color.new(#${String(p.color || '#8b7cff').replace('#', '')}, ${Math.round((1 - Number(p.fillOpacity ?? 0.15)) * 100)}))`);
-        } else {
-          const src = refVar(step.inputs?.input);
-          const style = p.style === 'histogram' ? 'plot.style_histogram' : p.style === 'oscillator' ? 'plot.style_line' : 'plot.style_line';
-          const line = p.lineStyle === 'dashed' ? 'line.style_dashed' : p.lineStyle === 'dotted' ? 'line.style_dotted' : 'line.style_solid';
-          lines.push(`plot(${src}, "${String(p.label || name)}", color=#${String(p.color || '#8b7cff').replace('#', '')}, linewidth=${Math.min(4, Math.max(1, Math.round(Number(p.thickness) || 2)))}, style=${style})`);
-          if (p.style === 'oscillator') {
-            lines.push(`hline(${Number(p.max ?? 100)}, "Max", color=color.new(color.gray, 70), linestyle=hline.style_dotted)`);
-            lines.push(`hline(${Number(p.min ?? 0)}, "Min", color=color.new(color.gray, 70), linestyle=hline.style_dotted)`);
-          }
-        }
-        return;
+      case 'PCT_CHANGE': expr = `(math.abs(${b}) < 1e-12 ? na : (${a} - ${b}) / ${b} * 100)`; break;
+      case 'SHIFT': {
+        const off = Math.max(1, Math.round(Number(p.offset) || 1));
+        expr = `${x}[${off}]`;
+        boolOf.set(step.id, Boolean(boolOf.get(step.inputs?.input)));
+        break;
       }
+      case 'NORMALIZE': {
+        const w = tmpName('range');
+        body.push(`${w} = ta.highest(${x}, ${period}) - ta.lowest(${x}, ${period})`);
+        expr = `((${x} - ta.lowest(${x}, ${period})) / math.max(1e-12, ${w}) * 100)`;
+        break;
+      }
+      case 'ZSCORE': {
+        const m = tmpName('zmean');
+        const s = tmpName('zsd');
+        body.push(`${m} = ta.sma(${x}, ${period})`);
+        body.push(`${s} = ta.stdev(${x}, ${period})`);
+        expr = `(${s} < 1e-12 ? 0 : (${x} - ${m}) / ${s})`;
+        break;
+      }
+      case 'CLAMP': expr = `math.max(${pineNumber(p.min, 0)}, math.min(${pineNumber(p.max, 100)}, ${x}))`; break;
+      case 'ROC': {
+        const prev = `${x}[${period}]`;
+        expr = `((na(${x}) or na(${prev}) or math.abs(${prev}) < 1e-13) ? na : (${x} - ${prev}) / ${prev} * 100)`;
+        break;
+      }
+      case 'MOMENTUM': expr = `(${x} - ${x}[${period}])`; break;
+      case 'SLOPE': {
+        const sp = Math.max(2, Math.round(Number(p.period) || 5));
+        expr = `(ta.linreg(${x}, ${sp}, 0) - ta.linreg(${x}, ${sp}, 1))`;
+        break;
+      }
+      case 'CROSS_ABOVE': expr = `(ta.crossover(${a}, ${b}) ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'CROSS_BELOW': expr = `(ta.crossunder(${a}, ${b}) ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'GREATER_THAN': expr = `(${a} > ${b} ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'LESS_THAN': expr = `(${a} < ${b} ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'EQUALS': expr = `(math.abs(${a} - ${b}) <= math.max(1e-12, math.abs(${b}) * ${pineNumber(p.tolerance, 0.0001)}) ? 1.0 : 0.0)`; boolResult = true; break;
       default: break;
     }
-    lines.push(expr ? `${v} = ${expr}` : `${v} = na // ${step.type}`);
+    boolOf.set(step.id, boolResult);
+    body.push(expr ? `${v} = ${expr}` : `${v} = na // unsupported block ${step.type}`);
   });
-  return lines.join('\n');
+
+  const style = ['line', 'oscillator', 'histogram', 'band'].includes(outParams.style) ? outParams.style : 'line';
+  const band = style === 'band';
+  const outBool = !band && Boolean(boolOf.get(outputStep.inputs?.input));
+  const overlay = !outBool && (style === 'line' || style === 'band');
+  const color = pineColor(outParams.color);
+  const lw = Math.min(4, Math.max(1, Math.round(Number(outParams.thickness) || 2)));
+  const lineStyle = ['solid', 'dashed', 'dotted'].includes(outParams.lineStyle) ? outParams.lineStyle : 'solid';
+  const pineLineStyle = `plot.linestyle_${lineStyle}`;
+  const label = String(outParams.label || name);
+
+  const plotLines = [];
+  if (band) {
+    const upper = refVar(outputStep.inputs?.upper);
+    const lower = refVar(outputStep.inputs?.lower);
+    const fill = Math.min(1, Math.max(0, Number(outParams.fillOpacity ?? 0.15)));
+    const transp = Math.round((1 - fill) * 100);
+    plotLines.push(`p_up = plot(${upper}, title=${pineStr(`${label} Upper`)}, color=${color}, linewidth=${lw}, style=plot.style_line, linestyle=${pineLineStyle})`);
+    plotLines.push(`p_dn = plot(${lower}, title=${pineStr(`${label} Lower`)}, color=${color}, linewidth=${lw}, style=plot.style_line, linestyle=${pineLineStyle})`);
+    plotLines.push(`fill(p_up, p_dn, color=color.new(${color}, ${transp}))`);
+  } else {
+    const src = refVar(outputStep.inputs?.input);
+    const plotStyle = style === 'histogram' ? 'plot.style_histogram' : 'plot.style_line';
+    const lsArg = style === 'histogram' ? '' : `, linestyle=${pineLineStyle}`;
+    plotLines.push(`plot(${src}, title=${pineStr(label)}, color=${color}, linewidth=${lw}, style=${plotStyle}${lsArg})`);
+    if (style === 'oscillator' || outBool) {
+      const hi = outBool ? '1' : pineNumber(outParams.max, 100);
+      const lo = outBool ? '0' : pineNumber(outParams.min, 0);
+      plotLines.push(`hline(${hi}, "Max", color=color.new(color.gray, 70), linestyle=hline.style_dotted)`);
+      plotLines.push(`hline(${lo}, "Min", color=color.new(color.gray, 70), linestyle=hline.style_dotted)`);
+    }
+  }
+
+  return [
+    '//@version=6',
+    `indicator(${pineStr(name)}, overlay=${overlay ? 'true' : 'false'})`,
+    ...body,
+    ...plotLines,
+  ].join('\n');
 }
 
 function pineOutputVariable(def) {

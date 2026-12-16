@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api/client';
-import GarageScene from '../components/dashboard/GarageScene';
 import DashboardDetails from './DashboardDetails';
 import './DashboardV2.css';
+
+// Load the three.js scene in its own chunk only after the dashboard paints.
+const GarageScene = lazy(() => import('../components/dashboard/GarageScene'));
 
 // Dashboard — fullscreen "Trader's Garage" hero section (kept inside one viewport)
 // followed by the rest of the dashboard sections (equity curve, allocation,
@@ -80,51 +82,6 @@ function buildEquityWindow(calendar, total, daysCount, openPnl = 0) {
   return { values, pnl: rangePnl };
 }
 
-function EquitySpark({ values, dim = false }) {
-  const W = 220;
-  const H = 34;
-  const top = 3;
-  const bot = 3;
-  const vals = Array.isArray(values) && values.length ? values : [0, 0];
-  const n = Math.max(2, vals.length);
-  let min = Math.min(...vals);
-  let max = Math.max(...vals);
-  if (!Number.isFinite(min) || !Number.isFinite(max)) { min = 0; max = 0; }
-  if (max - min < 1e-9) {
-    const pad = Math.max(1, Math.abs(max) * 0.001);
-    min -= pad; max += pad;
-  } else {
-    const pad = (max - min) * 0.12;
-    min -= pad; max += pad;
-  }
-  const pts = Array.from({ length: n }, (_, i) => {
-    const v = vals[Math.min(i, vals.length - 1)] ?? min;
-    const x = (i / (n - 1)) * W;
-    const y = top + (1 - (v - min) / (max - min)) * (H - top - bot);
-    return [x, y];
-  });
-  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' ');
-  const area = `${line} L${W} ${H} L0 ${H} Z`;
-  const last = pts[pts.length - 1];
-  return (
-    <svg className="spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true" style={dim ? { opacity: 0.35 } : undefined}>
-      <defs>
-        <linearGradient id="dv2SparkFill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#8B7CFF" stopOpacity=".32" />
-          <stop offset="100%" stopColor="#8B7CFF" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id="dv2SparkLine" x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0%" stopColor="#8B7CFF" />
-          <stop offset="100%" stopColor="#63E6FF" />
-        </linearGradient>
-      </defs>
-      <path d={area} fill="url(#dv2SparkFill)" />
-      <path d={line} fill="none" stroke="url(#dv2SparkLine)" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx={last[0]} cy={last[1]} r="2.6" fill="#63E6FF" />
-    </svg>
-  );
-}
-
 export default function Dashboard() {
   const { user } = useAuth();
   const [summary, setSummary] = useState(null);
@@ -136,6 +93,23 @@ export default function Dashboard() {
   const [exchangeDaily, setExchangeDaily] = useState({});
   const [botTrades, setBotTrades] = useState(null);
   const [paint, setPaint] = useState('#a80f24');
+  const [sceneReady, setSceneReady] = useState(false);
+
+  // Don't let WebGL / model loading block first paint + data fetches.
+  useEffect(() => {
+    let idleId;
+    let timerId;
+    const start = () => setSceneReady(true);
+    if ('requestIdleCallback' in window) {
+      idleId = window.requestIdleCallback(start, { timeout: 400 });
+    } else {
+      timerId = window.setTimeout(start, 60);
+    }
+    return () => {
+      if (idleId != null && 'cancelIdleCallback' in window) window.cancelIdleCallback(idleId);
+      if (timerId != null) window.clearTimeout(timerId);
+    };
+  }, []);
 
   const loadSummary = useCallback(async () => {
     try { setSummary(await api.get('/api/dashboard/summary')); } catch { /* keep last snapshot */ }
@@ -312,7 +286,13 @@ export default function Dashboard() {
   return (
     <div className="dashv2-page dashv2">
       <section className="dashv2-hero-section" aria-label="Account overview">
-        <GarageScene paint={paint} />
+        {sceneReady ? (
+          <Suspense fallback={<div className="dashv2-scene" aria-hidden="true" />}>
+            <GarageScene paint={paint} />
+          </Suspense>
+        ) : (
+          <div className="dashv2-scene" aria-hidden="true" />
+        )}
 
         <div className="dashv2-overlay">
           <div className="dashv2-hero">
@@ -328,9 +308,6 @@ export default function Dashboard() {
                   <span className="stat-tag">{connected ? (modeLabel === 'Testnet' ? 'TESTNET' : 'LIVE') : 'OFFLINE'}</span>
                 </div>
                 <div className="stat-value">{showTotal ? fmtMoney(total) : '—'}</div>
-                <div className="stat-viz">
-                  <EquitySpark values={showTotal ? equityWindow.values : [0, 0]} dim={!showTotal} />
-                </div>
                 <div className="stat-meta">
                   {showTotal ? (
                     <>

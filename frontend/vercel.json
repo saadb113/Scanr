@@ -1,4 +1,18 @@
 {
+  "headers": [
+    {
+      "source": "/models/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=2592000, stale-while-revalidate=86400" }
+      ]
+    },
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+      ]
+    }
+  ],
   "routes": [
     { "src": "/api/(.*)", "dest": "http://137.23.55.139:3000/api/$1" },
     { "src": "/payment", "dest": "http://137.23.55.139:3000/payment" },

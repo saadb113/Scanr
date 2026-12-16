@@ -7,12 +7,14 @@ import AdminUsers from './AdminUsers';
 import AdminRevenue from './AdminRevenue';
 import AdminSettings from './AdminSettings';
 import AdminContacts from './AdminContacts';
+import AdminCalendar from './AdminCalendar';
 import './Admin.css';
 
 // "Payments" tab intentionally omitted — its entire backend
 // (/api/admin/payments, /api/admin/payment/verify|reject) doesn't exist
 // server-side, same as the public payment flow. Nothing to show.
 const TABS = [
+  { key: 'calendar', label: 'Economic Calendar' },
   { key: 'licenses', label: '🗝️ Licenses' },
   { key: 'users', label: '👥 Users' },
   { key: 'revenue', label: '💰 Revenue' },
@@ -23,7 +25,10 @@ const TABS = [
 export default function Admin() {
   const { logout } = useAuth();
   const navigate = useNavigate();
-  const [tab, setTab] = useState('licenses');
+  const [tab, setTab] = useState(() => {
+    const param = new URLSearchParams(window.location.search).get('tab');
+    return TABS.some((t) => t.key === param) ? param : 'licenses';
+  });
   const [appName, setAppName] = useState('SCANR');
   const [unreadContacts, setUnreadContacts] = useState(0);
 
@@ -58,6 +63,7 @@ export default function Admin() {
       </div>
 
       <div className="adm-content">
+        {tab === 'calendar' && <AdminCalendar />}
         {tab === 'licenses' && <AdminLicenses />}
         {tab === 'users' && <AdminUsers />}
         {tab === 'revenue' && <AdminRevenue />}

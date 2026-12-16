@@ -63,6 +63,13 @@ const SettingsSchema = new mongoose.Schema({
         claudeApiKey: { type: String, default: '' },
     },
     defaultExchange: { type: String, default: 'bybit' },
+    // Crypto Economic Calendar alert subscription (uses the Discord/Telegram
+    // channels configured above).
+    calendarAlerts: {
+        enabled:     { type: Boolean, default: false },
+        windowHours: { type: Number, default: 24 },
+        impacts:     { type: [String], default: ['high'] },
+    },
 }, { timestamps: true });
 SettingsSchema.index({ userId: 1 }, { unique: true });
 
@@ -696,4 +703,85 @@ module.exports = {
         steps:       { type: [mongoose.Schema.Types.Mixed], default: [] },
         isActive:    { type: Boolean, default: true },
     }, { timestamps: true }).index({ userId: 1, name: 1 })),
+
+    // Crypto Economic Calendar: market-wide scheduled events (token unlocks,
+    // macro releases, exchange listings/delistings, upgrades, ETF/regulatory
+    // deadlines, expiries, governance votes). Structured for chart badges,
+    // alerts, admin curation and future bot blackout checks.
+    EconomicEvent: mongoose.model('EconomicEvent', new mongoose.Schema({
+        title:          { type: String, required: true, trim: true, maxlength: 180 },
+        type:           { type: String, enum: ['token_unlock', 'macro', 'exchange', 'network_upgrade', 'etf_regulatory', 'expiry', 'governance'], required: true, index: true },
+        impact:         { type: String, enum: ['low', 'medium', 'high'], default: 'medium', index: true },
+        startsAt:       { type: Date, required: true, index: true },
+        endsAt:         { type: Date, default: null },
+        allDay:         { type: Boolean, default: false },
+        // Uppercase base tickers (BTC, ETH). Empty array = market-wide event.
+        coins:          { type: [String], default: [], index: true },
+        description:    { type: String, default: '', maxlength: 2000 },
+        volatilityNote: { type: String, default: '', maxlength: 500 },
+        // Type-specific fields: project, unlockAmount, percentOfCirculating,
+        // exchanges[], source, sourceUrl, etc.
+        details:        { type: mongoose.Schema.Types.Mixed, default: {} },
+        source:         { type: String, default: 'manual' },
+        sourceUrl:      { type: String, default: '' },
+        // Stable key for static-seed events (e.g. annual macro schedule).
+        seedKey:        { type: String, default: '', index: true },
+        isActive:       { type: Boolean, default: true, index: true },
+        createdBy:      { type: String, default: '' },
+    }, { timestamps: true }).index({ isActive: 1, startsAt: 1 })),
+
+    // Dedupe log so a user receives each calendar event alert only once.
+    CalendarAlertSent: mongoose.model('CalendarAlertSent', new mongoose.Schema({
+        userId:  { type: String, required: true },
+        eventId: { type: String, required: true },
+        sentAt:  { type: Date, default: Date.now },
+    }, { timestamps: true }).index({ userId: 1, eventId: 1 }, { unique: true })),
+
+    // Normalized token unlock rows synced from DefiLlama's public unlocks
+    // dataset (defillama-datasets.llama.fi). Internal calendar API reads only
+    // from this table — frontend never calls DefiLlama directly.
+    TokenUnlock: mongoose.model('TokenUnlock', new mongoose.Schema({
+        external_id:          { type: String, required: true, unique: true },
+        protocol_slug:        { type: String, default: '', index: true },
+        symbol:               { type: String, default: '', index: true },
+        name:                 { type: String, default: '' },
+        unlock_date:          { type: Date, required: true, index: true },
+        amount_tokens:        { type: Number, default: 0 },
+        usd_value:            { type: Number, default: null },
+        pct_of_supply:        { type: Number, default: null },
+        unlock_type:          { type: String, enum: ['cliff', 'linear'], default: 'cliff' },
+        allocation_breakdown: { type: mongoose.Schema.Types.Mixed, default: [] },
+        price_usd:            { type: Number, default: null },
+        source:               { type: String, default: 'defillama' },
+        source_url:           { type: String, default: '' },
+        fetched_at:           { type: Date, default: Date.now, index: true },
+    }, { timestamps: true }).index({ unlock_date: 1, symbol: 1 })),
+
+    // Normalized CryptoPanic news posts (per-filter rows, deduped by external
+    // id + category_filter). Internal /api/calendar/news reads only this table.
+    NewsItem: mongoose.model('NewsItem', new mongoose.Schema({
+        external_id:     { type: String, required: true },
+        headline:        { type: String, required: true, maxlength: 600 },
+        source_title:    { type: String, default: '' },
+        source_domain:   { type: String, default: '' },
+        source_url:      { type: String, default: '' },
+        coins:           { type: [String], default: [], index: true },
+        sentiment_votes: { type: mongoose.Schema.Types.Mixed, default: {} },
+        published_at:    { type: Date, required: true, index: true },
+        category_filter: { type: String, default: 'latest', index: true },
+        fetched_at:      { type: Date, default: Date.now, index: true },
+    }, { timestamps: true })
+        .index({ external_id: 1, category_filter: 1 }, { unique: true })
+        .index({ category_filter: 1, published_at: -1 })),
+
+    // Health/status record for scheduled calendar data jobs (unlocks, news).
+    CalendarJobStatus: mongoose.model('CalendarJobStatus', new mongoose.Schema({
+        key:            { type: String, required: true, unique: true },
+        lastRunAt:      { type: Date, default: null },
+        lastSuccessAt:  { type: Date, default: null },
+        lastError:      { type: String, default: '' },
+        lastCount:      { type: Number, default: 0 },
+        lastDurationMs: { type: Number, default: 0 },
+        lastDetails:    { type: mongoose.Schema.Types.Mixed, default: {} },
+    }, { timestamps: true })),
 };

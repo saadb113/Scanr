@@ -127,6 +127,7 @@ export default function Scanner() {
   const [dragState, setDragState] = useState({ src: null, over: null });
   const [resizeTick, setResizeTick] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  const [calendarEvents, setCalendarEvents] = useState([]);
 
   const cardsRef = useRef(cards);
   const settingsLoadedRef = useRef(false);
@@ -185,6 +186,21 @@ export default function Scanner() {
     () => [...new Set(cards.map((card) => card.symbol))].sort().join(','),
     [cards],
   );
+
+  // Upcoming high/medium/low-impact calendar events for the next 24h, used
+  // for the small calendar badge on matching coin cards.
+  useEffect(() => {
+    if (!liveSymbolsKey) return undefined;
+    let cancelled = false;
+    const load = () => {
+      api.get(`/api/calendar/upcoming?hours=24&symbols=${encodeURIComponent(liveSymbolsKey)}`)
+        .then((d) => { if (!cancelled) setCalendarEvents(Array.isArray(d?.events) ? d.events : []); })
+        .catch(() => { /* calendar badges are optional */ });
+    };
+    load();
+    const timer = setInterval(load, 60000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [liveSymbolsKey]);
 
   useEffect(() => {
     if (!liveSymbolsKey) return undefined;
@@ -472,6 +488,22 @@ export default function Scanner() {
     return activeSort === 'default' ? matching : sortedCards(matching, activeSort, dataMap);
   }, [cards, activeFilter, activeSort, dataMap, watchlist]);
 
+  const calendarBySymbol = useMemo(() => {
+    const impactRank = { high: 3, medium: 2, low: 1 };
+    const map = {};
+    const symbols = [...new Set(cards.map((card) => card.symbol))];
+    symbols.forEach((sym) => {
+      const base = sym.replace(/USDT$/i, '').toUpperCase();
+      const hits = calendarEvents.filter((ev) => (
+        !Array.isArray(ev.coins) || ev.coins.length === 0 || ev.coins.some((c) => String(c).toUpperCase() === base)
+      ));
+      hits.sort((a, b) => (impactRank[b.impact] || 0) - (impactRank[a.impact] || 0)
+        || new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
+      if (hits[0]) map[sym] = hits[0];
+    });
+    return map;
+  }, [cards, calendarEvents]);
+
   // ── Search dropdown ─────────────────────────────────────────────
   const searchResults = useMemo(() => {
     const q = search.toUpperCase().replace('USDT', '').trim();
@@ -654,6 +686,7 @@ export default function Scanner() {
             colors={colors}
             priceType={priceType}
             starred={watchlist.includes(card.symbol)}
+            calendarEvent={calendarBySymbol[card.symbol] || null}
             candles={card.candles}
             resizeTick={resizeTick}
             onOpen={openModal}

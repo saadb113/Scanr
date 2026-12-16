@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import CoinIcon from '../CoinIcon';
 import { drawCell, drawPlaceholder } from './cellCanvas';
 import { SCAN_CANDLE_STEPS, clampCandles } from './zoom';
@@ -13,10 +14,11 @@ function formatPrice(value) {
 // Scanner grid card — design-v2 `.coin-cell`: symbol/timeframe, change,
 // price, price + volume canvas, and hover actions. No indicator UI.
 export default function CoinCell({
-  cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred, candles,
+  cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred, candles, calendarEvent,
   onOpen, onToggleWatchlist, onTimeframeChange, onRemove, onOpenTerminal, onZoom,
   onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState,
 }) {
+  const navigate = useNavigate();
   const canvasRef = useRef(null);
   const visibleCandles = clampCandles(candles);
   const atZoomIn = visibleCandles <= SCAN_CANDLE_STEPS[0];
@@ -104,6 +106,22 @@ export default function CoinCell({
               <option key={option.value} value={option.value}>{option.label}</option>
             ))}
           </select>
+          {calendarEvent && (
+            <button
+              type="button"
+              className={`cell-econ-badge impact-${calendarEvent.impact}`}
+              title={`${String(calendarEvent.impact || '').toUpperCase()} impact · ${calendarEvent.title} · ${new Date(calendarEvent.startsAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`}
+              aria-label={`Economic calendar event: ${calendarEvent.title}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                const d = new Date(calendarEvent.startsAt);
+                const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                navigate(`/economic-calendar?date=${key}`);
+              }}
+            >
+              <i className="fa-regular fa-calendar-days" />
+            </button>
+          )}
         </span>
         <span className={`cell-chg ${pct == null ? '' : pct >= 0 ? 'text-bull' : 'text-bear'}`}>
           {pct == null ? '—' : `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`}

@@ -23,6 +23,10 @@ const autopilot      = require('./autopilot');
 const dayAgent       = require('./dayAgent');
 const strategyRoutes = require('./strategy_routes');
 const indicatorRoutes = require('./indicator_routes');
+const calendarRoutes = require('./calendar_routes');
+const unlockSync = require('./unlockSync');
+const newsSync = require('./newsSync');
+const macroSchedule = require('./macroSchedule');
 const journalRoutes = require('./journal_routes');
 const journalSync  = require('./journal_sync');
 const journalBot   = require('./journal_bot');
@@ -644,6 +648,7 @@ app.post('/api/webhook/tradingview/:token', tradingViewWebhook.handleAlert);
 // ═══════════════════════════════════════════════════════════════
 app.use('/api/', requireActiveAuth);
 app.use('/api/indicators', indicatorRoutes);
+app.use('/api/calendar', calendarRoutes);
 app.use('/api/strategy', strategyRoutes);
 app.use('/api/journal', journalRoutes);
 app.use('/api/backtest/strategy', strategyBacktestRoutes);
@@ -2986,8 +2991,15 @@ connectDB()
             { $set: { accountTier: 'premium' } }
         );
         tgBot.startTelegramPolling();
+        // Seed the editable FOMC/CPI/Jobs macro schedule once (idempotent).
+        macroSchedule.seedMacroSchedule().catch((e) => console.error('[MacroSeed] startup failed:', e.message));
         httpServer.listen(PORT, () => {
             console.log(`RSI + MACD Scanner running at http://localhost:${PORT}`);
+            // Economic Calendar data jobs: DefiLlama unlocks (8h) + CryptoPanic news (10m).
+            if (process.env.DISABLE_CALENDAR_JOBS !== '1') {
+                unlockSync.startUnlockScheduler();
+                newsSync.startNewsScheduler();
+            }
         });
         // Trading jobs are heavy and can resume old bots on boot. Small hosts
         // can disable them with DISABLE_TRADING_JOBS=1 while keeping the rest
@@ -3012,6 +3024,11 @@ connectDB()
             setInterval(reconcileBotTrades, 60000);
         }
         setInterval(checkPriceAlerts, 30000);
+        // Economic Calendar Discord/Telegram alerts for watchlisted coins.
+        const runCalendarAlerts = () => calendarRoutes.checkCalendarAlerts()
+            .catch((e) => console.error('[CalendarAlerts] checker error:', e.message));
+        runCalendarAlerts();
+        setInterval(runCalendarAlerts, 60000);
         // Auto-journaled terminal trades: refresh open entries and close them
         // with the exchange's real exit fill, P&L and exit chart context.
         journalSync.startJournalSync(15000);

@@ -24,13 +24,66 @@ function paramsVisible(def, params) {
   return (def?.params || []).filter((p) => !p.showFor || !params?.indicator || p.showFor.includes(params.indicator));
 }
 
+const INPUT_KEY_LABELS = { input: 'Input', a: 'Input A', b: 'Input B', upper: 'Upper', lower: 'Lower' };
+const OUTPUT_PARAM_LABELS = { label: 'Name', style: 'Style', min: 'Min', max: 'Max', fillOpacity: 'Fill' };
+
+// Compact single-line description used while a step card is collapsed.
+function collapseSummaryParts(step, def, allSteps, params) {
+  const parts = [];
+  const reqKeys = step.type === 'OUTPUT'
+    ? ((params?.style || 'line') === 'band' ? ['upper', 'lower'] : ['input'])
+    : (def?.inputs || []);
+  for (const key of reqKeys) {
+    const refId = step.inputs?.[key];
+    const idx = allSteps.findIndex((s) => s.id === refId);
+    parts.push({ kind: 'ref', label: INPUT_KEY_LABELS[key] || key, refIndex: idx });
+  }
+  const visible = paramsVisible(def, params);
+  const outputKeys = ['label', 'style'];
+  if ((params?.style || 'line') === 'oscillator') outputKeys.push('min', 'max');
+  if ((params?.style || 'line') === 'band') outputKeys.push('fillOpacity');
+  const keyParams = step.type === 'OUTPUT'
+    ? visible.filter((p) => outputKeys.includes(p.key))
+    : visible;
+  for (const p of keyParams) {
+    const raw = params?.[p.key];
+    if (raw === '' || raw == null || p.type === 'color') continue;
+    let display = raw;
+    if (p.type === 'select') {
+      const opt = (p.options || []).find((o) => optionValue(o) === raw);
+      display = opt != null ? optionLabel(opt) : raw;
+    }
+    display = String(display).split(/\s[\u2014-]\s/)[0];
+    const label = step.type === 'OUTPUT' ? (OUTPUT_PARAM_LABELS[p.key] || p.label) : p.label;
+    parts.push({ kind: 'param', label, value: display });
+  }
+  return parts;
+}
+
 function requiredInputKeys(step) {
   if (!step) return [];
   if (step.type === 'OUTPUT') return step.params?.style === 'band' ? ['upper', 'lower'] : ['input'];
   return step.inputsSpec || [];
 }
 
-function makeStep(type, blocks, priorSteps = []) {
+// True when a step (or the step it lags) produces a 1/0 logic signal.
+function stepIsBoolean(stepId, steps, blocks) {
+  const seen = new Set();
+  let cur = (steps || []).find((s) => s.id === stepId);
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    if (blocks?.[cur.type]?.outputKind === 'bool') return true;
+    if (cur.type === 'SHIFT' || cur.type === 'SHIFT_AHEAD') {
+      const ref = cur.inputs?.input;
+      cur = (steps || []).find((s) => s.id === ref);
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+function makeStep(type, blocks, priorSteps = [], fixedId = null) {
   const def = blocks?.[type];
   const params = { ...(def?.defaults || {}) };
   const inputs = {};
@@ -40,7 +93,7 @@ function makeStep(type, blocks, priorSteps = []) {
     const cand = cands[cands.length - 1 - i] || cands[cands.length - 1];
     if (cand) inputs[key] = cand.id;
   });
-  return { id: uid(), type, params, inputs };
+  return { id: fixedId || uid(), type, params, inputs };
 }
 
 function starterSteps(blocks) {
@@ -124,6 +177,13 @@ function validateLocal(steps, blocks, limits = {}) {
       } else if (p.type === 'select') {
         const allowed = (p.options || []).map(optionValue);
         if (!allowed.includes(v)) addIssue(step.id, p.key, `${label}: invalid choice for "${p.label}".`);
+      }
+    }
+    if (step.type === 'CLAMP') {
+      const lo = Number(params.min);
+      const hi = Number(params.max);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && lo > hi) {
+        addIssue(step.id, 'min', `${label}: "Min" must be ≤ "Max".`);
       }
     }
     const req = step.type === 'OUTPUT' ? (params.style === 'band' ? ['upper', 'lower'] : ['input']) : (def.inputs || []);
@@ -223,7 +283,9 @@ function PreviewChart({ candles, result }) {
   const n = candles.length;
   if (!n) return <div className="ind-preview-empty">Loading sample candles…</div>;
   const style = result?.style || 'line';
-  const isSubPane = style === 'oscillator' || style === 'histogram';
+  const boolOut = Boolean(result?.meta?.isBoolean || result?.isBoolean);
+  const isSubPane = boolOut || style === 'oscillator' || style === 'histogram';
+  const drawOscLine = style === 'oscillator' || (boolOut && style !== 'histogram');
   const priceArea = isSubPane ? { top: 14, height: 96 } : { top: 14, height: 252 };
   const indArea = isSubPane ? { top: 140, height: 132 } : { top: 14, height: 252 };
   const x = (i) => padL + (i / Math.max(1, n - 1)) * (W - padL - padR);
@@ -261,16 +323,16 @@ function PreviewChart({ candles, result }) {
   let iMax = indVals.length ? Math.max(...indVals) : 1;
   let rangeMin = 0;
   let rangeMax = 100;
-  if (style === 'oscillator') {
+  if (boolOut) {
+    rangeMin = -0.1; rangeMax = 1.1;
+    if (style === 'histogram') { const m = Math.max(Math.abs(iMin), Math.abs(iMax), 1); rangeMin = -m * 1.08; rangeMax = m * 1.08; }
+  } else if (style === 'oscillator') {
     rangeMin = Number(result?.meta?.min ?? 0);
     rangeMax = Number(result?.meta?.max ?? 100);
     if (rangeMax <= rangeMin) { rangeMin = Math.min(iMin, 0); rangeMax = Math.max(iMax, 1); }
     const span = rangeMax - rangeMin || 1;
-    if (result?.meta?.isBoolean) { rangeMin = -0.1; rangeMax = 1.1; }
-    else {
-      if (iMin < rangeMin) rangeMin = iMin - span * 0.05;
-      if (iMax > rangeMax) rangeMax = iMax + span * 0.05;
-    }
+    if (iMin < rangeMin) rangeMin = iMin - span * 0.05;
+    if (iMax > rangeMax) rangeMax = iMax + span * 0.05;
   } else if (style === 'histogram') {
     const m = Math.max(Math.abs(iMin), Math.abs(iMax), 1);
     rangeMin = -m * 1.08;
@@ -361,12 +423,12 @@ function PreviewChart({ candles, result }) {
         {isSubPane && (
           <>
             {/* pane bounds / guide lines */}
-            {style === 'oscillator' && (
+            {(style === 'oscillator' || drawOscLine) && (
               <>
-                <line x1={padL} x2={W - padR} y1={yInd(Number(result?.meta?.max ?? rangeMax))} y2={yInd(Number(result?.meta?.max ?? rangeMax))} stroke="rgba(255,255,255,0.10)" strokeDasharray="3 4" />
-                <line x1={padL} x2={W - padR} y1={yInd(Number(result?.meta?.min ?? rangeMin))} y2={yInd(Number(result?.meta?.min ?? rangeMin))} stroke="rgba(255,255,255,0.10)" strokeDasharray="3 4" />
-                <text x={W - padR} y={yInd(Number(result?.meta?.max ?? rangeMax)) - 3} textAnchor="end" className="ind-svg-axis">{result?.meta?.max ?? 100}</text>
-                <text x={W - padR} y={yInd(Number(result?.meta?.min ?? rangeMin)) + 10} textAnchor="end" className="ind-svg-axis">{result?.meta?.min ?? 0}</text>
+                <line x1={padL} x2={W - padR} y1={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax))} y2={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax))} stroke="rgba(255,255,255,0.10)" strokeDasharray="3 4" />
+                <line x1={padL} x2={W - padR} y1={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin))} y2={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin))} stroke="rgba(255,255,255,0.10)" strokeDasharray="3 4" />
+                <text x={W - padR} y={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax)) - 3} textAnchor="end" className="ind-svg-axis">{boolOut ? 1 : (result?.meta?.max ?? 100)}</text>
+                <text x={W - padR} y={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin)) + 10} textAnchor="end" className="ind-svg-axis">{boolOut ? 0 : (result?.meta?.min ?? 0)}</text>
               </>
             )}
             {style === 'histogram' && (
@@ -378,7 +440,7 @@ function PreviewChart({ candles, result }) {
                   const zeroY = yInd(0);
                   const vY = yInd(v);
                   const bw = Math.max(1.5, (W - padL - padR) / n * 0.62);
-                  const up = v >= 0;
+                  // Same colour as the exported Pine histogram (the Output block's colour).
                   return (
                     <rect
                       key={c.time}
@@ -386,14 +448,15 @@ function PreviewChart({ candles, result }) {
                       y={Math.min(zeroY, vY)}
                       width={bw}
                       height={Math.max(1, Math.abs(vY - zeroY))}
-                      fill={up ? 'rgba(34,197,133,0.8)' : 'rgba(244,73,95,0.8)'}
+                      fill={color}
+                      fillOpacity="0.8"
                       rx="1"
                     />
                   );
                 })}
               </>
             )}
-            {style === 'oscillator' && indSegments.map((d, i) => (
+            {drawOscLine && indSegments.map((d, i) => (
               <path key={`ind-${i}`} d={d} fill="none" stroke={color} strokeWidth={thickness} strokeDasharray={dashArray} vectorEffect="non-scaling-stroke" />
             ))}
           </>
@@ -416,6 +479,7 @@ export default function IndicatorBuilder() {
   const [description, setDescription] = useState('');
   const [icon, setIcon] = useState('');
   const [steps, setSteps] = useState([]);
+  const [expandedStepId, setExpandedStepId] = useState(null);
   const [libCategory, setLibCategory] = useState('ALL');
   const [blockSearch, setBlockSearch] = useState('');
   const [collapsedCats, setCollapsedCats] = useState(() => new Set());
@@ -459,6 +523,7 @@ export default function IndicatorBuilder() {
       };
     });
     if (normalized.length) setSteps(normalized);
+    setExpandedStepId(normalized.length ? normalized[normalized.length - 1].id : null);
   }, []);
 
   // Initial load: meta + saved indicators
@@ -476,7 +541,9 @@ export default function IndicatorBuilder() {
           deepLinkRef.current = true;
           applyLoadedIndicator(target, m.blocks);
         } else {
-          setSteps(starterSteps(m.blocks));
+          const fresh = starterSteps(m.blocks);
+          setSteps(fresh);
+          setExpandedStepId(fresh[fresh.length - 1]?.id || null);
         }
         if (loadId) window.history.replaceState({}, '', window.location.pathname);
       })
@@ -577,38 +644,38 @@ export default function IndicatorBuilder() {
 
   const insertStep = useCallback((type) => {
     if (!blocks?.[type]) return;
-    setSteps((prev) => {
-      const outIdx = prev.findIndex((s) => s.type === 'OUTPUT');
-      if (type === 'OUTPUT') {
-        if (outIdx >= 0) {
-          showToast('Only one Output block is allowed — edit the existing Output block.');
-          return prev;
-        }
-        const step = makeStep(type, blocks, prev);
-        return [...prev, step];
+    const prev = steps;
+    const outIdx = prev.findIndex((s) => s.type === 'OUTPUT');
+    if (type === 'OUTPUT') {
+      if (outIdx >= 0) {
+        showToast('Only one Output block is allowed — edit the existing Output block.');
+        return;
       }
-      const before = outIdx >= 0 ? prev.slice(0, outIdx) : prev;
-      const after = outIdx >= 0 ? prev.slice(outIdx) : [];
-      const step = makeStep(type, blocks, before);
-      // Auto-wire the newly added step as the Output's input (sequential UX):
-      // single-value outputs point at the new step; band outputs fill whichever
-      // of upper/lower doesn't hold the new step yet.
-      if (after.length) {
-        const outStep = after[0];
-        const outParams = { ...(blocks.OUTPUT?.defaults || {}), ...(outStep.params || {}) };
-        const style = outParams.style || 'line';
-        const inputs = { ...(outStep.inputs || {}) };
-        if (style === 'band') {
-          if (!inputs.upper || inputs.upper === step.id) inputs.upper = step.id;
-          else inputs.lower = step.id;
-        } else {
-          inputs.input = step.id;
-        }
-        after[0] = { ...outStep, inputs };
+      const step = makeStep(type, blocks, prev);
+      setSteps([...prev, step]);
+      setExpandedStepId(step.id);
+      return;
+    }
+    const before = outIdx >= 0 ? prev.slice(0, outIdx) : prev;
+    const after = outIdx >= 0 ? prev.slice(outIdx) : [];
+    const step = makeStep(type, blocks, before);
+    // Auto-wire the newly added step as the Output's input (sequential UX).
+    if (after.length) {
+      const outStep = after[0];
+      const outParams = { ...(blocks.OUTPUT?.defaults || {}), ...(outStep.params || {}) };
+      const style = outParams.style || 'line';
+      const inputs = { ...(outStep.inputs || {}) };
+      if (style === 'band') {
+        if (!inputs.upper || inputs.upper === step.id) inputs.upper = step.id;
+        else inputs.lower = step.id;
+      } else {
+        inputs.input = step.id;
       }
-      return [...before, step, ...after];
-    });
-  }, [blocks, showToast]);
+      after[0] = { ...outStep, inputs };
+    }
+    setSteps([...before, step, ...after]);
+    setExpandedStepId(step.id);
+  }, [blocks, showToast, steps]);
 
   const addFromPalette = useCallback((type) => {
     insertStep(type);
@@ -616,13 +683,17 @@ export default function IndicatorBuilder() {
   }, [insertStep, showToast]);
 
   const removeStep = useCallback((id) => {
-    setSteps((prev) => prev.filter((s) => s.id !== id).map((s) => {
+    const remaining = steps.filter((s) => s.id !== id);
+    setSteps(remaining.map((s) => {
       const inputs = { ...(s.inputs || {}) };
       let changed = false;
       Object.keys(inputs).forEach((k) => { if (inputs[k] === id) { delete inputs[k]; changed = true; } });
       return changed ? { ...s, inputs } : s;
     }));
-  }, []);
+    if (expandedStepId === id) {
+      setExpandedStepId(remaining.length ? remaining[remaining.length - 1].id : null);
+    }
+  }, [steps, expandedStepId]);
 
   const changeStepType = useCallback((id, type) => {
     if (!blocks?.[type]) return;
@@ -760,7 +831,9 @@ export default function IndicatorBuilder() {
     setName('My Custom Indicator');
     setDescription('');
     setIcon('');
-    setSteps(starterSteps(blocks));
+    const fresh = starterSteps(blocks);
+    setSteps(fresh);
+    setExpandedStepId(fresh[fresh.length - 1]?.id || null);
     showToast('New indicator draft');
   }, [blocks, showToast]);
 
@@ -827,7 +900,9 @@ export default function IndicatorBuilder() {
     try {
       await api.del(`/api/indicators/${currentId}`);
       setCurrentId(null);
-      setSteps(starterSteps(blocks));
+      const fresh = starterSteps(blocks);
+      setSteps(fresh);
+      setExpandedStepId(fresh[fresh.length - 1]?.id || null);
       setName('My Custom Indicator');
       setDescription('');
       setIcon('');
@@ -1107,34 +1182,61 @@ export default function IndicatorBuilder() {
                 : (def?.inputs || []);
               const isDragOver = dragOverIndex === index;
               const isOutput = step.type === 'OUTPUT';
+              const isExpanded = expandedStepId === step.id;
+              const boolOutput = isOutput && step.params?.style !== 'band' && stepIsBoolean(step.inputs?.input, steps, blocks);
+              const summaryParts = collapseSummaryParts(step, def, steps, step.params || {});
               return (
                 <div className="ind-step-wrap" key={step.id}>
                   {index > 0 && <div className="ind-connector" aria-hidden="true"><span /></div>}
                   <div
-                    className={`ind-step-card${invalidFields.size || stepIssues.length ? ' invalid' : ''}${isOutput ? ' output' : ''}${isDragOver ? ' drag-over' : ''}${dragStepId === step.id ? ' dragging' : ''}`}
+                    className={`ind-step-card ${isExpanded ? 'expanded' : 'collapsed'}${invalidFields.size || stepIssues.length ? ' invalid' : ''}${isOutput ? ' output' : ''}${isDragOver ? ' drag-over' : ''}${dragStepId === step.id ? ' dragging' : ''}`}
                     onDragOver={(e) => onStepDragOver(e, index)}
                     onDragLeave={() => setDragOverIndex((cur) => (cur === index ? null : cur))}
                     onDrop={(e) => onStepDrop(e, index)}
+                    onClick={() => { if (!isExpanded) setExpandedStepId(step.id); }}
                     data-step-type={step.type}
                   >
-                    <div className="ind-step-head">
+                    <div className="ind-step-head" title={!isExpanded ? 'Click to expand and edit this step' : undefined}>
                       <span className="ind-step-number">{index + 1}</span>
                       <span className="ind-step-icon"><i className={def?.icon || 'fa-solid fa-cube'} /></span>
-                      <select
-                        className="ind-type-select"
-                        aria-label={`Step ${index + 1} block type`}
-                        value={step.type}
-                        onChange={(e) => changeStepType(step.id, e.target.value)}
-                      >
-                        {categories.map((cat) => (
-                          <optgroup key={cat} label={cat}>
-                            {Object.entries(blocks).filter(([, d]) => d.category === cat).map(([type, d]) => (
-                              <option key={type} value={type}>{d.label}</option>
+                      {isExpanded ? (
+                        <>
+                          <select
+                            className="ind-type-select"
+                            aria-label={`Step ${index + 1} block type`}
+                            value={step.type}
+                            onChange={(e) => changeStepType(step.id, e.target.value)}
+                          >
+                            {categories.map((cat) => (
+                              <optgroup key={cat} label={cat}>
+                                {Object.entries(blocks).filter(([, d]) => d.category === cat).map(([type, d]) => (
+                                  <option key={type} value={type}>{d.label}</option>
+                                ))}
+                              </optgroup>
                             ))}
-                          </optgroup>
-                        ))}
-                      </select>
-                      <span className="ind-step-summary">{stepSummary(step, blocks)}</span>
+                          </select>
+                          <span className="ind-step-summary">{stepSummary(step, blocks)}</span>
+                        </>
+                      ) : (
+                        <div className="ind-collapsed-summary">
+                          <span className="ind-collapsed-name">{def?.label || step.type}</span>
+                          {summaryParts.map((part, pi) => (
+                            <span key={pi} className="ind-sum-part">
+                              <span className="ind-sum-sep">·</span>
+                              {part.kind === 'ref' ? (
+                                <span className="ind-sum-ref">
+                                  {part.label}:{' '}
+                                  {part.refIndex >= 0
+                                    ? <span className="ind-ref-chip ind-ref-chip-inline">→ Step {part.refIndex + 1}</span>
+                                    : <span className="ind-sum-missing">—</span>}
+                                </span>
+                              ) : (
+                                <span className="ind-sum-param">{part.label}: {part.value}</span>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <span
                         className="ind-drag-handle"
                         draggable
@@ -1142,6 +1244,7 @@ export default function IndicatorBuilder() {
                         tabIndex={0}
                         title="Drag to reorder"
                         aria-label={`Drag step ${index + 1} to reorder`}
+                        onClick={(e) => e.stopPropagation()}
                         onDragStart={(e) => onStepDragStart(e, step.id)}
                         onDragEnd={() => { setDragStepId(null); setDragOverIndex(null); }}
                       >
@@ -1152,12 +1255,14 @@ export default function IndicatorBuilder() {
                         className="ind-step-delete"
                         title="Remove step"
                         aria-label={`Remove step ${index + 1}`}
-                        onClick={() => removeStep(step.id)}
+                        onClick={(e) => { e.stopPropagation(); removeStep(step.id); }}
                       >
                         <i className="fa-solid fa-xmark" />
                       </button>
                     </div>
 
+                    <div className={`ind-step-collapse${isExpanded ? ' open' : ''}`} aria-hidden={!isExpanded} inert={!isExpanded ? true : undefined}>
+                      <div className="ind-step-collapse-inner">
                     <div className="ind-step-body">
                       {reqKeys.length > 0 && (
                         <div className="ind-refs">
@@ -1233,6 +1338,11 @@ export default function IndicatorBuilder() {
                           <i className="fa-solid fa-circle-info" /> Band output needs two connected lines — upper and lower.
                         </div>
                       )}
+                      {boolOutput && (
+                        <div className="ind-hint-line">
+                          <i className="fa-solid fa-circle-info" /> Logic signal (true = 1, false = 0) — rendered in its own pane, both here and on TradingView.
+                        </div>
+                      )}
                     </div>
 
                     {stepIssues.length > 0 && (
@@ -1242,6 +1352,8 @@ export default function IndicatorBuilder() {
                         ))}
                       </div>
                     )}
+                      </div>
+                    </div>
                   </div>
                 </div>
               );

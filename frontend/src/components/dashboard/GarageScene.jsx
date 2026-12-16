@@ -3,8 +3,9 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 
-const CAR_MODEL = '/models/porsche-911-carrera-4s.glb';
+const CAR_MODEL = '/models/porsche-911-carrera-4s.glb?v=2';
 const HOME = { pos: new THREE.Vector3(7.75, 3.45, 9.6), target: new THREE.Vector3(0, 0.6, 0) };
 const CAR_YAW = 0.0;
 const STAGE_R = 3.15;
@@ -126,6 +127,7 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
     let glow = null;
     let resumeTimer = null;
     let resizeObserver = null;
+    let cleanupVisibility = null;
     const paints = [];
 
     const fail = (message) => {
@@ -295,6 +297,7 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
       }
 
       const loader = new GLTFLoader();
+      loader.setMeshoptDecoder(MeshoptDecoder);
       loader.load(CAR_MODEL, (gltf) => {
         if (disposed) {
           gltf.scene.traverse((o) => {
@@ -392,9 +395,28 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
         fail('Could not load the 3D model');
       });
 
+      // Pause rendering while the hero is off-screen or the tab is hidden.
+      let inView = true;
+      let visible = !document.hidden;
+      const onVisibility = () => { visible = !document.hidden && inView; };
+      let intersectionObserver = null;
+      if (typeof IntersectionObserver !== 'undefined') {
+        intersectionObserver = new IntersectionObserver((entries) => {
+          inView = Boolean(entries[0]?.isIntersecting);
+          visible = inView && !document.hidden;
+        }, { rootMargin: '80px' });
+        intersectionObserver.observe(stage);
+      }
+      document.addEventListener('visibilitychange', onVisibility);
+      cleanupVisibility = () => {
+        document.removeEventListener('visibilitychange', onVisibility);
+        if (intersectionObserver) intersectionObserver.disconnect();
+      };
+
       const clock = new THREE.Clock();
       renderer.setAnimationLoop(() => {
         if (disposed) return;
+        if (!visible) return;
         controls.update();
         const t = clock.getElapsedTime();
         if (rim) rim.material.opacity = 0.72 + Math.sin(t * 1.4) * 0.14;
@@ -410,6 +432,7 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
       disposed = true;
       window.removeEventListener('resize', onResize);
       if (resizeObserver) resizeObserver.disconnect();
+      if (cleanupVisibility) cleanupVisibility();
       if (resumeTimer) window.clearTimeout(resumeTimer);
       if (controls) controls.dispose();
       if (renderer) {

@@ -3,12 +3,13 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { api } from '../../api/client';
 import './PorscheGarage.css';
 
 const CAR_PRICE = 164500; // 2026 Porsche 911 Carrera 4S Coupe — US MSRP (excl. $2,350 delivery)
 const SAMPLE_PNL = 41250;
-const CAR_MODEL = '/models/porsche-911-carrera-4s.glb';
+const CAR_MODEL = '/models/porsche-911-carrera-4s.glb?v=2';
 const PAINTS = [
   { name: 'GT Silver', hex: '#b9bdc7' },
   { name: 'Gentian Blue', hex: '#173a8a' },
@@ -205,6 +206,7 @@ export default function PorscheGarage() {
       intersectionObserver.observe(stage);
 
       const loader = new GLTFLoader();
+      loader.setMeshoptDecoder(MeshoptDecoder);
       if (loaderBarRef.current) loaderBarRef.current.classList.add('indeterminate');
       loader.load(CAR_MODEL, (gltf) => {
         if (disposed) return;
