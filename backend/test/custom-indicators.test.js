@@ -790,6 +790,22 @@ test('Pine export: oscillator, histogram and band regular output', () => {
   assert.doesNotMatch(band, /from_gradient/);
 });
 
+test('Pine export: a non-price line/band can be routed to its own pane (overlay=false)', () => {
+  // RSI stored with the default "line" style: without candles the export keeps overlay=true,
+  // but the preview route passes overlay:false once it sees the values are outside the price scale.
+  const base = [{ id: 'i', type: 'INPUT', params: { source: 'close' } }, { id: 'r', type: 'BUILTIN', params: { indicator: 'RSI', period: 14 }, inputs: {} }];
+  const def = { ...pipeline(base, { style: 'line' }), name: 'RSI as line' };
+  assert.match(engine.generatePine(def), /indicator\("RSI as line", overlay=true\)/);
+  const panned = engine.generatePine(def, { overlay: false });
+  assert.match(panned, /indicator\("RSI as line", overlay=false\)/);
+  assert.match(panned, /plot\(s2_r, title="Test", color=#8b7cff/);
+  // The override can never pull a logic signal, oscillator or histogram back onto the price pane.
+  const boolDef = pipeline([...base, { id: 'g', type: 'GREATER_THAN', params: {}, inputs: { a: 'r', b: 'i' } }], { style: 'line' }, { input: 'g' });
+  assert.match(engine.generatePine({ ...boolDef, name: 'Logic' }, { overlay: true }), /overlay=false\)/);
+  const osc = { ...pipeline(base, { style: 'oscillator' }), name: 'Osc' };
+  assert.match(engine.generatePine(osc, { overlay: true }), /overlay=false\)/);
+});
+
 test('Pine export: every block type generates the expected expression', () => {
   const wrap = (steps, out) => engine.generatePine({ ...pipeline(steps, out), name: 'Blocks' });
   const src = [{ id: 'i', type: 'INPUT', params: { source: 'hlc3' } }];

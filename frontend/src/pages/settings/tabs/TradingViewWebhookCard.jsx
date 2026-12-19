@@ -102,7 +102,7 @@ export default function TradingViewWebhookCard() {
   }
 
   return (
-    <div className="int-panel" id="tradingview-webhook-card" style={{ scrollMarginTop: '1rem' }}>
+    <div className="int-panel tv-webhook-card" id="tradingview-webhook-card" style={{ scrollMarginTop: '150px' }}>
       <div className="int-panel-head">
         <div>
           <div className="int-panel-title"><i className="fa-solid fa-satellite-dish" /> TradingView webhook</div>
@@ -113,7 +113,7 @@ export default function TradingViewWebhookCard() {
         </span>
       </div>
 
-      <p style={{ fontSize: 12, color: '#94a0b4', lineHeight: 1.65, margin: '0.35rem 0 0.9rem' }}>
+      <p style={{ fontSize: 12, color: 'var(--tv-muted)', lineHeight: 1.65, margin: '0.35rem 0 0.9rem' }}>
         Use any TradingView indicator that Scanr doesn&apos;t have a block for. Create a TradingView alert,
         paste the webhook URL below, and send a JSON message such as <code>{'{"action":"buy","symbol":"BTCUSDT","signal":"squeeze"}'}</code>.
         In <strong>Use in strategy</strong> mode the alert is stored for the matching
@@ -140,7 +140,6 @@ export default function TradingViewWebhookCard() {
           >
             <option value="alert">Alert only</option>
             <option value="strategy">Use in strategy</option>
-            <option value="trade">Execute trades</option>
           </select>
         </label>
       </div>
@@ -160,7 +159,7 @@ export default function TradingViewWebhookCard() {
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, marginBottom: 12 }}>
-        <label style={{ fontSize: 12, color: '#9aa3b5' }}>
+        <label style={{ fontSize: 12, color: 'var(--tv-label)' }}>
           Default symbol
           <input
             className="s-input-full"
@@ -170,7 +169,7 @@ export default function TradingViewWebhookCard() {
             style={{ marginTop: 4 }}
           />
         </label>
-        <label style={{ fontSize: 12, color: '#9aa3b5' }}>
+        <label style={{ fontSize: 12, color: 'var(--tv-label)' }}>
           Default quantity (base)
           <input
             className="s-input-full"
@@ -182,7 +181,7 @@ export default function TradingViewWebhookCard() {
             style={{ marginTop: 4 }}
           />
         </label>
-        <label style={{ fontSize: 12, color: '#9aa3b5' }}>
+        <label style={{ fontSize: 12, color: 'var(--tv-label)' }}>
           Max quantity (0 = no cap)
           <input
             className="s-input-full"
@@ -203,14 +202,8 @@ export default function TradingViewWebhookCard() {
         <button type="button" className="aip-btn danger" onClick={rotate} disabled={saving}>Rotate token</button>
       </div>
 
-      {config.mode === 'trade' && !config.hasBybit && (
-        <div style={{ fontSize: 12, color: '#f59e0b', marginBottom: 10 }}>
-          Bybit is not connected. Add Bybit API keys in Integrations before enabling trade execution.
-        </div>
-      )}
-
       {config.mode === 'strategy' && (
-        <div style={{ fontSize: 12, color: '#9aa3b5', marginBottom: 10, lineHeight: 1.6 }}>
+        <div style={{ fontSize: 12, color: 'var(--tv-label)', marginBottom: 10, lineHeight: 1.6 }}>
           Add a <strong>TradingView Signal</strong> block in the Strategy Builder and use the same alert
           name. A signal expires after 10 minutes and is used once. Set the alert name to
           <code> squeeze</code> here and in the block, or leave the block name blank to accept any signal.
@@ -218,32 +211,32 @@ export default function TradingViewWebhookCard() {
       )}
 
       {config.lastAlertAt && (
-        <div style={{ fontSize: 11, color: '#94a0b4', marginBottom: 8 }}>
+        <div style={{ fontSize: 11, color: 'var(--tv-muted)', marginBottom: 8 }}>
           Last alert: {new Date(config.lastAlertAt).toLocaleString()} · {config.lastAction} {config.lastSymbol}
           {config.lastSignalName ? ` · "${config.lastSignalName}"` : ''} · total {config.alertCount || 0}
-          {config.lastError ? <span style={{ color: '#f87171' }}> · {config.lastError}</span> : null}
+          {config.lastError ? <span style={{ color: 'var(--bear-500)' }}> · {config.lastError}</span> : null}
         </div>
       )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
         <div>
-          <div style={{ fontSize: 11, color: '#94a0b4', marginBottom: 4 }}>Entry alert message</div>
-          <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: '#0b0e14', border: '1px solid #1e2636', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_BUY}</pre>
+          <div style={{ fontSize: 11, color: 'var(--tv-muted)', marginBottom: 4 }}>Entry alert message</div>
+          <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: 'var(--tv-code-bg)', border: '1px solid var(--tv-code-border)', color: 'var(--tv-code-fg)', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_BUY}</pre>
         </div>
         <div>
-          <div style={{ fontSize: 11, color: '#94a0b4', marginBottom: 4 }}>Exit alert message</div>
-          <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: '#0b0e14', border: '1px solid #1e2636', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_CLOSE}</pre>
+          <div style={{ fontSize: 11, color: 'var(--tv-muted)', marginBottom: 4 }}>Exit alert message</div>
+          <pre style={{ margin: 0, padding: 10, borderRadius: 8, background: 'var(--tv-code-bg)', border: '1px solid var(--tv-code-border)', color: 'var(--tv-code-fg)', fontSize: 11, overflow: 'auto' }}>{EXAMPLE_CLOSE}</pre>
         </div>
       </div>
 
-      <div style={{ fontSize: 11, color: '#94a0b4', lineHeight: 1.6, marginTop: 8 }}>
+      <div style={{ fontSize: 11, color: 'var(--tv-muted)', lineHeight: 1.6, marginTop: 8 }}>
         Optional fields: <code>signal</code> (alert name), <code>price</code>, <code>sl</code>, <code>tp</code>, <code>message</code>.
         Set the stop-loss / take-profit block type to <strong>signal</strong> to use the alert&apos;s <code>sl</code>/<code>tp</code> levels.
-        Use <code>{'{{ticker}}'}</code> in TradingView and it will be normalized to the Bybit symbol.
+        Use <code>{'{{ticker}}'}</code> in TradingView and it will be normalized to the Binance symbol.
       </div>
 
       {msg && (
-        <div style={{ fontSize: 12, color: msg.ok ? '#48bb78' : '#f87171', fontWeight: 600, marginTop: 8 }}>
+        <div style={{ fontSize: 12, color: msg.ok ? 'var(--bull-500)' : 'var(--bear-500)', fontWeight: 600, marginTop: 8 }}>
           {msg.text}
         </div>
       )}

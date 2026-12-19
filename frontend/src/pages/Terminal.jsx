@@ -73,6 +73,7 @@ function TerminalContent() {
   const [aiTf, setAiTf] = useState('1');
   const [aiLimitModalOpen, setAiLimitModalOpen] = useState(false);
   const [ticker, setTicker] = useState(null);
+  const [tickerLoaded, setTickerLoaded] = useState(false);
   const [livePositions, setLivePositions] = useState([]);
   const [liveRefresh, setLiveRefresh] = useState(0);
   const [chartMode, setChartMode] = useState(() => {
@@ -110,6 +111,8 @@ function TerminalContent() {
 
   useEffect(() => {
     let cancelled = false;
+    setTicker(null);
+    setTickerLoaded(false);
     async function loadTicker() {
       try {
         if (exchange === 'bybit') {
@@ -125,7 +128,8 @@ function TerminalContent() {
           const d = await fetchBinanceTicker24hr(symbol, binanceTestnet);
           if (!cancelled && d) setTicker(d);
         }
-      } catch { /* strip just shows — */ }
+      } catch { /* strip falls back to a dash */ }
+      finally { if (!cancelled) setTickerLoaded(true); }
     }
     loadTicker();
     const id = setInterval(loadTicker, 15000);
@@ -551,9 +555,18 @@ function TerminalContent() {
             </div>
           )}
         </div>
-        <div className="tms-stat"><span>Last price</span><b>{fmtPrice(lastPrice)}</b></div>
-        <div className="tms-stat"><span>24h change</span><b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b></div>
-        <div className="tms-stat"><span>24h volume</span><b>{fmtVol(quoteVol)}</b></div>
+        <div className="tms-stat">
+          <span>Last price</span>
+          {!tickerLoaded ? <b className="tms-skel" aria-label="Loading last price" /> : <b>{fmtPrice(lastPrice)}</b>}
+        </div>
+        <div className="tms-stat">
+          <span>24h change</span>
+          {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label="Loading 24h change" /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
+        </div>
+        <div className="tms-stat">
+          <span>24h volume</span>
+          {!tickerLoaded ? <b className="tms-skel" aria-label="Loading 24h volume" /> : <b>{fmtVol(quoteVol)}</b>}
+        </div>
         <div className="tms-right">
           {accounts.length ? (
             <select className="tms-account" value={selectedAccountId || accounts[0].id} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
@@ -740,6 +753,7 @@ function TerminalContent() {
             autoJournalOrder(result);
           }}
           applySignal={applySignal}
+          advancedCollapsible
         />
         ) : (
         <div className="term-ai-panel">

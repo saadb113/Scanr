@@ -7,17 +7,17 @@ import { useLifetimePrice } from '../hooks/useLifetimePrice';
 import './Home.css';
 
 const FAQS = [
-  { q: 'What exchanges are supported?', a: "Currently Bybit (mainnet and testnet) is fully supported for both spot and linear perpetuals. The platform uses Bybit's V5 API for all market data, order placement, and position management." },
-  { q: 'Do I need coding knowledge?', a: 'No coding knowledge is required. The platform is entirely web-based with a clean dashboard interface. You just need a Bybit account and API keys — the setup guide walks you through everything step by step.' },
+  { q: 'What exchanges are supported?', a: "Currently Binance is fully supported for spot and USDⓈ-M futures (Demo and Live). The platform uses Binance's API for market data, order placement, and position management." },
+  { q: 'Do I need coding knowledge?', a: 'No coding knowledge is required. The platform is entirely web-based with a clean dashboard interface. You just need a Binance account and API keys — the setup guide walks you through everything step by step.' },
   { q: 'Is this a monthly subscription?', priceAnswer: true },
   { q: 'What is a license key?', a: 'After purchasing, you will receive a unique license key. You enter this key once when activating your account. It unlocks full platform access permanently and is tied to your account.' },
-  { q: 'Is my API key safe?', a: 'Yes. Your Bybit API keys are stored encrypted per-user in the database and are never exposed in the browser or public endpoints. All Bybit requests are made server-side with proper HMAC authentication.' },
+  { q: 'Is my API key safe?', a: 'Yes. Your Binance API keys are stored encrypted per-user in the database and are never exposed in the browser or public endpoints. Binance requests are signed server-side with proper HMAC authentication.' },
   { q: 'Can I use this on mobile?', a: 'Yes, the platform is fully responsive and works on mobile browsers. However, for the best experience — especially when using the scanner and terminal — a desktop or laptop is recommended.' },
-  { q: 'What if I need help setting up?', a: 'We provide a full setup guide at /setup-guide covering everything from Bybit API setup to scanner configuration. You can also reach us directly via Email for personal, one-on-one assistance.' },
+  { q: 'What if I need help setting up?', a: 'We provide a full setup guide at /setup-guide covering everything from Binance API setup to scanner configuration. You can also reach us directly via Email for personal, one-on-one assistance.' },
   { q: 'Do I need to know coding to use the strategy builder?', a: 'No. The strategy builder is fully visual — drag and drop blocks to build your strategy. No coding knowledge required at all.' },
   { q: 'Which AI model should I use?', a: "Start with GLM-4.7-Flash — it's completely free and works great for trade analysis. Upgrade to Kimi K2 or Claude Sonnet if you want higher quality analysis." },
   { q: 'How do Discord alerts work?', a: "Create a webhook URL in your Discord channel (takes 30 seconds), paste it in Settings → Integrations → Discord. You'll receive formatted alerts for every trade event." },
-  { q: 'Can the strategy bot trade automatically?', a: 'Yes. Build your strategy using blocks, save it, and activate the bot. It monitors your configured coins and places trades on Bybit automatically when your conditions are met.' },
+  { q: 'Can the strategy bot trade automatically?', a: 'Yes. Build your strategy using blocks, save it, and activate the bot. It monitors your configured coins and places trades on Binance automatically when your conditions are met.' },
   { q: 'Is the strategy bot safe to use?', a: 'The bot has built-in guardrails: Custom max trades per day, daily drawdown limit, and only 1 position at a time. It cannot exceed these limits.' },
 ];
 
@@ -113,7 +113,7 @@ export default function Home() {
           <div className="stat-item"><div className="stat-value">100+</div><div className="stat-label">Coins Monitored</div></div>
           <div className="stat-item"><div className="stat-value">3</div><div className="stat-label">AI Models Supported</div></div>
           <div className="stat-item"><div className="stat-value">No-Code</div><div className="stat-label">Strategy Builder</div></div>
-          <div className="stat-item"><div className="stat-value">Bybit</div><div className="stat-label">Integration + Discord Alerts</div></div>
+          <div className="stat-item"><div className="stat-value">Binance</div><div className="stat-label">Integration + Discord Alerts</div></div>
         </div>
       </div>
 
@@ -131,7 +131,7 @@ export default function Home() {
             <FadeIn className="feature-card">
               <span className="fc-icon">🧑‍💻</span>
               <h3>No-Code Strategy Builder</h3>
-              <p>Build your own trading bot using drag and drop blocks — no coding required. Set conditions, actions, and let the bot trade automatically on Bybit.</p>
+              <p>Build your own trading bot using drag and drop blocks — no coding required. Set conditions, actions, and let the bot trade automatically on Binance.</p>
             </FadeIn>
           </div>
         </div>

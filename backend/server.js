@@ -1,5 +1,6 @@
 const path     = require('path');
 const fs       = require('fs');
+const crypto   = require('crypto');
 const mongoose = require('mongoose');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
@@ -28,6 +29,7 @@ const unlockSync = require('./unlockSync');
 const newsSync = require('./newsSync');
 const macroSchedule = require('./macroSchedule');
 const journalRoutes = require('./journal_routes');
+const copilotRoutes = require('./copilot_routes');
 const journalSync  = require('./journal_sync');
 const journalBot   = require('./journal_bot');
 const backtestRoutes = require('./backtest_routes');
@@ -36,6 +38,7 @@ const strategyBot    = require('./strategyBot');
 const tradingViewWebhook = require('./tradingViewWebhook');
 const binanceApi     = require('./binance');
 const credentials    = require('./utils/credentials');
+const { validateOutboundUrl, isDiscordWebhookUrl, createRateLimiter } = require('./utils/security');
 const { MongoSessionStore, ensureSessionIndexes } = require('./utils/sessionStore');
 const { sendDiscordAlert, orderSummaryEmbed, priceAlertEmbed } = require('./discordNotifier');
 const { sendTelegramMessage, orderSummaryText, priceAlertText } = require('./telegramNotifier');
@@ -60,17 +63,41 @@ const ALLOWED_ORIGINS = (process.env.FRONTEND_URL || '')
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
+// Local/LAN/Tailscale origins for dev (includes CGNAT 100.64.0.0/10 used by Tailscale).
+const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(:\d+)?$/i;
+const REQUEST_MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 // In production, reflecting any origin while allowing credentials is a real
 // CSRF-style hole — only do that in local dev (convenient, and same-origin
 // requests don't hit CORS at all anyway). Production with no FRONTEND_URL
 // configured just has cross-origin calls denied, same-origin unaffected.
 const corsOptions = {
-    origin: ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS : !IS_PRODUCTION,
+    origin(origin, cb) { cb(null, isAllowedCorsOrigin(origin)); },
     credentials: true,
 };
 if (IS_PRODUCTION && !ALLOWED_ORIGINS.length) {
     console.warn('[CORS] FRONTEND_URL is not set — cross-origin requests will be denied.');
 }
+
+// Only explicit FRONTEND_URL origins (production) and local dev origins are
+// allowed. Never reflect an arbitrary Origin together with credentials.
+function isAllowedCorsOrigin(origin) {
+    if (!origin) return true; // same-origin requests, curl, server-to-server
+    if (ALLOWED_ORIGINS.includes(origin)) return true;
+    return !IS_PRODUCTION && LOCAL_ORIGIN_RE.test(origin);
+}
+
+// Security headers on every response (no extra dependency needed).
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    if (IS_PRODUCTION) res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+    next();
+});
 
 // Render terminates TLS in front of this app, so trust its proxy headers —
 // required for `cookie.secure` below to work correctly.
@@ -82,6 +109,36 @@ strategyBot.setIO(io);
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: '4mb' }));
+
+// Gzip JSON responses to browsers that accept it. Large payloads (the Economic
+// Calendar's event list is ~900 KB of JSON, journal/bot-trade histories tens of
+// KB) shrink roughly 10–20× on the wire, which matters most on remote backends
+// (Render) and mobile connections. Implemented on res.json only, so streaming
+// and non-JSON routes are untouched; responses under 1 KB stay uncompressed.
+const zlib = require('zlib');
+app.use((req, res, next) => {
+    if (!/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))) return next();
+    const sendJson = res.json.bind(res);
+    res.json = (body) => {
+        try {
+            if (res.headersSent || res.getHeader('Content-Encoding')) return sendJson(body);
+            const buf = Buffer.from(JSON.stringify(body === undefined ? null : body));
+            if (buf.length < 1024) return sendJson(body);
+            zlib.gzip(buf, { level: 6 }, (err, zipped) => {
+                if (err || res.headersSent) return sendJson(body);
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                res.setHeader('Content-Length', zipped.length);
+                res.end(zipped);
+            });
+        } catch (e) {
+            return sendJson(body);
+        }
+        return undefined;
+    };
+    next();
+});
 // TradingView alerts may arrive as JSON or plain text.
 app.use(express.text({ type: 'text/plain', limit: '8kb' }));
 // Session cookie policy. SameSite=None + Secure is correct for a cross-origin
@@ -91,11 +148,22 @@ app.use(express.text({ type: 'text/plain', limit: '8kb' }));
 const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true'
     || (IS_PRODUCTION && process.env.COOKIE_SECURE !== 'false');
 const COOKIE_SAME_SITE = process.env.COOKIE_SAMESITE || (IS_PRODUCTION ? 'none' : 'lax');
+// Never fall back to a hard-coded session secret. Production refuses to boot
+// without one; development uses an ephemeral secret (sessions reset on restart).
+let SESSION_SECRET = String(process.env.SESSION_SECRET || '').trim();
+if (!SESSION_SECRET || SESSION_SECRET === 'monty-fallback-secret' || SESSION_SECRET.length < 16) {
+    if (IS_PRODUCTION) {
+        console.error('FATAL: SESSION_SECRET must be set to a strong random value (16+ chars) in production.');
+        process.exit(1);
+    }
+    console.warn('[session] SESSION_SECRET is missing or weak — using an ephemeral development secret.');
+    SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+}
 const sessionMW = session({
     // Persist logins in MongoDB so a backend restart (nodemon, deploy, crash)
     // does not sign everyone out.
     store:             new MongoSessionStore(),
-    secret:            process.env.SESSION_SECRET || 'monty-fallback-secret',
+    secret:            SESSION_SECRET,
     resave:            false,
     saveUninitialized: false,
     cookie: {
@@ -107,6 +175,27 @@ const sessionMW = session({
 });
 app.use(sessionMW);
 
+// CSRF origin check for state-changing cookie-authenticated API calls.
+// Browsers always send Origin on cross-site POST/PUT/PATCH/DELETE; reject any
+// request whose Origin (or Referer fallback) is not our own host / frontend.
+// The TradingView webhook is server-to-server and uses a URL token instead.
+app.use((req, res, next) => {
+    if (!REQUEST_MUTATING.has(req.method)) return next();
+    if (!req.path.startsWith('/api/')) return next();
+    if (req.path.startsWith('/api/webhook/tradingview/')) return next();
+    const originHeader = String(req.headers.origin || '').trim();
+    let origin = originHeader;
+    if (!origin && req.headers.referer) {
+        try { origin = new URL(req.headers.referer).origin; } catch (_) { origin = ''; }
+    }
+    if (!origin) return next(); // non-browser clients (curl, tests) don't send Origin
+    let originHost = '';
+    try { originHost = new URL(origin).host; } catch (_) { return res.status(403).json({ error: 'Cross-site request blocked' }); }
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    if (isAllowedCorsOrigin(origin) || originHost.toLowerCase() === host) return next();
+    return res.status(403).json({ error: 'Cross-site request blocked' });
+});
+
 // Share express-session with Socket.io so sockets know their userId
 io.use((socket, next) => {
     const mockRes = { getHeader:()=>{}, setHeader:()=>{}, end:()=>{}, writeHead:()=>{}, on:()=>{}, once:()=>{}, removeListener:()=>{} };
@@ -117,7 +206,11 @@ io.on('connection', socket => {
     if (uid) socket.join(uid);
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
-app.use('/uploads', express.static(path.join(__dirname, 'uploads'), { index: false }));
+// Journal screenshots contain private trade data — require a signed-in session.
+app.use('/uploads', (req, res, next) => {
+    if (!req.session || !req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
+    next();
+}, express.static(path.join(__dirname, 'uploads'), { index: false, dotfiles: 'deny' }));
 
 // ── helper: upsert single-user doc ────────────────────────────────────────
 async function upsert(Model, update, uid) {
@@ -132,10 +225,15 @@ async function upsert(Model, update, uid) {
 //  AUTH MIDDLEWARE
 // ═══════════════════════════════════════════════════════════════
 
-// Simple in-memory rate limiter: max 5 login attempts per IP per 15 min
+// Simple in-memory rate limiter: max 5 failed login attempts per IP per 15 min
 const _loginAttempts = new Map();
 function _checkRateLimit(ip) {
     const now = Date.now(), window = 15 * 60 * 1000, max = 5;
+    if (_loginAttempts.size > 5000) {
+        for (const [key, list] of _loginAttempts) {
+            if (!list.length || now - list[list.length - 1] > window) _loginAttempts.delete(key);
+        }
+    }
     const list = (_loginAttempts.get(ip) || []).filter(t => now - t < window);
     _loginAttempts.set(ip, list);
     return list.length < max;
@@ -145,6 +243,9 @@ function _recordAttempt(ip) {
     list.push(Date.now());
     _loginAttempts.set(ip, list);
 }
+const registerRateLimit = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10, message: 'Too many sign-up attempts. Try again later.' })();
+const licenseRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many license attempts. Try again in 15 minutes.' })();
+const contactRateLimit = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 5, message: 'Too many messages. Try again shortly.' })();
 
 // Requires logged-in session only (no license check)
 function requireAuth(req, res, next) {
@@ -205,60 +306,91 @@ async function requireActiveAuth(req, res, next) {
     } catch (e) { res.status(500).json({ error: e.message }); }
 }
 
-// Requires admin role
+// Requires admin role — verified against the database on every request so a
+// demoted admin loses access immediately (session role alone can be stale).
 function requireAdmin(req, res, next) {
-    if (!req.session.userId || req.session.role !== 'admin') {
+    if (!req.session.userId) {
         if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'Admin only' });
         return res.redirect('/');
     }
-    next();
+    User.findById(req.session.userId).select('role').lean()
+        .then((user) => {
+            if (user && user.role === 'admin') {
+                req.session.role = 'admin';
+                return next();
+            }
+            return res.status(403).json({ error: 'Admin only' });
+        })
+        .catch(() => res.status(500).json({ error: 'Authorization check failed' }));
+}
+
+// Session regeneration helper (prevents session fixation on login/register).
+function regenerateSession(req) {
+    return new Promise((resolve, reject) => {
+        req.session.regenerate((err) => (err ? reject(err) : resolve()));
+    });
 }
 
 // ═══════════════════════════════════════════════════════════════
 //  AUTH ROUTES  (no protection — public)
 // ═══════════════════════════════════════════════════════════════
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', registerRateLimit, async (req, res) => {
     try {
-        const { firstName, lastName, email, password } = req.body;
-        if (!firstName || !lastName || !email || !password)
+        const { firstName, lastName, email, password } = req.body || {};
+        if (typeof firstName !== 'string' || typeof lastName !== 'string'
+            || typeof email !== 'string' || typeof password !== 'string') {
             return res.status(400).json({ error: 'All fields are required' });
-        if (password.length < 6)
-            return res.status(400).json({ error: 'Password must be at least 6 characters' });
-        const existing = await User.findOne({ email: email.toLowerCase().trim() });
+        }
+        const cleanFirst = firstName.trim().slice(0, 60);
+        const cleanLast = lastName.trim().slice(0, 60);
+        const cleanEmail = email.trim().toLowerCase();
+        if (!cleanFirst || !cleanLast || !cleanEmail || !password)
+            return res.status(400).json({ error: 'All fields are required' });
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 254)
+            return res.status(400).json({ error: 'Enter a valid email address' });
+        if (password.length < 8 || password.length > 128)
+            return res.status(400).json({ error: 'Password must be 8–128 characters' });
+        const existing = await User.findOne({ email: cleanEmail });
         if (existing) return res.status(400).json({ error: 'An account with this email already exists' });
         const hash = await bcrypt.hash(password, 10);
+        const sessionToken = crypto.randomUUID();
         const user = await User.create({
-            firstName: firstName.trim(),
-            lastName:  lastName.trim(),
-            email:     email.toLowerCase().trim(),
+            firstName: cleanFirst,
+            lastName:  cleanLast,
+            email:     cleanEmail,
             password:  hash,
+            activeSessionToken: sessionToken,
+            activeSessionAt: new Date(),
         });
+        await regenerateSession(req);
         req.session.userId = user._id.toString();
         req.session.role   = user.role;
+        req.session.sessionToken = sessionToken;
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { console.error('[register]', e.message); res.status(500).json({ error: 'Could not create account' }); }
 });
 
 app.post('/api/auth/login', async (req, res) => {
     try {
         const ip          = req.ip || req.socket.remoteAddress || 'unknown';
-        const userAgent   = req.headers['user-agent'] || '';
+        const userAgent   = String(req.headers['user-agent'] || '').slice(0, 300);
         if (!_checkRateLimit(ip))
             return res.status(429).json({ error: 'Too many login attempts. Try again in 15 minutes.' });
-        const { email, password, deviceFingerprint } = req.body;
-        if (!email || !password)
+        const { email, password, deviceFingerprint } = req.body || {};
+        if (typeof email !== 'string' || typeof password !== 'string' || !email || !password)
             return res.status(400).json({ error: 'Email and password are required' });
-        const user = await User.findOne({ email: email.toLowerCase().trim() });
+        const user = await User.findOne({ email: email.trim().toLowerCase() });
         if (!user || !(await bcrypt.compare(password, user.password))) {
             _recordAttempt(ip);
             return res.status(401).json({ error: 'Invalid email or password' });
         }
+        const fingerprint = typeof deviceFingerprint === 'string' ? deviceFingerprint.slice(0, 200) : '';
         // Generate new session token for single-session enforcement
-        const sessionToken = require('crypto').randomUUID();
+        const sessionToken = crypto.randomUUID();
         // Build login history entry
-        const fingerprintMatch = !user.deviceFingerprint || !deviceFingerprint || user.deviceFingerprint === deviceFingerprint;
-        const histEntry = { ip, userAgent, timestamp: new Date(), fingerprint: deviceFingerprint || '', fingerprintMatch };
+        const fingerprintMatch = !user.deviceFingerprint || !fingerprint || user.deviceFingerprint === fingerprint;
+        const histEntry = { ip, userAgent, timestamp: new Date(), fingerprint, fingerprintMatch };
         // Update user: session token, last login, login history (capped at 20)
         const updatedUser = await User.findByIdAndUpdate(user._id, {
             lastIp:              ip,
@@ -280,11 +412,18 @@ app.post('/api/auth/login', async (req, res) => {
         if (user.role !== 'admin' && (uniqueIPs > 5 || uniqueFingerprints.size >= 3)) {
             await User.findByIdAndUpdate(user._id, { suspiciousActivity: true });
         }
+        // Rotate the session id before granting the logged-in identity
+        // (prevents session fixation with a pre-set cookie).
+        await regenerateSession(req);
         req.session.userId       = user._id.toString();
         req.session.role         = user.role;
         req.session.sessionToken = sessionToken;
+        _loginAttempts.delete(ip);
         res.json({ ok: true, licenseStatus: user.licenseStatus, role: user.role });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) {
+        console.error('[login]', e.message);
+        res.status(500).json({ error: 'Could not sign in. Try again.' });
+    }
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -293,7 +432,7 @@ app.post('/api/auth/logout', (req, res) => {
 
 app.get('/api/auth/me', requireAuth, async (req, res) => {
     try {
-        const user = await User.findById(req.session.userId).select('-password').lean();
+        const user = await User.findById(req.session.userId).select('-password -activeSessionToken').lean();
         if (!user) return res.json({});
         // Merge profile fields from Settings (profilePicture, displayName, and
         // name overrides saved via the profile settings form)
@@ -330,11 +469,14 @@ app.get('/api/auth/session-check', async (req, res) => {
 //  LICENSE ROUTES  (require login, not necessarily active)
 // ═══════════════════════════════════════════════════════════════
 
-app.post('/api/license/activate', requireAuth, async (req, res) => {
+app.post('/api/license/activate', licenseRateLimit, requireAuth, async (req, res) => {
     try {
-        const { key, deviceFingerprint } = req.body;
-        if (!key) return res.status(400).json({ error: 'License key is required' });
-        const license = await License.findOne({ licenseKey: key.trim().toUpperCase() });
+        const { key, deviceFingerprint } = req.body || {};
+        if (typeof key !== 'string' || !key.trim()) return res.status(400).json({ error: 'License key is required' });
+        const normalizedKey = key.trim().toUpperCase();
+        if (normalizedKey.length > 64) return res.status(400).json({ error: 'Invalid license key' });
+        const fingerprint = typeof deviceFingerprint === 'string' ? deviceFingerprint.slice(0, 200) : '';
+        const license = await License.findOne({ licenseKey: normalizedKey });
         if (!license)
             return res.status(400).json({ error: 'Invalid license key' });
         if (license.status === 'suspended')
@@ -342,23 +484,31 @@ app.post('/api/license/activate', requireAuth, async (req, res) => {
         if (license.status === 'active')
             return res.status(400).json({ error: 'This license key is already in use' });
         const ip = req.ip || req.socket.remoteAddress || 'unknown';
-        await License.findByIdAndUpdate(license._id, {
-            status:              'active',
-            activatedByUserId:   req.session.userId,
-            activatedAt:         new Date(),
-            deviceFingerprint:   deviceFingerprint || '',
-            $addToSet:           { ipHistory: ip },
-        });
+        // Atomic claim: two accounts activating the same key at once can't both win.
+        const claimed = await License.findOneAndUpdate(
+            { _id: license._id, status: { $nin: ['active', 'suspended'] } },
+            {
+                $set: {
+                    status:              'active',
+                    activatedByUserId:   req.session.userId,
+                    activatedAt:         new Date(),
+                    deviceFingerprint:   fingerprint,
+                },
+                $addToSet: { ipHistory: ip },
+            },
+            { new: true }
+        );
+        if (!claimed) return res.status(400).json({ error: 'This license key is already in use' });
         await User.findByIdAndUpdate(req.session.userId, {
-            licenseKey:          license.licenseKey,
+            licenseKey:          claimed.licenseKey,
             licenseStatus:       'active',
             licenseActivatedAt:  new Date(),
-            licenseExpiresAt:    license.expiresAt || null,
-            deviceFingerprint:   deviceFingerprint || '',
+            licenseExpiresAt:    claimed.expiresAt || null,
+            deviceFingerprint:   fingerprint,
         });
         req.session.licenseStatus = 'active';
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { res.status(500).json({ error: 'Could not activate license' }); }
 });
 
 app.get('/api/license/status', requireAuth, async (req, res) => {
@@ -393,7 +543,7 @@ app.post('/api/admin/licenses/create', requireAdmin, async (req, res) => {
             : null;
         // Generate SCAN-XXXX-XXXX-XXXX-XXXX
         const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-        const seg   = () => Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+        const seg   = () => Array.from({ length: 4 }, () => chars[crypto.randomInt(0, chars.length)]).join('');
         const key   = `SCAN-${seg()}-${seg()}-${seg()}-${seg()}`;
         const license = await License.create({
             licenseKey:   key,
@@ -608,13 +758,27 @@ app.get('/api/public/app-name', async (req, res) => {
     } catch (e) { res.json({ appName: '' }); }
 });
 
-app.post('/api/public/contact', async (req, res) => {
+app.post('/api/public/contact', contactRateLimit, async (req, res) => {
     try {
-        const { name, email, phone, message } = req.body;
-        if (!name || !email || !message) return res.status(400).json({ error: 'Name, email and message are required.' });
-        await Contact.create({ name, email, phone: phone || '', message });
+        const { name, email, phone, message } = req.body || {};
+        if (typeof name !== 'string' || typeof email !== 'string' || typeof message !== 'string'
+            || !name.trim() || !email.trim() || !message.trim()) {
+            return res.status(400).json({ error: 'Name, email and message are required.' });
+        }
+        if (name.trim().length > 120 || email.trim().length > 254 || message.trim().length > 4000) {
+            return res.status(400).json({ error: 'One of the fields is too long.' });
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+            return res.status(400).json({ error: 'Enter a valid email address.' });
+        }
+        await Contact.create({
+            name: name.trim(),
+            email: email.trim().toLowerCase(),
+            phone: typeof phone === 'string' ? phone.trim().slice(0, 40) : '',
+            message: message.trim(),
+        });
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { res.status(500).json({ error: 'Could not send message' }); }
 });
 
 // ── Admin: contact form submissions ────────────────────────────
@@ -651,6 +815,7 @@ app.use('/api/indicators', indicatorRoutes);
 app.use('/api/calendar', calendarRoutes);
 app.use('/api/strategy', strategyRoutes);
 app.use('/api/journal', journalRoutes);
+app.use('/api/copilot', copilotRoutes);
 app.use('/api/backtest/strategy', strategyBacktestRoutes);
 app.use('/api/backtest', backtestRoutes);
 
@@ -670,29 +835,44 @@ app.get('/api/settings', async (req, res) => {
         res.json(doc || {});
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
+const SETTINGS_WHITELIST = new Set(
+    Object.keys(Settings.schema.paths).filter((k) => !['_id', 'userId', '__v', 'createdAt', 'updatedAt', 'appPassword'].includes(k))
+);
 app.post('/api/settings', async (req, res) => {
     try {
-        const { appPassword, appPin, firstName, lastName, ...rest } = req.body;
+        const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+        const { appPassword, firstName, lastName, ...rest } = body;
         // Sync name to User model so /api/auth/me returns updated name
         const userUpdate = {};
-        if (firstName !== undefined) userUpdate.firstName = firstName;
-        if (lastName  !== undefined) userUpdate.lastName  = lastName;
+        if (typeof firstName === 'string') userUpdate.firstName = firstName.trim().slice(0, 60);
+        if (typeof lastName === 'string')  userUpdate.lastName = lastName.trim().slice(0, 60);
         if (Object.keys(userUpdate).length) {
             await User.findByIdAndUpdate(req.appUserId, userUpdate);
         }
         // Handle password change
         if (appPassword) {
-            if (appPassword.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+            if (typeof appPassword !== 'string' || appPassword.length < 8 || appPassword.length > 128) {
+                return res.status(400).json({ error: 'Password must be 8–128 characters' });
+            }
             const hash = await bcrypt.hash(appPassword, 10);
             await User.findByIdAndUpdate(req.appUserId, { password: hash });
         }
-        // Save settings (firstName/lastName included so profLoad can repopulate)
-        const settingsBody = { ...rest };
-        if (firstName !== undefined) settingsBody.firstName = firstName;
-        if (lastName  !== undefined) settingsBody.lastName  = lastName;
+        if (rest.discord && typeof rest.discord === 'object' && rest.discord.webhookUrl) {
+            if (!isDiscordWebhookUrl(rest.discord.webhookUrl)) {
+                return res.status(400).json({ error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
+            }
+        }
+        // Whitelist schema fields only — never let the body overwrite userId or
+        // inject arbitrary paths/operators into the upsert.
+        const settingsBody = {};
+        for (const key of Object.keys(rest)) {
+            if (SETTINGS_WHITELIST.has(key)) settingsBody[key] = rest[key];
+        }
+        if (typeof firstName === 'string') settingsBody.firstName = firstName.trim().slice(0, 60);
+        if (typeof lastName === 'string') settingsBody.lastName = lastName.trim().slice(0, 60);
         await upsert(Settings, settingsBody, req.appUserId);
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { res.status(500).json({ error: 'Could not save settings' }); }
 });
 app.delete('/api/settings', async (req, res) => {
     try {
@@ -738,14 +918,18 @@ app.get('/api/pos-settings', async (req, res) => {
 });
 app.post('/api/pos-settings', async (req, res) => {
     try {
-        const body = { ...req.body };
+        const raw = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+        const body = {};
+        for (const key of ['capital', 'riskPerTrade', 'risk', 'feeRate', 'accountType']) {
+            if (raw[key] !== undefined) body[key] = raw[key];
+        }
         // Normalize: accept riskPerTrade or legacy risk field
         if (body.riskPerTrade == null && body.risk != null) body.riskPerTrade = body.risk;
         const doc = await upsert(PosSettings, body, req.appUserId);
         res.json({ ok: true, settings: doc });
     } catch (e) {
         console.error('[pos-settings] error:', e.message);
-        res.status(500).json({ error: e.message });
+        res.status(500).json({ error: 'Could not save position settings' });
     }
 });
 
@@ -756,10 +940,17 @@ app.get('/api/drawings', async (req, res) => {
         res.json(doc ? doc.drawings : {});
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
+function isSafeObjectKey(value) {
+    return typeof value === 'string'
+        && /^[A-Za-z0-9._-]{1,24}$/.test(value)
+        && !(value in Object.prototype)
+        && value !== '__proto__';
+}
 app.post('/api/drawings/:sym/:tf', async (req, res) => {
     try {
         const { sym, tf } = req.params;
-        const objs = req.body.objs || [];
+        if (!isSafeObjectKey(sym) || !isSafeObjectKey(tf)) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
+        const objs = req.body?.objs || [];
         const doc  = await Drawings.findOne({ userId: req.appUserId });
         const drawings = (doc && doc.drawings) ? { ...doc.drawings } : {};
         if (objs.length > 0) {
@@ -778,6 +969,7 @@ app.post('/api/drawings/:sym/:tf', async (req, res) => {
 app.delete('/api/drawings/:sym/:tf', async (req, res) => {
     try {
         const { sym, tf } = req.params;
+        if (!isSafeObjectKey(sym) || !isSafeObjectKey(tf)) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
         const doc = await Drawings.findOne({ userId: req.appUserId });
         if (doc && doc.drawings) {
             const drawings = { ...doc.drawings };
@@ -793,6 +985,7 @@ app.delete('/api/drawings/:sym/:tf', async (req, res) => {
 app.delete('/api/drawings/:sym', async (req, res) => {
     try {
         const { sym } = req.params;
+        if (!isSafeObjectKey(sym)) return res.status(400).json({ error: 'Invalid symbol' });
         const doc = await Drawings.findOne({ userId: req.appUserId });
         if (doc && doc.drawings) {
             const drawings = { ...doc.drawings };
@@ -818,19 +1011,28 @@ app.get('/api/kimi-settings', async (req, res) => {
 });
 app.post('/api/kimi-settings', async (req, res) => {
     try {
-        const body = { ...req.body };
-        if (body.apiKey)  body.apiKey  = body.apiKey.trim();
-        if (body.baseUrl) body.baseUrl = body.baseUrl.trim();
+        const raw = (req.body && typeof req.body === 'object') ? req.body : {};
+        const body = {};
+        for (const key of ['apiKey', 'model', 'baseUrl']) {
+            if (typeof raw[key] === 'string') body[key] = raw[key].trim().slice(0, 500);
+        }
+        if (body.baseUrl) {
+            if (/[?#\\]/.test(body.baseUrl)) return res.status(400).json({ error: 'Base URL must not contain a query, fragment or backslash.' });
+            const check = await validateOutboundUrl(body.baseUrl, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
+            if (!check.ok) return res.status(400).json({ error: check.error });
+        }
         await upsert(KimiSettings, body, req.appUserId);
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { res.status(500).json({ error: 'Could not save Kimi settings' }); }
 });
 app.post('/api/kimi-settings/test', async (req, res) => {
     try {
         const doc = await KimiSettings.findOne({ userId: req.appUserId }).lean();
         if (!doc?.apiKey) return res.json({ ok: false, error: 'No API key stored in database' });
         const maskedKey = doc.apiKey.slice(0, 6) + '…' + doc.apiKey.slice(-4);
-        const base = (doc.baseUrl || 'https://api.moonshot.ai/v1').trim();
+        const base = (doc.baseUrl || 'https://api.moonshot.ai/v1').trim().replace(/\/+$/, '');
+        const check = await validateOutboundUrl(base, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
+        if (!check.ok) return res.json({ ok: false, error: check.error });
         const resp = await fetch(`${base}/chat/completions`, {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${doc.apiKey}`, 'Content-Type': 'application/json' },
@@ -857,13 +1059,17 @@ app.get('/api/kimi-cache', async (req, res) => {
 });
 app.post('/api/kimi-cache', async (req, res) => {
     try {
-        const { key, value } = req.body;
+        const { key, value } = req.body || {};
+        if (typeof key !== 'string' || !key.trim() || key.length > 200
+            || key in Object.prototype || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            return res.status(400).json({ error: 'Invalid cache key' });
+        }
         const doc   = await KimiCache.findOne({ userId: req.appUserId });
         const cache = (doc && doc.cache) ? { ...doc.cache } : {};
         cache[key]  = value;
         await upsert(KimiCache, { cache }, req.appUserId);
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { res.status(500).json({ error: 'Could not save cache' }); }
 });
 app.delete('/api/kimi-cache', async (req, res) => {
     try {
@@ -881,35 +1087,15 @@ app.delete('/api/kimi-cache', async (req, res) => {
 });
 
 // ── Bybit credentials ──────────────────────────────────────────
-app.get('/api/bybit-store', async (req, res) => {
-    try {
-        const doc = await BybitStore.findOne({ userId: req.appUserId }).lean();
-        if (!doc) return res.json({});
-        res.json({ activeEnv: doc.activeEnv, mainnet: doc.mainnet, testnet: doc.testnet });
-    } catch (e) { res.status(500).json({ error: e.message }); }
-});
-app.post('/api/bybit-store', async (req, res) => {
-    try {
-        await upsert(BybitStore, req.body, req.appUserId);
-        res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/bybit/test', async (req, res) => {
-    try {
-        const doc = await BybitStore.findOne({ userId: req.appUserId }).lean();
-        const env = doc?.activeEnv || 'mainnet';
-        const cred = doc?.[env];
-        if (!cred?.apiKey || !cred?.apiSecret) return res.json({ ok: false, error: 'No API credentials saved.' });
-        const result = await dashBybitReq({ ...cred, env }, 'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' });
-        if (result.retCode === 0) {
-            const equity = result.result?.list?.[0]?.totalEquity;
-            res.json({ ok: true, equity, env });
-        } else {
-            res.json({ ok: false, error: result.retMsg, env });
-        }
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
+// Bybit integration has been removed — Scanr now trades only on Binance.
+// Keep the old URLs closed with a clear 410 so stale clients cannot use them.
+function bybitRetired(req, res) {
+    res.status(410).json({ ok: false, error: 'Bybit integration has been removed. Use Binance.' });
+}
+app.all('/api/bybit-store', bybitRetired);
+app.all('/api/bybit-store/*', bybitRetired);
+app.all('/api/bybit/test', bybitRetired);
+app.all('/api/bybit/*', bybitRetired);
 
 // ── Binance credentials ───────────────────────────────────────
 const BINANCE_SCOPES = new Set(['spot_futures', 'spot', 'futures']);
@@ -1579,37 +1765,11 @@ app.post('/api/binance/terminal/amend', async (req, res) => {
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
+// Retired: this route signed arbitrary Bybit paths for the caller and built
+// the URL by string concatenation, which allowed host escape / SSRF and leaked
+// signed headers. Nothing in the app calls it anymore; keep it closed.
 app.post('/api/bybit/proxy', async (req, res) => {
-    try {
-        const doc = await BybitStore.findOne({ userId: req.appUserId }).lean();
-        const env = doc?.activeEnv || 'mainnet';
-        const cred = doc?.[env];
-        if (!cred?.apiKey || !cred?.apiSecret) return res.status(400).json({ retCode: -1, retMsg: 'No API credentials saved.' });
-        const { path, body } = req.body;
-        if (!path) return res.status(400).json({ retCode: -1, retMsg: 'Missing path.' });
-        const crypto = require('crypto');
-        const base = env === 'testnet' ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
-        const ts = Date.now().toString();
-        const recv = '20000';
-        const bodyStr = JSON.stringify(body || {});
-        const sign = crypto.createHmac('sha256', cred.apiSecret)
-            .update(ts + cred.apiKey + recv + bodyStr)
-            .digest('hex');
-        const r = await fetch(base + path, {
-            method: 'POST',
-            headers: {
-                'X-BAPI-API-KEY':     cred.apiKey,
-                'X-BAPI-SIGN':        sign,
-                'X-BAPI-SIGN-TYPE':   '2',
-                'X-BAPI-TIMESTAMP':   ts,
-                'X-BAPI-RECV-WINDOW': recv,
-                'Content-Type':       'application/json',
-            },
-            body: bodyStr,
-        });
-        const data = await r.json();
-        res.json(data);
-    } catch (e) { res.status(500).json({ retCode: -1, retMsg: e.message }); }
+    return res.status(410).json({ retCode: -1, retMsg: 'This endpoint has been retired.' });
 });
 
 // ── PnL Calendar ───────────────────────────────────────────────
@@ -1875,7 +2035,7 @@ function dashCalcRSI(closes, period = 14) {
 
 app.get('/api/dashboard/summary', async (req, res) => {
     try {
-        const bybitDoc = await BybitStore.findOne({ userId: req.appUserId }).lean();
+        const bybitDoc = credentials.decryptBybitStoreDoc(await BybitStore.findOne({ userId: req.appUserId }).lean());
         const env      = bybitDoc?.activeEnv || 'mainnet';
         const cred     = bybitDoc?.[env];
         const creds    = cred?.apiKey && cred?.apiSecret ? { ...cred, env } : null;
@@ -2080,7 +2240,7 @@ app.get('/api/dashboard/markets', async (req, res) => {
 
 // ── Dashboard tab endpoints ─────────────────────────────────────
 async function getDashCreds(userId) {
-    const doc  = await BybitStore.findOne({ userId }).lean();
+    const doc  = credentials.decryptBybitStoreDoc(await BybitStore.findOne({ userId }).lean());
     const env  = doc?.activeEnv || 'mainnet';
     const cred = doc?.[env];
     if (!cred?.apiKey || !cred?.apiSecret) return null;
@@ -2121,43 +2281,27 @@ app.get('/api/dashboard/orders', async (req, res) => {
 app.post('/api/dashboard/close-position', async (req, res) => {
     try {
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
-        const exchange = req.body?.exchange === 'binance' ? 'binance' : 'bybit';
+        const exchange = 'binance';
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
         const store = await strategyBot.getExecutionStore(req.appUserId, exchange);
         if (!store) {
             return res.status(400).json({
                 ok: false,
-                error: `${exchange === 'binance' ? 'Binance' : 'Bybit'} credentials are not configured.`,
+                error: 'Binance credentials are not configured.',
             });
         }
         const result = await strategyBot.closeExternalPosition(req.appUserId, symbol, store);
         if (!result?.closed) {
-            return res.status(400).json({ ok: false, error: `No open ${exchange === 'binance' ? 'Binance' : 'Bybit'} position for ${symbol}.` });
+            return res.status(400).json({ ok: false, error: `No open Binance position for ${symbol}.` });
         }
         res.json({ ok: true, symbol, exchange, price: result.price || 0 });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
-app.post('/api/dashboard/protection', async (req, res) => {
-    try {
-        const creds = await getDashCreds(req.appUserId);
-        if (!creds) return res.status(400).json({ ok: false, error: 'Bybit credentials are not configured.' });
-        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
-        const sl = Number(req.body?.sl) || 0;
-        const tp = Number(req.body?.tp) || 0;
-        if (!symbol || (!(sl > 0) && !(tp > 0))) {
-            return res.status(400).json({ ok: false, error: 'Enter a stop loss or take profit.' });
-        }
-        const body = { category: 'linear', symbol, positionIdx: 0 };
-        if (sl > 0) { body.stopLoss = String(sl); body.slTriggerBy = 'MarkPrice'; }
-        if (tp > 0) { body.takeProfit = String(tp); body.tpTriggerBy = 'MarkPrice'; }
-        const result = await dashBybitReq(creds, 'POST', '/v5/position/trading-stop', {}, body);
-        if (result.retCode !== 0) {
-            return res.status(400).json({ ok: false, error: result.retMsg || 'Could not update TP/SL.' });
-        }
-        res.json({ ok: true });
-    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
-});
+// Bybit-only features retired alongside the Bybit integration.
+app.all('/api/dashboard/protection', (req, res) => res.status(410).json({ ok: false, error: 'Bybit integration has been removed. Use the Binance Terminal for TP/SL edits.' }));
+app.all('/api/autopilot', (req, res) => res.status(410).json({ ok: false, error: 'Autopilot was Bybit-only and has been removed.' }));
+app.all('/api/autopilot/*', (req, res) => res.status(410).json({ ok: false, error: 'Autopilot was Bybit-only and has been removed.' }));
 
 // ═══════════════════════════════════════════════════════════════
 app.get('/api/autopilot/status', async (req, res) => {
@@ -2186,17 +2330,24 @@ app.get('/api/discord/config', requireActiveAuth, async (req, res) => {
 
 app.post('/api/discord/config', requireActiveAuth, async (req, res) => {
     try {
-        const { webhookUrl, alerts } = req.body;
-        await upsert(Settings, { discord: { webhookUrl: webhookUrl || '', alerts: alerts || {} } }, req.appUserId);
+        const { webhookUrl, alerts } = req.body || {};
+        const url = typeof webhookUrl === 'string' ? webhookUrl.trim() : '';
+        if (url && !isDiscordWebhookUrl(url)) {
+            return res.status(400).json({ error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
+        }
+        await upsert(Settings, { discord: { webhookUrl: url, alerts: (alerts && typeof alerts === 'object') ? alerts : {} } }, req.appUserId);
         res.json({ ok: true });
-    } catch(e) { res.status(500).json({ error: e.message }); }
+    } catch(e) { res.status(500).json({ error: 'Could not save Discord settings' }); }
 });
 
 app.post('/api/discord/test', requireActiveAuth, async (req, res) => {
     try {
-        const { webhookUrl } = req.body;
-        if (!webhookUrl) return res.json({ ok: false, error: 'No webhook URL provided' });
-        const resp = await fetch(webhookUrl, {
+        const { webhookUrl } = req.body || {};
+        if (!webhookUrl || typeof webhookUrl !== 'string') return res.json({ ok: false, error: 'No webhook URL provided' });
+        if (!isDiscordWebhookUrl(webhookUrl)) {
+            return res.json({ ok: false, error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
+        }
+        const resp = await fetch(webhookUrl.trim(), {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
             body:    JSON.stringify({ embeds: [{ title: '✅ Scanr Notifications Connected', description: 'Discord alerts are working correctly.\nYou will receive trade notifications here.', color: 0x00e5a0 }] }),
@@ -2626,13 +2777,15 @@ function publicProvider(doc) {
     };
 }
 
-function validateProviderInput(body) {
-    const label = String(body.label || '').trim();
-    const baseUrl = String(body.baseUrl || '').trim();
-    const model = String(body.model || '').trim();
-    const apiStyle = body.apiStyle === 'anthropic' ? 'anthropic' : 'openai';
+async function validateProviderInput(body) {
+    const label = String(body?.label || '').trim();
+    const baseUrl = String(body?.baseUrl || '').trim();
+    const model = String(body?.model || '').trim();
     if (!label) return 'Give this connection a name.';
     if (!/^https?:\/\/.+/i.test(baseUrl)) return 'Base URL must start with http:// or https://';
+    if (/[?#\\]/.test(baseUrl)) return 'Base URL must not contain a query, fragment or backslash.';
+    const check = await validateOutboundUrl(baseUrl, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
+    if (!check.ok) return check.error;
     if (!model) return 'Pick or type a model name.';
     return '';
 }
@@ -2652,7 +2805,7 @@ app.get('/api/ai/providers', requireActiveAuth, async (req, res) => {
 
 app.post('/api/ai/providers', requireActiveAuth, async (req, res) => {
     try {
-        const problem = validateProviderInput(req.body);
+        const problem = await validateProviderInput(req.body);
         if (problem) return res.status(400).json({ ok: false, error: problem });
 
         const { _id, label, baseUrl, model, apiStyle, temperature, maxTokens } = req.body;
@@ -2767,6 +2920,8 @@ app.post('/api/ai/providers/test', requireActiveAuth, async (req, res) => {
         }
         // A failed test is a normal outcome — record it instead of letting the
         // throw skip the update (that used to leave a stale "Verified" badge).
+        const urlCheck = await validateOutboundUrl(cfg.baseUrl, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
+        if (!urlCheck.ok) return res.json({ ok: false, error: urlCheck.error });
         let result;
         try {
             result = await testProviderConnection(cfg);
@@ -2800,6 +2955,8 @@ app.post('/api/ai/providers/models', requireActiveAuth, async (req, res) => {
                 apiStyle: apiStyle || doc.apiStyle,
             };
         }
+        const urlCheck = await validateOutboundUrl(cfg.baseUrl, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
+        if (!urlCheck.ok) return res.json({ ok: false, error: urlCheck.error });
         const models = await listProviderModels(cfg);
         res.json({ ok: true, models });
     } catch (e) { res.json({ ok: false, error: e.message }); }
@@ -2861,6 +3018,7 @@ app.post('/api/ai/chat', requireActiveAuth, async (req, res) => {
         for (const candidate of candidates) {
             try {
                 out = await chatWithProvider(candidate, messages, { system: combinedSystem, temperature });
+                // (chatWithProvider validates candidate.baseUrl against private/internal hosts)
                 usedProvider = candidate;
                 if (String(out?.text || '').trim()) break;
                 lastError = new Error('The model answered with internal reasoning only. Raise "Max tokens" for this provider in Settings → Integrations (try 4096).');

@@ -62,7 +62,7 @@ const SettingsSchema = new mongoose.Schema({
         glmApiKey:    { type: String, default: '' },
         claudeApiKey: { type: String, default: '' },
     },
-    defaultExchange: { type: String, default: 'bybit' },
+    defaultExchange: { type: String, default: 'binance' },
     // Crypto Economic Calendar alert subscription (uses the Discord/Telegram
     // channels configured above).
     calendarAlerts: {
@@ -208,6 +208,7 @@ const StrategySchema = new mongoose.Schema({
     blocks:          { type: mongoose.Schema.Types.Mixed, default: { filters: [], conditions: [], actions: [] } },
     pineScript:      { type: String, default: '' },
     isActive:        { type: Boolean, default: false },
+    isPaused:        { type: Boolean, default: false },
     coins:           { type: [String], default: [] },
     timeframe:       { type: String, default: '5m' },
     // Up to two additional signal timeframes (primary + extras = max 3).
@@ -226,7 +227,7 @@ const StrategySchema = new mongoose.Schema({
     maxConcurrentPositions: { type: Number, default: 1 },
     tradingHoursFrom: { type: String, default: '' },
     tradingHoursTo:   { type: String, default: '' },
-    exchange:         { type: String, default: 'bybit' },
+    exchange:         { type: String, default: 'binance' },
     // Exact connected account used for execution, e.g. "bybit:testnet" or
     // "binance:mainnet". Empty keeps the legacy behaviour (active Bybit env /
     // the single Binance store) for strategies saved before account selection.
@@ -236,7 +237,7 @@ const StrategySchema = new mongoose.Schema({
 const BotTradeSchema = new mongoose.Schema({
     userId:        { type: String, required: true },
     strategyId:    { type: String, required: true },
-    exchange:      { type: String, enum: ['bybit', 'binance'], default: 'bybit' },
+    exchange:      { type: String, enum: ['bybit', 'binance'], default: 'binance' },
     symbol:        { type: String, required: true },
     side:          { type: String, required: true },
     entryPrice:    { type: Number, default: 0 },
@@ -784,4 +785,12 @@ module.exports = {
         lastDurationMs: { type: Number, default: 0 },
         lastDetails:    { type: mongoose.Schema.Types.Mixed, default: {} },
     }, { timestamps: true })),
+
+    // AI Copilot saved conversations (recent chats in the sidebar).
+    CopilotChat: mongoose.model('CopilotChat', new mongoose.Schema({
+        userId:            { type: String, required: true, index: true },
+        title:             { type: String, default: 'New conversation' },
+        messages:          { type: mongoose.Schema.Types.Mixed, default: [] },
+        editingStrategyId: { type: String, default: '' },
+    }, { timestamps: true }).index({ userId: 1, updatedAt: -1 })),
 };

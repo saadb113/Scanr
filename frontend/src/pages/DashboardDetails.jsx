@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import CoinIcon, { coinBase } from '../components/CoinIcon';
 import { useConfirm } from '../components/ConfirmDialog';
 import ModifyPositionModal from '../components/trading/ModifyPositionModal';
+import { fetchBinanceKlines, fetchBinanceTicker24hr } from '../utils/bybit';
 import '../components/trading/trading.css';
 
 // Dashboard — design-v5/dashboard.html, wired to the live account APIs.
@@ -134,13 +135,15 @@ function smoothPath(pts) {
   return d;
 }
 
-function EquityCurve({ values, dates = [], range = '30D' }) {
+function EquityCurve({ values, dates = [], range = '30D', benchmark = null, benchmarkLoading = false }) {
   const [hoverIndex, setHoverIndex] = useState(null);
   const width = 820;
   const height = 236;
   const n = Math.max(2, values.length);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  const hasBench = Array.isArray(benchmark) && benchmark.length === values.length;
+  const seriesAll = hasBench ? [...values, ...benchmark] : values;
+  const min = Math.min(...seriesAll);
+  const max = Math.max(...seriesAll);
   const pad = (max - min) * 0.1 || Math.max(1, max * 0.002);
   const lo = min - pad;
   const hi = max + pad;
@@ -148,10 +151,17 @@ function EquityCurve({ values, dates = [], range = '30D' }) {
   const y = (v) => 8 + (1 - (v - lo) / (hi - lo)) * (height - 20);
   const pts = values.map((v, i) => [x(i), y(v)]);
   const line = smoothPath(pts);
+  const benchPts = hasBench ? benchmark.map((v, i) => [x(i), y(v)]) : null;
+  const benchLine = benchPts ? smoothPath(benchPts) : '';
   const area = `${line}L${width} ${height}L0 ${height}Z`;
   const activePoint = hoverIndex != null ? pts[hoverIndex] : null;
   const activeDate = hoverIndex != null ? dates[hoverIndex] : null;
   const activeValue = hoverIndex != null ? values[hoverIndex] : null;
+  const activeBench = hoverIndex != null && hasBench ? benchmark[hoverIndex] : null;
+  const prevValue = hoverIndex != null && hoverIndex > 0 ? values[hoverIndex - 1] : null;
+  const dayChange = activeValue != null && prevValue != null ? activeValue - prevValue : null;
+  const dayChangePct = dayChange != null && prevValue ? (dayChange / prevValue) * 100 : null;
+  const benchReturnPct = activeBench != null && benchmark?.length ? ((activeBench / benchmark[0]) - 1) * 100 : null;
 
   const tickIndexes = [...new Set([0, Math.round((n - 1) / 3), Math.round(((n - 1) * 2) / 3), n - 1])];
   const tickLabel = (date) => {
@@ -188,6 +198,9 @@ function EquityCurve({ values, dates = [], range = '30D' }) {
               <line key={f} className="chart-grid-line" x1="0" y1={8 + f * (height - 20)} x2={width} y2={8 + f * (height - 20)} />
             ))}
             <path d={area} fill="url(#equityFill)" />
+            {hasBench && (
+              <path d={benchLine} fill="none" stroke="var(--text-tertiary)" strokeWidth="1.6" strokeDasharray="5 4" strokeOpacity=".8" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+            )}
             <path d={line} fill="none" stroke="url(#equityStroke)" strokeWidth="2.2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
             {activePoint && (
               <>
@@ -205,8 +218,11 @@ function EquityCurve({ values, dates = [], range = '30D' }) {
                 top: `${(activePoint[1] / height) * 100}%`,
               }}
             >
-              <strong>{fmtMoney(activeValue)}</strong>
-              <span>{activeDate ? activeDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: range === '1Y' ? 'numeric' : undefined }) : ''}</span>
+              <strong>Equity {fmtMoney(activeValue)}</strong>
+              <span>{activeDate ? activeDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: range === '1Y' ? 'numeric' : undefined }) : ''}{dayChange != null ? ` · ${fmtPnl(dayChange)}${dayChangePct != null ? ` (${fmtPct(dayChangePct)})` : ''}` : ''}</span>
+              {hasBench && (
+                <span className="equity-tip-bench">BTC buy &amp; hold {fmtMoney(activeBench)}{benchReturnPct != null ? ` · ${fmtPct(benchReturnPct)}` : ''}</span>
+              )}
             </div>
           )}
         </div>
@@ -361,6 +377,8 @@ export default function DashboardDetails() {
   const [allocMarket, setAllocMarket] = useState('all');
   const [calendar, setCalendar] = useState({});
   const [range, setRange] = useState('30D');
+  const [compareBtc, setCompareBtc] = useState(false);
+  const [btcBench, setBtcBench] = useState(null); // null = loading, { ok, values? }
   const [coinMode, setCoinMode] = useState('gainers');
   const [topCoins, setTopCoins] = useState([]);
   const [posPage, setPosPage] = useState(1);
@@ -727,6 +745,45 @@ export default function DashboardDetails() {
   const changePct = changeBase > 0 ? (changeValue / changeBase) * 100 : 0;
   const showEquityCurve = hasDaily || (connected && (positions.length > 0 || Math.abs(openPnl) > 0));
 
+  // Optional benchmark: the same starting equity if it had been put into BTC
+  // buy-and-hold over the selected window. Uses public Binance candle data and
+  // silently hides itself if the feed is unreachable.
+  useEffect(() => {
+    if (!compareBtc || !showEquityCurve) { setBtcBench(null); return undefined; }
+    let cancelled = false;
+    setBtcBench(null);
+    (async () => {
+      try {
+        let closes = [];
+        if (range === '1D') {
+          const t = await fetchBinanceTicker24hr('BTCUSDT');
+          const pct = Number(t?.priceChangePercent);
+          if (Number.isFinite(pct)) closes = [1, 1 + pct / 100];
+        } else {
+          const days = range === '7D' ? 7 : range === '1Y' ? 365 : 30;
+          const rows = await fetchBinanceKlines('BTCUSDT', '1d', Math.min(days + 2, 500));
+          closes = (rows || []).map((r) => Number(r[4] ?? r.close)).filter((v) => v > 0);
+          if (closes.length > days) closes = closes.slice(closes.length - days);
+        }
+        if (cancelled) return;
+        if (closes.length < 2) { setBtcBench({ ok: false }); return; }
+        const n = equityWindow.values.length;
+        const sampled = [];
+        for (let i = 0; i < n; i++) {
+          const idx = Math.min(closes.length - 1, Math.round((i * (closes.length - 1)) / Math.max(1, n - 1)));
+          sampled.push(closes[idx]);
+        }
+        const base = equityWindow.values[0];
+        const start = sampled[0] || 1;
+        setBtcBench({ ok: true, values: sampled.map((c) => base * (c / start)) });
+      } catch {
+        if (!cancelled) setBtcBench({ ok: false });
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compareBtc, range, showEquityCurve, equityWindow]);
+
   const last30 = useMemo(() => {
     let trades = 0; let wins = 0;
     const today = new Date();
@@ -774,6 +831,7 @@ export default function DashboardDetails() {
       d.setDate(today.getDate() - i);
       out.push({
         d: d.toLocaleDateString('en-US', { weekday: 'short' }),
+        key: dayKey(d),
         v: Number(pnlCalendar?.[dayKey(d)]?.pnl) || 0,
       });
     }
@@ -860,10 +918,29 @@ export default function DashboardDetails() {
               </div>
               <div className="legend">
                 <span style={{ color: 'var(--cyan)' }}><i />Equity</span>
+                {compareBtc && btcBench?.ok && (
+                  <span className="legend-bench"><i />BTC buy &amp; hold</span>
+                )}
+                <button
+                  type="button"
+                  className={`legend-toggle${compareBtc ? ' active' : ''}`}
+                  onClick={() => setCompareBtc((v) => !v)}
+                  disabled={!showEquityCurve}
+                  aria-pressed={compareBtc}
+                  title="Compare this equity curve with simply buying and holding BTC over the same window"
+                >
+                  <i className="fa-brands fa-bitcoin" />
+                  {compareBtc ? (btcBench === null ? 'Loading BTC…' : btcBench.ok ? 'Hide BTC' : 'BTC unavailable') : 'Compare BTC'}
+                </button>
               </div>
             </div>
             {showEquityCurve ? (
-              <EquityCurve values={equityWindow.values} dates={equityWindow.dates} range={range} />
+              <EquityCurve
+                values={equityWindow.values}
+                dates={equityWindow.dates}
+                range={range}
+                benchmark={compareBtc && btcBench?.ok ? btcBench.values : null}
+              />
             ) : (
               <EmptySplit
                 compact
@@ -1180,24 +1257,41 @@ export default function DashboardDetails() {
               const trades = Number(stats?.trades) || 0;
               const net = Number(stats?.netPnl) || 0;
               const winRate = Number(stats?.winRate);
-              const state = !trades ? '' : net > 0 ? 'up' : net < 0 ? 'down' : '';
+              const state = net > 0 ? 'up' : net < 0 ? 'down' : '';
               const hint = perfMode === 'bot'
                 ? (stats?.lastClosedAt ? `Last closed ${new Date(stats.lastClosedAt).toLocaleDateString()}` : 'No closed bot trades yet')
                 : (stats?.symbol ? `${stats.symbol} · ${String(stats.timeframe || '').toUpperCase()} · ${new Date(stats.createdAt).toLocaleDateString()}` : 'No completed backtest yet');
+              const left = (
+                <div className="row gap-10">
+                  <span className={`pill dot ${s.isActive ? 'up' : 'info'}`}>{s.isActive ? 'Live' : 'Paper'}</span>
+                  <div>
+                    <div className="coin-name">{s.name}</div>
+                    <div className="coin-ticker">{(coins.length ? coins.join(' · ') : 'BTC')} · {tf} · 1x</div>
+                  </div>
+                </div>
+              );
+              if (!trades) {
+                return (
+                  <div className="row-between strategy-perf-row is-empty" key={s._id || s.name} title={hint}>
+                    {left}
+                    <Link
+                      className="strategy-perf-empty"
+                      to={`/backtest?mode=strategy&strategy=${s._id || ''}`}
+                      aria-label={`No trades yet for ${s.name} — open Backtest`}
+                    >
+                      <span className="spe-empty"><i className="fa-solid fa-chart-simple" /> No trades yet</span>
+                      <span className="spe-cta">Backtest <i className="fa-solid fa-arrow-right" /></span>
+                    </Link>
+                  </div>
+                );
+              }
               return (
                 <div className="row-between strategy-perf-row" key={s._id || s.name}>
-                  <div className="row gap-10">
-                    <span className={`pill dot ${s.isActive ? 'up' : 'info'}`}>{s.isActive ? 'Live' : 'Paper'}</span>
-                    <div>
-                      <div className="coin-name">{s.name}</div>
-                      <div className="coin-ticker">{(coins.length ? coins.join(' · ') : 'BTC')} · {tf} · 1x</div>
-                    </div>
-                  </div>
-                  <div className="watch-spark spark-empty" aria-hidden="true" />
+                  {left}
                   <div className="ta-right" title={hint}>
-                    <div className={`num ${state}`} style={{ fontSize: 13 }}>{trades ? fmtPnl(net) : '—'}</div>
+                    <div className={`num ${state}`} style={{ fontSize: 13 }}>{fmtPnl(net)}</div>
                     <div className="tiny dim">
-                      {trades ? `${trades} trade${trades === 1 ? '' : 's'}${Number.isFinite(winRate) ? ` · ${winRate.toFixed(0)}% win` : ''}` : 'no trades'}
+                      {`${trades} trade${trades === 1 ? '' : 's'}${Number.isFinite(winRate) ? ` · ${winRate.toFixed(0)}% win` : ''}`}
                     </div>
                   </div>
                 </div>
@@ -1217,17 +1311,30 @@ export default function DashboardDetails() {
               <div className="card-title">Daily P&amp;L</div>
               <div className="card-sub">This week · {positions.length ? 'closed + open' : 'closed trades'}</div>
             </div>
-            <span className={`pill ${dailyTotal >= 0 ? 'up' : 'down'}`}>{fmtPnl(dailyTotal)}</span>
+            <div className="row gap-8" style={{ alignItems: 'center' }}>
+              <Link className="card-link" to="/journal">Journal<i className="fa-solid fa-chevron-right" /></Link>
+              <span className={`pill ${dailyTotal >= 0 ? 'up' : 'down'}`}>{fmtPnl(dailyTotal)}</span>
+            </div>
           </div>
           <div className="card-body" style={{ paddingTop: 22 }}>
             {hasPnlActivity ? (
             <div className="pnl-bars" aria-label="Daily profit and loss bar chart">
-              {daily.map((d) => (
-                <div className="pnl-col" key={d.d}>
-                  <i className={d.v >= 0 ? 'up' : 'down'} style={{ height: `${(Math.abs(d.v) / maxAbs) * 42}%` }} />
-                  <span>{d.d}</span>
-                </div>
-              ))}
+              {daily.map((d) => {
+                const from = `${d.key}T00:00`;
+                const to = `${d.key}T23:59`;
+                return (
+                  <Link
+                    className="pnl-col"
+                    key={d.d}
+                    to={`/journal?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&basis=closed`}
+                    title={`${d.key}: ${fmtPnl(d.v)} — open this day in Journal`}
+                    aria-label={`${d.d} ${d.key}, ${fmtPnl(d.v)} — open in Journal`}
+                  >
+                    <i className={d.v >= 0 ? 'up' : 'down'} style={{ height: `${(Math.abs(d.v) / maxAbs) * 42}%` }} />
+                    <span>{d.d}</span>
+                  </Link>
+                );
+              })}
             </div>
             ) : (
             <div className="pnl-empty">No closed trades or open P&L this week.</div>

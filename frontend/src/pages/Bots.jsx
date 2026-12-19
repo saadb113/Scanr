@@ -227,13 +227,8 @@ function strategyMeta(strategy) {
 }
 
 function buildAccounts(bybitStore, binanceStore) {
+  // Scanr trades only on Binance now.
   const list = [];
-  if (bybitStore?.mainnet?.apiKey) {
-    list.push({ id: 'bybit:mainnet', exchange: 'bybit', env: 'mainnet', label: 'Bybit · Live' });
-  }
-  if (bybitStore?.testnet?.apiKey) {
-    list.push({ id: 'bybit:testnet', exchange: 'bybit', env: 'testnet', label: 'Bybit · Demo' });
-  }
   if (binanceStore?.connected) {
     const env = binanceStore.testnet === false ? 'mainnet' : 'testnet';
     list.push({
@@ -248,39 +243,30 @@ function buildAccounts(bybitStore, binanceStore) {
 
 function strategyAccountId(strategy, accounts, bybitStore) {
   if (!strategy) return '';
-  const wantedExchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
+  const binanceAccounts = accounts.filter((account) => account.exchange === 'binance');
   const saved = String(strategy.exchangeAccount || '');
-  if (saved) {
-    // If the saved account is no longer connected, do not silently fall back to
-    // a different account. The strategy shows "Choose account" until reselected.
-    const savedAccount = accounts.find((account) => account.id === saved && account.exchange === wantedExchange);
+  if (saved && saved.startsWith('binance:')) {
+    const savedAccount = binanceAccounts.find((account) => account.id === saved);
     return savedAccount ? savedAccount.id : '';
   }
-
-  if (wantedExchange === 'binance') {
-    return accounts.find((account) => account.exchange === 'binance')?.id || '';
-  }
-  const activeEnv = bybitStore?.activeEnv === 'testnet' ? 'testnet' : 'mainnet';
-  const preferred = `bybit:${activeEnv}`;
-  if (accounts.some((account) => account.id === preferred)) return preferred;
-  return accounts.find((account) => account.exchange === 'bybit')?.id || '';
+  return binanceAccounts[0]?.id || '';
 }
 
 function executionInfo(strategy, accounts, bybitStore) {
-  if (!strategy) return { connected: false, exchange: 'Exchange', label: 'Alert-only', accountId: '' };
+  if (!strategy) return { connected: false, exchange: 'Binance', label: 'Alert-only', accountId: '' };
   const accountId = strategyAccountId(strategy, accounts, bybitStore);
   const account = accounts.find((item) => item.id === accountId);
   if (!account) {
     return {
       connected: false,
-      exchange: strategy.exchange === 'binance' ? 'Binance' : 'Bybit',
+      exchange: 'Binance',
       label: 'Alert-only',
       accountId: '',
     };
   }
   return {
     connected: true,
-    exchange: account.exchange === 'binance' ? 'Binance' : 'Bybit',
+    exchange: 'Binance',
     label: account.label,
     accountId,
   };
@@ -367,11 +353,10 @@ function BotsContent() {
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
   const loadCore = useCallback(async () => {
-    const [strategyRes, statusRes, tradesRes, bybitRes, binanceRes] = await Promise.allSettled([
+    const [strategyRes, statusRes, tradesRes, binanceRes] = await Promise.allSettled([
       api.get('/api/strategy'),
       api.get('/api/strategy/bot/status'),
       api.get('/api/strategy/bot/trades'),
-      api.get('/api/bybit-store'),
       api.get('/api/binance-store'),
     ]);
 
@@ -379,9 +364,6 @@ function BotsContent() {
     if (statusRes.status === 'fulfilled') setStatus(statusRes.value || { running: false });
     if (tradesRes.status === 'fulfilled') setTrades(tradesRes.value?.trades || []);
 
-    if (bybitRes.status === 'fulfilled') {
-      setBybitStore(bybitRes.value && typeof bybitRes.value === 'object' ? bybitRes.value : {});
-    }
     if (binanceRes.status === 'fulfilled') {
       setBinanceStore(binanceRes.value && typeof binanceRes.value === 'object' ? binanceRes.value : {});
     }
@@ -464,6 +446,7 @@ function BotsContent() {
   }, [deployOpen]);
 
   const running = Boolean(status?.running);
+  const paused = running && Boolean(status?.paused);
   const activeId = status?.strategyId ? String(status.strategyId) : '';
   const accounts = useMemo(() => buildAccounts(bybitStore, binanceStore), [bybitStore, binanceStore]);
   const hasOpenTrades = trades.some((trade) => trade.status === 'open');
@@ -735,7 +718,7 @@ function BotsContent() {
   const selectedExecution = selectedAccount
     ? {
       connected: true,
-      exchange: selectedAccount.exchange === 'binance' ? 'Binance' : 'Bybit',
+      exchange: 'Binance',
       label: selectedAccount.label,
       accountId: selectedAccount.id,
     }
@@ -861,9 +844,7 @@ function BotsContent() {
     }
   }
 
-  const confirmExchange = confirm?.type === 'close'
-    ? (confirm.trade?.exchange === 'binance' ? 'Binance' : 'Bybit')
-    : execution.exchange;
+  const confirmExchange = confirm?.type === 'close' ? 'Binance' : execution.exchange;
   const confirmLogCount = confirm?.ids?.length || 0;
   const maxToday = runningMeta?.maxTrades || 3;
   const tradeMeter = Math.min(100, Math.round((activeTradesToday / Math.max(1, maxToday)) * 100));
@@ -1072,6 +1053,23 @@ function BotsContent() {
     }
   }
 
+  async function togglePause() {
+    if (actionBusy || !running) return;
+    setActionBusy(true);
+    try {
+      const id = runningStrategy?._id || activeId;
+      if (!id) throw new Error('No running bot was found.');
+      const result = await api.post(`/api/strategy/${id}/${paused ? 'resume' : 'pause'}`);
+      if (result && result.ok === false) throw new Error(result.error || `Could not ${paused ? 'resume' : 'pause'} the bot`);
+      showToast(paused ? 'Bot resumed — scanning continues' : 'Bot paused — new scans are on hold');
+      await refreshAll();
+    } catch (error) {
+      showToast(error.message || 'Could not update the bot');
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
   async function closePosition() {
     if (actionBusy || confirm?.type !== 'close') return;
     setActionBusy(true);
@@ -1139,9 +1137,9 @@ function BotsContent() {
           <div className="eyebrow"><i className="fa-solid fa-robot" />Automation</div>
           <h1 className="page-title">Bots that never <em>sleep.</em></h1>
           <div className="page-sub">
-            <span className={`bots-engine${running ? ' is-on' : ''}`}><i />{running ? 'Engine online' : 'Engine idle'}</span>
+            <span className={`bots-engine${running ? ' is-on' : ''}`}><i />{running ? (paused ? 'Engine paused' : 'Engine online') : 'Engine idle'}</span>
             <span className="dot" />
-            <span>{running ? 'Scanning the market 24/7' : 'Deploy a saved strategy to start scanning'}</span>
+            <span>{running ? (paused ? 'Bot paused — new scans are on hold' : 'Scanning the market 24/7') : 'Deploy a saved strategy to start scanning'}</span>
           </div>
         </div>
         <div className="page-actions">
@@ -1204,16 +1202,16 @@ function BotsContent() {
               <span className="bots-loading"><i className="fa-solid fa-circle-notch bots-spin" /> Loading bot runtime…</span>
             </section>
           ) : (
-            <section className={`bots-runtime${running ? ' is-live' : ' is-idle'}`}>
+            <section className={`bots-runtime${running ? (paused ? ' is-paused' : ' is-live') : ' is-idle'}`}>
               <div className="bots-runtime-top">
                 <div className="bots-runtime-id">
-                  <span className={`bots-runtime-icon${running ? ' is-live' : ''}`}>
-                    <i className="fa-solid fa-robot" />
+                  <span className={`bots-runtime-icon${running ? (paused ? ' is-paused' : ' is-live') : ''}`}>
+                    <i className={`fa-solid ${paused ? 'fa-pause' : 'fa-robot'}`} />
                   </span>
                   <div className="bots-runtime-copy">
                     <span className="bots-runtime-kicker">
-                      {running ? 'Live bot' : 'Bot runtime'}
-                      {running && <i className="bots-live-dot" />}
+                      {paused ? 'Paused bot' : running ? 'Live bot' : 'Bot runtime'}
+                      {running && !paused && <i className="bots-live-dot" />}
                     </span>
                     <h2>{runningStrategy?.name || (running ? 'Bot running' : 'No bot deployed yet')}</h2>
                     <p>
@@ -1223,17 +1221,19 @@ function BotsContent() {
                     </p>
                   </div>
                 </div>
-                <span className={`bots-state${running ? ' is-live' : ' is-idle'}`}>
-                  <i />{running ? 'Running' : 'Idle'}
+                <span className={`bots-state${running ? (paused ? ' is-paused' : ' is-live') : ' is-idle'}`}>
+                  <i />{paused ? 'Paused' : running ? 'Running' : 'Idle'}
                 </span>
               </div>
 
               {running ? (
                 <>
-                  <div className="bots-scan">
-                    <i className="fa-solid fa-satellite-dish" />
+                  <div className={`bots-scan${paused ? ' is-paused' : ''}`}>
+                    <i className={`fa-solid ${paused ? 'fa-pause' : 'fa-satellite-dish'}`} />
                     <span className="bots-scan-main">
-                      Scanning <strong>{pairLabel(runningStrategy?.coins)}</strong> on {runningMeta?.timeframe || '5m'}
+                      {paused
+                        ? <>Paused — new scans are on hold. Open positions keep their exchange SL/TP.</>
+                        : <>Scanning <strong>{pairLabel(runningStrategy?.coins)}</strong> on {runningMeta?.timeframe || '5m'}</>}
                     </span>
                     <span className="bots-scan-time">{lastScanLabel}</span>
                   </div>
@@ -1290,6 +1290,15 @@ function BotsContent() {
                     <div className="bots-runtime-actions">
                       <button
                         type="button"
+                        className={`bots-btn${paused ? ' is-resume' : ''}`}
+                        onClick={togglePause}
+                        disabled={actionBusy}
+                        title={paused ? 'Resume scanning for new setups' : 'Pause new scans; open positions keep their exchange SL/TP'}
+                      >
+                        <i className={`fa-solid ${paused ? 'fa-play' : 'fa-pause'}`} />{paused ? 'Resume' : 'Pause'}
+                      </button>
+                      <button
+                        type="button"
                         className="bots-btn"
                         onClick={() => openDeploy(runningStrategy?._id)}
                         disabled={!runningStrategy}
@@ -1312,25 +1321,26 @@ function BotsContent() {
                 </>
               ) : (
                 <div className="bots-idle">
-                  <div className="bots-pipeline">
-                    <div className="bots-pipeline-step">
+                  <div className="bots-pipeline" aria-label="How a bot runs">
+                    <button type="button" className="bots-pipeline-step" onClick={() => navigate('/strategies')} title="Choose a saved strategy">
                       <span><i className="fa-solid fa-layer-group" /></span>
                       <strong>Strategy</strong>
                       <small>Your saved rules</small>
-                    </div>
+                    </button>
                     <i className="fa-solid fa-chevron-right bots-pipeline-arrow" />
-                    <div className="bots-pipeline-step">
+                    <button type="button" className="bots-pipeline-step" onClick={() => openDeploy()} title="Deploy a bot to start monitoring">
                       <span><i className="fa-solid fa-satellite-dish" /></span>
                       <strong>Monitor</strong>
                       <small>24/7 candle scans</small>
-                    </div>
+                    </button>
                     <i className="fa-solid fa-chevron-right bots-pipeline-arrow" />
-                    <div className="bots-pipeline-step">
+                    <button type="button" className="bots-pipeline-step" onClick={() => openDeploy()} title="Review orders and guardrails while deploying">
                       <span><i className="fa-solid fa-bolt" /></span>
                       <strong>Execute</strong>
                       <small>Orders + guardrails</small>
-                    </div>
+                    </button>
                   </div>
+                  <p className="bots-pipeline-hint">Pick any step to set up your bot.</p>
                   <div className="bots-idle-actions">
                     <button type="button" className="btn btn-primary" onClick={() => openDeploy()}>
                       <i className="fa-solid fa-play" />Deploy a strategy

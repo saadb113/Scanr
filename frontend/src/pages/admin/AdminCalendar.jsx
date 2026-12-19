@@ -251,7 +251,7 @@ export default function AdminCalendar() {
 
       <div className="adm-card">
         <div className="adm-card-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-          <span>Data Pipelines — DefiLlama Unlocks · CryptoPanic News</span>
+          <span>Data Pipelines — DefiLlama Unlocks · RSS News</span>
           <button type="button" className="adm-copy-btn" onClick={() => { loadStatus(); load(); }}>Refresh status</button>
         </div>
         {syncStatus ? (
@@ -265,11 +265,11 @@ export default function AdminCalendar() {
                 {syncStatus.unlocks?.lastError && <div style={{ fontSize: 10.5, color: 'var(--warn)', marginTop: 5, lineHeight: 1.4 }}>Last error: {syncStatus.unlocks.lastError}</div>}
               </div>
               <div style={{ padding: '10px 12px', border: '1px solid var(--border)', borderRadius: 10 }}>
-                <div style={{ fontSize: 11, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '.05em', marginBottom: 5 }}>CryptoPanic News</div>
+                <div style={{ fontSize: 11, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '.05em', marginBottom: 5 }}>RSS News Feed</div>
                 <div style={{ fontSize: 13, fontWeight: 700 }}>{syncStatus.counts?.news ?? 0} rows stored</div>
                 <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>Last success: {fmtStatusDate(syncStatus.news?.lastSuccessAt)}</div>
                 <div style={{ fontSize: 10.5, marginTop: 2, color: syncStatus.cryptopanConfigured ? 'var(--success)' : 'var(--warn)' }}>
-                  {syncStatus.cryptopanConfigured ? 'CRYPTOPANIC_API_KEY configured' : 'CRYPTOPANIC_API_KEY missing on server'}
+                  {syncStatus.cryptopanConfigured ? 'Free RSS feeds active' : 'RSS feeds not run yet'}
                 </div>
                 {syncStatus.news?.lastError && <div style={{ fontSize: 10.5, color: 'var(--warn)', marginTop: 5, lineHeight: 1.4 }}>Last error: {syncStatus.news.lastError}</div>}
               </div>

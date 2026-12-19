@@ -4,7 +4,6 @@ import TradingViewWebhookCard from './TradingViewWebhookCard';
 import { useConfirm } from '../../../components/ConfirmDialog';
 
 const CARDS = [
-  { id: 'bybit', icon: 'fa-bolt', name: 'Bybit', group: 'Exchanges', desc: 'Derivatives trading' },
   { id: 'binance', icon: 'fa-coins', name: 'Binance', group: 'Exchanges', desc: 'Spot + USDⓈ-M futures' },
   { id: 'discord', icon: 'fa-comment-dots', name: 'Discord', group: 'Alerts', desc: 'Trade alerts in a channel' },
   { id: 'telegram', icon: 'fa-paper-plane', name: 'Telegram', group: 'Alerts', desc: 'Alerts in your chat' },
@@ -12,15 +11,13 @@ const CARDS = [
 ];
 const GROUPS = ['Exchanges', 'Alerts', 'Automation'];
 
-export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
+export default function IntegrationsTab({ onOpenModal, onEditProvider, query = '' }) {
   const { confirm } = useConfirm();
   const [status, setStatus] = useState({});
   const [providers, setProviders] = useState([]);
   const [providersLoading, setProvidersLoading] = useState(true);
   const [providerMsg, setProviderMsg] = useState(null);
   const [testingId, setTestingId] = useState(null);
-  const [exchange, setExchange] = useState('bybit');
-  const [exchangeMsg, setExchangeMsg] = useState(null);
 
   const loadProviders = useCallback(async () => {
     setProvidersLoading(true);
@@ -33,37 +30,22 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
 
   const loadStatuses = useCallback(async () => {
     try {
-      const [bybitJ, binanceJ, discJ, tgJ, tvJ] = await Promise.all([
-        api.get('/api/bybit-store').catch(() => ({})),
+      const [binanceJ, discJ, tgJ, tvJ] = await Promise.all([
         api.get('/api/binance-store').catch(() => ({})),
         api.get('/api/discord/config').catch(() => ({})),
         api.get('/api/telegram/config').catch(() => ({})),
         api.get('/api/tradingview/webhook').catch(() => ({})),
       ]);
       setStatus({
-        bybit: !!(bybitJ?.mainnet?.apiKey || bybitJ?.testnet?.apiKey),
         binance: !!binanceJ?.connected,
         discord: !!discJ?.webhookUrl,
         telegram: !!(tgJ?.telegram?.chatId),
         tradingview: !!tvJ?.webhook?.enabled,
       });
     } catch (e) { console.warn('loadIntegrationStatuses', e); }
-
-    api.get('/api/settings').then((s) => setExchange(s?.defaultExchange === 'binance' ? 'binance' : 'bybit')).catch(() => {});
   }, []);
 
   useEffect(() => { loadStatuses(); loadProviders(); }, [loadStatuses, loadProviders]);
-
-  async function saveExchange(value) {
-    setExchange(value);
-    try {
-      await api.post('/api/settings', { defaultExchange: value });
-      setExchangeMsg({ ok: true, text: `✓ Saved (${value})` });
-    } catch {
-      setExchangeMsg({ ok: false, text: '✗ Save failed' });
-    }
-    setTimeout(() => setExchangeMsg(null), 2000);
-  }
 
   function flash(msg) {
     setProviderMsg(msg);
@@ -110,6 +92,17 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
 
   const connectedCount = CARDS.filter((card) => status[card.id]).length;
 
+  // Settings search: narrows connection cards and panels to what matches.
+  const q = String(query || '').trim().toLowerCase();
+  const matches = (...parts) => !q || parts.filter(Boolean).join(' ').toLowerCase().includes(q);
+  const visibleCards = CARDS.filter((card) => matches(card.name, card.desc, card.group));
+  const showConnections = !q || visibleCards.length > 0 || matches('connections connected exchanges alerts automation');
+  const showAi = matches('ai providers provider model copilot build with ai api key connect provider')
+    || providers.some((p) => matches(p.label, p.model, p.baseUrl));
+  const showWebhook = matches('tradingview webhook signals automation token alert');
+  const showExchange = matches('trading exchange binance');
+  const noResults = Boolean(q) && !showConnections && !showAi && !showWebhook && !showExchange;
+
   return (
     <div className="int-page">
       <section className="int-hero">
@@ -124,9 +117,19 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
         </div>
       </section>
 
-      <div className="int-groups">
+      {noResults && (
+        <div className="int-no-results">
+          <i className="fa-solid fa-magnifying-glass" />
+          <strong>No settings match “{query.trim()}”</strong>
+          <span>Try another word, or clear the search to see all connections.</span>
+        </div>
+      )}
+
+      {showConnections && (
+      <div className="int-groups" id="settings-connections">
         {GROUPS.map((group) => {
-          const items = CARDS.filter((card) => card.group === group);
+          const items = visibleCards.filter((card) => card.group === group);
+          if (!items.length) return null;
           const live = items.filter((card) => status[card.id]).length;
           return (
             <section className="int-group" key={group}>
@@ -164,9 +167,11 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
           );
         })}
       </div>
+      )}
 
       {/* ── AI providers ── */}
-      <section className="int-panel">
+      {showAi && (
+      <section className="int-panel" id="settings-ai">
         <div className="int-panel-head">
           <div>
             <div className="int-panel-title"><i className="fa-solid fa-microchip" /> AI providers</div>
@@ -243,24 +248,25 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider }) {
           </span>
         )}
       </section>
+      )}
 
-      <TradingViewWebhookCard />
+      {showWebhook && <TradingViewWebhookCard />}
 
-      <section className="int-panel int-panel-sm">
+      {showExchange && (
+      <section className="int-panel int-panel-sm" id="settings-exchange">
         <div className="int-panel-head">
           <div>
-            <div className="int-panel-title"><i className="fa-solid fa-arrow-right-arrow-left" /> Default trading exchange</div>
-            <div className="int-panel-sub">New strategies start on this exchange; each strategy can override it.</div>
+            <div className="int-panel-title"><i className="fa-solid fa-arrow-right-arrow-left" /> Trading exchange</div>
+            <div className="int-panel-sub">Scanr now trades only on Binance — spot and USDⓈ-M futures, Demo or Live.</div>
           </div>
         </div>
         <div className="int-exchange-row">
-          <select className="int-select" value={exchange} onChange={(e) => saveExchange(e.target.value)}>
-            <option value="bybit">Bybit</option>
-            <option value="binance">Binance</option>
-          </select>
-          {exchangeMsg && <span className={`int-inline-msg ${exchangeMsg.ok ? 'ok' : 'bad'}`}>{exchangeMsg.text}</span>}
+          <span className="int-select" aria-label="Trading exchange" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <i className="fa-solid fa-coins" /> Binance
+          </span>
         </div>
       </section>
+      )}
     </div>
   );
 }

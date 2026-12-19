@@ -98,7 +98,7 @@ function StrategiesContent() {
       <section className="strategy-hero">
         <div className="strategy-hero-copy">
           <span className="eyebrow"><i className="fa-solid fa-wand-magic-sparkles" /> SCANR STRATEGY STUDIO</span>
-          <h1>Find your edge.<br /><span>Build your strategy.</span></h1>
+          <h1>Find your edge.<br /><em>Build your strategy.</em></h1>
           <p>
             Create a strategy, test the rules against history, and refine it before
             putting capital at risk.
@@ -131,8 +131,8 @@ function StrategiesContent() {
             <svg viewBox="0 0 440 130" preserveAspectRatio="none" aria-label="Illustrative strategy performance chart">
               <defs>
                 <linearGradient id="heroFill" x1="0" x2="0" y1="0" y2="1">
-                  <stop offset="0" stopColor="#2b7fff" stopOpacity=".28" />
-                  <stop offset="1" stopColor="#2b7fff" stopOpacity="0" />
+                  <stop offset="0" stopColor="#8b7cff" stopOpacity=".28" />
+                  <stop offset="1" stopColor="#8b7cff" stopOpacity="0" />
                 </linearGradient>
               </defs>
               <path
@@ -141,7 +141,7 @@ function StrategiesContent() {
               />
               <path
                 d="M0 104 C25 94 26 82 54 88 S90 104 112 80 S147 68 170 75 S200 50 223 63 S252 45 280 53 S312 70 336 43 S370 53 393 30 S420 37 440 12"
-                fill="none" stroke="#4d96ff" strokeWidth="3"
+                fill="none" stroke="#6f5bea" strokeWidth="3"
               />
             </svg>
             <div className="hero-visual-bottom">
@@ -231,15 +231,15 @@ function StrategiesContent() {
                     <p>{createdLabel(strategy)} · {pairCount ? `${pairCount} pair${pairCount === 1 ? '' : 's'}` : 'No pairs'} · {strategy.timeframe || '—'}</p>
                   </div>
                 </div>
-                <div className="strategy-chart">
-                  <svg viewBox="0 0 320 76" preserveAspectRatio="none" aria-hidden="true">
-                    <path
-                      d="M0 52C60 52 80 40 120 44S200 30 240 34 300 28 320 26"
-                      fill="none" stroke="rgba(255,255,255,.16)" strokeWidth="2" strokeDasharray="4 4"
-                    />
-                  </svg>
-                  <span>No performance data yet</span>
-                </div>
+                <button
+                  type="button"
+                  className="strategy-chart is-empty"
+                  onClick={() => navigate(`/backtest?mode=strategy&strategy=${strategy._id}`)}
+                  aria-label={`No performance data yet for ${strategy.name || 'strategy'} — run a backtest`}
+                >
+                  <span className="strategy-empty-label"><i className="fa-solid fa-chart-simple" /> No performance data yet</span>
+                  <span className="strategy-empty-cta">Run backtest <i className="fa-solid fa-arrow-right" /></span>
+                </button>
                 <div className="strategy-stats">
                   <div><small>Pairs</small><strong>{pairCount || '—'}</strong></div>
                   <div><small>Timeframe</small><strong>{strategy.timeframe || '—'}</strong></div>

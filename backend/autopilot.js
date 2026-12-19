@@ -15,6 +15,7 @@
 const crypto   = require('crypto');
 const WebSocket = require('ws');
 const { BybitStore, AutopilotState, Settings } = require('./models');
+const credentials = require('./utils/credentials');
 const { sendDiscordAlert, positionClosedEmbed, autopilotMilestoneEmbed } = require('./discordNotifier');
 const { sendTelegramMessage, positionClosedText, autopilotMilestoneText } = require('./telegramNotifier');
 
@@ -24,7 +25,7 @@ const engines = {};
 // ── Bybit helpers ─────────────────────────────────────────────
 
 async function getBybitCreds(userId) {
-    const doc = await BybitStore.findOne({ userId }).lean();
+    const doc = credentials.decryptBybitStoreDoc(await BybitStore.findOne({ userId }).lean());
     if (!doc) return null;
     const env = doc.activeEnv || 'mainnet';
     const c   = doc[env];

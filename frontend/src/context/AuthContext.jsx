@@ -9,8 +9,15 @@ export function AuthProvider({ children }) {
 
   const refreshUser = useCallback(async () => {
     try {
-      await api.get('/api/auth/session-check');
-      const me = await api.get('/api/auth/me');
+      // One round trip instead of two: the profile and the single-session check
+      // run in parallel. If the session was replaced/ended (check fails) the user
+      // is signed out even though /me itself would still answer.
+      const [meRes, checkRes] = await Promise.allSettled([
+        api.get('/api/auth/me'),
+        api.get('/api/auth/session-check'),
+      ]);
+      if (checkRes.status === 'rejected') { setUser(null); return; }
+      const me = meRes.status === 'fulfilled' ? meRes.value : null;
       setUser(me && me._id ? me : null);
     } catch {
       setUser(null);

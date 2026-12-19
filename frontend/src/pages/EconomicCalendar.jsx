@@ -58,11 +58,14 @@ function formatTime(iso) {
     return '—';
   }
 }
-function formatCountdown(iso, nowMs) {
+function formatCountdown(iso, nowMs, endsAt) {
   const start = new Date(iso).getTime();
   if (!Number.isFinite(start)) return '';
   const diff = start - nowMs;
-  if (diff <= 0) return 'Started / ongoing';
+  if (diff <= 0) {
+    const end = endsAt ? new Date(endsAt).getTime() : NaN;
+    return Number.isFinite(end) && end > nowMs ? 'Ongoing' : 'Passed';
+  }
   const mins = Math.floor(diff / 60000);
   if (mins < 60) return `in ${Math.max(1, mins)}m`;
   const hrs = Math.floor(mins / 60);
@@ -150,17 +153,28 @@ export default function EconomicCalendar() {
 
   // Center the active day chip in the strip whenever the day changes.
   // The strip itself is not user-scrollable; this is the only movement.
+  // Runs again after layout settles (rAF) because the strip can be freshly
+  // mounted (e.g. returning from the News tab) before it has its final width.
   useEffect(() => {
     const strip = stripRef.current;
-    if (!strip) return;
-    const active = strip.querySelector('.ec-day-chip.active');
-    if (!active) return;
-    const stripRect = strip.getBoundingClientRect();
-    const activeRect = active.getBoundingClientRect();
-    const relativeLeft = activeRect.left - stripRect.left;
-    const target = strip.scrollLeft + relativeLeft - (strip.clientWidth - active.offsetWidth) / 2;
-    strip.scrollTo({ left: Math.max(0, target), behavior: 'smooth' });
-  }, [selectedDay]);
+    if (!strip) return undefined;
+    let raf2 = 0;
+    const center = () => {
+      const active = strip.querySelector('.ec-day-chip.active');
+      if (!active || !strip.clientWidth) return;
+      const stripRect = strip.getBoundingClientRect();
+      const activeRect = active.getBoundingClientRect();
+      const relativeLeft = activeRect.left - stripRect.left;
+      const target = strip.scrollLeft + relativeLeft - (strip.clientWidth - active.offsetWidth) / 2;
+      strip.scrollTo({ left: Math.max(0, target), behavior: 'auto' });
+    };
+    center();
+    const raf1 = requestAnimationFrame(() => {
+      center();
+      raf2 = requestAnimationFrame(center);
+    });
+    return () => { cancelAnimationFrame(raf1); cancelAnimationFrame(raf2); };
+  }, [selectedDay, activeTab, stripDays.length]);
 
   const dayEventsAll = useMemo(
     () => (eventsByDay[selectedDay] || []).slice().sort((a, b) => new Date(a.startsAt) - new Date(b.startsAt)),
@@ -497,7 +511,7 @@ export default function EconomicCalendar() {
                                 )) : (
                                   <span className="ec-coin-chip market" title="Broad market event">Market-wide</span>
                                 )}
-                                <span className="ec-event-when">{formatCountdown(ev.startsAt, nowMs)}</span>
+                                <span className="ec-event-when">{formatCountdown(ev.startsAt, nowMs, ev.endsAt)}</span>
                               </span>
                             </span>
                             <span className={`ec-impact-badge impact-${ev.impact}`}>{IMPACT_LABELS[ev.impact]}</span>

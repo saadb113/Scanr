@@ -5,11 +5,12 @@ import FilterDrawer from '../components/FilterDrawer';
 
 const NEWS_FILTERS = [
   { id: 'latest', label: 'Latest' },
-  { id: 'rising', label: 'Rising' },
-  { id: 'hot', label: 'Hot' },
-  { id: 'bullish', label: 'Bullish' },
-  { id: 'bearish', label: 'Bearish' },
-  { id: 'important', label: 'Important' },
+  { id: 'cointelegraph', label: 'Cointelegraph' },
+  { id: 'decrypt', label: 'Decrypt' },
+  { id: 'cryptoslate', label: 'CryptoSlate' },
+  { id: 'bitcoinmagazine', label: 'Bitcoin Magazine' },
+  { id: 'theblock', label: 'The Block' },
+  { id: 'beincrypto', label: 'BeInCrypto' },
 ];
 
 const SENTIMENT_LABELS = { bullish: 'Bullish', bearish: 'Bearish', neutral: 'Neutral / mixed' };
@@ -159,11 +160,10 @@ export default function NewsFeed() {
             Filters
             {activeFilterCount > 0 && <span className="ec-filter-badge">{activeFilterCount}</span>}
           </button>
-          {/* Required CryptoPanic attribution — always visible at the top of the News feed */}
+          {/* Free RSS news sources — no API key needed */}
           <div className="ec-news-attribution">
             <span className="ec-news-powered">
-              <i className="fa-solid fa-bolt" /> Powered by{' '}
-              <a href="https://cryptopanic.com" target="_blank" rel="noreferrer">CryptoPanic</a>
+              <i className="fa-solid fa-bolt" /> Powered by public crypto RSS feeds
             </span>
             <span className="ec-news-refresh-note">Server-cached feed · refreshed every ~10 minutes</span>
           </div>
@@ -273,12 +273,12 @@ export default function NewsFeed() {
 
         {!data.configured && !data.items.length && !loading && (
           <div className="card ec-news-config-note">
-            <i className="fa-solid fa-key" />
+            <i className="fa-solid fa-satellite-dish" />
             <div>
-              <strong>News feed is waiting for a CryptoPanic API token</strong>
+              <strong>Fetching crypto headlines…</strong>
               <span>
-                Add <code>CRYPTOPANIC_API_KEY</code> to the server environment to enable the scheduled CryptoPanic news sync.
-                Once configured, headlines appear here automatically.
+                Scanr pulls free public RSS feeds from major crypto news sites every ~10 minutes.
+                Headlines appear here automatically after the first sync.
               </span>
             </div>
           </div>
@@ -292,8 +292,8 @@ export default function NewsFeed() {
             <strong>No news stories match these filters</strong>
             <span>
               {data.configured
-                ? 'Try another CryptoPanic filter or clear the coin filter. The feed refreshes every 10 minutes.'
-                : 'Configure CRYPTOPANIC_API_KEY on the server to start syncing headlines.'}
+                ? 'Try another news source filter or clear the coin filter. The feed refreshes every 10 minutes.'
+                : 'Headlines are loading from the free RSS news sources — try again shortly.'}
             </span>
           </div>
         ) : (
@@ -307,7 +307,7 @@ export default function NewsFeed() {
                   <div className="ec-news-card-head">
                     <span className="ec-news-source">
                       <i className="fa-regular fa-newspaper" aria-hidden="true" />
-                      {item.source_title || item.source_domain || 'CryptoPanic'}
+                      {item.source_title || item.source_domain || 'Crypto News'}
                       {item.source_domain && item.source_title !== item.source_domain && (
                         <em>{item.source_domain}</em>
                       )}
@@ -378,21 +378,16 @@ export default function NewsFeed() {
         <section className="card ec-side-card">
           <div className="ec-side-title"><span><i className="fa-solid fa-newspaper" /> News Feed</span></div>
           <p className="ec-side-copy">
-            Crypto and macro headlines are pulled server-side from CryptoPanic every ~10 minutes and served from Scanr's own cache.
+            Crypto and macro headlines are pulled server-side from free public RSS feeds every ~10 minutes and served from Scanr&apos;s own cache.
           </p>
           <div className="ec-news-about-list">
-            <div><i className="fa-solid fa-filter" /><span><b>Filters</b> map directly to CryptoPanic's native filters (Latest, Rising, Hot, Bullish, Bearish, Important).</span></div>
-            <div><i className="fa-solid fa-circle" /><span><b>Sentiment</b> dot reflects whether bullish or bearish community votes dominate the story.</span></div>
-            <div><i className="fa-solid fa-circle-info" /><span><b>Attribution</b> — "Powered by CryptoPanic" is required by their free API terms.</span></div>
+            <div><i className="fa-solid fa-filter" /><span><b>Filters</b> let you pick Latest or a single source: Cointelegraph, Decrypt, CryptoSlate, Bitcoin Magazine, The Block or BeInCrypto.</span></div>
+            <div><i className="fa-solid fa-circle" /><span><b>Sentiment</b> dot is derived from headline tone (rally / surge vs hack / drop and other market-moving words).</span></div>
+            <div><i className="fa-solid fa-circle-info" /><span><b>Sources</b> — every story links straight to the original article on the publisher&apos;s site.</span></div>
           </div>
-          <a
-            className="ec-side-link"
-            href="https://cryptopanic.com"
-            target="_blank"
-            rel="noreferrer"
-          >
-            Powered by CryptoPanic <i className="fa-solid fa-arrow-up-right-from-square" />
-          </a>
+          <span className="ec-side-link" style={{ cursor: 'default' }}>
+            Free RSS feeds · no API key needed <i className="fa-solid fa-rss" />
+          </span>
         </section>
       </aside>
     </div>

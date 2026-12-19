@@ -184,6 +184,12 @@ function sessionStatus(session) {
   if (session.cursorIndex > 0) return { key: 'in-progress', label: 'In Progress' };
   return { key: 'not-started', label: 'Not Started' };
 }
+function sessionRoi(session) {
+  return session?.startBalance ? ((session.totalPnl || 0) / session.startBalance) * 100 : 0;
+}
+function sessionWinRate(session) {
+  return session?.tradeCount ? Math.round(((session.winCount ?? 0) / session.tradeCount) * 100) : null;
+}
 
 // ── Equity curve — a tiny hand-rolled SVG line (no second chart-library
 // instance needed; the stats panel just needs a shape, not an interactive
@@ -232,7 +238,7 @@ function MiniEquity({ points, up }) {
         const y = rect.height - pad - ((v - min) / ((max - min) || 1)) * (rect.height - pad * 2);
         if (!i) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
-      ctx.strokeStyle = up ? '#2b7fff' : '#f4495f';
+      ctx.strokeStyle = up ? '#8b7cff' : '#f4495f';
       ctx.lineWidth = 1.7;
       ctx.stroke();
     };
@@ -522,6 +528,9 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
   const [wizardOpen, setWizardOpen] = useState(false);
   const [action, setAction] = useState(null); // { kind: 'rename' | 'delete', session, value }
   const [actionBusy, setActionBusy] = useState(false);
+  const [compareMode, setCompareMode] = useState(false);
+  const [compareIds, setCompareIds] = useState([]);
+  const [compareOpen, setCompareOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
 
@@ -562,15 +571,47 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         && (filterPair === 'all' || s.symbol === filterPair)
         && (!filterDate || (s.updatedAt || '').slice(0, 10) >= filterDate);
     });
+    const roi = (s) => (s.startBalance ? ((s.totalPnl || 0) / s.startBalance) * 100 : 0);
+    const win = (s) => (s.tradeCount ? (s.winCount ?? 0) / s.tradeCount : -1);
     if (sort === 'created') list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     else if (sort === 'best') list.sort((a, b) => (b.totalPnl || 0) - (a.totalPnl || 0));
+    else if (sort === 'worst') list.sort((a, b) => (a.totalPnl || 0) - (b.totalPnl || 0));
+    else if (sort === 'roi') list.sort((a, b) => roi(b) - roi(a));
+    else if (sort === 'winrate') list.sort((a, b) => win(b) - win(a) || (b.tradeCount || 0) - (a.tradeCount || 0));
     else list.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
     return list;
   }, [sessions, q, filterMode, filterStatus, filterPair, filterDate, sort]);
 
+  const compareSessions = useMemo(
+    () => compareIds.map((id) => sessions.find((s) => s._id === id)).filter(Boolean),
+    [compareIds, sessions],
+  );
+
   function clearFilters() {
     setQ(''); setFilterMode('all'); setFilterStatus('all'); setFilterPair('all'); setFilterDate(''); setSort('updated');
   }
+
+  function toggleCompareMode() {
+    setCompareMode((v) => {
+      if (v) setCompareIds([]);
+      return !v;
+    });
+  }
+
+  function toggleCompare(id) {
+    setCompareIds((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (prev.length >= 4) { notify('You can compare up to 4 sessions at a time.'); return prev; }
+      return [...prev, id];
+    });
+  }
+
+  useEffect(() => {
+    if (!compareOpen) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setCompareOpen(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [compareOpen]);
 
   function openWizard() {
     onClearCreateError?.();
@@ -599,6 +640,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         const d = await api.del(`/api/backtest/${session._id}`);
         if (!d.ok) throw new Error(d.error || 'Delete failed');
         setSessions((prev) => prev.filter((s) => s._id !== session._id));
+        setCompareIds((prev) => prev.filter((id) => id !== session._id));
         notify('Session deleted.');
       }
       setAction(null);
@@ -639,23 +681,6 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         </button>
       </div>
 
-      <div className="bt-mode-intro">
-        <button type="button" className="bt-mode-callout" onClick={openWizard}>
-          <span><i className="fa-solid fa-hand-pointer" /></span>
-          <div><strong>Manual replay</strong><small>You decide when to enter and exit.</small></div>
-          <i className="fa-solid fa-arrow-right" />
-        </button>
-        <button type="button" className="bt-mode-callout" onClick={onStrategyBacktest}>
-          <span><i className="fa-solid fa-diagram-project" /></span>
-          <div><strong>Strategy replay</strong><small>Scanr rules trade automatically candle by candle.</small></div>
-          <i className="fa-solid fa-arrow-right" />
-        </button>
-        <div className="bt-simulation-note">
-          <i className="fa-solid fa-shield-halved" />
-          <span>Virtual balances only · No real orders</span>
-        </div>
-      </div>
-
       <section className="bt-summary-grid" aria-label="Backtesting activity">
         <article className="bt-summary-card">
           <span><i className="fa-solid fa-layer-group" /> Total sessions</span>
@@ -685,8 +710,20 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
             <h2>Your sessions</h2>
             <p>Pick up where you left off or review a completed replay.</p>
           </div>
-          <div className="bt-session-count">
-            {loading ? 'Loading…' : `${visible.length} of ${sessions.length} sessions`}
+          <div className="bt-sessions-head-right">
+            <div className="bt-session-count">
+              {loading ? 'Loading…' : `${visible.length} of ${sessions.length} sessions`}
+            </div>
+            {!loading && sessions.length > 1 && (
+              <button
+                type="button"
+                className={`btn btn-sm bt-compare-toggle${compareMode ? ' active' : ''}`}
+                onClick={toggleCompareMode}
+                aria-pressed={compareMode}
+              >
+                <i className="fa-solid fa-code-compare" /> {compareMode ? 'Done' : 'Compare'}
+              </button>
+            )}
           </div>
         </div>
 
@@ -714,9 +751,31 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
           <select className="select bt-sort-select" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort sessions">
             <option value="updated">Recently updated</option>
             <option value="created">Recently created</option>
-            <option value="best">Best performing</option>
+            <option value="best">Highest P&amp;L</option>
+            <option value="worst">Lowest P&amp;L</option>
+            <option value="roi">Highest ROI</option>
+            <option value="winrate">Highest win rate</option>
           </select>
         </div>
+
+        {compareMode && (
+          <div className="bt-compare-bar" role="status">
+            <span><i className="fa-solid fa-code-compare" /> <b>{compareIds.length}</b> selected{compareIds.length < 2 ? ' — pick at least 2 sessions to compare' : ' — ready to compare'}</span>
+            <div className="bt-compare-bar-actions">
+              {compareIds.length > 0 && (
+                <button type="button" className="btn btn-sm" onClick={() => setCompareIds([])}>Clear</button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={compareIds.length < 2}
+                onClick={() => setCompareOpen(true)}
+              >
+                Compare selected
+              </button>
+            </div>
+          </div>
+        )}
 
         {loading ? (
           <div className="bt-empty-state"><span><i className="fa-solid fa-circle-notch fa-spin" /></span><h3>Loading sessions…</h3></div>
@@ -744,9 +803,17 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
               const net = s.totalPnl || 0;
               const roi = s.startBalance ? (net / s.startBalance) * 100 : 0;
               const won = s.tradeCount ? Math.round(((s.winCount ?? 0) / s.tradeCount) * 100) : null;
+              const comparing = compareMode;
+              const selectedForCompare = compareIds.includes(s._id);
               return (
-                <article className="bt-session-card" key={s._id}>
-                  <button type="button" className="bt-session-card-main" onClick={() => openCard(s._id)}>
+                <article className={`bt-session-card${comparing ? ' comparing' : ''}${selectedForCompare ? ' selected' : ''}`} key={s._id}>
+                  <button
+                    type="button"
+                    className="bt-session-card-main"
+                    onClick={() => (comparing ? toggleCompare(s._id) : openCard(s._id))}
+                    aria-pressed={comparing ? selectedForCompare : undefined}
+                    title={comparing ? (selectedForCompare ? 'Remove from comparison' : 'Add to comparison') : undefined}
+                  >
                     <div className="bt-card-topline">
                       <span className="bt-mode-pill manual"><i className="fa-solid fa-hand-pointer" /> Manual replay</span>
                       <span className={`bt-status-pill ${status.key}`}><i className="fa-solid fa-circle" /> {status.label}</span>
@@ -779,20 +846,27 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
                   <div className="bt-card-chart"><MiniEquity points={trace} up={net >= 0} /></div>
                   <div className="bt-card-foot">
                     <span>Updated {s.updatedAt ? new Date(s.updatedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '—'}</span>
-                    <div className="bt-card-actions">
-                      <button type="button" title="Continue session" aria-label={`Continue ${sessionTitle(s)}`} onClick={() => openCard(s._id)}>
-                        <i className="fa-solid fa-play" />
-                      </button>
-                      <button type="button" title="Rename" aria-label={`Rename ${sessionTitle(s)}`} onClick={() => setAction({ kind: 'rename', session: s, value: sessionTitle(s) })}>
-                        <i className="fa-solid fa-pen" />
-                      </button>
-                      <button type="button" title="Duplicate" aria-label={`Duplicate ${sessionTitle(s)}`} onClick={() => duplicateSession(s)}>
-                        <i className="fa-regular fa-copy" />
-                      </button>
-                      <button type="button" className="bt-danger-action" title="Delete" aria-label={`Delete ${sessionTitle(s)}`} onClick={() => setAction({ kind: 'delete', session: s })}>
-                        <i className="fa-regular fa-trash-can" />
-                      </button>
-                    </div>
+                    {comparing ? (
+                      <span className={`bt-compare-mark${selectedForCompare ? ' on' : ''}`}>
+                        <i className={`fa-${selectedForCompare ? 'solid fa-square-check' : 'regular fa-square'}`} />
+                        {selectedForCompare ? 'Selected' : 'Compare'}
+                      </span>
+                    ) : (
+                      <div className="bt-card-actions">
+                        <button type="button" title="Continue session" aria-label={`Continue ${sessionTitle(s)}`} onClick={() => openCard(s._id)}>
+                          <i className="fa-solid fa-play" />
+                        </button>
+                        <button type="button" title="Rename" aria-label={`Rename ${sessionTitle(s)}`} onClick={() => setAction({ kind: 'rename', session: s, value: sessionTitle(s) })}>
+                          <i className="fa-solid fa-pen" />
+                        </button>
+                        <button type="button" title="Duplicate" aria-label={`Duplicate ${sessionTitle(s)}`} onClick={() => duplicateSession(s)}>
+                          <i className="fa-regular fa-copy" />
+                        </button>
+                        <button type="button" className="bt-danger-action" title="Delete" aria-label={`Delete ${sessionTitle(s)}`} onClick={() => setAction({ kind: 'delete', session: s })}>
+                          <i className="fa-regular fa-trash-can" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </article>
               );
@@ -816,6 +890,76 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         serverError={createError}
         onStrategyBacktest={onStrategyBacktest}
       />
+
+      {/* Compare sessions */}
+      {compareOpen && compareSessions.length >= 2 && (() => {
+        const bestPnl = Math.max(...compareSessions.map((s) => s.totalPnl || 0));
+        const bestRoi = Math.max(...compareSessions.map(sessionRoi));
+        const rates = compareSessions.map(sessionWinRate).filter((v) => v != null);
+        const bestWin = rates.length ? Math.max(...rates) : null;
+        const rows = [
+          { label: 'Status', value: (s) => sessionStatus(s).label },
+          { label: 'Symbol', value: (s) => `${s.symbol} · ${s.timeframe}`, mono: true },
+          { label: 'Started', value: (s) => fmtDate(s.startDate) },
+          { label: 'Starting balance', value: (s) => money(s.startBalance), mono: true },
+          { label: 'Current equity', value: (s) => money(s.currentEquity ?? s.startBalance), mono: true },
+          { label: 'Net P&L', value: (s) => `${signed(s.totalPnl || 0)} USDT`, tone: (s) => ((s.totalPnl || 0) >= 0 ? 'positive' : 'negative'), best: (s) => (s.totalPnl || 0) === bestPnl && compareSessions.length > 1 },
+          { label: 'ROI', value: (s) => `${sessionRoi(s) >= 0 ? '+' : ''}${sessionRoi(s).toFixed(2)}%`, tone: (s) => (sessionRoi(s) >= 0 ? 'positive' : 'negative'), best: (s) => sessionRoi(s) === bestRoi && compareSessions.length > 1 },
+          { label: 'Win rate', value: (s) => { const r = sessionWinRate(s); return r == null ? '—' : `${r}%`; }, best: (s) => bestWin != null && sessionWinRate(s) === bestWin && compareSessions.length > 1 },
+          { label: 'Trades closed', value: (s) => String(s.tradeCount || 0), mono: true },
+          { label: 'Updated', value: (s) => (s.updatedAt ? new Date(s.updatedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—') },
+        ];
+        return (
+          <div className="bt-modal-backdrop open" onClick={(e) => { if (e.target === e.currentTarget) setCompareOpen(false); }}>
+            <section className="bt-modal bt-compare-modal" role="dialog" aria-modal="true" aria-label="Compare backtest sessions">
+              <div className="bt-modal-head">
+                <div>
+                  <h2>Compare sessions</h2>
+                  <p className="bt-compare-sub">Side-by-side results for {compareSessions.length} simulations · best value in each row is highlighted</p>
+                </div>
+                <button type="button" className="bt-icon-btn" onClick={() => setCompareOpen(false)} aria-label="Close comparison">
+                  <i className="fa-solid fa-xmark" />
+                </button>
+              </div>
+              <div className="bt-compare-scroll">
+                <table className="bt-compare-table">
+                  <thead>
+                    <tr>
+                      <th>Metric</th>
+                      {compareSessions.map((s) => (
+                        <th key={s._id}>
+                          <span>{sessionTitle(s)}</span>
+                          <small>{fmtDate(s.updatedAt || s.createdAt)}</small>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row) => (
+                      <tr key={row.label}>
+                        <th scope="row">{row.label}</th>
+                        {compareSessions.map((s) => (
+                          <td key={s._id} className={`${row.mono ? 'mono ' : ''}${row.tone ? `${row.tone(s)} ` : ''}${row.best && row.best(s) ? 'best' : ''}`}>
+                            {row.value(s)}
+                            {row.best && row.best(s) && <i className="fa-solid fa-trophy bt-best-icon" aria-label="Best" />}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="bt-modal-foot">
+                <span className="bt-compare-hint"><i className="fa-solid fa-circle-info" /> All figures are simulated · USDT</span>
+                <div>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setCompareOpen(false); setCompareIds([]); }}>Clear selection</button>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => setCompareOpen(false)}>Done</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        );
+      })()}
 
       {/* Rename / delete confirmation */}
       <div
@@ -2132,7 +2276,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         next.push({
           time: entry,
           position: long ? 'belowBar' : 'aboveBar',
-          color: long ? '#2b7fff' : '#f4495f',
+          color: long ? '#8b7cff' : '#f4495f',
           shape: long ? 'arrowUp' : 'arrowDown',
           text: selected ? (long ? 'LONG' : 'SHORT') : '',
           size: selected ? 1.4 : 0.8,
@@ -2207,7 +2351,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     const lines = [];
     lines.push(series.createPriceLine({
       price: trade.entryPrice,
-      color: '#2b7fff',
+      color: '#8b7cff',
       lineWidth: 1,
       lineStyle: LineStyle.Solid,
       axisLabelVisible: true,
@@ -2317,7 +2461,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   function placePriceLines(position) {
     const s = seriesRef.current;
     if (!s || !position?.positionId) return;
-    const entryColor = '#2b7fff';
+    const entryColor = '#8b7cff';
     const lines = {};
     lines.entry = s.createPriceLine({
       price: position.entryPrice,

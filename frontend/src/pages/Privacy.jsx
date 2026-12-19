@@ -20,7 +20,7 @@ export default function Privacy() {
               <li>Email address and name (for account creation)</li>
               <li>Device fingerprint (for security — detecting unauthorized logins)</li>
               <li>IP address (for security logging)</li>
-              <li>API keys you provide (Bybit, AI providers, Discord webhook) — stored encrypted, never shared</li>
+              <li>API keys you provide (Binance, AI providers, Discord webhook) — stored encrypted, never shared</li>
               <li>Trade history and strategy data you create</li>
             </ul>
           </div>
@@ -39,7 +39,7 @@ export default function Privacy() {
 
           <div className="doc-section">
             <h2>3. API Keys &amp; Sensitive Data</h2>
-            <p>Your Bybit API keys, AI provider keys and Discord webhooks are stored securely in our database. They are used solely to provide the features you configured. We never share or log these keys.</p>
+            <p>Your Binance API keys, AI provider keys and Discord webhooks are stored securely in our database. They are used solely to provide the features you configured. We never share or log these keys.</p>
           </div>
 
           <div className="doc-section">
@@ -57,7 +57,7 @@ export default function Privacy() {
             <p>Scanr connects to these third party services on your behalf:</p>
             <ul>
               <li>Binance (market data)</li>
-              <li>Bybit (trade execution — using your own API keys)</li>
+              <li>Binance (trade execution — using your own API keys)</li>
               <li>Kimi / GLM / Claude (AI analysis — using your own API keys)</li>
               <li>Discord (notifications — using your own webhook URL)</li>
             </ul>

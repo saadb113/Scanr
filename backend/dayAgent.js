@@ -51,8 +51,9 @@ function timeToMins(timeStr) {
 
 // ── Bybit API helpers ─────────────────────────────────────────
 
+const credentials = require('./utils/credentials');
 async function getCreds(uid) {
-    const doc = await BybitStore.findOne({ userId: uid }).lean();
+    const doc = credentials.decryptBybitStoreDoc(await BybitStore.findOne({ userId: uid }).lean());
     if (!doc) return null;
     const env = doc.activeEnv || 'mainnet';
     const c   = doc[env];

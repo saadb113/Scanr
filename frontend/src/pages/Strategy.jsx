@@ -1522,8 +1522,8 @@ function StrategyContent() {
   const [coinsText, setCoinsText] = useState('');
   const [timeframe, setTimeframe] = useState('5m');
   const [scanInterval, setScanInterval] = useState('30');
-  const [exchange, setExchange] = useState('bybit');
-  const [defaultExchange, setDefaultExchange] = useState('bybit');
+  const [exchange, setExchange] = useState('binance');
+  const [defaultExchange, setDefaultExchange] = useState('binance');
   const [maxTrades, setMaxTrades] = useState('3');
   const [drawdownLimit, setDrawdownLimit] = useState('50');
   const [canvas, setCanvas] = useState(() => ({ filters: [], ifBlocks: emptyIfBlocks(), exitConditions: [] }));
@@ -1616,9 +1616,7 @@ function StrategyContent() {
 
   useEffect(() => {
     api.get('/api/settings')
-      .then((settings) => {
-        if (settings?.defaultExchange === 'binance') setDefaultExchange('binance');
-      })
+      .then(() => setDefaultExchange('binance'))
       .catch(() => {});
   }, []);
 
@@ -1630,7 +1628,8 @@ function StrategyContent() {
     setCoinsText(savedCoins.join(', '));
     setTimeframe(s.timeframe || '5m');
     setScanInterval(String(s.scanInterval || 30));
-    setExchange(s.exchange === 'binance' ? 'binance' : 'bybit');
+    // Scanr trades only on Binance now.
+  setExchange('binance');
     setMaxTrades(String(s.maxTradesPerDay || 3));
     setDrawdownLimit(String(s.dailyDrawdownLimit || 50));
 

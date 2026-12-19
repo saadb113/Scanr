@@ -284,8 +284,25 @@ function PreviewChart({ candles, result }) {
   if (!n) return <div className="ind-preview-empty">Loading sample candles…</div>;
   const style = result?.style || 'line';
   const boolOut = Boolean(result?.meta?.isBoolean || result?.isBoolean);
-  const isSubPane = boolOut || style === 'oscillator' || style === 'histogram';
-  const drawOscLine = style === 'oscillator' || (boolOut && style !== 'histogram');
+  // A line/band is only an overlay when its values live on the candle price scale.
+  // Oscillator-like values (RSI 0–100, ATR, OBV, 0/1 logic…) fall outside the price
+  // range: draw them in their own pane instead of squashing the candles. The Terminal
+  // chart and the Pine export (overlay=false) use the same rule.
+  let cMin = Infinity;
+  let cMax = -Infinity;
+  for (const c of candles) { cMin = Math.min(cMin, c.low); cMax = Math.max(cMax, c.high); }
+  const probeVals = (result?.band
+    ? [...(result?.band?.upper?.series || []), ...(result?.band?.lower?.series || [])]
+    : (result?.series || [])).map((p) => p.value).filter((v) => Number.isFinite(v));
+  let vMin = Infinity;
+  let vMax = -Infinity;
+  for (const v of probeVals) { vMin = Math.min(vMin, v); vMax = Math.max(vMax, v); }
+  const cSpan = Math.max(1e-9, cMax - cMin);
+  const overlapsPrice = !probeVals.length || (vMax >= cMin - cSpan * 0.02 && vMin <= cMax + cSpan * 0.02);
+  const paneForced = !boolOut && (style === 'line' || style === 'band') && !overlapsPrice;
+  const isSubPane = boolOut || style === 'oscillator' || style === 'histogram' || paneForced;
+  const drawOscLine = style === 'oscillator' || (boolOut && style !== 'histogram') || (paneForced && style === 'line');
+  const drawGuides = boolOut || (style === 'oscillator' && !paneForced);
   const priceArea = isSubPane ? { top: 14, height: 96 } : { top: 14, height: 252 };
   const indArea = isSubPane ? { top: 140, height: 132 } : { top: 14, height: 252 };
   const x = (i) => padL + (i / Math.max(1, n - 1)) * (W - padL - padR);
@@ -318,7 +335,10 @@ function PreviewChart({ candles, result }) {
   const yPrice = (v) => priceArea.top + (1 - (v - pMin) / (pMax - pMin)) * priceArea.height;
 
   // Indicator domain for sub pane
-  const indVals = (result?.series || []).map((p) => p.value).filter((v) => Number.isFinite(v));
+  const bandSeriesVals = result?.band
+    ? [...(result.band.upper?.series || []), ...(result.band.lower?.series || [])].map((p) => p.value)
+    : [];
+  const indVals = [...(result?.series || []).map((p) => p.value), ...bandSeriesVals].filter((v) => Number.isFinite(v));
   let iMin = indVals.length ? Math.min(...indVals) : 0;
   let iMax = indVals.length ? Math.max(...indVals) : 1;
   let rangeMin = 0;
@@ -333,6 +353,11 @@ function PreviewChart({ candles, result }) {
     const span = rangeMax - rangeMin || 1;
     if (iMin < rangeMin) rangeMin = iMin - span * 0.05;
     if (iMax > rangeMax) rangeMax = iMax + span * 0.05;
+  } else if (paneForced) {
+    // Non-price line/band (RSI, ATR, OBV-style values chosen as "Line"): fit the data range.
+    const span = Math.max(1e-9, iMax - iMin);
+    rangeMin = iMin - span * 0.1;
+    rangeMax = iMax + span * 0.1;
   } else if (style === 'histogram') {
     const m = Math.max(Math.abs(iMin), Math.abs(iMax), 1);
     rangeMin = -m * 1.08;
@@ -372,25 +397,32 @@ function PreviewChart({ candles, result }) {
   const upperSegments = result?.band ? buildSegments((t) => upperMap.get(t), yPrice) : [];
   const lowerSegments = result?.band ? buildSegments((t) => lowerMap.get(t), yPrice) : [];
   const indSegments = isSubPane && result?.series ? buildSegments((t) => seriesMap.get(t), yInd) : [];
+  // Band that had to move to its own pane (upper/lower values outside the price range).
+  const paneUpperSegments = paneForced && result?.band ? buildSegments((t) => upperMap.get(t), yInd) : [];
+  const paneLowerSegments = paneForced && result?.band ? buildSegments((t) => lowerMap.get(t), yInd) : [];
 
-  let bandPolygon = '';
-  if (result?.band && result.band.upper?.series && result.band.lower?.series) {
-    const pts = [];
-    for (let i = 0; i < n; i += 1) {
-      const t = candles[i].time;
-      const u = upperMap.get(t);
-      const l = lowerMap.get(t);
-      if (u != null && l != null && Number.isFinite(u) && Number.isFinite(l)) {
-        pts.push([x(i), yPrice(u), yPrice(l)]);
-      } else if (pts.length) {
-        if (pts.length > 1) bandPolygon += `${pts.map((p, j) => `${j ? 'L' : 'M'}${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(' ')} ${[...pts].reverse().map((p) => `L${p[0].toFixed(2)} ${p[2].toFixed(2)}`).join(' ')} Z `;
+  const buildBandPolygon = (toY) => {
+    let poly = '';
+    if (result?.band && result.band.upper?.series && result.band.lower?.series) {
+      const pts = [];
+      const flush = () => {
+        if (pts.length > 1) poly += `${pts.map((p, j) => `${j ? 'L' : 'M'}${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(' ')} ${[...pts].reverse().map((p) => `L${p[0].toFixed(2)} ${p[2].toFixed(2)}`).join(' ')} Z `;
         pts.length = 0;
+      };
+      for (let i = 0; i < n; i += 1) {
+        const t = candles[i].time;
+        const u = upperMap.get(t);
+        const l = lowerMap.get(t);
+        if (u != null && l != null && Number.isFinite(u) && Number.isFinite(l)) {
+          pts.push([x(i), toY(u), toY(l)]);
+        } else flush();
       }
+      flush();
     }
-    if (pts.length > 1) {
-      bandPolygon += `${pts.map((p, j) => `${j ? 'L' : 'M'}${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(' ')} ${[...pts].reverse().map((p) => `L${p[0].toFixed(2)} ${p[2].toFixed(2)}`).join(' ')} Z `;
-    }
-  }
+    return poly;
+  };
+  const bandPolygon = buildBandPolygon(yPrice);
+  const paneBandPolygon = paneForced ? buildBandPolygon(yInd) : '';
 
   const dashArray = result?.meta?.lineStyle === 'dashed' ? '7 4' : result?.meta?.lineStyle === 'dotted' ? '2 3' : undefined;
   const color = result?.meta?.color || '#8b7cff';
@@ -401,8 +433,8 @@ function PreviewChart({ candles, result }) {
       <svg className="ind-preview-chart" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="Indicator preview chart">
         {/* price close line */}
         <path d={closeArea} fill="rgba(139,124,255,0.07)" />
-        <path d={closeSegments[0]} fill="none" stroke="rgba(214,216,230,0.55)" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
-        {isSubPane && <line x1={padL} x2={W - padR} y1={indArea.top - 12} y2={indArea.top - 12} stroke="rgba(255,255,255,0.08)" />}
+        <path d={closeSegments[0]} fill="none" stroke="var(--ind-chart-close, rgba(214,216,230,0.55))" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
+        {isSubPane && <line x1={padL} x2={W - padR} y1={indArea.top - 12} y2={indArea.top - 12} stroke="var(--ind-chart-grid, rgba(255,255,255,0.08))" />}
 
         {!isSubPane && result?.band && (
           <>
@@ -422,18 +454,29 @@ function PreviewChart({ candles, result }) {
 
         {isSubPane && (
           <>
-            {/* pane bounds / guide lines */}
-            {(style === 'oscillator' || drawOscLine) && (
+            {/* pane bounds / guide lines: 0/1 for logic signals, min/max for bounded oscillators */}
+            {drawGuides && (
               <>
-                <line x1={padL} x2={W - padR} y1={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax))} y2={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax))} stroke="rgba(255,255,255,0.10)" strokeDasharray="3 4" />
-                <line x1={padL} x2={W - padR} y1={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin))} y2={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin))} stroke="rgba(255,255,255,0.10)" strokeDasharray="3 4" />
+                <line x1={padL} x2={W - padR} y1={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax))} y2={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax))} stroke="var(--ind-chart-grid, rgba(255,255,255,0.10))" strokeDasharray="3 4" />
+                <line x1={padL} x2={W - padR} y1={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin))} y2={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin))} stroke="var(--ind-chart-grid, rgba(255,255,255,0.10))" strokeDasharray="3 4" />
                 <text x={W - padR} y={yInd(boolOut ? 1 : Number(result?.meta?.max ?? rangeMax)) - 3} textAnchor="end" className="ind-svg-axis">{boolOut ? 1 : (result?.meta?.max ?? 100)}</text>
                 <text x={W - padR} y={yInd(boolOut ? 0 : Number(result?.meta?.min ?? rangeMin)) + 10} textAnchor="end" className="ind-svg-axis">{boolOut ? 0 : (result?.meta?.min ?? 0)}</text>
               </>
             )}
+            {paneForced && result?.band && (
+              <>
+                <path d={paneBandPolygon} fill={color} fillOpacity={Math.max(0.05, Number(result?.meta?.fillOpacity ?? 0.15))} />
+                {paneUpperSegments.map((d, i) => (
+                  <path key={`pu-${i}`} d={d} fill="none" stroke={color} strokeWidth={thickness} strokeDasharray={dashArray} vectorEffect="non-scaling-stroke" />
+                ))}
+                {paneLowerSegments.map((d, i) => (
+                  <path key={`pl-${i}`} d={d} fill="none" stroke={color} strokeWidth={thickness} strokeDasharray={dashArray} vectorEffect="non-scaling-stroke" />
+                ))}
+              </>
+            )}
             {style === 'histogram' && (
               <>
-                <line x1={padL} x2={W - padR} y1={yInd(0)} y2={yInd(0)} stroke="rgba(255,255,255,0.16)" />
+                <line x1={padL} x2={W - padR} y1={yInd(0)} y2={yInd(0)} stroke="var(--ind-chart-zero, rgba(255,255,255,0.16))" />
                 {candles.map((c, i) => {
                   const v = seriesMap.get(c.time);
                   if (v == null || !Number.isFinite(v)) return null;
@@ -919,6 +962,10 @@ export default function IndicatorBuilder() {
     try {
       if (currentId) {
         payload = await api.get(`/api/indicators/${currentId}/export`);
+        // The live preview knows whether a "line/band" series really sits on the price
+        // scale; its Pine Script (overlay=false for oscillator-like values) is the
+        // authoritative export for TradingView.
+        if (preview.pineScript) payload.pineScript = preview.pineScript;
       } else {
         payload = {
           format: 'scanr-indicator-v1',
@@ -1405,7 +1452,7 @@ export default function IndicatorBuilder() {
                     <div className="ind-preview-legend">
                       <span className="ind-legend-dot" style={{ background: result.meta?.color || '#8b7cff' }} />
                       <strong>{result.meta?.label || name || 'Indicator'}</strong>
-                      <span className="ind-legend-style">{result.style}</span>
+                      <span className="ind-legend-style">{result.style}{result.autoPane ? ' · own pane' : ''}</span>
                       {latestValue != null && (
                         <code>{Number(latestValue).toLocaleString('en-US', { maximumFractionDigits: 4 })}</code>
                       )}

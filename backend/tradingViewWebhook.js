@@ -156,7 +156,11 @@ async function saveConfig(req, res) {
         const body = req.body || {};
 
         if (typeof body.enabled === 'boolean') doc.enabled = body.enabled;
-        if (['alert', 'trade', 'strategy'].includes(body.mode)) doc.mode = body.mode;
+        // Direct execution ("trade" mode) was Bybit-only and has been removed.
+        if (body.mode === 'trade') {
+            return res.status(400).json({ ok: false, error: 'Direct trade execution is no longer supported. Use Alert only or Use in strategy (Binance).' });
+        }
+        if (['alert', 'strategy'].includes(body.mode)) doc.mode = body.mode;
 
         if (body.defaultSymbol !== undefined) {
             doc.defaultSymbol = normalizeSymbol(body.defaultSymbol);
@@ -331,6 +335,7 @@ async function handleAlert(req, res) {
         const doc = await TradingViewWebhook.findOne({ token });
         if (!doc) return res.status(404).json({ ok: false, error: 'Webhook not found.' });
         if (!doc.enabled) return res.status(403).json({ ok: false, error: 'Webhook is disabled.' });
+        if (doc.mode === 'trade') return res.status(400).json({ ok: false, error: 'Direct trade execution is no longer supported. Use Alert only or Use in strategy.' });
         if (!allowAlert(token)) return res.status(429).json({ ok: false, error: 'Too many alerts. Please wait a minute.' });
 
         const account = await User.findById(doc.userId).select('role licenseStatus licenseExpiresAt').lean();

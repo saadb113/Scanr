@@ -695,3 +695,53 @@
   .dashv2-loader-icon,
   .dashv2-loader-bar > i.indeterminate { animation: none; }
 }
+
+/* ── Performance pass: no live backdrop blur over the rotating WebGL car ──
+   backdrop-filter over an animation-driven canvas forces the browser to
+   re-blur the moving scene for every card each frame. Opaque-ish gradient
+   fills keep the exact same glass look at zero per-frame blur cost. */
+.dashv2 .stat-card,
+.dashv2-paint,
+.dashv2-pill,
+.dashv2-reset,
+.dashv2-drag-hint,
+.dashv2-garage-info {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.dashv2 .stat-card {
+  background:
+    radial-gradient(120% 90% at 100% 0%, rgba(139, 124, 255, .16), transparent 56%),
+    linear-gradient(158deg, rgba(24, 21, 42, .90), rgba(11, 10, 20, .84) 54%, rgba(17, 15, 30, .88));
+}
+.dashv2 .stat-card.right-accent {
+  background:
+    radial-gradient(120% 90% at 100% 0%, rgba(99, 230, 255, .14), transparent 56%),
+    linear-gradient(158deg, rgba(22, 21, 42, .90), rgba(11, 10, 20, .84) 54%, rgba(17, 15, 30, .88));
+}
+[data-theme="light"] .dashv2 .stat-card {
+  background:
+    radial-gradient(120% 90% at 100% 0%, rgba(139, 124, 255, .12), transparent 56%),
+    linear-gradient(158deg, rgba(255, 255, 255, .94), rgba(255, 255, 255, .83));
+}
+[data-theme="light"] .dashv2 .stat-card.right-accent {
+  background:
+    radial-gradient(120% 90% at 100% 0%, rgba(99, 230, 255, .12), transparent 56%),
+    linear-gradient(158deg, rgba(255, 255, 255, .94), rgba(255, 255, 255, .83));
+}
+.dashv2-paint, .dashv2-pill, .dashv2-reset { background: rgba(10, 9, 18, .82); }
+[data-theme="light"] .dashv2-paint,
+[data-theme="light"] .dashv2-pill,
+[data-theme="light"] .dashv2-reset { background: rgba(255, 255, 255, .90); }
+.dashv2-drag-hint { background: rgba(8, 7, 15, .80); }
+[data-theme="light"] .dashv2-drag-hint { background: rgba(255, 255, 255, .86); }
+.dashv2-garage-info {
+  background:
+    radial-gradient(100% 130% at 50% 0%, rgba(139, 124, 255, .14), transparent 58%),
+    linear-gradient(158deg, rgba(24, 21, 42, .90), rgba(11, 10, 20, .84) 54%, rgba(17, 15, 30, .88));
+}
+[data-theme="light"] .dashv2-garage-info {
+  background:
+    radial-gradient(100% 130% at 50% 0%, rgba(139, 124, 255, .12), transparent 58%),
+    linear-gradient(158deg, rgba(255, 255, 255, .94), rgba(255, 255, 255, .83));
+}

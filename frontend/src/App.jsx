@@ -1,43 +1,60 @@
+import { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { ConfirmProvider } from './components/ConfirmDialog';
 import ProtectedRoute from './components/ProtectedRoute';
-import Login from './pages/Login';
-import Register from './pages/Register';
-import Dashboard from './pages/Dashboard';
-import ChallengeList from './pages/ChallengeList';
-import ChallengeDetail from './pages/ChallengeDetail';
-import LicenseActivate from './pages/LicenseActivate';
-import Suspended from './pages/Suspended';
-import Terms from './pages/Terms';
-import Privacy from './pages/Privacy';
-import Refund from './pages/Refund';
-import Features from './pages/Features';
-import Pricing from './pages/Pricing';
-import SetupGuide from './pages/SetupGuide';
-import Home from './pages/Home';
-import Admin from './pages/admin/Admin';
-import Settings from './pages/settings/Settings';
-import Strategy from './pages/Strategy';
-import IndicatorBuilder from './pages/IndicatorBuilder';
-import EconomicCalendar from './pages/EconomicCalendar';
-import Strategies from './pages/Strategies';
-import Bots from './pages/Bots';
-import Journal from './pages/Journal';
-import StrategyAI from './pages/StrategyAI';
-import Backtest from './pages/Backtest';
-import Terminal from './pages/Terminal';
-import CoinDetail from './pages/CoinDetail';
-import Scanner from './pages/Scanner';
 // v5 "Aurora Glass" skin — imported after every page stylesheet so the whole
 // product keeps the design-v5 look in dev and in the production bundle.
 import './v5.css';
+
+// Every page is loaded on demand, in its own chunk. Before this, one static
+// import graph pulled every page (charting libraries, strategy builder,
+// backtester, admin…) into the initial bundle, which slowed the first paint of
+// every route — the dashboard especially. React.lazy keeps the first load to
+// the shell + the page actually being opened; visited pages are cached by the
+// browser, and later routes load in parallel.
+const Login = lazy(() => import('./pages/Login'));
+const Register = lazy(() => import('./pages/Register'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const ChallengeList = lazy(() => import('./pages/ChallengeList'));
+const ChallengeDetail = lazy(() => import('./pages/ChallengeDetail'));
+const LicenseActivate = lazy(() => import('./pages/LicenseActivate'));
+const Suspended = lazy(() => import('./pages/Suspended'));
+const Terms = lazy(() => import('./pages/Terms'));
+const Privacy = lazy(() => import('./pages/Privacy'));
+const Refund = lazy(() => import('./pages/Refund'));
+const Features = lazy(() => import('./pages/Features'));
+const Pricing = lazy(() => import('./pages/Pricing'));
+const SetupGuide = lazy(() => import('./pages/SetupGuide'));
+const Home = lazy(() => import('./pages/Home'));
+const Admin = lazy(() => import('./pages/admin/Admin'));
+const Settings = lazy(() => import('./pages/settings/Settings'));
+const Strategy = lazy(() => import('./pages/Strategy'));
+const IndicatorBuilder = lazy(() => import('./pages/IndicatorBuilder'));
+const EconomicCalendar = lazy(() => import('./pages/EconomicCalendar'));
+const Strategies = lazy(() => import('./pages/Strategies'));
+const Bots = lazy(() => import('./pages/Bots'));
+const Journal = lazy(() => import('./pages/Journal'));
+const StrategyAI = lazy(() => import('./pages/StrategyAI'));
+const Backtest = lazy(() => import('./pages/Backtest'));
+const Terminal = lazy(() => import('./pages/Terminal'));
+const CoinDetail = lazy(() => import('./pages/CoinDetail'));
+const Scanner = lazy(() => import('./pages/Scanner'));
+
+function RouteFallback() {
+  return (
+    <div className="app-route-fallback" role="status" aria-label="Loading page">
+      <i aria-hidden="true" />
+    </div>
+  );
+}
 
 export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
         <ConfirmProvider>
+        <Suspense fallback={<RouteFallback />}>
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
@@ -211,6 +228,7 @@ export default function App() {
           {/* Everything else still lives on the Express-rendered pages during the migration. */}
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
+        </Suspense>
         </ConfirmProvider>
       </AuthProvider>
     </BrowserRouter>

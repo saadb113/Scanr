@@ -11,11 +11,11 @@ const CAR_PRICE = 164500; // 2026 Porsche 911 Carrera 4S Coupe — US MSRP (excl
 const SAMPLE_PNL = 41250;
 const CAR_MODEL = '/models/porsche-911-carrera-4s.glb?v=2';
 const PAINTS = [
-  { name: 'GT Silver', hex: '#b9bdc7' },
-  { name: 'Gentian Blue', hex: '#173a8a' },
-  { name: 'Carmine Red', hex: '#a80f24' },
-  { name: 'Racing Yellow', hex: '#e3b23c' },
-  { name: 'Jet Black', hex: '#101218' },
+  { name: 'GT Silver', hex: '#b7bcc4' },
+  { name: 'Gentian Blue', hex: '#1e4385' },
+  { name: 'Carmine Red', hex: '#b0172a' },
+  { name: 'Racing Yellow', hex: '#f2c232' },
+  { name: 'Jet Black', hex: '#171a21' },
 ];
 const HOME_POS = new THREE.Vector3(5.5, 2.05, 6.75);
 const HOME_TARGET = new THREE.Vector3(0, 0.82, 0);

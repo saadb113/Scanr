@@ -150,7 +150,7 @@ function marketFromStore(store) {
 function marketForStrategy(strategy, store) {
     if (store) return marketFromStore(store);
     return {
-        exchange: strategy?.exchange === 'binance' ? 'binance' : 'bybit',
+        exchange: strategy?.exchange === 'bybit' ? 'bybit' : 'binance',
         testnet: false,
     };
 }
@@ -1725,7 +1725,7 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
 
 // ── External (TradingView webhook) orders ────────────────────
 async function getBybitStoreForUser(userId, envOverride = null) {
-    const raw = await BybitStore.findOne({ userId }).lean();
+    const raw = credentials.decryptBybitStoreDoc(await BybitStore.findOne({ userId }).lean());
     const env = envOverride === 'testnet' || envOverride === 'mainnet'
         ? envOverride
         : (raw?.activeEnv || 'mainnet');
@@ -2276,7 +2276,7 @@ async function _reconcileOpenTradesNow(userId) {
     const groups = new Map();
     for (const trade of openTrades) {
         const strategy = strategyById.get(String(trade.strategyId));
-        const exchange = trade.exchange || strategy?.exchange || 'bybit';
+        const exchange = trade.exchange === 'bybit' ? 'bybit' : (strategy?.exchange === 'bybit' ? 'bybit' : 'binance');
         const account = strategy?.exchangeAccount || '';
         const key = `${exchange}:${account}`;
         if (!groups.has(key)) groups.set(key, { exchange, account, trades: [] });
@@ -2448,7 +2448,7 @@ function getStrategyTimeframes(strategy) {
 // ── Scan cycle ───────────────────────────────────────────────
 async function runScanCycle(userId, candlesFetcherOverride = null) {
     const bot = bots.get(userId);
-    if (!bot || bot.status === 'stopped') return;
+    if (!bot || bot.status === 'stopped' || bot.paused) return;
 
     try {
         const strategy = await Strategy.findById(bot.strategyId).lean();
@@ -2518,7 +2518,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
             }
         }
 
-        const strategyExchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
+        const strategyExchange = strategy.exchange === 'bybit' ? 'bybit' : 'binance';
         const store = await getExecutionStore(userId, strategyExchange, strategy.exchangeAccount);
         const market = marketForStrategy(strategy, store);
         const candlesFetcher = candlesFetcherOverride
@@ -2828,7 +2828,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
 // Continuous candle-close polling (every 30s)
 async function pollCandle(userId) {
     const bot = bots.get(userId);
-    if (!bot) return;
+    if (!bot || bot.paused) return;
     if (bot.status === 'scanning') {
         addLog(userId, 'info', 'Poll tick skipped — previous scan still running');
         return;
@@ -2843,7 +2843,7 @@ async function pollCandle(userId) {
         const tf      = strategy.timeframe || '5m';
         const refCoin = strategy.coins?.[0] || 'BTCUSDT';
         const timeframes = getStrategyTimeframes(strategy);
-        const strategyExchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
+        const strategyExchange = strategy.exchange === 'bybit' ? 'bybit' : 'binance';
         const store = await getExecutionStore(userId, strategyExchange, strategy.exchangeAccount);
         const market = marketForStrategy(strategy, store);
         const candlesFetcher = (symbol, interval, limit) => fetchCandlesForMarket(market, symbol, interval, limit);
@@ -2923,16 +2923,16 @@ async function startBot(userId, strategyId, { resetDrawdown = false } = {}) {
         const runStartedAt = resetDrawdown
             ? new Date()
             : (previous?.runStartedAt ? new Date(previous.runStartedAt) : new Date(0));
-        await Strategy.findByIdAndUpdate(strategyId, { isActive: true, runStartedAt });
+        await Strategy.findByIdAndUpdate(strategyId, { isActive: true, isPaused: false, runStartedAt });
 
         const strategy = await Strategy.findById(strategyId).lean();
 
         const bot = {
-            strategyId, status: 'idle', lastScan: null, lastCandleTs: null,
+            strategyId, status: 'idle', paused: false, lastScan: null, lastCandleTs: null,
             lastSignalScan: 0, timerId: setBotTimer(userId, strategy?.scanInterval),
         };
         bots.set(userId, bot);
-        addLog(userId, 'info', `Bot started - strategy: "${strategy?.name}" | exchange: ${strategy?.exchange || 'bybit'} | coins: ${(strategy?.coins || []).join(', ') || 'default'} | if-blocks: ${(strategy?.blocks?.ifBlocks || []).length}`);
+        addLog(userId, 'info', `Bot started - strategy: "${strategy?.name}" | exchange: ${strategy?.exchange || 'binance'} | coins: ${(strategy?.coins || []).join(', ') || 'default'} | if-blocks: ${(strategy?.blocks?.ifBlocks || []).length}`);
         const _maxTPD = strategy?.maxTradesPerDay;
         if (!_maxTPD) addLog(userId, 'warn', `maxTradesPerDay not set — defaulting to 3`);
         else          addLog(userId, 'info', `Max trades per day: ${_maxTPD} (loaded from strategy)`);
@@ -2974,9 +2974,40 @@ async function stopBot(userId) {
         clearInterval(bot.timerId); // belt-and-suspenders: clear bot ref too
         bots.delete(userId);
     }
-    await Strategy.updateMany({ userId }, { isActive: false });
+    await Strategy.updateMany({ userId }, { isActive: false, isPaused: false });
     addLog(userId, 'info', 'Bot stopped');
     return { ok: true };
+}
+
+// Pause holds new scans without closing the deployment: the bot stays active
+// and open positions keep their exchange-side SL/TP. Resume restores the timer
+// and keeps the existing max-drawdown budget.
+async function pauseBot(userId) {
+    const bot = bots.get(userId);
+    if (!bot || bot.status === 'stopped') return { ok: false, error: 'No bot is running' };
+    if (bot.paused) return { ok: true, paused: true };
+    clearBotTimer(userId);
+    if (bot.timerId) { try { clearInterval(bot.timerId); } catch { /* ignore */ } bot.timerId = null; }
+    bot.paused = true;
+    bot.status = 'paused';
+    await Strategy.updateOne({ _id: bot.strategyId }, { isPaused: true });
+    addLog(userId, 'info', 'Bot paused — new scans are on hold; open positions keep their exchange SL/TP');
+    return { ok: true, paused: true };
+}
+
+async function resumeBot(userId) {
+    const bot = bots.get(userId);
+    if (!bot) return { ok: false, error: 'No paused bot found' };
+    if (!bot.paused) return { ok: true, paused: false };
+    const strategy = await Strategy.findById(bot.strategyId).lean();
+    if (!strategy || !strategy.isActive) return { ok: false, error: 'This strategy is no longer active' };
+    bot.paused = false;
+    bot.status = 'idle';
+    bot.timerId = setBotTimer(userId, strategy.scanInterval);
+    await Strategy.updateOne({ _id: bot.strategyId }, { isPaused: false });
+    addLog(userId, 'info', 'Bot resumed — scanning continues');
+    setTimeout(() => { pollCandle(userId).catch(() => {}); }, 40);
+    return { ok: true, paused: false };
 }
 
 function getStatus(userId) {
@@ -2984,6 +3015,7 @@ function getStatus(userId) {
     if (!bot) return { running: false };
     return {
         running: true,
+        paused: Boolean(bot.paused),
         status: bot.status,
         strategyId: bot.strategyId,
         lastScan: bot.lastScan,
@@ -3000,6 +3032,7 @@ async function resumeActiveBots() {
         for (const s of active) {
             addLog(s.userId, 'info', `Resuming bot from restart — strategy: ${s.name}`);
             await startBot(s.userId, String(s._id));
+            if (s.isPaused) await pauseBot(s.userId);
         }
     } catch (e) {
         console.error('[strategyBot] resumeActiveBots error:', e.message);
@@ -3018,7 +3051,7 @@ async function closeTradeManually(userId, tradeId) {
     if (trade.status !== 'open') throw new Error('Trade already closed');
 
     const strategyDoc = await Strategy.findById(trade.strategyId).lean().catch(() => null);
-    const exchange = trade.exchange || strategyDoc?.exchange || 'bybit';
+    const exchange = trade.exchange === 'bybit' ? 'bybit' : (strategyDoc?.exchange === 'bybit' ? 'bybit' : 'binance');
     const store = await getExecutionStore(userId, exchange, strategyDoc?.exchangeAccount);
 
     let exitPrice = trade.entryPrice;
@@ -3106,7 +3139,7 @@ async function closeTradeManually(userId, tradeId) {
 }
 
 module.exports = {
-    setIO, startBot, stopBot, getStatus, getLogs, resumeActiveBots, closeTradeManually, reconcileOpenTrades,
+    setIO, startBot, stopBot, pauseBot, resumeBot, getStatus, getLogs, resumeActiveBots, closeTradeManually, reconcileOpenTrades,
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
     getExecutionStore, getExchangePositions,
     __test: {

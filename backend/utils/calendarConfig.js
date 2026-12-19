@@ -49,7 +49,8 @@ const DEFILLAMA_DATASETS_BASE = process.env.DEFILLAMA_DATASETS_BASE || 'https://
 const DEFILLAMA_PRICE_BASE = process.env.DEFILLAMA_PRICE_BASE || 'https://coins.llama.fi';
 
 const CRYPTOPANIC_API_BASE = process.env.CRYPTOPANIC_API_BASE || 'https://cryptopanic.com/api/free/v1/posts/';
-const NEWS_FILTERS = ['rising', 'hot', 'bullish', 'bearish', 'important'];
+// RSS news sources available as filters on the News tab.
+const NEWS_FILTERS = ['cointelegraph', 'decrypt', 'cryptoslate', 'bitcoinmagazine', 'theblock', 'beincrypto'];
 
 // Unlock sync window: recent history + future schedule stored in our DB.
 const UNLOCK_PAST_DAYS = envNumber('UNLOCK_SYNC_PAST_DAYS', 30);

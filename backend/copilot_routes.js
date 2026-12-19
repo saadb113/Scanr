@@ -1,0 +1,143 @@
+'use strict';
+
+const express = require('express');
+const mongoose = require('mongoose');
+const { CopilotChat } = require('./models');
+
+const router = express.Router();
+
+function cleanMessages(list) {
+    if (!Array.isArray(list)) return [];
+    return list.slice(-200).map((m, i) => {
+        if (!m || typeof m !== 'object') return null;
+        const role = m.role === 'user' ? 'user' : 'assistant';
+        const out = {
+            id: String(m.id || `m_${Date.now()}_${i}`).slice(0, 80),
+            role,
+            text: String(m.text || '').slice(0, 20000),
+            suggestions: Array.isArray(m.suggestions) ? m.suggestions.slice(0, 6).map((s) => String(s).slice(0, 300)) : [],
+            proposal: (m.proposal && typeof m.proposal === 'object' && !Array.isArray(m.proposal)) ? m.proposal : null,
+            built: (m.built && typeof m.built === 'object' && !Array.isArray(m.built)) ? m.built : null,
+            error: m.error ? String(m.error).slice(0, 500) : null,
+            retry: typeof m.retry === 'string' ? m.retry.slice(0, 4000) : null,
+            editTargetId: m.editTargetId ? String(m.editTargetId).slice(0, 80) : null,
+        };
+        return out;
+    }).filter(Boolean);
+}
+
+function cleanTitle(value, messages) {
+    let title = String(value || '').trim().slice(0, 120);
+    if (!title) {
+        const firstUser = (Array.isArray(messages) ? messages : []).find((m) => m && m.role === 'user' && m.text);
+        title = firstUser ? String(firstUser.text).replace(/\s+/g, ' ').trim().slice(0, 70) : 'New conversation';
+    }
+    return title || 'New conversation';
+}
+
+function payloadTooBig(messages) {
+    try { return Buffer.byteLength(JSON.stringify(messages || []), 'utf8') > 1500000; }
+    catch (_) { return true; }
+}
+
+// GET /api/copilot/chats — recent conversations (summaries only)
+router.get('/chats', async (req, res) => {
+    try {
+        const docs = await CopilotChat.find({ userId: req.session.userId })
+            .sort({ updatedAt: -1 }).limit(60).lean();
+        const chats = docs.map((d) => {
+            const msgs = Array.isArray(d.messages) ? d.messages : [];
+            const firstUser = msgs.find((m) => m && m.role === 'user' && m.text);
+            const last = [...msgs].reverse().find((m) => m && m.text);
+            return {
+                _id: String(d._id),
+                title: d.title || 'New conversation',
+                preview: last ? String(last.text).replace(/\s+/g, ' ').trim().slice(0, 120) : '',
+                createdAt: d.createdAt,
+                updatedAt: d.updatedAt,
+                messageCount: msgs.length,
+                firstQuestion: firstUser ? String(firstUser.text).slice(0, 140) : '',
+            };
+        });
+        res.json({ ok: true, chats });
+    } catch (e) {
+        console.error('[copilot chats list]', e.message);
+        res.status(500).json({ ok: false, error: 'Could not load conversations.' });
+    }
+});
+
+// GET /api/copilot/chats/:id — full conversation
+router.get('/chats/:id', async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: 'Conversation not found.' });
+        const doc = await CopilotChat.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
+        if (!doc) return res.status(404).json({ ok: false, error: 'Conversation not found.' });
+        res.json({
+            ok: true,
+            chat: {
+                _id: String(doc._id),
+                title: doc.title,
+                messages: Array.isArray(doc.messages) ? doc.messages : [],
+                editingStrategyId: doc.editingStrategyId || '',
+                createdAt: doc.createdAt,
+                updatedAt: doc.updatedAt,
+            },
+        });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: 'Could not load conversation.' });
+    }
+});
+
+// POST /api/copilot/chats — create a conversation
+router.post('/chats', async (req, res) => {
+    try {
+        const body = (req.body && typeof req.body === 'object') ? req.body : {};
+        const messages = cleanMessages(body.messages);
+        if (payloadTooBig(messages)) return res.status(413).json({ ok: false, error: 'Conversation is too large to save.' });
+        const doc = await CopilotChat.create({
+            userId: req.session.userId,
+            title: cleanTitle(body.title, messages),
+            messages,
+            editingStrategyId: String(body.editingStrategyId || '').slice(0, 80),
+        });
+        res.json({ ok: true, chat: { _id: String(doc._id), title: doc.title, updatedAt: doc.updatedAt } });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: 'Could not save conversation.' });
+    }
+});
+
+// PUT /api/copilot/chats/:id — update title/messages/editing context
+router.put('/chats/:id', async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: 'Conversation not found.' });
+        const doc = await CopilotChat.findOne({ _id: req.params.id, userId: req.session.userId });
+        if (!doc) return res.status(404).json({ ok: false, error: 'Conversation not found.' });
+        const body = (req.body && typeof req.body === 'object') ? req.body : {};
+        if (body.messages !== undefined) {
+            const messages = cleanMessages(body.messages);
+            if (payloadTooBig(messages)) return res.status(413).json({ ok: false, error: 'Conversation is too large to save.' });
+            doc.messages = messages;
+            if (!body.title) doc.title = cleanTitle('', messages);
+        }
+        if (body.title !== undefined) doc.title = cleanTitle(body.title, doc.messages);
+        if (body.editingStrategyId !== undefined) doc.editingStrategyId = String(body.editingStrategyId || '').slice(0, 80);
+        await doc.save();
+        res.json({ ok: true, chat: { _id: String(doc._id), title: doc.title, updatedAt: doc.updatedAt } });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: 'Could not save conversation.' });
+    }
+});
+
+// DELETE /api/copilot/chats/:id
+router.delete('/chats/:id', async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: 'Conversation not found.' });
+        const r = await CopilotChat.deleteOne({ _id: req.params.id, userId: req.session.userId });
+        if (!r.deletedCount) return res.status(404).json({ ok: false, error: 'Conversation not found.' });
+        res.json({ ok: true });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: 'Could not delete conversation.' });
+    }
+});
+
+module.exports = router;

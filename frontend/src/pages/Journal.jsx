@@ -6,6 +6,7 @@ import './Journal.css';
 
 const EMOTIONS = ['', 'calm', 'confident', 'fomo', 'fear', 'revenge', 'bored', 'greedy'];
 const SOURCE_LABEL = { manual: 'Manual', terminal: 'Auto · terminal', bot: 'Auto · bot' };
+const JOURNAL_PAGE_SIZE = 12;
 const SHOT_LABEL = { entry: 'Entry chart', exit: 'Exit chart', manual: 'Screenshot' };
 
 // Screenshots live on the backend (/uploads/journal/…). When the frontend is
@@ -19,6 +20,14 @@ function shotUrl(url) {
 function fmtSigned(value) {
   const n = Number(value) || 0;
   return `${n > 0 ? '+' : n < 0 ? '−' : ''}$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtPriceCell(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n >= 1000) return n.toLocaleString('en-US', { maximumFractionDigits: 3 });
+  if (n >= 1) return n.toFixed(4);
+  return Number(n.toPrecision(4)).toString();
 }
 
 function fmtDate(value) {
@@ -138,11 +147,15 @@ function JournalContent() {
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [q, setQ] = useState('');
+  const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
+  const [q, setQ] = useState(() => initialParams.get('q') || '');
   const [statusFilter, setStatusFilter] = useState('all');
   const [sourceFilter, setSourceFilter] = useState('all');
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
+  const [fromDate, setFromDate] = useState(() => initialParams.get('from') || '');
+  const [toDate, setToDate] = useState(() => initialParams.get('to') || '');
+  const [dateBasis, setDateBasis] = useState(() => (initialParams.get('basis') === 'closed' ? 'closed' : 'opened'));
+  const [viewMode, setViewMode] = useState(() => (initialParams.get('view') === 'table' ? 'table' : 'cards'));
+  const [page, setPage] = useState(1);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
@@ -176,6 +189,7 @@ function JournalContent() {
       if (q.trim()) params.set('q', q.trim());
       if (fromDate) params.set('from', new Date(fromDate).toISOString());
       if (toDate) params.set('to', new Date(toDate).toISOString());
+      if (dateBasis === 'closed') params.set('basis', 'closed');
       const data = await api.get(`/api/journal${params.toString() ? `?${params}` : ''}`);
       const list = data.trades || [];
       setTrades(list);
@@ -196,7 +210,7 @@ function JournalContent() {
     } finally {
       setLoading(false);
     }
-  }, [q, statusFilter, sourceFilter, fromDate, toDate]);
+  }, [q, statusFilter, sourceFilter, fromDate, toDate, dateBasis]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -463,6 +477,15 @@ function JournalContent() {
   }
 
   const rows = useMemo(() => trades, [trades]);
+  const pageCount = Math.max(1, Math.ceil(rows.length / JOURNAL_PAGE_SIZE));
+  const pageSafe = Math.min(page, pageCount);
+  const pageRows = useMemo(
+    () => rows.slice((pageSafe - 1) * JOURNAL_PAGE_SIZE, pageSafe * JOURNAL_PAGE_SIZE),
+    [rows, pageSafe],
+  );
+
+  useEffect(() => { setPage(1); }, [q, statusFilter, sourceFilter, fromDate, toDate]);
+  useEffect(() => { if (page > pageCount) setPage(pageCount); }, [page, pageCount]);
 
   return (
     <div className="journal-page">
@@ -535,6 +558,28 @@ function JournalContent() {
               <option value="bot">Auto · bot</option>
             </select>
           </div>
+          <div className="j-viewtoggle" role="group" aria-label="Journal view">
+            <button
+              type="button"
+              className={viewMode === 'cards' ? 'active' : ''}
+              onClick={() => setViewMode('cards')}
+              aria-label="Card view"
+              title="Card view"
+              aria-pressed={viewMode === 'cards'}
+            >
+              <i className="fa-solid fa-table-cells-large" />
+            </button>
+            <button
+              type="button"
+              className={viewMode === 'table' ? 'active' : ''}
+              onClick={() => setViewMode('table')}
+              aria-label="Compact table view"
+              title="Compact table view"
+              aria-pressed={viewMode === 'table'}
+            >
+              <i className="fa-solid fa-table-list" />
+            </button>
+          </div>
           <button
             type="button"
             className={`j-btn j-select-toggle${selectMode ? ' active' : ''}`}
@@ -546,7 +591,7 @@ function JournalContent() {
         </div>
 
         <div className="j-daterow">
-          <span className="j-datelabel"><i className="fa-regular fa-calendar" /> Opened</span>
+          <span className="j-datelabel"><i className="fa-regular fa-calendar" /> <button type="button" className="j-basis-btn" onClick={() => setDateBasis((b) => (b === 'opened' ? 'closed' : 'opened'))} title="Switch date filter between opened and closed time">{dateBasis === 'closed' ? 'Closed' : 'Opened'}</button></span>
           <label className="j-date">
             <span>From</span>
             <input
@@ -567,8 +612,8 @@ function JournalContent() {
               aria-label="Opened to date and time"
             />
           </label>
-          {(fromDate || toDate) && (
-            <button type="button" className="j-btn j-btn-sm" onClick={() => { setFromDate(''); setToDate(''); }}>
+          {(fromDate || toDate || dateBasis === 'closed') && (
+            <button type="button" className="j-btn j-btn-sm" onClick={() => { setFromDate(''); setToDate(''); setDateBasis('opened'); }}>
               <i className="fa-solid fa-xmark" /> Clear
             </button>
           )}
@@ -605,9 +650,76 @@ function JournalContent() {
           <span>Add your first trade, or place one in the terminal — it lands here by itself with a chart screenshot.</span>
           <button type="button" className="j-btn primary" onClick={openNew}>Journal a trade</button>
         </div>
+      ) : viewMode === 'table' ? (
+        <div className="j-table-wrap">
+          <table className="j-table">
+            <thead>
+              <tr>
+                {selectMode && <th className="j-th-check" aria-label="Select" />}
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Source</th>
+                <th>Status</th>
+                <th className="j-th-num">Entry</th>
+                <th className="j-th-num">Exit</th>
+                <th className="j-th-num">P&amp;L</th>
+                <th className="j-th-num">R</th>
+                <th>Opened / closed</th>
+                <th>Setup / tags</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pageRows.map((trade) => {
+                const win = Number(trade.pnl) > 0;
+                const checked = selectedIds.has(trade._id);
+                const reason = trade.status === 'closed' ? REASON_LABEL[trade.closeReason] : '';
+                const statusLabel = trade.status === 'closed'
+                  ? `Closed${reason ? ` · ${reason}` : ''}`
+                  : trade.status === 'pending' ? 'Limit · waiting' : trade.status === 'cancelled' ? 'Canceled' : 'Open';
+                const statusTone = trade.status === 'closed' ? (Number(trade.pnl) >= 0 ? 'pos' : 'neg') : trade.status === 'open' ? 'open' : 'muted';
+                return (
+                  <tr
+                    key={trade._id}
+                    className={`${win ? 'win' : trade.status === 'closed' ? 'loss' : ''}${selectMode && checked ? ' selected' : ''}`}
+                    onClick={() => (selectMode ? toggleSelect(trade._id) : setSelected(trade))}
+                    tabIndex={0}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (selectMode) toggleSelect(trade._id); else setSelected(trade); } }}
+                  >
+                    {selectMode && (
+                      <td className="j-td-check" onClick={(e) => e.stopPropagation()}>
+                        <input type="checkbox" checked={checked} onChange={() => toggleSelect(trade._id)} aria-label={`Select ${trade.symbol} entry`} />
+                      </td>
+                    )}
+                    <td data-label="Symbol">
+                      <strong>{trade.symbol}</strong>
+                      {trade.leverage > 1 && <span className="j-lev">{trade.leverage}x</span>}
+                    </td>
+                    <td data-label="Side"><span className={`j-side ${trade.side === 'SHORT' ? 'short' : 'long'}`}>{trade.side}</span></td>
+                    <td data-label="Source"><span className={`j-src ${trade.source}`}>{SOURCE_LABEL[trade.source] || trade.source}</span></td>
+                    <td data-label="Status"><span className={`j-tstatus ${statusTone}`}>{statusLabel}</span></td>
+                    <td data-label="Entry" className="j-td-num">{fmtPriceCell(trade.entryPrice)}</td>
+                    <td data-label="Exit" className="j-td-num">{fmtPriceCell(trade.exitPrice)}</td>
+                    <td data-label="P&L" className={`j-td-num j-td-pnl ${win ? 'pos' : Number(trade.pnl) < 0 ? 'neg' : ''}`}>
+                      {trade.status === 'closed' ? fmtSigned(trade.pnl) : trade.status === 'pending' ? 'Waiting' : trade.status === 'cancelled' ? '—' : 'Running'}
+                    </td>
+                    <td data-label="R" className="j-td-num">{trade.rMultiple != null ? `${trade.rMultiple > 0 ? '+' : ''}${trade.rMultiple}R` : '—'}</td>
+                    <td data-label="Time" className="j-td-time">{fmtDate(trade.status === 'closed' ? trade.closedAt : trade.openedAt)}</td>
+                    <td data-label="Setup / tags">
+                      <div className="j-td-tags">
+                        {trade.setup && <span className="j-setup">{trade.setup}</span>}
+                        {(trade.tags || []).slice(0, 2).map((tag) => <span key={tag} className="j-tag">{tag}</span>)}
+                        {!trade.setup && !(trade.tags || []).length && <span className="j-td-muted">—</span>}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       ) : (
         <section className="j-list">
-          {rows.map((trade) => {
+          {pageRows.map((trade) => {
             const win = Number(trade.pnl) > 0;
             const shots = trade.screenshots || [];
             const thumb = (shots.find((s) => s.kind === 'entry') || shots[0])?.url;
@@ -664,6 +776,34 @@ function JournalContent() {
             );
           })}
         </section>
+      )}
+
+      {!loading && rows.length > JOURNAL_PAGE_SIZE && (
+        <nav className="j-pagination" aria-label="Journal pagination">
+          <span className="j-page-info">
+            Showing <b>{(pageSafe - 1) * JOURNAL_PAGE_SIZE + 1}–{Math.min(pageSafe * JOURNAL_PAGE_SIZE, rows.length)}</b> of <b>{rows.length}</b> entries
+          </span>
+          <div className="j-page-btns">
+            <button type="button" className="j-btn j-btn-sm" disabled={pageSafe <= 1} onClick={() => setPage(Math.max(1, pageSafe - 1))}>
+              <i className="fa-solid fa-chevron-left" /> Prev
+            </button>
+            {Array.from({ length: pageCount }, (_, i) => i + 1).filter((n) => n === 1 || n === pageCount || Math.abs(n - pageSafe) <= 1).map((n, idx, arr) => (
+              <span key={n} className="j-page-num-wrap">
+                {idx > 0 && arr[idx - 1] !== n - 1 && <span className="j-page-gap">…</span>}
+                <button
+                  type="button"
+                  className={`j-page-num${n === pageSafe ? ' active' : ''}`}
+                  onClick={() => setPage(n)}
+                  aria-label={`Page ${n}`}
+                  aria-current={n === pageSafe ? 'page' : undefined}
+                >{n}</button>
+              </span>
+            ))}
+            <button type="button" className="j-btn j-btn-sm" disabled={pageSafe >= pageCount} onClick={() => setPage(Math.min(pageCount, pageSafe + 1))}>
+              Next <i className="fa-solid fa-chevron-right" />
+            </button>
+          </div>
+        </nav>
       )}
 
       {selected && (

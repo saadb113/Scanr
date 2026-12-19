@@ -14,11 +14,13 @@ const STAGE_R = 3.15;
 // instead of washing the body out into white chrome highlights.
 function stylePaint(mat, hex) {
   mat.color.set(hex);
-  mat.metalness = 0.42;
-  mat.roughness = 0.46;
-  mat.clearcoat = 0.85;
-  mat.clearcoatRoughness = 0.13;
-  mat.envMapIntensity = 0.55;
+  // Realistic metallic paint: a moderate metal base under a tight clearcoat
+  // keeps the colour deep without going dark; the studio environment supplies glide highlights.
+  mat.metalness = 0.32;
+  mat.roughness = 0.3;
+  mat.clearcoat = 1.0;
+  mat.clearcoatRoughness = 0.07;
+  mat.envMapIntensity = 1.0;
   mat.needsUpdate = true;
 }
 
@@ -26,9 +28,19 @@ function tuneMaterial(m) {
   if (!m) return;
   const name = String(m.name || '').toLowerCase();
   if (m.name === 'paint') {
-    m.envMapIntensity = 0.55;
+    m.envMapIntensity = 1.0;
     m.needsUpdate = true;
     return;
+  }
+  // KHR_materials_transmission forces three.js to render the whole opaque scene
+  // into an extra full-resolution target every frame (a second 650k-triangle
+  // pass) just for the tiny headlight lenses. Turn transmission into ordinary
+  // alpha-blended glossy glass instead — looks the same, removes that whole pass.
+  if (m.transmission && m.transmission > 0) {
+    m.transmission = 0;
+    m.transparent = true;
+    if (!m.opacity || m.opacity >= 1) m.opacity = 0.72;
+    m.depthWrite = false;
   }
   m.envMapIntensity = 0.4;
   if (name === 'glass' || name === 'window') {
@@ -55,7 +67,10 @@ function tuneMaterial(m) {
     if ('clearcoat' in m) { m.clearcoat = 0.45; m.clearcoatRoughness = 0.18; }
     m.envMapIntensity = 0.38;
   } else if (name === 'lights') {
-    m.envMapIntensity = 0.35;
+    m.opacity = 0.72;
+    m.roughness = 0.08;
+    m.metalness = 0.1;
+    m.envMapIntensity = 1.1;
   } else {
     m.envMapIntensity = 0.36;
   }
@@ -86,7 +101,7 @@ function makeGlowTexture() {
  *   paint      — hex colour applied to the "paint" material
  *   resetNonce — increment to snap camera/pivot back to the home view
  */
-export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
+export default function GarageScene({ paint = '#b0172a', resetNonce = 0 }) {
   const stageRef = useRef(null);
   const loaderRef = useRef(null);
   const loaderBarRef = useRef(null);
@@ -155,12 +170,17 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
 
     try {
       renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      // Cap the render resolution: a fullscreen 3D canvas at 2× DPR costs 4× the
+      // pixels per frame and competes with page scrolling/typing on laptops.
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.95;
+      renderer.toneMappingExposure = 1.05;
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
+      // Shadow maps only need refreshing as the car turns — update them at half
+      // rate instead of drawing a second 650k-triangle pass every frame.
+      renderer.shadowMap.autoUpdate = false;
 
       const scene = new THREE.Scene();
       camera = new THREE.PerspectiveCamera(30, 1, 0.1, 120);
@@ -168,14 +188,14 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
 
       const pmrem = new THREE.PMREMGenerator(renderer);
       scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-      if ('environmentIntensity' in scene) scene.environmentIntensity = 0.38;
+      if ('environmentIntensity' in scene) scene.environmentIntensity = 0.68;
 
-      scene.add(new THREE.HemisphereLight(0x9fb2d8, 0x05050a, 0.34));
+      scene.add(new THREE.HemisphereLight(0xc7d4f2, 0x232738, 0.48));
 
-      const key = new THREE.DirectionalLight(0xfff2e2, 1.9);
+      const key = new THREE.DirectionalLight(0xfff2e2, 2.1);
       key.position.set(5.5, 8.5, 6.5);
       key.castShadow = true;
-      key.shadow.mapSize.set(2048, 2048);
+      key.shadow.mapSize.set(1024, 1024);
       key.shadow.camera.left = -6; key.shadow.camera.right = 6;
       key.shadow.camera.top = 6; key.shadow.camera.bottom = -6;
       key.shadow.camera.near = 0.5; key.shadow.camera.far = 40;
@@ -183,11 +203,16 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
       key.shadow.radius = 3;
       scene.add(key);
 
-      const rimViolet = new THREE.DirectionalLight(0x8b7cff, 2.1);
+      // Soft front fill so the camera-facing body stays bright in every paint.
+      const fill = new THREE.DirectionalLight(0xfff4e6, 0.5);
+      fill.position.set(2.5, 4.5, 9.5);
+      scene.add(fill);
+
+      const rimViolet = new THREE.DirectionalLight(0x8b7cff, 1.9);
       rimViolet.position.set(-7, 3, -6);
       scene.add(rimViolet);
 
-      const rimCyan = new THREE.DirectionalLight(0x54d6ff, 1.4);
+      const rimCyan = new THREE.DirectionalLight(0x54d6ff, 1.3);
       rimCyan.position.set(7, 1.5, -6.5);
       scene.add(rimCyan);
 
@@ -408,19 +433,53 @@ export default function GarageScene({ paint = '#a80f24', resetNonce = 0 }) {
         intersectionObserver.observe(stage);
       }
       document.addEventListener('visibilitychange', onVisibility);
+      // While the user is actively scrolling this page, skip WebGL renders so
+      // the scroll stays silky; the car resumes as soon as scrolling pauses.
+      let lastScrollAt = -1e9;
+      const onScroll = () => { lastScrollAt = performance.now(); };
+      window.addEventListener('scroll', onScroll, { passive: true });
       cleanupVisibility = () => {
         document.removeEventListener('visibilitychange', onVisibility);
+        window.removeEventListener('scroll', onScroll);
         if (intersectionObserver) intersectionObserver.disconnect();
       };
 
       const clock = new THREE.Clock();
+      let lastFrame = clock.getElapsedTime();
+      let shadowTick = 0;
       renderer.setAnimationLoop(() => {
         if (disposed) return;
-        if (!visible) return;
-        controls.update();
         const t = clock.getElapsedTime();
+        let dt = t - lastFrame;
+        // While hidden/off-screen or actively scrolling, just keep the clock
+        // synced so there is nothing to catch up on when rendering resumes.
+        if (!visible || performance.now() - lastScrollAt < 90) {
+          lastFrame = t;
+          return;
+        }
+        // After the tab/window was hidden, rAF pauses, so the first frame back
+        // reports a huge dt. Apply the missed auto-rotation in one clean step
+        // without damping (otherwise the leftover delta makes the car spin fast
+        // to catch up), then resume at the normal speed.
+        if (dt > 0.25) {
+          const damping = controls.enableDamping;
+          controls.enableDamping = false;
+          controls.update(dt);
+          controls.enableDamping = damping;
+          lastFrame = t;
+          dt = 0;
+        }
+        // The car idles/auto-rotates slowly, so ~30 fps is indistinguishable from
+        // 60 fps here and halves the GPU/CPU cost while the page stays interactive.
+        // Do NOT advance lastFrame until a frame is actually rendered — otherwise
+        // at 60 Hz every dt stays under 1/30 and the throttle skips forever.
+        if (dt < 1 / 30) return;
+        lastFrame = t;
+        controls.update(Math.min(dt, 0.1)); // also clamp long frame drops so rotation never jumps
         if (rim) rim.material.opacity = 0.72 + Math.sin(t * 1.4) * 0.14;
         if (glow) glow.material.opacity = 0.46 + Math.sin(t * 1.4 + 0.6) * 0.06;
+        shadowTick += 1;
+        if (shadowTick < 3 || shadowTick % 2 === 0) renderer.shadowMap.needsUpdate = true;
         renderer.render(scene, camera);
       });
     } catch (err) {

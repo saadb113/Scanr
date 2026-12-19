@@ -1,9 +1,12 @@
 'use strict';
 
 const { Settings } = require('./models');
+const { isDiscordWebhookUrl } = require('./utils/security');
 
 async function sendDiscordAlert(webhookUrl, embed) {
     if (!webhookUrl) return;
+    // Only real Discord webhooks — never let this become a generic POST fetcher.
+    if (!isDiscordWebhookUrl(webhookUrl)) return;
     try {
         await fetch(webhookUrl, {
             method:  'POST',

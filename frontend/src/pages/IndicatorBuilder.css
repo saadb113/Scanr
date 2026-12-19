@@ -414,10 +414,20 @@
 .ind-preview-controls { display: flex; gap: 6px; }
 .ind-preview-controls select { height: 28px; font-size: 10.5px; }
 .ind-preview-chart-wrap {
+  --ind-chart-close: rgba(214, 216, 230, 0.55);
+  --ind-chart-grid: rgba(255, 255, 255, 0.10);
+  --ind-chart-zero: rgba(255, 255, 255, 0.16);
   border: 1px solid var(--s-line);
   border-radius: 10px;
   background: #060608;
   overflow: hidden;
+}
+[data-theme="light"] .ind-preview-chart-wrap {
+  --ind-chart-close: rgba(48, 44, 84, 0.6);
+  --ind-chart-grid: rgba(30, 20, 60, 0.1);
+  --ind-chart-zero: rgba(30, 20, 60, 0.2);
+  background: #f7f6fd;
+  border-color: rgba(30, 20, 60, 0.1);
 }
 .ind-preview-chart {
   display: block;
@@ -446,6 +456,7 @@
 }
 .ind-legend-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
 .ind-legend-style {
+  flex: 0 0 auto;
   padding: 1px 5px;
   border: 1px solid var(--s-line);
   border-radius: 4px;
@@ -453,9 +464,12 @@
   font-size: 8.5px;
   text-transform: uppercase;
   letter-spacing: 0.05em;
+  white-space: nowrap;
 }
 .ind-preview-legend code {
+  flex: 0 0 auto;
   margin-left: auto;
+  white-space: nowrap;
   color: #bcd7ff;
   font-family: var(--font-mono, 'IBM Plex Mono', monospace);
   font-size: 11px;

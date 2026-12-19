@@ -68,7 +68,39 @@ router.post('/validate', (req, res) => {
   res.json({ ok: true, validation: engine.validateSteps(steps) });
 });
 
-// POST /api/indicators/preview — compute against supplied candles
+// A "line"/"band" output is only a price-chart overlay when its values live on
+// the candle price scale (SMA, EMA, bands, VWAP…). Oscillator-like values (RSI
+// 0–100, ATR, OBV, 0/1 logic signals) fall outside it: keep them in their own
+// pane, both in the preview and in the exported Pine Script (overlay=false).
+function overlapsCandleRange(values, candles) {
+    let pMin = Infinity;
+    let pMax = -Infinity;
+    for (const c of candles || []) {
+        if (Number.isFinite(c?.low)) pMin = Math.min(pMin, c.low);
+        if (Number.isFinite(c?.high)) pMax = Math.max(pMax, c.high);
+    }
+    if (!Number.isFinite(pMin) || !Number.isFinite(pMax)) return true;
+    const pad = Math.max(1e-9, (pMax - pMin) * 0.02);
+    let vMin = Infinity;
+    let vMax = -Infinity;
+    for (const v of values || []) {
+        if (v != null && Number.isFinite(v)) { vMin = Math.min(vMin, v); vMax = Math.max(vMax, v); }
+    }
+    if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) return true;
+    return vMax >= pMin - pad && vMin <= pMax + pad;
+}
+
+function isNonPriceSeries(computed, candles) {
+    const style = computed?.style;
+    if (style !== 'line' && style !== 'band') return false;
+    if (computed.isBoolean) return true;
+    const values = style === 'band'
+        ? [...(computed.band?.upper?.values || []), ...(computed.band?.lower?.values || [])]
+        : computed.values;
+    return !overlapsCandleRange(values, candles);
+}
+
+// POST /api/indicators/preview - compute against supplied candles
 // Body: { steps, candles: [{time,open,high,low,close,volume}], allowLookAhead? }
 router.post('/preview', (req, res) => {
   try {
@@ -87,6 +119,8 @@ router.post('/preview', (req, res) => {
         allowLookAhead: Boolean(req.body?.allowLookAhead),
         timeoutMs: engine.LIMITS.COMPUTE_TIMEOUT_MS,
       });
+      // Pane routing shared by the builder preview, the Terminal chart and Pine export.
+      const autoPane = isNonPriceSeries(computed, candles);
       res.json({
         ok: true,
         validation,
@@ -97,8 +131,9 @@ router.post('/preview', (req, res) => {
           series: computed.series,
           band: computed.band,
           isBoolean: computed.isBoolean,
+          autoPane,
         },
-        pineScript: engine.generatePine(def),
+        pineScript: engine.generatePine(def, { overlay: autoPane ? false : undefined }),
         elapsedMs: computed.elapsedMs,
       });
     } catch (err) {

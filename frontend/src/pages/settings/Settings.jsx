@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import { api } from '../../api/client';
 import IntegrationsTab from './tabs/IntegrationsTab';
 import ProfileTab from './tabs/ProfileTab';
-import BybitModal from './modals/BybitModal';
 import BinanceModal from './modals/BinanceModal';
 import AiProviderModal from './modals/AiProviderModal';
 import DiscordModal from './modals/DiscordModal';
@@ -29,13 +28,26 @@ const TABS = [
   },
 ];
 
+const INTEGRATION_SECTIONS = [
+  { id: 'settings-connections', label: 'Connections', icon: 'fa-plug' },
+  { id: 'settings-ai', label: 'AI Providers', icon: 'fa-microchip' },
+  { id: 'tradingview-webhook-card', label: 'TradingView Webhook', icon: 'fa-satellite-dish' },
+  { id: 'settings-exchange', label: 'Trading Exchange', icon: 'fa-arrow-right-arrow-left' },
+];
+
 export default function Settings() {
   const { confirm } = useConfirm();
   const [tab, setTab] = useState('integrations');
-  const [modal, setModal] = useState(null); // 'bybit' | 'binance' | 'discord' | 'telegram' | 'ai-provider' | null
+  const [modal, setModal] = useState(null); // 'binance' | 'discord' | 'telegram' | 'ai-provider' | null
   const [editingProvider, setEditingProvider] = useState(null);
   const [integrationsRefreshKey, setIntegrationsRefreshKey] = useState(0);
+  const [integrationQuery, setIntegrationQuery] = useState('');
   const refreshIntegrations = () => setIntegrationsRefreshKey((k) => k + 1);
+
+  function jumpToSection(id) {
+    const el = document.getElementById(id);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 
   function openProviderModal(provider) {
     setEditingProvider(provider || null);
@@ -56,11 +68,6 @@ export default function Settings() {
       const requested = sessionStorage.getItem('settings_tab');
       if (!requested) return;
       sessionStorage.removeItem('settings_tab');
-      if (requested === 'bybit') {
-        setTab('integrations');
-        setTimeout(() => setModal('bybit'), 100);
-        return;
-      }
       if (requested === 'ai' || requested === 'ai-provider') {
         setTab('integrations');
         setTimeout(() => { setEditingProvider(null); setModal('ai-provider'); }, 100);
@@ -68,7 +75,7 @@ export default function Settings() {
       }
       // Old links may still ask for a tab that no longer exists.
       if (TABS.some((item) => item.id === requested)) setTab(requested);
-      else if (requested === 'agent') setTab('integrations');
+      else if (requested === 'agent' || requested === 'bybit') setTab('integrations');
     } catch { /* ignore */ }
   }, []);
 
@@ -130,10 +137,42 @@ export default function Settings() {
 
           <div className="sp-body" role="tabpanel">
             {tab === 'integrations' && (
+              <div className="settings-subnav" role="navigation" aria-label="Integration sections">
+                <div className="settings-subnav-links">
+                  {INTEGRATION_SECTIONS.map((section) => (
+                    <button
+                      key={section.id}
+                      type="button"
+                      className="settings-subnav-link"
+                      onClick={() => jumpToSection(section.id)}
+                    >
+                      <i className={`fa-solid ${section.icon}`} /> {section.label}
+                    </button>
+                  ))}
+                </div>
+                <label className="settings-search">
+                  <i className="fa-solid fa-magnifying-glass" />
+                  <input
+                    type="search"
+                    value={integrationQuery}
+                    onChange={(e) => setIntegrationQuery(e.target.value)}
+                    placeholder="Search settings…"
+                    aria-label="Search settings"
+                  />
+                  {integrationQuery && (
+                    <button type="button" className="settings-search-clear" onClick={() => setIntegrationQuery('')} aria-label="Clear settings search">
+                      <i className="fa-solid fa-xmark" />
+                    </button>
+                  )}
+                </label>
+              </div>
+            )}
+            {tab === 'integrations' && (
               <IntegrationsTab
                 key={integrationsRefreshKey}
                 onOpenModal={setModal}
                 onEditProvider={openProviderModal}
+                query={integrationQuery}
               />
             )}
             {tab === 'profile' && <ProfileTab />}
@@ -147,7 +186,6 @@ export default function Settings() {
           the viewport instead of the tall panel. */}
       {createPortal(
         <>
-          <BybitModal open={modal === 'bybit'} onClose={() => { setModal(null); refreshIntegrations(); }} />
           <BinanceModal open={modal === 'binance'} onClose={() => { setModal(null); refreshIntegrations(); }} onSaved={refreshIntegrations} />
           <AiProviderModal
             open={modal === 'ai-provider'}

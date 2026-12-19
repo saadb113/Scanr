@@ -11,11 +11,10 @@ const GROUPS = [
     ],
   },
   {
-    icon: '⚡', title: 'Trading', subtitle: 'Full Bybit terminal with autopilot execution', alt: true,
+    icon: '⚡', title: 'Trading', subtitle: 'Full Binance terminal with spot + futures execution', alt: true,
     items: [
-      { icon: '⚡', title: 'Bybit Integration', body: 'Full Bybit Spot and Futures trading terminal. Place orders, manage positions, set SL/TP all from one place.' },
+      { icon: '⚡', title: 'Binance Integration', body: 'Full Binance Spot and USDⓈ-M Futures trading terminal. Place orders, manage positions, set SL/TP all from one place.' },
       { icon: '🎯', title: 'Multiple Order Types', body: 'Market, Limit orders with QTY, Cost, Margin and Risk% position sizing modes.' },
-      { icon: '🤖', title: 'Autopilot Mode', body: 'Activate autopilot on any open position. Automatically moves SL to breakeven at 50% to TP, manages milestones hands-free.' },
     ],
   },
   {
@@ -45,8 +44,8 @@ const GROUPS = [
       { icon: '🧑‍💻', title: 'Visual Drag & Drop Builder', body: 'Build complex trading strategies using blocks — just like Scratch. No coding required. Drag conditions, actions and risk management blocks onto the canvas.' },
       { icon: '🔀', title: 'IF / ELSE IF Logic', body: 'Build strategies that handle both longs and shorts in one place. IF RSI oversold AND 4H bullish → Enter Long. ELSE IF RSI overbought AND 4H bearish → Enter Short.' },
       { icon: '📜', title: 'Pine Script Export', body: 'Export any strategy as Pine Script with one click. Paste directly into TradingView Strategy Tester to backtest on historical data.' },
-      { icon: '🤖', title: 'Live Strategy Bot', body: 'Save your strategy and activate it as a live bot. Monitors all your coins 24/7, places trades on Bybit automatically when conditions are met. One position at a time, fully controlled.' },
-      { icon: '📡', title: 'TradingView Webhooks', body: 'Use any indicator from TradingView — even one Scanr does not have — by sending its alerts to a private Scanr webhook. Choose alert-only or automatic Bybit execution.' },
+      { icon: '🤖', title: 'Live Strategy Bot', body: 'Save your strategy and activate it as a live bot. Monitors all your coins 24/7, places trades on Binance automatically when conditions are met. One position at a time, fully controlled.' },
+      { icon: '📡', title: 'TradingView Webhooks', body: 'Use any indicator from TradingView — even one Scanr does not have — by sending its alerts to a private Scanr webhook. Choose alert-only or route the signal into your Binance strategy.' },
     ],
   },
   {

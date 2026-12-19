@@ -4,17 +4,17 @@ import { useLifetimePrice } from '../hooks/useLifetimePrice';
 import './SetupGuide.css';
 
 const FAQS = [
-  { q: 'What exchanges are supported?', a: 'Currently Bybit (Spot and Futures). More exchanges are coming in future updates.' },
+  { q: 'What exchanges are supported?', a: 'Binance Spot and USDⓈ-M Futures are supported (Demo and Live).' },
   { q: 'Do I need coding knowledge?', a: "No. The app is fully web-based. Just enter your API keys in settings and you're ready to trade." },
   { q: 'Is this a monthly subscription?', priceAnswer: true },
   { q: 'What is a license key?', a: 'After purchase you receive a unique license key. Enter it on first login to activate your account. Each key is tied to a single account.' },
-  { q: 'Is my API key safe?', a: 'Yes. Your Bybit API keys are stored encrypted in your account and never shared with anyone. All Bybit requests are signed server-side.' },
+  { q: 'Is my API key safe?', a: 'Yes. Your Binance API keys are stored encrypted in your account and never shared with anyone. Binance requests are signed server-side.' },
   { q: 'Can I use this on mobile?', a: 'Yes. The app is fully responsive and works on all devices including phones and tablets.' },
   { q: 'What if I need help setting up?', a: 'This setup guide covers everything you need. You can also contact us directly on Email for hands-on assistance — we respond fast.' },
   { q: 'Do I need to know coding to use the strategy builder?', a: 'No. The strategy builder is fully visual — drag and drop blocks to build your strategy. No coding knowledge required at all.' },
   { q: 'Which AI model should I use?', a: "Start with GLM-4.7-Flash — it's completely free and works great for trade analysis. Upgrade to Kimi K2 or Claude Sonnet if you want higher quality analysis." },
   { q: 'How do Discord alerts work?', a: "Create a webhook URL in your Discord channel (takes 30 seconds), paste it in Settings → Integrations → Discord. You'll receive formatted alerts for every trade event." },
-  { q: 'Can the strategy bot trade automatically?', a: 'Yes. Build your strategy using blocks, save it, and activate the bot. It monitors your configured coins and places trades on Bybit automatically when your conditions are met.' },
+  { q: 'Can the strategy bot trade automatically?', a: 'Yes. Build your strategy using blocks, save it, and activate the bot. It monitors your configured coins and places trades on Binance automatically when your conditions are met.' },
   { q: 'Is the strategy bot safe to use?', a: 'The bot has built-in guardrails: max 3 trades per day, 5% daily drawdown limit, and only 1 position at a time. It cannot exceed these limits.' },
 ];
 
@@ -27,7 +27,7 @@ export default function SetupGuide() {
       <FadeIn as="section" className="guide-hero">
         <div className="lp-chip">✦ Quick Setup</div>
         <h1>Get Started in Minutes</h1>
-        <p>Follow these 6 steps to set up your account, connect Bybit, and start trading with AI-powered analysis.</p>
+        <p>Follow these 6 steps to set up your account, connect Binance, and start trading with AI-powered analysis.</p>
       </FadeIn>
 
       <div className="steps-section">
@@ -52,15 +52,15 @@ export default function SetupGuide() {
         <FadeIn className="step-card">
           <div className="step-num-wrap"><div className="step-num">2</div></div>
           <div className="step-body">
-            <div className="step-title">Connect Bybit</div>
-            <p className="step-desc">Connect your Bybit account to start trading.</p>
-            <div className="step-intro">Go to Settings → Bybit tab</div>
+            <div className="step-title">Connect Binance</div>
+            <p className="step-desc">Connect your Binance account to start trading.</p>
+            <div className="step-intro">Go to Settings → Integrations → Binance</div>
             <ul className="step-list">
-              <li>Create API key on Bybit: bybit.com → Profile → API Management → Create</li>
-              <li>Enable permissions: <strong>Read</strong> and <strong>Trade</strong></li>
+              <li>Create an API key on Binance: binance.com → API Management → Create API</li>
+              <li>Enable permissions: <strong>Read</strong> and <strong>Futures Trading</strong> (or Spot &amp; Margin for spot)</li>
               <li>Copy your API Key and Secret</li>
-              <li>Paste in Settings → Bybit tab</li>
-              <li>Toggle Testnet <strong>OFF</strong> for live trading</li>
+              <li>Paste in Settings → Integrations → Binance</li>
+              <li>Keep Testnet <strong>ON</strong> for Demo trading, or turn it <strong>OFF</strong> for Live</li>
               <li>Click Save → Test Connection</li>
             </ul>
           </div>
@@ -149,7 +149,7 @@ export default function SetupGuide() {
           <div className="step-num-wrap"><div className="step-num">8</div></div>
           <div className="step-body">
             <div className="step-title">Build Your First Strategy Bot <span className="optional">(Optional)</span></div>
-            <p className="step-desc">Build a no-code trading bot that monitors coins and places trades automatically on Bybit.</p>
+            <p className="step-desc">Build a no-code trading bot that monitors coins and places trades automatically on Binance.</p>
             <ul className="step-list">
               <li>Go to <strong>Strategy Builder</strong> in navigation</li>
               <li>Click <strong>New Strategy</strong></li>

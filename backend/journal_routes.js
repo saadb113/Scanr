@@ -188,7 +188,8 @@ function summarize(trades) {
 router.get('/', async (req, res) => {
     try {
         const userId = req.session.userId;
-        const { status, symbol, source, q, tag, from, to } = req.query;
+        const { status, symbol, source, q, tag, from, to, basis } = req.query;
+        const dateField = basis === 'closed' ? 'closedAt' : 'openedAt';
         const filter = { userId };
         // "Open" includes limit orders still waiting for their fill.
         if (status === 'open') filter.status = { $in: ['open', 'pending'] };
@@ -205,9 +206,9 @@ router.get('/', async (req, res) => {
             if (fromDate && toDate && fromDate > toDate) {
                 return res.status(400).json({ ok: false, error: 'The "from" date must be before the "to" date.' });
             }
-            filter.openedAt = {};
-            if (fromDate) filter.openedAt.$gte = fromDate;
-            if (toDate) filter.openedAt.$lte = toDate;
+            filter[dateField] = {};
+            if (fromDate) filter[dateField].$gte = fromDate;
+            if (toDate) filter[dateField].$lte = toDate;
         }
         if (q) {
             const rx = new RegExp(String(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');

@@ -48,6 +48,7 @@ function installMocks({ strategy, openPosition = null, tradesToday = 0 }) {
         tradeCreate: models.BotTrade.create,
         tradeUpdate: models.BotTrade.updateOne,
         storeFindOne: models.BybitStore.findOne,
+        binanceStoreFindOne: models.BinanceStore.findOne,
         signalFind: models.ExternalSignal.find,
         logCreate: models.BotLog.create,
         settingsFindOne: models.Settings.findOne,
@@ -67,6 +68,7 @@ function installMocks({ strategy, openPosition = null, tradesToday = 0 }) {
     models.BotTrade.create = async (doc) => { captured.trades.push(doc); return doc; };
     models.BotTrade.updateOne = async (...args) => { captured.updates.push(args); return { acknowledged: true }; };
     models.BybitStore.findOne = () => ({ lean: async () => null });
+    models.BinanceStore.findOne = () => ({ lean: async () => null });
     models.ExternalSignal.find = () => ({
         sort: () => ({ limit: () => ({ lean: async () => [] }) }),
     });
@@ -81,6 +83,7 @@ function installMocks({ strategy, openPosition = null, tradesToday = 0 }) {
         models.BotTrade.create = originals.tradeCreate;
         models.BotTrade.updateOne = originals.tradeUpdate;
         models.BybitStore.findOne = originals.storeFindOne;
+        models.BinanceStore.findOne = originals.binanceStoreFindOne;
         models.ExternalSignal.find = originals.signalFind;
         models.BotLog.create = originals.logCreate;
         models.Settings.findOne = originals.settingsFindOne;

@@ -32,7 +32,7 @@
 .ch-list { display: flex; flex-direction: column; gap: 1.25rem; }
 .ch-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 1.25rem; position: relative; cursor: pointer; transition: border-color .15s; }
 .ch-card:hover { border-color: var(--border-mid); }
-.ch-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; }
+.ch-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; padding-right: 2rem; }
 .ch-card-title { font-size: 1.05rem; font-weight: 800; color: var(--text-primary); }
 .ch-card-meta { font-size: 0.72rem; color: var(--text-muted); margin-top: 0.2rem; }
 .ch-badge { font-size: 0.72rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; padding: 0.25rem 0.65rem; border-radius: 15px; white-space: nowrap; }

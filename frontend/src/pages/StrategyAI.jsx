@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useConfirm } from '../components/ConfirmDialog';
 import './StrategyAI.css';
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -59,15 +60,35 @@ ACTION / RISK blocks (zone: actions only)
   ALERT_ONLY          { }
 `;
 
-const SYSTEM_PROMPT = `You are Scanr AI Copilot, the trading assistant inside the Scanr platform. You can answer general questions about trading, markets, risk, psychology, indicators, specific coins, and chart analysis — and you can turn a strategy idea into exact, testable rules for the visual block builder.
+const INDICATOR_SPEC = `
+CUSTOM INDICATOR BUILDER vocabulary (vertical chain of max 20 steps, last step MUST be OUTPUT).
+Every step: { "id": "s1", "type": "<TYPE>", "params": { ... }, "inputs": { "<inputName>": "<earlierStepId>" } }.
+Step ids are short unique strings (s1, s2, …); every value in inputs must be the id of an EARLIER step (no cycles).
+INPUTS (no inputs): INPUT { source: "open"|"high"|"low"|"close"|"volume"|"hl2"|"hlc3"|"ohlc4" } · CONSTANT { value } · BUILTIN { indicator: "RSI"|"MACD"|"EMA"|"SMA"|"ATR"|"BB"|"Stochastic"|"ADX"|"Supertrend"|"Ichimoku"|"VWAP"|"CCI"|"MFI"|"OBV", period, fast, slow, signal, mult, k, d, tenkan, kijun, senkouB }.
+SINGLE-INPUT (inputs: { input }): SMA {period} · EMA {period} · WMA {period} · HMA {period} · SMOOTH {alpha} · HIGHEST {period} · LOWEST {period} · SUM {period} · STDDEV {period} · VARIANCE {period} · AVG {period} · ABS {} · SHIFT {offset} · SHIFT_AHEAD {offset} · NORMALIZE {period} · ZSCORE {period} · CLAMP {min,max} · ROC {period} · MOMENTUM {period} · SLOPE {period}.
+TWO-INPUT (inputs: { a, b }): ADD {} · SUBTRACT {} · MULTIPLY {} · DIVIDE {} · MIN {} · MAX {} · PCT_CHANGE {} · CROSS_ABOVE {} · CROSS_BELOW {} · GREATER_THAN {} · LESS_THAN {} · EQUALS {tolerance}.
+OUTPUT (inputs: { input }), last step: { style: "line"|"oscillator"|"histogram"|"band", label: "name", color: "#8b7cff", thickness: 2, lineStyle: "solid"|"dashed"|"dotted", min: 0, max: 100 }.
+For an oscillator (RSI-like) use style "oscillator" with min 0 max 100; for MACD histogram use "histogram"; for a band (upper/lower) use style "band".`;
+
+const SYSTEM_PROMPT = `You are Scanr AI Copilot, the trading assistant inside the Scanr platform. You can answer general questions about trading, markets, risk, psychology, indicators, specific coins, and chart analysis — and you can turn a strategy idea into exact, testable rules for the visual block builder, or design a custom indicator for the Custom Indicator Builder.
 
 ${BLOCK_SPEC}
+
+${INDICATOR_SPEC}
 
 WHAT YOU CAN DO
 - Answer trading and market questions in plain language.
 - Explain indicators, risk, position sizing, market structure and psychology.
 - Analyze a coin or chart when the app supplies a LIVE MARKET CONTEXT block.
 - Design or modify a strategy using the exact block vocabulary above.
+- Design or modify a custom indicator using the exact indicator step vocabulary above when the user asks for an indicator (for example "build me an indicator that…", "make a custom RSI…", "create a MACD histogram indicator").
+
+STRATEGY vs INDICATOR
+- When the user asks for an indicator, return an indicator proposal: { "kind": "indicator", "name", "description", "summary", "steps": [...] }. Put kind:"indicator" inside the proposal and use the steps array (NOT blocks/pairs/timeframe).
+- When the user asks for a trading strategy or bot rules, return a strategy proposal with blocks/pairs/timeframe (kind may be "strategy").
+- Never mix the two: a strategy proposal has blocks, an indicator proposal has steps.
+- Every indicator chain must start from INPUT or BUILTIN or CONSTANT steps, reference earlier ids in inputs, and end with exactly one OUTPUT step.
+- Keep indicator names short and descriptive; include no copyrighted or famous-brand indicator names.
 
 RULES
 - Be concrete: every strategy condition must name an indicator, period and number. Never say "use momentum" without translating it into blocks.
@@ -117,13 +138,29 @@ or, when the conversation is about a concrete strategy:
     }
   }
 }
-Include a proposal whenever you are describing or changing a strategy. Use proposal:null for pure questions, explanations, price checks and chart analysis.`;
+or, when the conversation is about building a custom indicator:
+{
+  "reply": "...",
+  "suggestions": ["...", "..."],
+  "proposal": {
+    "kind": "indicator",
+    "name": "Human readable indicator name",
+    "description": "One sentence describing what it measures",
+    "summary": "Plain-language formula, e.g. MACD histogram = MACD line minus signal line",
+    "steps": [
+      { "id": "s1", "type": "INPUT", "params": { "source": "close" } },
+      { "id": "s2", "type": "EMA", "params": { "period": 12 }, "inputs": { "input": "s1" } },
+      { "id": "s3", "type": "OUTPUT", "params": { "style": "line", "label": "EMA 12", "color": "#8b7cff", "thickness": 2 }, "inputs": { "input": "s2" } }
+    ]
+  }
+}
+Include a strategy proposal whenever you are describing or changing a strategy, and an indicator proposal whenever the user asks for an indicator or custom formula. Use proposal:null for pure questions, explanations, price checks and chart analysis.`;
 
 const DEFAULT_SUGGESTIONS = [
   'What is Bitcoin doing today?',
-  'Analyze ETH on the 4H chart',
-  'Explain risk management simply',
   'Build a conservative BTC trend strategy',
+  'Build a MACD histogram indicator',
+  'Explain risk management simply',
 ];
 
 // ── Block sanitising ──────────────────────────────────────────────────
@@ -411,8 +448,65 @@ function cleanList(raw, zone) {
     .filter(Boolean);
 }
 
+const INDICATOR_TYPES = new Set([
+  'INPUT', 'BUILTIN', 'CONSTANT', 'SMA', 'EMA', 'WMA', 'HMA', 'SMOOTH',
+  'HIGHEST', 'LOWEST', 'SUM', 'STDDEV', 'VARIANCE', 'AVG', 'ADD', 'SUBTRACT',
+  'MULTIPLY', 'DIVIDE', 'ABS', 'MIN', 'MAX', 'PCT_CHANGE', 'SHIFT', 'SHIFT_AHEAD',
+  'NORMALIZE', 'ZSCORE', 'CLAMP', 'ROC', 'MOMENTUM', 'SLOPE', 'CROSS_ABOVE',
+  'CROSS_BELOW', 'GREATER_THAN', 'LESS_THAN', 'EQUALS', 'OUTPUT',
+]);
+
+function normalizeIndicatorProposal(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name || '').trim().slice(0, 80);
+  if (!name) return null;
+  const rawSteps = Array.isArray(raw.steps) ? raw.steps.slice(0, 20) : [];
+  const seen = new Set();
+  const steps = [];
+  for (const item of rawSteps) {
+    if (!item || typeof item !== 'object') continue;
+    const type = String(item.type || '').trim().toUpperCase();
+    if (!INDICATOR_TYPES.has(type)) continue;
+    let id = String(item.id || `st_${steps.length + 1}`).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || `st_${steps.length + 1}`;
+    if (seen.has(id)) id = `${id}_${steps.length + 1}`;
+    seen.add(id);
+    const cleanParams = {};
+    if (item.params && typeof item.params === 'object' && !Array.isArray(item.params)) {
+      for (const [key, value] of Object.entries(item.params)) {
+        if (['string', 'number', 'boolean'].includes(typeof value) && String(key).length <= 40) {
+          cleanParams[String(key).slice(0, 40)] = typeof value === 'string' ? value.slice(0, 120) : value;
+        }
+      }
+    }
+    const cleanInputs = {};
+    if (item.inputs && typeof item.inputs === 'object' && !Array.isArray(item.inputs)) {
+      for (const [key, value] of Object.entries(item.inputs)) {
+        if (typeof value === 'string' || typeof value === 'number') {
+          cleanInputs[String(key).slice(0, 30)] = String(value).slice(0, 40);
+        }
+      }
+    }
+    steps.push({ id, type, params: cleanParams, inputs: cleanInputs });
+  }
+  if (!steps.length) return null;
+  // Keep at most one OUTPUT and make sure it is the final step.
+  const outputIdx = steps.map((s) => s.type).lastIndexOf('OUTPUT');
+  if (outputIdx >= 0 && outputIdx !== steps.length - 1) {
+    const [outStep] = steps.splice(outputIdx, 1);
+    steps.push(outStep);
+  }
+  return {
+    kind: 'indicator',
+    name,
+    description: String(raw.description || '').slice(0, 400),
+    summary: String(raw.summary || '').slice(0, 240),
+    steps,
+  };
+}
+
 function normalizeProposal(raw) {
   if (!raw || typeof raw !== 'object') return null;
+  if (raw.kind === 'indicator' || Array.isArray(raw.steps)) return normalizeIndicatorProposal(raw);
   const name = String(raw.name || '').trim().slice(0, 80);
   if (!name) return null;
   const pairs = cleanPairs(raw);
@@ -470,6 +564,12 @@ function normalizeProposal(raw) {
 // turn. Without this, "now make it short" only sees the prose summary and can
 // silently drop filters or conditions when it redrafts.
 function proposalForContext(proposal) {
+  if (proposal?.kind === 'indicator') {
+    return JSON.stringify({
+      kind: 'indicator', name: proposal.name, description: proposal.description,
+      summary: proposal.summary, steps: proposal.steps,
+    });
+  }
   const compact = (block) => ({ type: block?.type, params: block?.params || {} });
   return JSON.stringify({
     name: proposal.name,
@@ -591,7 +691,7 @@ function greeting() {
   return {
     id: `m_${uid()}`,
     role: 'assistant',
-    text: "Hi! I'm Scanr AI Copilot. Ask me about a coin, a chart, risk, trading concepts, or describe a strategy you want to build.",
+    text: "Hi! I'm Scanr AI Copilot. Ask me about a coin, a chart, risk, or trading concepts — or describe a strategy or a custom indicator you want me to build.",
     suggestions: DEFAULT_SUGGESTIONS,
     proposal: null,
   };
@@ -706,20 +806,114 @@ function ProposalCard({ proposal, busy, onBuild, onAdjust }) {
   );
 }
 
+function IndicatorStepList({ steps }) {
+  return (
+    <div className="proposal-rule-groups">
+      {steps.map((step, index) => (
+        <div className="proposal-rule-group" key={step.id || index}>
+          <div className="proposal-rule-label">
+            <i className="fa-solid fa-wave-square" /> {index + 1}. {step.type} <span style={{ opacity: .6 }}>· {step.id}</span>
+          </div>
+          <div className="proposal-rule-text" style={{ fontSize: 12, lineHeight: 1.5 }}>
+            {Object.keys(step.inputs || {}).length > 0 && (
+              <>inputs: {Object.entries(step.inputs).map(([k, v]) => `${k} ← ${v}`).join(', ')}　</>
+            )}
+            {Object.keys(step.params || {}).length > 0 && (
+              <>{Object.entries(step.params).map(([k, v]) => `${k}: ${v}`).join(' · ')}</>
+            )}
+            {!Object.keys(step.inputs || {}).length && !Object.keys(step.params || {}).length && '{}'}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function IndicatorProposalCard({ proposal, busy, onBuild, onAdjust }) {
+  const steps = proposal.steps || [];
+  return (
+    <>
+      <div className="proposal-card">
+        <div className="proposal-head">
+          <div>
+            <span className="proposal-label">PROPOSED CUSTOM INDICATOR · REVIEW REQUIRED</span>
+            <h3>{proposal.name}</h3>
+          </div>
+          <span className="proposal-tag"><i className="fa-solid fa-wave-square" /> Custom indicator</span>
+        </div>
+        {(proposal.description || proposal.summary) && (
+          <div style={{ padding: '10px 14px', fontSize: 12.5, lineHeight: 1.55, color: 'var(--text-secondary)' }}>
+            {proposal.description && <div>{proposal.description}</div>}
+            {proposal.summary && <div style={{ marginTop: 4, opacity: .8 }}>{proposal.summary}</div>}
+          </div>
+        )}
+        <ProposalRulesShell count={steps.length}>
+          <IndicatorStepList steps={steps} />
+        </ProposalRulesShell>
+        <div className="proposal-foot">
+          <i className="fa-solid fa-circle-info" />
+          Saved to Indicator Builder — preview it on a chart and test it before using it in a strategy or bot.
+        </div>
+      </div>
+      <div className="proposal-actions">
+        <button className="btn btn-primary btn-sm" onClick={onBuild} disabled={busy} type="button">
+          <i className="fa-solid fa-check" /> {busy ? 'Creating…' : 'Yes, build this indicator'}
+        </button>
+        <button className="btn btn-secondary btn-sm" onClick={onAdjust} disabled={busy} type="button">
+          <i className="fa-solid fa-pen" /> No, let me adjust it
+        </button>
+      </div>
+    </>
+  );
+}
+
+function ProposalRulesShell({ count, children }) {
+  return (
+    <details className="proposal-rules">
+      <summary>
+        <i className="fa-solid fa-list-check" />
+        <span>View steps</span>
+        <em>{count} step{count === 1 ? '' : 's'}</em>
+        <i className="fa-solid fa-chevron-down" />
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+function chatTimeAgo(value) {
+  const t = new Date(value || 0).getTime();
+  if (!Number.isFinite(t) || !t) return '';
+  const diff = Math.max(0, Date.now() - t);
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return `${days}d ago`;
+  return new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
 export default function StrategyAI() {
   const navigate = useNavigate();
   const { user } = useAuth();
-  const storageKey = user?._id ? `scanr-ai-chat-v1-${user._id}` : null;
+  const { confirm } = useConfirm();
 
   const [messages, setMessages] = useState([greeting()]);
   const [prompt, setPrompt] = useState('');
   const [sending, setSending] = useState(false);
   const [buildingId, setBuildingId] = useState(null);
-  const [providers, setProviders] = useState([]);
+  const [providers, setProviders] = useState([]); // provider picker state
   const [providerId, setProviderId] = useState('');
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [strategies, setStrategies] = useState([]);
   const [strategiesLoaded, setStrategiesLoaded] = useState(false);
+  const [chats, setChats] = useState([]);
+  const [chatsLoaded, setChatsLoaded] = useState(false);
+  const [activeChatId, setActiveChatId] = useState(null);
+  const [chatLoading, setChatLoading] = useState(false);
   const [editing, setEditing] = useState(null);
   const [restoreEditingId, setRestoreEditingId] = useState(null);
   const [hydrated, setHydrated] = useState(false);
@@ -738,6 +932,8 @@ export default function StrategyAI() {
   const noticeTimerRef = useRef(null);
   const sendingRef = useRef(false);
   const buildingRef = useRef(false);
+  const creatingChatRef = useRef(false);
+  const saveTimerRef = useRef(null);
 
   const activeProvider = useMemo(
     () => providers.find((p) => p._id === providerId) || providers.find((p) => p.isDefault) || providers[0] || null,
@@ -810,30 +1006,93 @@ export default function StrategyAI() {
     return () => document.removeEventListener('keydown', onKey);
   }, [strategyAction, actionBusy]);
 
-  // Restore the last conversation for this user. The transcript is local-only
-  // (never sent anywhere except the user's own provider when they send).
-  useEffect(() => {
-    if (!storageKey) return;
+  const loadChats = useCallback(async () => {
     try {
-      const raw = localStorage.getItem(storageKey);
-      if (raw) {
-        const data = JSON.parse(raw);
-        if (Array.isArray(data.messages) && data.messages.length) setMessages(data.messages);
-        if (data.editingId) setRestoreEditingId(data.editingId);
-      }
-    } catch { /* start clean if the stored transcript is corrupt */ }
-    setHydrated(true);
-  }, [storageKey]);
+      const j = await api.get('/api/copilot/chats');
+      if (j?.ok) setChats(j.chats || []);
+    } catch { /* the copilot still works without history */ }
+    finally { setChatsLoaded(true); }
+  }, []);
+  useEffect(() => { loadChats(); }, [loadChats]);
 
+  // Auto-save the conversation (server-side, per user) after every change.
+  // A new chat is created on the first user message; later changes update it.
   useEffect(() => {
-    if (!hydrated || !storageKey) return;
+    if (!chatsLoaded) return undefined;
+    const hasUser = messages.some((m) => m.role === 'user');
+    if (!hasUser) return undefined;
+    clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(async () => {
+      try {
+        const payload = { messages, editingStrategyId: editing?._id || '' };
+        if (activeChatId) {
+          const j = await api.put(`/api/copilot/chats/${activeChatId}`, payload);
+          if (j?.ok && j.chat) {
+            setChats((prev) => {
+              const existing = prev.find((c) => c._id === activeChatId) || {};
+              const last = [...messages].reverse().find((m) => m?.text);
+              const updated = { ...existing, ...j.chat, preview: last ? String(last.text).replace(/\s+/g, ' ').slice(0, 120) : existing.preview || '' };
+              return [updated, ...prev.filter((c) => c._id !== activeChatId)];
+            });
+          }
+        } else if (!creatingChatRef.current) {
+          creatingChatRef.current = true;
+          try {
+            const j = await api.post('/api/copilot/chats', payload);
+            if (j?.ok && j.chat?._id) {
+              const last = [...messages].reverse().find((m) => m?.text);
+              setActiveChatId(j.chat._id);
+              setChats((prev) => [{ _id: j.chat._id, title: j.chat.title, updatedAt: j.chat.updatedAt, preview: last ? String(last.text).replace(/\s+/g, ' ').slice(0, 120) : '' }, ...prev]);
+            }
+          } finally { creatingChatRef.current = false; }
+        }
+      } catch { /* keep the conversation in memory if saving fails */ }
+    }, 260);
+    return () => clearTimeout(saveTimerRef.current);
+  }, [chatsLoaded, messages, editing, activeChatId]);
+
+  async function openChat(chatId) {
+    if (!chatId || chatId === activeChatId || chatLoading) return;
+    setChatLoading(true);
     try {
-      localStorage.setItem(storageKey, JSON.stringify({
-        messages: messages.slice(-60),
-        editingId: editing?._id || null,
-      }));
-    } catch { /* quota / private mode — the chat still works in memory */ }
-  }, [hydrated, storageKey, messages, editing]);
+      const j = await api.get(`/api/copilot/chats/${chatId}`);
+      if (!j?.ok || !j.chat) throw new Error(j?.error || 'Could not load that conversation.');
+      const chat = j.chat;
+      setActiveChatId(chat._id);
+      setMessages(Array.isArray(chat.messages) && chat.messages.length ? chat.messages : [greeting()]);
+      setEditing(null);
+      setRestoreEditingId(chat.editingStrategyId || null);
+      setPrompt('');
+    } catch (e) {
+      showNotice(e.message || 'Could not load that conversation.');
+    } finally {
+      setChatLoading(false);
+    }
+  }
+
+  async function deleteChat(chatId, event) {
+    event?.stopPropagation?.();
+    const ok = await confirm({
+      title: 'Delete this conversation?',
+      message: 'The saved chat messages will be removed. Strategies or indicators you already created from it stay saved.',
+      confirmLabel: 'Delete chat',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try {
+      const j = await api.del(`/api/copilot/chats/${chatId}`);
+      if (!j?.ok) throw new Error(j?.error || 'Could not delete that conversation.');
+      setChats((prev) => prev.filter((c) => c._id !== chatId));
+      if (activeChatId === chatId) {
+        setActiveChatId(null);
+        setMessages([greeting()]);
+        setEditing(null);
+        setRestoreEditingId(null);
+      }
+    } catch (e) {
+      showNotice(e.message || 'Could not delete that conversation.');
+    }
+  }
 
   const loadStrategies = useCallback(async () => {
     try {
@@ -876,7 +1135,7 @@ export default function StrategyAI() {
   useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
 
   function newConversation() {
-    try { if (storageKey) localStorage.removeItem(storageKey); } catch { /* ignore */ }
+    setActiveChatId(null);
     setMessages([greeting()]);
     setEditing(null);
     setRestoreEditingId(null);
@@ -1070,6 +1329,19 @@ export default function StrategyAI() {
     buildingRef.current = true;
     setBuildingId(messageId);
     try {
+      if (proposal.kind === 'indicator') {
+        const j = await api.post('/api/indicators', {
+          name: proposal.name,
+          description: proposal.description || proposal.summary || '',
+          steps: proposal.steps,
+        });
+        if (!j?.ok || !j.indicator?._id) throw new Error(j?.error || 'Could not create the indicator');
+        setMessages((prev) => prev.map((m) => (m.id === messageId
+          ? { ...m, built: { indicatorId: String(j.indicator._id), name: proposal.name, kind: 'indicator' } }
+          : m)));
+        showNotice('Indicator saved to Indicator Builder');
+        return;
+      }
       const canvas = proposal.canvas || {};
       const blocks = {
         ...canvas,
@@ -1109,7 +1381,7 @@ export default function StrategyAI() {
         scanInterval: target?.scanInterval || 30,
         maxTradesPerDay: target?.maxTradesPerDay || 3,
         dailyDrawdownLimit: target?.dailyDrawdownLimit || derivedDrawdown,
-        exchange: target?.exchange || 'bybit',
+        exchange: 'binance',
       };
       let strategyId = editTargetId;
       if (strategyId) {
@@ -1130,7 +1402,9 @@ export default function StrategyAI() {
       setMessages((prev) => [...prev, {
         id: `m_${uid()}`,
         role: 'assistant',
-        text: 'I could not save that strategy.',
+        text: proposal.kind === 'indicator'
+          ? 'I could not save that indicator. Check the steps above and try adjusting them.'
+          : 'I could not save that strategy.',
         suggestions: [],
         proposal: null,
         error: e.message || 'Unknown error',
@@ -1167,46 +1441,36 @@ export default function StrategyAI() {
   return (
     <div className="page-shell page-shell-wide ai-page">
       <div className="ai-workspace">
-        {/* ── Left: saved strategies ── */}
+        {/* ── Left: recent chats ── */}
         <aside className="ai-history">
           <button className="ai-new-chat" type="button" onClick={newConversation} ref={newChatRef}>
             <i className="fa-solid fa-plus" /> New conversation
           </button>
           <div className="ai-history-label">
-            YOUR STRATEGIES
-            {strategies.length > 0 && <span className="ai-history-count">{strategies.length}</span>}
+            RECENT CHATS
+            {chats.length > 0 && <span className="ai-history-count">{chats.length}</span>}
           </div>
           <div className="ai-history-list">
-            {strategies.length === 0 ? (
-              <p className="ai-history-empty">No saved strategies yet. Your first AI draft will show up here.</p>
-            ) : strategies.map((s) => (
-              <div key={s._id} className={`ai-history-row${editing?._id === s._id ? ' selected' : ''}`}>
-                <button type="button" className="ai-history-item" onClick={() => startEditing(s)}>
-                  <i className={`fa-solid ${s.isActive ? 'fa-chart-line' : 'fa-wave-square'}`} />
+            {!chatsLoaded ? (
+              <p className="ai-history-empty">Loading conversations…</p>
+            ) : chats.length === 0 ? (
+              <p className="ai-history-empty">No conversations yet. Ask about a coin, build a strategy or design a custom indicator below.</p>
+            ) : chats.map((c) => (
+              <div key={c._id} className={`ai-history-row${activeChatId === c._id ? ' selected' : ''}`}>
+                <button type="button" className="ai-history-item" onClick={() => openChat(c._id)} disabled={chatLoading}>
+                  <i className="fa-solid fa-comments" />
                   <span>
-                    <strong>{s.name || 'Untitled strategy'}</strong>
-                    <small>
-                      {s.isActive ? 'Running' : 'Draft'} · {(s.coins && s.coins[0]) || 'No pair'}
-                      {s.coins?.length > 1 ? ` +${s.coins.length - 1}` : ''}
-                    </small>
+                    <strong>{c.title || 'New conversation'}</strong>
+                    <small>{chatTimeAgo(c.updatedAt)}{c.preview ? ` · ${c.preview}` : ''}</small>
                   </span>
                 </button>
                 <div className="ai-history-actions">
                   <button
                     type="button"
-                    className="ai-history-action"
-                    title="Rename strategy"
-                    aria-label={`Rename ${s.name || 'strategy'}`}
-                    onClick={() => openStrategyAction(s, 'rename')}
-                  >
-                    <i className="fa-solid fa-pen" />
-                  </button>
-                  <button
-                    type="button"
                     className="ai-history-action danger"
-                    title="Delete strategy"
-                    aria-label={`Delete ${s.name || 'strategy'}`}
-                    onClick={() => openStrategyAction(s, 'delete')}
+                    title="Delete chat"
+                    aria-label={`Delete conversation ${c.title || ''}`}
+                    onClick={(e) => deleteChat(c._id, e)}
                   >
                     <i className="fa-regular fa-trash-can" />
                   </button>
@@ -1251,9 +1515,6 @@ export default function StrategyAI() {
                   {activeProvider.isManaged && <em className="ai-free-chip">Free</em>}
                 </span>
               ) : null}
-              <button className="ai-icon-btn" type="button" aria-label="Edit a saved strategy" title="Edit a saved strategy" onClick={requestEditPick}>
-                <i className="fa-solid fa-pen-to-square" />
-              </button>
               <button className="ai-icon-btn" type="button" aria-label="Refresh AI connections" title="Refresh AI connections" onClick={loadProviders}>
                 <i className="fa-solid fa-rotate" />
               </button>
@@ -1275,7 +1536,7 @@ export default function StrategyAI() {
           )}
 
           <div className="ai-messages" id="aiMessages" aria-live="polite" ref={messagesRef}>
-            <div className="chat-day-label">{editing ? `EDITING · ${editing.name.toUpperCase()}` : 'TODAY · NEW CONVERSATION'}</div>
+            <div className="chat-day-label">{editing ? `EDITING · ${editing.name.toUpperCase()}` : activeChatId ? 'SAVED CONVERSATION' : 'NEW CONVERSATION'}</div>
 
             {messages.map((message) => (
               message.role === 'user' ? (
@@ -1309,17 +1570,41 @@ export default function StrategyAI() {
                     )}
 
                     {message.proposal && !message.built && (
-                      <ProposalCard
-                        proposal={message.proposal}
-                        busy={buildingId === message.id}
-                        onBuild={() => build(message.id, message.proposal, message.editTargetId)}
-                        onAdjust={adjust}
-                      />
+                      message.proposal.kind === 'indicator' ? (
+                        <IndicatorProposalCard
+                          proposal={message.proposal}
+                          busy={buildingId === message.id}
+                          onBuild={() => build(message.id, message.proposal, message.editTargetId)}
+                          onAdjust={adjust}
+                        />
+                      ) : (
+                        <ProposalCard
+                          proposal={message.proposal}
+                          busy={buildingId === message.id}
+                          onBuild={() => build(message.id, message.proposal, message.editTargetId)}
+                          onAdjust={adjust}
+                        />
+                      )
                     )}
 
-                    {message.built && (
+                    {message.built && message.built.kind === 'indicator' && (
                       <div className="ai-build-ok">
-                        <i className="fa-solid fa-circle-check" /> Saved <strong>{message.built.name}</strong> as a draft.
+                        <i className="fa-solid fa-circle-check" /> Saved <strong>{message.built.name}</strong> to Indicator Builder.
+                        Preview it on a chart and test it before using it in a strategy.
+                        <div className="chat-confirmation">
+                          <Link className="btn btn-primary btn-sm" to={`/indicators?load=${message.built.indicatorId}`}>
+                            <i className="fa-solid fa-wave-square" /> Open in Indicator Builder
+                          </Link>
+                          <Link className="btn btn-secondary btn-sm" to="/indicators">
+                            All indicators
+                          </Link>
+                        </div>
+                      </div>
+                    )}
+
+                    {message.built && message.built.kind !== 'indicator' && (
+                      <div className="ai-build-ok">
+                        <i className="fa-solid fa-circle-check" /> Saved <strong>{message.built.name}</strong> to Strategies.
                         Review the entry, exits and sizing in the builder before running it.
                         <div className="chat-confirmation">
                           <Link className="btn btn-primary btn-sm" to={`/strategy?load=${message.built.strategyId}`}>
@@ -1384,7 +1669,7 @@ export default function StrategyAI() {
                 rows={1}
                 placeholder={
                   activeProvider
-                    ? 'Ask about a coin, chart, risk, or describe a strategy…'
+                    ? 'Ask about a coin, build a strategy, or design a custom indicator…'
                     : 'Connect an AI provider to start…'
                 }
                 aria-label="Describe a strategy"

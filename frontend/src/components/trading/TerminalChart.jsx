@@ -108,6 +108,44 @@ function calcVwap(candles) {
   });
 }
 
+// ── Custom-indicator scale helpers ─────────────────────────────────────
+// An overlay (SMA, band, VWAP…) lives on the same scale as the candles. Anything
+// else — oscillators (RSI 0–100), ATR, OBV, 0/1 logic signals — does not overlap
+// the price range and must never share the price axis, otherwise it squashes the
+// candles the way TradingView does when an oscillator is marked overlay=true.
+function numericRange(values) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const raw of values || []) {
+    const v = Number(raw);
+    if (Number.isFinite(v)) { if (v < min) min = v; if (v > max) max = v; }
+  }
+  return Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
+}
+
+function candlePriceRange(candles) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const c of candles || []) {
+    if (Number.isFinite(c.low) && c.low < min) min = c.low;
+    if (Number.isFinite(c.high) && c.high > max) max = c.high;
+  }
+  return Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
+}
+
+function overlapsPriceRange(values, price) {
+  if (!values || !price) return true;
+  const pad = Math.max(1e-9, (price.max - price.min) * 0.02);
+  return values.max >= price.min - pad && values.min <= price.max + pad;
+}
+
+function withAlpha(hex, alpha) {
+  const m = String(hex || '').trim().match(/^#([0-9a-f]{6})$/i);
+  if (!m) return hex;
+  const int = parseInt(m[1], 16);
+  return `rgba(${(int >> 16) & 255}, ${(int >> 8) & 255}, ${int & 255}, ${alpha})`;
+}
+
 export default function TerminalChart({
   symbol,
   exchange = 'bybit',
@@ -137,6 +175,7 @@ export default function TerminalChart({
   const customSeriesRef = useRef(new Map());
   const customCandlesRef = useRef([]);
   const customReqRef = useRef(0);
+  const customSigRef = useRef('');
 
   const [timeframe, setTimeframe] = useState('5m');
   const [loading, setLoading] = useState(true);
@@ -291,17 +330,34 @@ export default function TerminalChart({
   }, [indicatorsOpen]);
 
   // ── Custom indicators (Indicator Builder) drawn on the chart ─────────
+  // Output style decides where a series lives, exactly like the builder preview
+  // and the exported Pine Script:
+  //   • line / band whose values sit in the candle price range → overlay on the price pane
+  //   • oscillator, histogram, boolean (0/1) signals, and any line/band series whose values are
+  //     outside the price range (RSI 0–100, ATR, OBV…) → their own pane below the price chart.
+  // A custom indicator therefore can never stretch or squash the price axis.
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return undefined;
     const activeIds = activeIndicators
       .filter((id) => typeof id === 'string' && id.startsWith('custom:'))
       .map((id) => id.slice(7));
+    // Keep the price pane dominant; every indicator pane shares the remaining height equally.
+    const balancePanes = () => {
+      try {
+        const panes = chart.panes();
+        const extra = panes.length - 1;
+        if (extra <= 0) return;
+        panes[0].setStretchFactor(Math.max(4, 2.5 + 0.5 * extra));
+        for (let i = 1; i < panes.length; i += 1) panes[i].setStretchFactor(1);
+      } catch { /* panes unavailable */ }
+    };
     const removeEntry = (id) => {
       const old = customSeriesRef.current.get(id);
       if (!old) return;
       old.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
       customSeriesRef.current.delete(id);
+      balancePanes();
     };
     for (const [id] of [...customSeriesRef.current.entries()]) {
       if (!activeIds.includes(id) || !customIndicators.some((x) => String(x._id) === id)) removeEntry(id);
@@ -313,6 +369,7 @@ export default function TerminalChart({
     if (!list.length) return undefined;
     let cancelled = false;
     const req = ++customReqRef.current;
+    const priceRange = candlePriceRange(candles);
 
     const draw = (ind, result) => {
       const id = String(ind._id);
@@ -322,50 +379,85 @@ export default function TerminalChart({
       const lineWidth = Math.max(1, Math.min(4, Number(meta.thickness) || 2));
       const lineStyle = LW_LINE_STYLE[meta.lineStyle] || LineStyle.Solid;
       const style = result.style || 'line';
+      const isBool = Boolean(result.isBoolean || meta.isBoolean);
       const series = [];
       const baseOpts = {
         color, lineWidth, lineStyle,
         priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
       };
-      if (style === 'band') {
-        const upper = chart.addSeries(LineSeries, baseOpts);
-        upper.setData((result.band?.upper?.series || []).map((p) => ({ time: p.time, value: p.value })));
-        const lower = chart.addSeries(LineSeries, baseOpts);
-        lower.setData((result.band?.lower?.series || []).map((p) => ({ time: p.time, value: p.value })));
+      const toPoints = (points) => (points || [])
+        .filter((p) => p && Number.isFinite(Number(p.value)))
+        .map((p) => ({ time: p.time, value: Number(p.value) }));
+      const upperPoints = toPoints(result.band?.upper?.series);
+      const lowerPoints = toPoints(result.band?.lower?.series);
+      const mainPoints = toPoints(result.series);
+      const valueRange = numericRange(style === 'band'
+        ? [...upperPoints.map((p) => p.value), ...lowerPoints.map((p) => p.value)]
+        : mainPoints.map((p) => p.value));
+      if (!valueRange) return; // nothing finite to draw
+      const inPane = isBool || style === 'oscillator' || style === 'histogram'
+        || !overlapsPriceRange(valueRange, priceRange);
+
+      if (!inPane) {
+        // Overlay on the price pane: moving averages, channels/bands, VWAP, Supertrend…
+        if (style === 'band') {
+          const upper = chart.addSeries(LineSeries, baseOpts);
+          upper.setData(upperPoints);
+          const lower = chart.addSeries(LineSeries, baseOpts);
+          lower.setData(lowerPoints);
+          series.push(upper, lower);
+        } else {
+          const s = chart.addSeries(LineSeries, baseOpts);
+          s.setData(mainPoints);
+          series.push(s);
+        }
+        customSeriesRef.current.set(id, { series, style, meta });
+        return;
+      }
+
+      // Own pane below the price chart with its own right-hand scale.
+      const pane = chart.addPane();
+      const paneOpts = { ...baseOpts, lastValueVisible: style !== 'histogram' };
+      if (style === 'histogram') {
+        const barColor = withAlpha(color, 0.85);
+        const s = pane.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, base: 0 });
+        s.setData(mainPoints.map((p) => ({ time: p.time, value: p.value, color: barColor })));
+        series.push(s);
+      } else if (style === 'band') {
+        const upper = pane.addSeries(LineSeries, paneOpts);
+        upper.setData(upperPoints);
+        const lower = pane.addSeries(LineSeries, paneOpts);
+        lower.setData(lowerPoints);
         series.push(upper, lower);
-      } else if (style === 'oscillator') {
-        const scaleId = `ci_osc_${id}`;
-        const s = chart.addSeries(LineSeries, { ...baseOpts, priceScaleId: scaleId });
-        try {
-          chart.priceScale(scaleId).applyOptions({ scaleMargins: { top: 0.7, bottom: 0.02 }, borderVisible: false });
-        } catch { /* scale options unavailable */ }
-        s.setData(result.series || []);
-        try {
-          const min = Number(meta.min);
-          const max = Number(meta.max);
-          if (Number.isFinite(min)) s.createPriceLine({ price: min, color: 'rgba(255,255,255,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
-          if (Number.isFinite(max)) s.createPriceLine({ price: max, color: 'rgba(255,255,255,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
-        } catch { /* ignore price lines */ }
-        series.push(s);
-      } else if (style === 'histogram') {
-        const scaleId = `ci_hist_${id}`;
-        const s = chart.addSeries(HistogramSeries, {
-          priceScaleId: scaleId, priceLineVisible: false, lastValueVisible: false, base: 0,
-        });
-        try {
-          chart.priceScale(scaleId).applyOptions({ scaleMargins: { top: 0.7, bottom: 0.02 }, borderVisible: false });
-        } catch { /* scale options unavailable */ }
-        s.setData((result.series || []).map((p) => ({
-          time: p.time, value: p.value,
-          color: p.value >= 0 ? 'rgba(34,197,133,0.85)' : 'rgba(244,73,95,0.85)',
-        })));
-        series.push(s);
       } else {
-        const s = chart.addSeries(LineSeries, baseOpts);
-        s.setData(result.series || []);
+        const min = Number(meta.min);
+        const max = Number(meta.max);
+        // Logic signals are fixed to 0…1; bounded oscillators keep their chosen min…max
+        // (same bounds as the builder preview and the Pine hlines), so the guides at
+        // 0/1 or min/max are always visible instead of the pane only fitting the data.
+        let bounds = null;
+        if (isBool) bounds = { minValue: -0.08, maxValue: 1.08 };
+        else if (style === 'oscillator' && Number.isFinite(min) && Number.isFinite(max) && max > min) bounds = { minValue: min, maxValue: max };
+        const s = pane.addSeries(LineSeries, bounds
+          ? { ...paneOpts, autoscaleInfoProvider: () => ({ priceRange: bounds }) }
+          : paneOpts);
+        s.setData(mainPoints);
+        // Dotted guides: 0/1 for logic signals, the chosen min/max for bounded oscillators.
+        const guides = isBool ? [0, 1] : (bounds ? [min, max] : []);
+        for (const price of [...new Set(guides)]) {
+          try {
+            s.createPriceLine({
+              price, color: 'rgba(255,255,255,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '',
+            });
+          } catch { /* ignore price lines */ }
+        }
         series.push(s);
       }
-      customSeriesRef.current.set(id, { series, style, meta });
+      try {
+        series[0].priceScale().applyOptions({ scaleMargins: { top: 0.16, bottom: 0.1 } });
+      } catch { /* scale options unavailable */ }
+      balancePanes();
+      customSeriesRef.current.set(id, { series, style, meta, pane: pane.paneIndex() });
     };
 
     (async () => {
@@ -420,7 +512,14 @@ export default function TerminalChart({
         if (cancelled || !candlesRef.current) return;
         const candles = dedupeCandles(rows || []);
         customCandlesRef.current = candles;
-        setCandlesRev((v) => v + 1);
+        // Re-run the custom-indicator pass only when the candle data actually changed
+        // (new bar, new close, symbol/timeframe switch) rather than on every 10s poll.
+        const lastBar = candles[candles.length - 1];
+        const sig = lastBar ? `${candles.length}:${candles[0].time}:${lastBar.time}:${lastBar.close}` : '';
+        if (sig !== customSigRef.current) {
+          customSigRef.current = sig;
+          setCandlesRev((v) => v + 1);
+        }
         candlesRef.current.setData(candles);
         volumeRef.current?.setData(candles.map((candle) => ({
           time: candle.time,
@@ -619,6 +718,17 @@ export default function TerminalChart({
       label: ind.output?.label || ind.name,
       color: ind.output?.color || '#8b7cff',
     }));
+  // Two saved indicators can share the same output label (e.g. an SMA overlay and a logic
+  // signal both labelled "SMA 14"); show the saved name as well so the menu is unambiguous.
+  const customLabelCounts = {};
+  for (const ind of customIndicators) {
+    const key = ind.output?.label || ind.name;
+    customLabelCounts[key] = (customLabelCounts[key] || 0) + 1;
+  }
+  const customMenuLabel = (ind) => {
+    const base = ind.output?.label || ind.name;
+    return customLabelCounts[base] > 1 && ind.name && ind.name !== base ? `${base} · ${ind.name}` : base;
+  };
 
   return (
     <div className="term-chart">
@@ -684,7 +794,7 @@ export default function TerminalChart({
                         title={ind.description || ind.name}
                       >
                         <span className="dot" style={{ background: ind.output?.color || '#8b7cff' }} />
-                        {ind.output?.label || ind.name}
+                        {customMenuLabel(ind)}
                         {on && <i className="fa-solid fa-check" />}
                       </button>
                     );

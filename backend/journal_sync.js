@@ -47,7 +47,7 @@ async function binanceCredsFor(userId) {
 }
 
 async function bybitCredsFor(userId) {
-    const doc = await BybitStore.findOne({ userId }).lean();
+    const doc = credentials.decryptBybitStoreDoc(await BybitStore.findOne({ userId }).lean());
     if (!doc) return null;
     const env = doc.activeEnv || 'mainnet';
     const creds = doc[env];

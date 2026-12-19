@@ -40,21 +40,19 @@ function normalizeMaxConcurrentPositions(value, fallback = 1) {
     return Math.min(20, Math.max(1, Math.round(number)));
 }
 
-// Connected-account id used by the bot. Accepts "bybit:mainnet",
-// "bybit:testnet", "binance:mainnet" or "binance:testnet". Anything else is
-// rejected so a typo can never silently route orders to the wrong account.
+// Connected-account id used by the bot. Scanr trades only on Binance now:
+// "binance:mainnet" or "binance:testnet". Anything else is rejected so a typo
+// can never silently route orders to the wrong account.
 function normalizeExchangeAccount(value) {
     const raw = String(value || '').trim().toLowerCase();
     if (!raw) return '';
     const [exchange, env] = raw.split(':');
-    if (exchange !== 'bybit' && exchange !== 'binance') return '';
-    return `${exchange}:${env === 'testnet' ? 'testnet' : 'mainnet'}`;
+    if (exchange !== 'binance') return '';
+    return `binance:${env === 'testnet' ? 'testnet' : 'mainnet'}`;
 }
 
-function exchangeFromAccount(account, fallback = 'bybit') {
-    if (String(account || '').startsWith('binance:')) return 'binance';
-    if (String(account || '').startsWith('bybit:')) return 'bybit';
-    return fallback === 'binance' ? 'binance' : 'bybit';
+function exchangeFromAccount(account, fallback = 'binance') {
+    return 'binance';
 }
 
 // GET /api/strategy — all strategies for user
@@ -248,7 +246,7 @@ router.get('/bot/positions', async (req, res) => {
         // still marked open locally. Reconcile before returning positions.
         await bot.reconcileOpenTrades(userId, { throttleMs: 15000 });
 
-        const exchange = strategy.exchange === 'binance' ? 'binance' : 'bybit';
+        const exchange = 'binance';
         const store = await bot.getExecutionStore(userId, exchange, strategy.exchangeAccount);
         if (!store) return res.json({ ok: true, positions: [], exchange, alertOnly: true });
 
@@ -304,7 +302,7 @@ router.post('/', async (req, res) => {
         if (problem) return res.status(400).json({ ok: false, error: problem });
         const primaryTimeframe = normalizeTimeframe(timeframe);
         const account = normalizeExchangeAccount(exchangeAccount);
-        const primaryExchange = exchangeFromAccount(account, exchange);
+        const primaryExchange = 'binance';
         const s = await Strategy.create({
             userId: req.session.userId,
             name: String(name || '').trim().slice(0, 120) || 'My Strategy',
@@ -356,7 +354,7 @@ router.put('/:id', async (req, res) => {
         if (problem) return res.status(400).json({ ok: false, error: problem });
         if (update.name !== undefined) update.name = String(update.name || '').trim().slice(0, 120) || 'My Strategy';
         if (update.exchange !== undefined) {
-            update.exchange = update.exchange === 'binance' ? 'binance' : 'bybit';
+            update.exchange = 'binance';
         }
         if (update.exchangeAccount !== undefined) {
             const account = normalizeExchangeAccount(update.exchangeAccount);
@@ -427,6 +425,26 @@ router.post('/:id/stop', async (req, res) => {
     try {
         const result = await bot.stopBot(req.session.userId);
         res.json(result);
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+// POST /api/strategy/:id/pause — hold new scans without closing the bot
+router.post('/:id/pause', async (req, res) => {
+    try {
+        const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
+        if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
+        const result = await bot.pauseBot(req.session.userId);
+        res.status(result.ok === false ? 400 : 200).json(result);
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+// POST /api/strategy/:id/resume — resume a paused bot
+router.post('/:id/resume', async (req, res) => {
+    try {
+        const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
+        if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
+        const result = await bot.resumeBot(req.session.userId);
+        res.status(result.ok === false ? 400 : 200).json(result);
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 

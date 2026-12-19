@@ -8,9 +8,9 @@
 .scn-page {
   max-width: 1800px;
   padding-top: var(--space-5);
-  --scn-blue: #2b7fff;
-  --scn-blue-bg: rgba(43, 127, 255, 0.14);
-  --scn-blue-border: rgba(43, 127, 255, 0.34);
+  --scn-blue: #8b7cff;
+  --scn-blue-bg: rgba(139, 124, 255, 0.14);
+  --scn-blue-border: rgba(139, 124, 255, 0.34);
 }
 
 /* ---------------------------------- Toolbar ---------------------------------- */
@@ -31,7 +31,7 @@
 
 .scn-search { position: relative; width: 220px; }
 .scn-search .input { padding-left: 32px; }
-.scn-search .input:focus { border-color: var(--scn-blue); box-shadow: 0 0 0 3px rgba(43, 127, 255, 0.18); }
+.scn-search .input:focus { border-color: var(--scn-blue); box-shadow: 0 0 0 3px rgba(139, 124, 255, 0.18); }
 .scn-search > i {
   position: absolute;
   left: 11px;

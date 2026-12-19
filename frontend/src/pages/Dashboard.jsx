@@ -1,11 +1,44 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api/client';
-import DashboardDetails from './DashboardDetails';
 import './DashboardV2.css';
 
 // Load the three.js scene in its own chunk only after the dashboard paints.
 const GarageScene = lazy(() => import('../components/dashboard/GarageScene'));
+// The sections below the hero (equity curve, allocation, positions, coin
+// details…) are a separate chunk, fetched only when the hero is about to scroll
+// out of view — the first screen needs neither their code nor their requests.
+const DashboardDetails = lazy(() => import('./DashboardDetails'));
+
+// Mounts its children when the placeholder is scrolled near — or after a short
+// idle delay — so the hero paints and its data requests go out first, while the
+// sections below the fold are still ready by the time the user scrolls to them.
+function BelowFold({ children, minHeight = 640 }) {
+  const ref = useRef(null);
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    if (show) return undefined;
+    const node = ref.current;
+    // Load the below-the-fold dashboard only when the user actually scrolls
+    // toward it (with a 300px head start). No idle auto-mount: previously the
+    // heavy details/charts chunk fetched and rendered while the 3D hero was
+    // still animating, making the first screen feel sluggish.
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setShow(true);
+      return undefined;
+    }
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) { setShow(true); io.disconnect(); }
+    }, { rootMargin: '300px 0px', threshold: 0 });
+    io.observe(node);
+    return () => io.disconnect();
+  }, [show]);
+  return (
+    <div ref={ref} style={show ? undefined : { minHeight }}>
+      {show ? children : null}
+    </div>
+  );
+}
 
 // Dashboard — fullscreen "Trader's Garage" hero section (kept inside one viewport)
 // followed by the rest of the dashboard sections (equity curve, allocation,
@@ -13,12 +46,40 @@ const GarageScene = lazy(() => import('../components/dashboard/GarageScene'));
 
 const CAR_PRICE = 164500; // 2026 Porsche 911 Carrera 4S Coupe — US MSRP (excl. delivery)
 const PAINTS = [
-  { name: 'GT Silver', hex: '#b9bdc7' },
-  { name: 'Gentian Blue', hex: '#173a8a' },
-  { name: 'Carmine Red', hex: '#a80f24' },
-  { name: 'Racing Yellow', hex: '#e3b23c' },
-  { name: 'Jet Black', hex: '#101218' },
+  { name: 'GT Silver', hex: '#b7bcc4' },
+  { name: 'Gentian Blue', hex: '#1e4385' },
+  { name: 'Carmine Red', hex: '#b0172a' },
+  { name: 'Racing Yellow', hex: '#f2c232' },
+  { name: 'Jet Black', hex: '#171a21' },
 ];
+
+// Last dashboard snapshot, kept per signed-in user for this browser tab. It
+// lets the stat cards paint immediately on a return visit (then refresh in the
+// background) instead of flashing dashes and "Loading balance…".
+const DASH_CACHE_PREFIX = 'scanr.dashboard.snapshot.v1';
+let dashMemSnapshot = null;
+function readDashCache(key) {
+  if (dashMemSnapshot && dashMemSnapshot.key === key) return dashMemSnapshot.data;
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (raw) {
+      const data = JSON.parse(raw);
+      if (data && typeof data === 'object') {
+        dashMemSnapshot = { key, data };
+        return data;
+      }
+    }
+  } catch { /* storage unavailable or corrupt */ }
+  return null;
+}
+function saveDashCache(key, data) {
+  dashMemSnapshot = { key, data };
+  try { window.sessionStorage.setItem(key, JSON.stringify(data)); } catch { /* quota */ }
+}
+
+function DashSkel({ width = 72, height = 14, className = '' }) {
+  return <span className={`stat-skel ${className}`} style={{ width, height }} aria-hidden="true" />;
+}
 
 const num = (v) => Number(v) || 0;
 const dayKey = (d) => {
@@ -84,32 +145,52 @@ function buildEquityWindow(calendar, total, daysCount, openPnl = 0) {
 
 export default function Dashboard() {
   const { user } = useAuth();
-  const [summary, setSummary] = useState(null);
-  const [futures, setFutures] = useState(null);
-  const [binance, setBinance] = useState(null);
-  const [binanceAssets, setBinanceAssets] = useState(null);
-  const [binancePositions, setBinancePositions] = useState(null);
-  const [calendar, setCalendar] = useState({});
-  const [exchangeDaily, setExchangeDaily] = useState({});
-  const [botTrades, setBotTrades] = useState(null);
-  const [paint, setPaint] = useState('#a80f24');
-  const [sceneReady, setSceneReady] = useState(false);
+  const cacheKey = `${DASH_CACHE_PREFIX}:${user?.id || user?._id || user?.email || 'me'}`;
+  const cachedRef = useRef(undefined);
+  if (cachedRef.current === undefined) cachedRef.current = readDashCache(cacheKey);
+  const cached = cachedRef.current || {};
+  const [summary, setSummary] = useState(() => cached.summary ?? null);
+  const [futures, setFutures] = useState(() => cached.futures ?? null);
+  const [binance, setBinance] = useState(() => cached.binance ?? null);
+  const [binanceAssets, setBinanceAssets] = useState(() => cached.binanceAssets ?? null);
+  const [binancePositions, setBinancePositions] = useState(() => cached.binancePositions ?? null);
+  const [calendar, setCalendar] = useState(() => cached.calendar ?? {});
+  const [calendarReady, setCalendarReady] = useState(() => Boolean(cached.calendarReady));
+  const [exchangeDaily, setExchangeDaily] = useState(() => cached.exchangeDaily ?? {});
+  const [botTrades, setBotTrades] = useState(() => cached.botTrades ?? null);
+  const [tradesReady, setTradesReady] = useState(() => Boolean(cached.tradesReady));
+  const [paint, setPaint] = useState('#b0172a');
+  const [sceneReady, setSceneReady] = useState(() => Boolean(cached.cachedAt));
 
-  // Don't let WebGL / model loading block first paint + data fetches.
+  // Don't let WebGL / model loading block first paint + data fetches: warm up
+  // the 3D scene only after the first account snapshot has arrived (or 1.5s at
+  // the latest), then in browser idle time.
+  const sceneStartedRef = useRef(false);
+  const hasSummary = summary !== null;
+  const hasFutures = futures !== null;
+  const hasBinance = binance !== null;
   useEffect(() => {
-    let idleId;
-    let timerId;
-    const start = () => setSceneReady(true);
-    if ('requestIdleCallback' in window) {
-      idleId = window.requestIdleCallback(start, { timeout: 400 });
-    } else {
-      timerId = window.setTimeout(start, 60);
-    }
+    if (sceneReady || sceneStartedRef.current) return undefined;
+    let idleId = null;
+    let timerId = null;
+    let capId = null;
+    const start = () => {
+      if (sceneStartedRef.current) return;
+      sceneStartedRef.current = true;
+      setSceneReady(true);
+    };
+    const schedule = () => {
+      if ('requestIdleCallback' in window) idleId = window.requestIdleCallback(start, { timeout: 500 });
+      else timerId = window.setTimeout(start, 60);
+    };
+    if (hasSummary || hasFutures || hasBinance) schedule();
+    else capId = window.setTimeout(schedule, 1500);
     return () => {
       if (idleId != null && 'cancelIdleCallback' in window) window.cancelIdleCallback(idleId);
       if (timerId != null) window.clearTimeout(timerId);
+      if (capId != null) window.clearTimeout(capId);
     };
-  }, []);
+  }, [hasSummary, hasFutures, hasBinance, sceneReady]);
 
   const loadSummary = useCallback(async () => {
     try { setSummary(await api.get('/api/dashboard/summary')); } catch { /* keep last snapshot */ }
@@ -121,13 +202,15 @@ export default function Dashboard() {
     try {
       const d = await api.get('/api/pnl-calendar');
       setCalendar(d?.data || {});
-    } catch { setCalendar({}); }
+    } catch { /* keep last snapshot */ }
+    finally { setCalendarReady(true); }
   }, []);
   const loadBotTrades = useCallback(async () => {
     try {
       const d = await api.get('/api/strategy/bot/trades');
       setBotTrades(d?.trades || []);
     } catch { setBotTrades((prev) => prev || []); }
+    finally { setTradesReady(true); }
   }, []);
   const loadBinance = useCallback(async (attempt = 0) => {
     try {
@@ -148,16 +231,37 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
+    const visible = () => document.visibilityState !== 'hidden';
+    // All feeds start together on mount; polling pauses while the tab is hidden
+    // (no wasted requests/CPU in the background) and refreshes on return.
     loadSummary(); loadFutures(); loadCalendar(); loadBotTrades(); loadBinance();
+    const every = (fn, ms) => setInterval(() => { if (visible()) fn(); }, ms);
     const timers = [
-      setInterval(loadSummary, 15000),
-      setInterval(loadFutures, 15000),
-      setInterval(loadCalendar, 60000),
-      setInterval(loadBotTrades, 60000),
-      setInterval(loadBinance, 20000),
+      every(loadSummary, 15000),
+      every(loadFutures, 15000),
+      every(loadCalendar, 60000),
+      every(loadBotTrades, 60000),
+      every(loadBinance, 20000),
     ];
-    return () => timers.forEach(clearInterval);
+    const onVisible = () => { if (visible()) { loadSummary(); loadFutures(); } };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      timers.forEach(clearInterval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [loadSummary, loadFutures, loadCalendar, loadBotTrades, loadBinance]);
+
+  // Persist the latest snapshot so the next visit paints real numbers at once.
+  useEffect(() => {
+    if (summary === null && futures === null && binance === null) return undefined;
+    const id = window.setTimeout(() => {
+      saveDashCache(cacheKey, {
+        summary, futures, binance, binanceAssets, binancePositions,
+        calendar, calendarReady, exchangeDaily, botTrades, tradesReady, cachedAt: Date.now(),
+      });
+    }, 150);
+    return () => window.clearTimeout(id);
+  }, [cacheKey, summary, futures, binance, binanceAssets, binancePositions, calendar, calendarReady, exchangeDaily, botTrades, tradesReady]);
 
   // Manual Binance terminal trades feed the daily P&L calendar too.
   useEffect(() => {
@@ -173,7 +277,7 @@ export default function Dashboard() {
         .catch(() => { /* keep previous snapshot */ });
     };
     load();
-    timer = setInterval(load, 60000);
+    timer = setInterval(() => { if (document.visibilityState !== 'hidden') load(); }, 60000);
     return () => { cancelled = true; clearInterval(timer); };
   }, [binance?.connected]);
 
@@ -182,6 +286,7 @@ export default function Dashboard() {
   const balance = summary?.balance;
   const bybitConnected = Boolean(balance?.connected);
   const connected = binanceConnected || bybitConnected;
+  const booting = summary === null && futures === null && binance === null;
   const exchangeName = binanceConnected ? 'Binance' : bybitConnected ? 'Bybit' : '';
   const positions = binanceConnected ? (binancePositions || []) : (futures?.positions || []);
   const positionsReady = binanceConnected ? binancePositions !== null : futures !== null;
@@ -305,9 +410,9 @@ export default function Dashboard() {
                     <span className="stat-icon"><i className="fa-solid fa-wallet" /></span>
                     <span className="stat-label">Total Equity</span>
                   </div>
-                  <span className="stat-tag">{connected ? (modeLabel === 'Testnet' ? 'TESTNET' : 'LIVE') : 'OFFLINE'}</span>
+                  <span className="stat-tag">{connected ? (modeLabel === 'Testnet' ? 'TESTNET' : 'LIVE') : booting ? 'SYNCING' : 'OFFLINE'}</span>
                 </div>
-                <div className="stat-value">{showTotal ? fmtMoney(total) : '—'}</div>
+                <div className="stat-value">{showTotal ? fmtMoney(total) : (connected || booting) ? <DashSkel width={112} height={24} className="stat-skel-value" /> : '—'}</div>
                 <div className="stat-meta">
                   {showTotal ? (
                     <>
@@ -316,8 +421,10 @@ export default function Dashboard() {
                       </span>
                       <span>this month</span>
                     </>
+                  ) : (connected || booting) ? (
+                    <DashSkel width={136} height={12} />
                   ) : (
-                    <span>{connected ? 'Loading balance…' : 'No account connected'}</span>
+                    <span>No account connected</span>
                   )}
                 </div>
               </article>
@@ -331,7 +438,7 @@ export default function Dashboard() {
                   <span className="stat-tag">{positions.length} POS</span>
                 </div>
                 <div className={`stat-value${openPnl > 0 ? ' up' : openPnl < 0 ? ' down' : ''}`}>
-                  {positionsReady ? fmtPnl(openPnl) : '—'}
+                  {positionsReady ? fmtPnl(openPnl) : booting ? <DashSkel width={96} height={24} className="stat-skel-value" /> : '—'}
                 </div>
                 <div className="stat-viz">
                   <div className="mini-bars" aria-hidden="true">
@@ -355,7 +462,7 @@ export default function Dashboard() {
                   </div>
                   <span className="stat-tag">30D</span>
                 </div>
-                <div className="stat-value">{last30.rate == null ? '—' : `${last30.rate.toFixed(1)}%`}</div>
+                <div className="stat-value">{(booting || !calendarReady) ? <DashSkel width={86} height={24} className="stat-skel-value" /> : last30.rate == null ? '—' : `${last30.rate.toFixed(1)}%`}</div>
                 <div className="stat-viz">
                   <div className={`mini-track ${last30.rate != null && last30.rate < 50 ? 'bear' : 'bull'}`}>
                     <i style={{ width: `${Math.min(100, last30.rate || 0)}%` }} />
@@ -377,8 +484,8 @@ export default function Dashboard() {
                   <div className="eyebrow"><i className="fa-solid fa-circle" />Overview <span>·</span> <span>{todayLabel}</span></div>
                   <h1 className="page-title">{greeting}, <em>{name}.</em></h1>
                   <div className="page-sub">
-                    <span>{exchangeName ? `${exchangeName} account` : 'No exchange connected'}</span><span className="dot" />
-                    <span>{connected ? modeLabel : 'Connect in Settings'}</span><span className="dot" />
+                    <span>{exchangeName ? `${exchangeName} account` : booting ? 'Checking account…' : 'No exchange connected'}</span><span className="dot" />
+                    <span>{connected ? modeLabel : booting ? 'Syncing…' : 'Connect in Settings'}</span><span className="dot" />
                     <Clock />
                   </div>
                 </div>
@@ -436,15 +543,19 @@ export default function Dashboard() {
                   <span className="stat-tag">ALL TIME</span>
                 </div>
                 <div className={`stat-value${activePnl > 0 ? ' up' : activePnl < 0 ? ' down' : ''}`}>
-                  {hasPnl ? signedMoney(activePnl) : '—'}
+                  {hasPnl ? signedMoney(activePnl) : <DashSkel width={108} height={24} className="stat-skel-value" />}
                 </div>
                 <div className="stat-viz">
                   <div className="mini-track"><i style={{ width: `${pct.toFixed(1)}%` }} /></div>
-                  <div className="mini-scale"><span>{pct.toFixed(1)}% funded</span><span>$164.5k goal</span></div>
+                  <div className="mini-scale"><span>{hasPnl ? `${pct.toFixed(1)}% funded` : <DashSkel width={64} height={10} />}</span><span>$164.5k goal</span></div>
                 </div>
                 <div className="stat-meta">
-                  <span>{hasPnl ? `${closedTrades.length} closed bot trade${closedTrades.length === 1 ? '' : 's'}` : 'Loading…'}</span>
-                  <span>·</span><span>fees included</span>
+                  {hasPnl ? (
+                    <>
+                      <span>{closedTrades.length} closed bot trade{closedTrades.length === 1 ? '' : 's'}</span>
+                      <span>·</span><span>fees included</span>
+                    </>
+                  ) : <DashSkel width={150} height={12} />}
                 </div>
               </article>
 
@@ -469,18 +580,18 @@ export default function Dashboard() {
                     <span className="stat-label">Still Need</span>
                   </div>
                   <span className="stat-tag">
-                    {!hasPnl ? '—' : remaining <= 0 ? 'UNLOCKED' : `${remainingPct.toFixed(1)}% TO GO`}
+                    {!hasPnl ? 'SYNCING' : remaining <= 0 ? 'UNLOCKED' : `${remainingPct.toFixed(1)}% TO GO`}
                   </span>
                 </div>
                 <div className={`stat-value ${remaining <= 0 && hasPnl ? 'up' : 'accent'}`}>
-                  {hasPnl ? money(remaining) : '—'}
+                  {hasPnl ? money(remaining) : <DashSkel width={116} height={24} className="stat-skel-value" />}
                 </div>
                 <div className="stat-viz">
                   <div className="mini-track"><i style={{ width: `${remainingPct.toFixed(1)}%` }} /></div>
                   <div className="mini-scale"><span>Remaining to unlock</span><span>$164,500</span></div>
                 </div>
                 <div className="stat-meta">
-                  <span>{remaining <= 0 && hasPnl ? 'The keys are yours' : 'Keep the bots green'}</span>
+                  {hasPnl ? <span>{remaining <= 0 ? 'The keys are yours' : 'Keep the bots green'}</span> : <DashSkel width={128} height={12} />}
                 </div>
               </article>
             </div>
@@ -488,7 +599,11 @@ export default function Dashboard() {
         </div>
       </section>
 
-      <DashboardDetails />
+      <BelowFold minHeight={640}>
+        <Suspense fallback={<div style={{ minHeight: 420 }} />}>
+          <DashboardDetails />
+        </Suspense>
+      </BelowFold>
     </div>
   );
 }

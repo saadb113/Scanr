@@ -1256,7 +1256,11 @@ function pineColor(value, fallback = '#8b7cff') {
   return `#${(m ? m[1] : fallback.slice(1)).toLowerCase()}`;
 }
 
-function generatePine(def) {
+// opts.overlay (optional): callers that have candles can pass false when a
+// "line"/"band" series holds non-price values (RSI 0–100, ATR, OBV…). Without
+// it the Output block's style decides: line/band = overlay, oscillator/histogram
+// = own pane, logic signals always in their own pane.
+function generatePine(def, opts = {}) {
   const name = String(def?.name || 'Custom Indicator').replace(/[\r\n]+/g, ' ').replace(/"/g, "'");
   const steps = Array.isArray(def?.steps) ? def.steps : [];
   const validation = validateSteps(steps);
@@ -1425,7 +1429,8 @@ function generatePine(def) {
   const style = ['line', 'oscillator', 'histogram', 'band'].includes(outParams.style) ? outParams.style : 'line';
   const band = style === 'band';
   const outBool = !band && Boolean(boolOf.get(outputStep.inputs?.input));
-  const overlay = !outBool && (style === 'line' || style === 'band');
+  const overlayByStyle = !outBool && (style === 'line' || style === 'band');
+  const overlay = overlayByStyle && (opts.overlay === undefined ? true : Boolean(opts.overlay));
   const color = pineColor(outParams.color);
   const lw = Math.min(4, Math.max(1, Math.round(Number(outParams.thickness) || 2)));
   const lineStyle = ['solid', 'dashed', 'dotted'].includes(outParams.lineStyle) ? outParams.lineStyle : 'solid';

@@ -51,7 +51,7 @@ export default function Terms() {
 
           <div className="doc-section">
             <h2>8. Service Availability</h2>
-            <p>We aim for 24/7 uptime but do not guarantee uninterrupted service. Maintenance, updates or third party API issues (Binance, Bybit) may cause temporary downtime.</p>
+            <p>We aim for 24/7 uptime but do not guarantee uninterrupted service. Maintenance, updates or third party API issues (Binance) may cause temporary downtime.</p>
           </div>
 
           <div className="doc-section">

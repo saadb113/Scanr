@@ -32,8 +32,19 @@ async function request(path, options = {}) {
   return data;
 }
 
+// GET requests that are already in flight are shared, so sibling components
+// mounting together (e.g. Dashboard + DashboardDetails) don't fetch the same
+// endpoint twice at once. The entry is removed as soon as it settles, so a
+// later manual refresh always gets fresh data.
+const inflightGets = new Map();
+
 export const api = {
-  get: (path) => request(path),
+  get: (path) => {
+    if (inflightGets.has(path)) return inflightGets.get(path);
+    const promise = request(path).finally(() => { inflightGets.delete(path); });
+    inflightGets.set(path, promise);
+    return promise;
+  },
   post: (path, body) => request(path, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
   put: (path, body, options = {}) => request(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined, ...options }),
   del: (path, body) => request(path, { method: 'DELETE', body: body ? JSON.stringify(body) : undefined }),

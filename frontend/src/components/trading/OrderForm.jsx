@@ -50,6 +50,7 @@ export default function OrderForm({
   onAutopilotRedirect,
   prefill, // optional { dir, entry, sl, tp, maxLev } applied once on mount (cross-page prefill)
   applySignal, // optional { nonce, dir, entry, sl, tp } — re-applied every time `nonce` changes (AI "apply to form")
+  advancedCollapsible = false, // Terminal: fold TP/SL, margin mode and Auto Mode behind one toggle
 }) {
   const [dir, setDir] = useState(prefill?.dir === 'SHORT' ? 'Sell' : 'Buy');
   const [orderType, setOrderType] = useState('Limit');
@@ -68,6 +69,7 @@ export default function OrderForm({
   const [slPnl, setSlPnl] = useState('');
   const [tpPnl, setTpPnl] = useState('');
   const [apMode, setApMode] = useState('manual');
+  const [advancedOpen, setAdvancedOpen] = useState(() => !advancedCollapsible || Boolean(prefill?.sl || prefill?.tp));
   const [livePrice, setLivePrice] = useState(0);
   const [symInfo, setSymInfo] = useState({ maxLev: 125, qtyStep: 0.001, minQty: 0, tickSize: 0, minNotional: 0 });
   const [balance, setBalance] = useState({ equity: null, available: null });
@@ -107,6 +109,7 @@ export default function OrderForm({
     if (applySignal.dir === 'LONG') setDir('Buy');
     if (applySignal.dir === 'SHORT') setDir('Sell');
     setOrderType('Limit');
+    if (applySignal.sl > 0 || applySignal.tp > 0) setAdvancedOpen(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [applySignal?.nonce]);
 
@@ -645,6 +648,25 @@ export default function OrderForm({
         </div>
       )}
 
+      {!isSpot && advancedCollapsible && (
+        <button
+          type="button"
+          className={`trd-adv-toggle${advancedOpen ? ' open' : ''}`}
+          onClick={() => setAdvancedOpen((v) => !v)}
+          aria-expanded={advancedOpen}
+          aria-controls="trdAdvancedFields"
+        >
+          <span className="trd-adv-label"><i className="fa-solid fa-sliders" /> TP/SL, margin &amp; risk tools</span>
+          <span className="trd-adv-meta">
+            {(slPrice || slPnl || tpPrice || tpPnl) ? <em>SL/TP set</em> : null}
+            {apMode === 'autopilot' ? <em>Auto</em> : null}
+            <i className={`fa-solid fa-chevron-${advancedOpen ? 'up' : 'down'}`} />
+          </span>
+        </button>
+      )}
+
+      {(!advancedCollapsible || advancedOpen) && (
+        <div id="trdAdvancedFields" className="trd-advanced-fields">
       {!isSpot && (
         <div className="trd-sltp-grid">
           <div className="trd-field">
@@ -684,6 +706,18 @@ export default function OrderForm({
         </div>
       )}
 
+      {!isSpot && showAutopilotToggle && (
+        <div className="trd-ap-mode-toggle">
+          <button type="button" className={`manual ${apMode === 'manual' ? 'active' : ''}`} onClick={() => setApMode('manual')}>Manual</button>
+          <button type="button" className={`autopilot ${apMode === 'autopilot' ? 'active' : ''}`} onClick={() => setApMode('autopilot')}><i className="fa-solid fa-wand-magic-sparkles" /> Auto Mode</button>
+        </div>
+      )}
+      {!isSpot && showAutopilotToggle && apMode === 'autopilot' && (
+        <div className="trd-ap-hint"><i className="fa-solid fa-wand-magic-sparkles" /> Order will be placed and Auto Mode will monitor SL/TP milestones. Requires both SL and TP.</div>
+      )}
+        </div>
+      )}
+
       <div className="trd-summary">
         <div className="trd-sum-row"><span>Cost</span><span>{summary.posVal != null ? `$${summary.posVal.toFixed(2)}` : '—'}</span></div>
         {!isSpot && (
@@ -693,16 +727,6 @@ export default function OrderForm({
         <div className="trd-sum-row"><span>Est. Profit</span><span style={{ color: GREEN }}>{summary.profit != null ? `+$${summary.profit.toFixed(2)}` : '—'}</span></div>
         <div className="trd-sum-row"><span>R : R</span><span>{summary.rr}</span></div>
       </div>
-
-      {!isSpot && showAutopilotToggle && (
-        <div className="trd-ap-mode-toggle">
-          <button type="button" className={`manual ${apMode === 'manual' ? 'active' : ''}`} onClick={() => setApMode('manual')}>Manual</button>
-          <button type="button" className={`autopilot ${apMode === 'autopilot' ? 'active' : ''}`} onClick={() => setApMode('autopilot')}>🤖 Auto Mode</button>
-        </div>
-      )}
-      {!isSpot && showAutopilotToggle && apMode === 'autopilot' && (
-        <div className="trd-ap-hint">🤖 Order will be placed and Auto Mode will monitor SL/TP milestones. Requires both SL and TP.</div>
-      )}
 
       <button type="button" className={`trd-place-btn ${dir === 'Sell' ? 'short' : 'long'}`} disabled={placing} onClick={placeOrder}>
         {placing ? 'Placing…' : placeLabel}

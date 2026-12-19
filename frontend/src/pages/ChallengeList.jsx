@@ -49,7 +49,7 @@ function ChallengeCard({ c, onDelete, onOpen }) {
   const status = c.status && c.status !== 'active' ? c.status : computeStatus(c, currentPnl);
   const finalStatus = daysLeft === 0 && status === 'on-track' ? 'failed' : status;
 
-  const profitBarColor = profitPct >= 100 ? 'var(--green)' : profitPct > 50 ? '#00c57d' : 'var(--blue)';
+  const profitBarColor = profitPct >= 100 ? 'var(--green)' : profitPct > 50 ? 'var(--ch-profit-pos, #00c57d)' : 'var(--ch-profit, var(--blue))';
   const totalDDColor = totalDDPct > 70 ? 'var(--red)' : totalDDPct > 40 ? 'var(--amber)' : 'var(--text-muted)';
   const dailyDDColor = dailyDDPct > 70 ? 'var(--red)' : dailyDDPct > 40 ? 'var(--amber)' : 'var(--text-muted)';
 

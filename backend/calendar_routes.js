@@ -220,8 +220,10 @@ function unlockToPublic(doc) {
 function tokenUnlockToEvent(doc) {
     const u = unlockToPublic(doc);
     const amountText = `${formatTokenAmount(u.amountTokens)} ${u.symbol}`.trim();
+    // Keep up to 4 significant decimals (0.0137%, not a rounded 0.01%) so the
+    // description agrees with the "% of circulating" detail shown in the card.
     const pctText = u.pctOfSupply != null && Number.isFinite(Number(u.pctOfSupply))
-        ? ` (${Number(u.pctOfSupply).toFixed(2)}% of supply)`
+        ? ` (${String(Number(Number(u.pctOfSupply).toFixed(4)))}% of supply)`
         : '';
     return {
         id: `unlock:${u._id}`,
@@ -250,7 +252,8 @@ function tokenUnlockToEvent(doc) {
         isUnlock: true,
         timeUntilMs: u.unlockDate ? new Date(u.unlockDate).getTime() - Date.now() : null,
         isOngoing: false,
-        unlock: u,
+        // The full normalized unlock row is available from GET /api/calendar/unlocks;
+        // keeping a second copy inside every event doubled the /events payload.
         createdAt: doc.createdAt,
         updatedAt: doc.updatedAt,
     };

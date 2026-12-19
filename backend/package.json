@@ -27,5 +27,8 @@
     "nodemon": "^3.0.2",
     "technicalindicators": "^3.1.0",
     "trading-signals": "^8.4.1"
+  },
+  "overrides": {
+    "qs": "^6.16.3"
   }
 }

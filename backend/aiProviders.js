@@ -7,8 +7,17 @@
 //  LM Studio, …) and with Anthropic's Messages API.
 // ══════════════════════════════════════════════════════════════
 
+const { validateOutboundUrl } = require('./utils/security');
 const REQUEST_TIMEOUT_MS = 90000;
 const VERSION_SEGMENT = /\/v\d+[a-z0-9]*$/i;
+
+function allowLocalAiHosts() {
+    return process.env.NODE_ENV !== 'production' || process.env.ALLOW_LOCAL_AI_URLS === 'true';
+}
+async function assertSafeProviderUrl(provider) {
+    const check = await validateOutboundUrl(provider?.baseUrl, { allowLocalhost: allowLocalAiHosts() });
+    if (!check.ok) throw new Error(check.error);
+}
 
 function trimBase(url) {
     return String(url || '').trim().replace(/\/+$/, '');
@@ -121,6 +130,7 @@ async function chatCompletion(provider, messages, opts = {}) {
         .map((m) => ({ role: m.role, content: m.content }));
     if (!safeMessages.length) throw new Error('There is nothing to send.');
 
+    await assertSafeProviderUrl(provider);
     const temperature = Number.isFinite(Number(opts.temperature)) ? Number(opts.temperature) : (provider.temperature ?? 0.4);
     const maxTokens = Number.isFinite(Number(opts.maxTokens)) ? Number(opts.maxTokens) : (provider.maxTokens || 1024);
     const url = chatEndpoint(provider);
@@ -165,6 +175,7 @@ async function chatCompletion(provider, messages, opts = {}) {
 // Ask the provider which models it exposes. Not every provider implements this,
 // so callers must fall back to a free-text model field when it fails.
 async function listModels(provider) {
+    await assertSafeProviderUrl(provider);
     const data = await requestJson(modelsEndpoint(provider), {
         method: 'GET',
         headers: authHeaders(provider),

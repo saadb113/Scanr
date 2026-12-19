@@ -400,7 +400,7 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
 
   function tradeOnBybit(dir, entry, sl, tp, maxLev) {
     if (!hasBybitCreds) {
-      try { sessionStorage.setItem('settings_tab', 'bybit'); } catch { /* ignore */ }
+      try { sessionStorage.setItem('settings_tab', 'integrations'); } catch { /* ignore */ }
       navigate('/settings');
       return;
     }
@@ -614,7 +614,7 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
                         coinMaxLev,
                       )}
                     >
-                      <i className="fa-solid fa-rocket" /> Trade on Bybit · {coinMaxLev}x Max Lev
+                      <i className="fa-solid fa-rocket" /> Trade on Binance · {coinMaxLev}x Max Lev
                     </button>
                   )}
                 </>

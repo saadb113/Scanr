@@ -1,22 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import OrderForm from '../components/trading/OrderForm';
-import PositionsList from '../components/trading/PositionsList';
-import OrdersList from '../components/trading/OrdersList';
-import AssetsList from '../components/trading/AssetsList';
-import ModifyPositionModal from '../components/trading/ModifyPositionModal';
-import { useBybitCreds } from '../hooks/useBybitCreds';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
 import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
 import CoinIcon from '../components/CoinIcon';
-import { useConfirm } from '../components/ConfirmDialog';
-import { bybitRequest, roundQtyStr, fetchBinanceTicker24hr, fetchBinanceExchangeInfo, TF_LABELS } from '../utils/bybit';
-import '../components/trading/trading.css';
+import { fetchBinanceTicker24hr, TF_LABELS } from '../utils/bybit';
 import './CoinDetail.css';
 
 const TV_CHARTS_KEY = 'SCANR_tv_charts_v1';
-// localStorage save/load adapter for the TradingView chart's own drawings —
-// ported verbatim from coin-detail.html's tvSaveLoadAdapter.
 const tvSaveLoadAdapter = {
   getAllCharts(cb) {
     try {
@@ -53,48 +43,21 @@ const tvSaveLoadAdapter = {
 
 const AI_TF_OPTIONS = ['1', '3', '5', '15', '30', '45', '60', '240', 'D', 'W', 'M'];
 
-// Coin-Detail: a lighter, single-symbol trading surface reached from the
-// Scanner's coin modal via "More Details" (?sym=SYMBOL). Porting notes:
-//
-// - NOT premium-gated: the live page has no data-premium-page attribute and
-//   never calls enforcePremiumAccess() (unlike Terminal), confirmed by
-//   grepping public/pages/coin-detail.html, so no <PremiumGate> wrapper here.
-// - The live page's order-form SIDEBAR MARKUP HAS BEEN REMOVED from its
-//   HTML (the <!-- Trade sidebar --> comment in coin-detail.html is empty),
-//   while cdPlaceOrder()/cdGetQty()/cdCalcFromRisk()/the qty-mode and SL-TP
-//   handlers are all still present but now orphaned (they reference
-//   getElementById('cdEntry') etc., which no longer exist, and the inline
-//   "Stubs for removed order-form functions (sidebar removed)" comment
-//   confirms this was intentional). Since the migration brief asks for an
-//   order form here and the exact sizing/placement logic for one already
-//   exists (just disconnected from any markup), we rebuild it using the
-//   same shared <OrderForm> component Terminal uses, rather than shipping a
-//   read-only page. This is a deliberate judgment call, not a blind replay
-//   of current (brokenly inert) behavior — flagged in the port's report.
+// Coin detail: single-symbol chart + AI analysis, with trading handed off to
+// the Binance Terminal (Scanr now trades only on Binance).
 export default function CoinDetail() {
-  const { confirm } = useConfirm();
   const [searchParams] = useSearchParams();
-  const navigate = useNavigate();
-  const { creds, hasCreds, clockOffset } = useBybitCreds();
   const ai = useAiAnalysis();
 
   const symbol = (searchParams.get('sym') || 'BTCUSDT').toUpperCase();
   const symBase = symbol.replace('USDT', '');
 
-  const [category, setCategory] = useState('linear');
-  const [belowTab, setBelowTab] = useState('positions');
-  const [posCount, setPosCount] = useState(0);
-  const [ordCount, setOrdCount] = useState(0);
-  const [modifyPosition, setModifyPosition] = useState(null);
-  const [applySignal, setApplySignal] = useState(null);
+  const [priceInfo, setPriceInfo] = useState({ price: null, pct: null });
   const [aiOpen, setAiOpen] = useState(false);
   const [aiTf, setAiTf] = useState('1');
-  const [priceInfo, setPriceInfo] = useState({ price: null, pct: null });
-  const [toast, setToast] = useState(null);
 
   const chartRef = useRef(null);
   const tvOptions = useMemo(() => ({
-    height: '100%',
     autosize: true,
     enable_publishing: false,
     save_load_adapter: tvSaveLoadAdapter,
@@ -120,64 +83,16 @@ export default function CoinDetail() {
     return () => { cancelled = true; clearInterval(id); };
   }, [symbol]);
 
-  function showToast(text) {
-    setToast(text);
-    setTimeout(() => setToast((t) => (t === text ? null : t)), 4000);
-  }
-
   async function runAI() {
     try {
       await ai.run(symbol, aiTf);
     } catch { /* error already captured on the hook */ }
   }
 
-  function applyAiAndOpenForm() {
-    if (!ai.result) return;
-    const r = ai.result;
-    setApplySignal({ nonce: Date.now(), entry: +r.entry || 0, sl: +r.sl || 0, tp: +r.tp || 0, dir: (r.direction || '').toUpperCase() });
-    setAiOpen(false);
-  }
-
-  async function sellSpot(coinSymbol, pct) {
-    // Thin wrapper kept here (rather than inside AssetsList) because the
-    // confirm()/amount math needs a fresh wallet read + instrument step
-    // size, same as cdSpotSell().
-    const coinName = coinSymbol.replace('USDT', '');
-    try {
-      const [walletRes, info] = await Promise.all([
-        bybitRequest(creds, 'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }, null, clockOffset),
-        fetchBinanceExchangeInfo(coinSymbol).catch(() => null),
-      ]);
-      if (walletRes.retCode !== 0) return showToast(`✗ Could not fetch balance: ${walletRes.retMsg}`);
-      const coin = (walletRes.result?.list?.[0]?.coin || []).find((c) => c.coin === coinName);
-      const available = parseFloat(coin?.walletBalance || coin?.free || 0);
-      if (!available) return showToast(`No ${coinName} balance to sell`);
-      const lot = (info?.symbols?.[0]?.filters || []).find((f) => f.filterType === 'LOT_SIZE') || {};
-      const step = parseFloat(lot.stepSize || '0.001') || 0.001;
-      const minQty = parseFloat(lot.minQty || '0') || 0;
-      const rawQty = available * pct;
-      const qStr = roundQtyStr(rawQty, step);
-      const qtyNum = parseFloat(qStr);
-      if (!qtyNum || qtyNum < minQty) return showToast(`Qty too small (min ${minQty})`);
-      const ok = await confirm({
-        title: `Market sell ${qStr} ${coinName}?`,
-        message: `This sells ${pct * 100}% of your available ${available.toFixed(6)} ${coinName} at the current market price.`,
-        confirmLabel: `Sell ${coinName}`,
-        tone: 'danger',
-      });
-      if (!ok) return;
-      const res = await bybitRequest(creds, 'POST', '/v5/order/create', null, { category: 'spot', symbol: coinSymbol, side: 'Sell', orderType: 'Market', qty: qStr, timeInForce: 'IOC' }, clockOffset);
-      if (res.retCode === 0) showToast(`✓ Sold ${qStr} ${coinName}`);
-      else showToast(`✗ ${res.retMsg}`);
-    } catch (e) { showToast(`✗ ${e.message}`); }
-  }
-
   return (
     <div className="coindetail-page">
-      {toast && <div className="term-toast">{toast}</div>}
-
       <div className="cdet-header">
-        <Link to="/scanner" className="cdet-back">← Scanner</Link>
+        <Link to="/scanner" className="cdet-back"><i className="fa-solid fa-arrow-left" /> Scanner</Link>
         <span className="cdet-sym-badge"><CoinIcon symbol={symbol} size={20} />{symBase}/USDT</span>
         <span className="cdet-price-badge">{priceInfo.price != null ? `$${priceInfo.price.toFixed(4)}` : '—'}</span>
         {priceInfo.pct != null && (
@@ -186,8 +101,8 @@ export default function CoinDetail() {
           </span>
         )}
         <div className="cdet-nav-links">
-          <button type="button" className="cdet-nav-btn ai" onClick={() => setAiOpen(true)}>🤖 Analyze</button>
-          <Link to="/terminal" className="cdet-nav-btn">🚀 Trade</Link>
+          <button type="button" className="cdet-nav-btn ai" onClick={() => setAiOpen(true)}><i className="fa-solid fa-wand-magic-sparkles" /> Analyze</button>
+          <Link to={`/terminal?symbol=${symbol}`} className="cdet-nav-btn"><i className="fa-solid fa-arrow-right-arrow-left" /> Trade on Binance</Link>
         </div>
       </div>
 
@@ -196,65 +111,35 @@ export default function CoinDetail() {
           <div id="cdetTvContainer" ref={chartRef} className="cdet-tv-container" />
         </div>
         <div className="cdet-order-col">
-          <OrderForm
-            symbol={symbol}
-            enableSymbolSearch={false}
-            category={category}
-            onCategoryChange={setCategory}
-            creds={creds}
-            clockOffset={clockOffset}
-            qtyModes={['qty', 'cost', 'margin', 'risk']}
-            showAutopilotToggle
-            autopilotMode="redirect"
-            notifyDiscordOnOrder={false}
-            broadcastOrderChannel
-            onAutopilotRedirect={() => setTimeout(() => navigate('/terminal'), 1200)}
-            applySignal={applySignal}
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '6px 4px' }}>
+            <div style={{ fontSize: 11, letterSpacing: '.12em', textTransform: 'uppercase', color: 'var(--text-tertiary)', fontWeight: 700 }}>Binance Terminal</div>
+            <div style={{ fontSize: 18, fontWeight: 650, color: 'var(--text-primary)', lineHeight: 1.25 }}>
+              Trade {symBase}/USDT on Binance
+            </div>
+            <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55, color: 'var(--text-secondary)' }}>
+              Scanr now uses Binance only. Open the Terminal to place market or limit orders, set TP/SL and manage your Binance Demo or Live positions.
+            </p>
+            <Link
+              to={`/terminal?symbol=${symbol}`}
+              className="btn btn-primary"
+              style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8, height: 38, textDecoration: 'none' }}
+            >
+              Open {symBase}/USDT in Terminal <i className="fa-solid fa-arrow-right" />
+            </Link>
+            <Link to="/settings" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+              Binance keys are managed in Settings → Integrations
+            </Link>
+          </div>
         </div>
       </div>
-
-      <div className="cdet-below">
-        <div className="trd-tabs">
-          <button type="button" className={`trd-tab ${belowTab === 'positions' ? 'active' : ''}`} onClick={() => setBelowTab('positions')}>Positions <span className="trd-tab-badge">{posCount}</span></button>
-          <button type="button" className={`trd-tab ${belowTab === 'orders' ? 'active' : ''}`} onClick={() => setBelowTab('orders')}>Orders <span className="trd-tab-badge">{ordCount}</span></button>
-          <button type="button" className={`trd-tab ${belowTab === 'assets' ? 'active' : ''}`} onClick={() => setBelowTab('assets')}>Assets</button>
-        </div>
-        {belowTab === 'positions' && (
-          <div className="trd-page">
-            <PositionsList
-              creds={creds} clockOffset={clockOffset} category={category}
-              onModify={(p) => setModifyPosition(p)}
-              onCountChange={setPosCount}
-              onClosed={(text, isErr) => showToast((isErr ? '✗ ' : '✓ ') + text)}
-            />
-          </div>
-        )}
-        {belowTab === 'orders' && (
-          <div className="trd-page">
-            <OrdersList
-              creds={creds} clockOffset={clockOffset} category={category}
-              onCountChange={setOrdCount}
-              onCancelled={(text, isErr) => showToast((isErr ? '✗ ' : '✓ ') + text)}
-            />
-          </div>
-        )}
-        {belowTab === 'assets' && (
-          <div className="trd-page">
-            <AssetsList creds={creds} clockOffset={clockOffset} filterToSymbols={[symBase, 'USDT']} onSell={sellSpot} />
-          </div>
-        )}
-      </div>
-
-      {!hasCreds && <div className="term-no-creds-hint">No Bybit API credentials saved — add them in Settings → Bybit.</div>}
 
       {/* AI Analyze drawer */}
       <div className={`cdet-ai-overlay ${aiOpen ? 'open' : ''}`} onClick={() => setAiOpen(false)} />
       <div className={`cdet-ai-drawer ${aiOpen ? 'open' : ''}`}>
         <div className="cdet-ai-drawer-hd">
-          <span className="cdet-ai-drawer-title">🤖 AI Analysis</span>
+          <span className="cdet-ai-drawer-title"><i className="fa-solid fa-wand-magic-sparkles" /> AI Analysis</span>
           <select className="cdet-ai-tf-sel" value={aiTf} onChange={(e) => setAiTf(e.target.value)}>
-            {AI_TF_OPTIONS.map((tf) => <option key={tf} value={tf}>{TF_LABELS[tf]}</option>)}
+            {AI_TF_OPTIONS.map((tf) => <option key={tf} value={tf}>{TF_LABELS[tf] || tf}</option>)}
           </select>
           <button type="button" className="cdet-ai-close-x" onClick={() => setAiOpen(false)}>✕</button>
         </div>
@@ -286,17 +171,14 @@ export default function CoinDetail() {
               </div>
               <div className="cdet-ai-reasoning"><div className="cdet-ai-reasoning-head">Reasoning</div>{ai.result.reasoning}</div>
               {ai.result.direction !== 'NEUTRAL' && ai.result.entry && ai.result.sl && (
-                <button type="button" className="cdet-ai-apply-btn" onClick={applyAiAndOpenForm}>⚡ Apply to Order Form</button>
+                <Link to={`/terminal?symbol=${symbol}`} className="cdet-ai-apply-btn" style={{ textAlign: 'center', textDecoration: 'none', display: 'block' }}>
+                  ⚡ Open Terminal to trade
+                </Link>
               )}
             </>
           )}
         </div>
       </div>
-
-      <ModifyPositionModal
-        open={!!modifyPosition} position={modifyPosition} category={category} creds={creds} clockOffset={clockOffset}
-        onClose={() => setModifyPosition(null)}
-      />
     </div>
   );
 }
