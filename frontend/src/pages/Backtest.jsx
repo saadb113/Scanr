@@ -5,11 +5,12 @@ import {
   ColorType, CrosshairMode, LineStyle, createSeriesMarkers,
 } from 'lightweight-charts';
 import { api } from '../api/client';
-import PremiumGate from '../components/PremiumGate';
+import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
 import StrategyBacktest from '../components/backtest/StrategyBacktest';
 import { fetchBinanceKlinesRange } from '../utils/bybit';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
+import useFocusTrap from '../utils/useFocusTrap';
 import {
   emaSeries, smaSeries, rsiSeries, macdSeries, atrSeries, bollingerSeries,
   stochasticSeries, adxSeries, supertrendSeries, ichimokuSeries, vwapSeries,
@@ -108,12 +109,29 @@ function resolveResume(session, candles, timeframe) {
 const REPLAY_CANDLE_CACHE = new Map();
 const REPLAY_CACHE_LIMIT = 18;
 
-async function fetchReplayCandles(symbol, startDate, timeframe) {
-  const cacheKey = `${symbol}|${String(startDate).slice(0, 10)}|${timeframe}`;
+const FX_REPLAY_SYMBOLS = ['EUR_USD', 'GBP_USD', 'USD_JPY', 'AUD_USD', 'USD_CAD', 'USD_CHF', 'NZD_USD', 'EUR_GBP', 'EUR_JPY', 'GBP_JPY', 'AUD_JPY', 'EUR_CHF', 'EUR_AUD', 'EUR_CAD', 'GBP_CHF', 'XAU_USD', 'XAG_USD'];
+const normalizeFxReplay = (v) => {
+  let s = String(v || '').toUpperCase().trim().replace(/^OANDA:/, '').replace(/[^A-Z0-9_]/g, '');
+  if (/^[A-Z]{6}$/.test(s)) s = `${s.slice(0, 3)}_${s.slice(3)}`;
+  return /^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(s) ? s : 'EUR_USD';
+};
+async function fetchReplayCandlesRange(symbol, timeframe, fromMs, toMs, assetClass = 'crypto', onPage) {
+  if (assetClass === 'forex') {
+    const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&from=${encodeURIComponent(new Date(fromMs).toISOString())}&to=${encodeURIComponent(new Date(toMs).toISOString())}&limit=20000`);
+    const rows = Array.isArray(res?.candles) ? res.candles : [];
+    onPage?.(rows.length);
+    return rows.map((c) => ({
+      time: Math.floor(Number(c.time) / 1000), open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close), volume: Number(c.volume) || 0,
+    })).filter((c) => Number.isFinite(c.time) && c.close > 0);
+  }
+  return fetchBinanceKlinesRange(symbol, timeframe, fromMs, toMs, onPage);
+}
+async function fetchReplayCandles(symbol, startDate, timeframe, assetClass = 'crypto') {
+  const cacheKey = `${assetClass}|${symbol}|${String(startDate).slice(0, 10)}|${timeframe}`;
   if (REPLAY_CANDLE_CACHE.has(cacheKey)) return REPLAY_CANDLE_CACHE.get(cacheKey);
   const sinceMs = new Date(startDate).getTime();
   if (Number.isNaN(sinceMs)) throw new Error('Pick a valid replay date.');
-  const candles = await fetchBinanceKlinesRange(symbol, timeframe, sinceMs);
+  const candles = await fetchReplayCandlesRange(symbol, timeframe, sinceMs, Date.now(), assetClass === 'forex' ? 'forex' : 'crypto');
   if (REPLAY_CANDLE_CACHE.size >= REPLAY_CACHE_LIMIT) {
     const oldest = REPLAY_CANDLE_CACHE.keys().next().value;
     REPLAY_CANDLE_CACHE.delete(oldest);
@@ -142,9 +160,17 @@ function fmtUsd(n, dec = 2) {
 }
 
 // Design's money() — plain grouped number + currency, no symbol.
-function money(value, dec = 2) {
+function money(value, dec = 2, cur = 'USDT') {
   const v = Number(value) || 0;
-  return `${v < 0 ? '−' : ''}${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })} USDT`;
+  return `${v < 0 ? '−' : ''}${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })} ${cur}`;
+}
+
+function currencyOf(session) {
+  return session?.assetClass === 'forex' ? 'USD' : 'USDT';
+}
+
+function venueLabelOf(session) {
+  return session?.assetClass === 'forex' ? 'Yahoo Finance · forex' : 'Binance';
 }
 
 function signed(n, dec = 2) {
@@ -238,7 +264,7 @@ function MiniEquity({ points, up }) {
         const y = rect.height - pad - ((v - min) / ((max - min) || 1)) * (rect.height - pad * 2);
         if (!i) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
-      ctx.strokeStyle = up ? '#8b7cff' : '#f4495f';
+      ctx.strokeStyle = up ? '#2b7fff' : '#f4495f';
       ctx.lineWidth = 1.7;
       ctx.stroke();
     };
@@ -253,32 +279,50 @@ function MiniEquity({ points, up }) {
 // ═══════════════════════════════════════════════════════════════════════
 //  Create wizard — 3 steps, ported from design-v2/backtesting.html
 // ═══════════════════════════════════════════════════════════════════════
-function emptyConfig() {
+function emptyConfig(isForex = false) {
   return {
     name: '',
-    symbol: 'BTCUSDT',
+    symbol: isForex ? 'EUR_USD' : 'BTCUSDT',
     timeframe: '',
     startDate: isoDaysAgo(90),
     balance: '10000',
     virtual: true,
+    assetClass: isForex ? 'forex' : 'crypto',
   };
 }
 
 function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBacktest }) {
+  const { activeMode } = useAuth();
+  const isForex = activeMode === 'forex';
+  const [fxSymbols, setFxSymbols] = useState(FX_REPLAY_SYMBOLS);
   const [step, setStep] = useState(1);
   const [mode, setMode] = useState('');
-  const [cfg, setCfg] = useState(emptyConfig);
+  const [cfg, setCfg] = useState(() => emptyConfig(isForex));
   const [error, setError] = useState('');
+  const modalRef = useRef(null);
+  // Keep Tab / Shift+Tab inside the wizard and hand focus back to the opener.
+  useFocusTrap(modalRef, open);
+
+  useEffect(() => {
+    if (!open || !isForex) return undefined;
+    let cancelled = false;
+    api.get('/api/instruments?assetClass=forex').then((d) => {
+      if (cancelled) return;
+      const list = (d?.instruments || []).map((i) => i.symbol).filter(Boolean);
+      if (list.length) setFxSymbols(list);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [open, isForex]);
 
   useEffect(() => {
     if (!open) return;
     setStep(1);
     setMode('');
-    setCfg(emptyConfig());
+    setCfg(emptyConfig(isForex));
     setError('');
     document.body.classList.add('bt-modal-open');
     return () => document.body.classList.remove('bt-modal-open');
-  }, [open]);
+  }, [open, isForex]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -286,6 +330,20 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  // Move focus into the wizard on open and follow the active step, so
+  // keyboard and screen-reader users are not left behind on the page.
+  useEffect(() => {
+    if (!open) return;
+    const root = modalRef.current;
+    if (!root) return;
+    const target = step === 1
+      ? root.querySelector('.bt-mode-option')
+      : step === 2
+        ? root.querySelector('.bt-form-grid input.input')
+        : root.querySelector('.bt-modal-foot .btn-primary');
+    target?.focus();
+  }, [open, step]);
 
   function set(patch) {
     setCfg((prev) => ({ ...prev, ...patch }));
@@ -299,9 +357,9 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
     const start = new Date(`${cfg.startDate}T00:00:00`).getTime();
     if (Number.isNaN(start)) return 'That start date is not valid.';
     if (start > Date.now()) return 'The start date has to be in the past.';
-    if (cfg.startDate < EARLIEST_REPLAY) return `Binance futures candles only go back to ${fmtDate(EARLIEST_REPLAY)}. Pick a later date.`;
+    if (cfg.startDate < EARLIEST_REPLAY) return `${isForex ? 'Forex' : 'Binance futures'} candles only go back to ${fmtDate(EARLIEST_REPLAY)}. Pick a later date.`;
     const balance = Number(cfg.balance);
-    if (!Number.isFinite(balance) || balance < 100) return 'Starting virtual balance must be at least 100 USDT.';
+    if (!Number.isFinite(balance) || balance < 100) return `Starting virtual balance must be at least 100 ${isForex ? '(account currency)' : 'USDT'}.`;
     if (!cfg.virtual) return 'Confirm that this session uses virtual funds only before continuing.';
     return '';
   }
@@ -324,10 +382,10 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
   const reviewRows = [
     ['Mode', 'Manual replay'],
     ['Session', cfg.name || '—'],
-    ['Pair / market', `${cfg.symbol} · USDT perpetual · Binance`],
+    ['Pair / market', isForex ? `${cfg.symbol.replace('_', '/')} · forex · Yahoo Finance` : `${cfg.symbol} · USDT perpetual · Binance`],
     ['Timeframe', cfg.timeframe || 'Choose in session'],
     ['Historical start', fmtDate(cfg.startDate)],
-    ['Starting virtual balance', money(Number(cfg.balance) || 0)],
+    ['Starting virtual balance', isForex ? `${money(Number(cfg.balance) || 0)} (account currency)` : money(Number(cfg.balance) || 0)],
   ];
 
   return (
@@ -336,7 +394,7 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
       aria-hidden={open ? 'false' : 'true'}
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
-      <section className="bt-modal bt-create-modal" role="dialog" aria-modal="true" aria-labelledby="createTitle">
+      <section className="bt-modal bt-create-modal" ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="createTitle">
         <div className="bt-modal-head">
           <div>
             <span className="bt-eyebrow">SESSION SETUP</span>
@@ -402,20 +460,20 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
                 <label className="field">
                   <span className="field-label">Trading pair</span>
                   <select className="select" value={cfg.symbol} onChange={(e) => set({ symbol: e.target.value })}>
-                    {FUTURES_UNIVERSE.map((s) => <option key={s} value={s}>{s}</option>)}
+                    {(isForex ? fxSymbols : FUTURES_UNIVERSE).map((s) => <option key={s} value={s}>{isForex ? s.replace('_', '/') : s}</option>)}
                   </select>
                 </label>
                 <label className="field">
                   <span className="field-label">Market source</span>
-                  <select className="select" value="binance" disabled>
-                    <option value="binance">Binance · USDT-M futures</option>
+                  <select className="select" value={isForex ? 'yahoo' : 'binance'} disabled>
+                    <option value={isForex ? 'yahoo' : 'binance'}>{isForex ? 'Yahoo Finance · forex / metals (free)' : 'Binance · USDT-M futures'}</option>
                   </select>
                 </label>
                 <label className="field">
                   <span className="field-label">Timeframe <span className="text-tertiary">(optional)</span></span>
                   <select className="select" value={cfg.timeframe} onChange={(e) => set({ timeframe: e.target.value })}>
                     <option value="">Choose in session</option>
-                    {TIMEFRAMES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+                    {TIMEFRAMES.filter((t) => !isForex || t.value !== '3m').map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
                   </select>
                 </label>
                 <label className="field">
@@ -440,7 +498,7 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
                       className="input input-mono" type="number" min="100" step="100" value={cfg.balance}
                       onChange={(e) => set({ balance: e.target.value })}
                     />
-                    <span>USDT</span>
+                    <span>{isForex ? 'acct ccy' : 'USDT'}</span>
                   </div>
                 </label>
               </div>
@@ -448,8 +506,9 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
               <div className="bt-data-availability">
                 <i className="fa-solid fa-database" />
                 <span>
-                  Candles are streamed from Binance from <strong>{fmtDate(cfg.startDate)}</strong> to now,
-                  so the replay always ends on the latest available bar.
+                  {isForex
+                    ? <>Forex candles are streamed from Yahoo Finance from <strong>{fmtDate(cfg.startDate)}</strong> to now; weekend/session gaps are preserved. Intraday timeframes cover roughly the last 60 days.</>
+                    : <>Candles are streamed from Binance from <strong>{fmtDate(cfg.startDate)}</strong> to now, so the replay always ends on the latest available bar.</>}
                 </span>
               </div>
 
@@ -499,7 +558,13 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
             {step === 3 && (
               <button
                 type="button" className="btn btn-primary btn-sm" disabled={busy}
-                onClick={() => onCreate({ ...cfg, name: cfg.name.trim() || `${cfg.symbol} manual replay`, balance: Number(cfg.balance) })}
+                onClick={() => onCreate({
+                  ...cfg,
+                  symbol: isForex ? normalizeFxReplay(cfg.symbol) : cfg.symbol,
+                  name: cfg.name.trim() || `${isForex ? cfg.symbol.replace('_', '/') : cfg.symbol} manual replay`,
+                  balance: Number(cfg.balance),
+                  assetClass: isForex ? 'forex' : 'crypto',
+                })}
               >
                 {busy
                   ? <><i className="fa-solid fa-circle-notch fa-spin" /> Preparing replay…</>
@@ -517,8 +582,11 @@ function CreateWizard({ open, onClose, onCreate, busy, serverError, onStrategyBa
 //  Session library — the backtesting landing page
 // ═══════════════════════════════════════════════════════════════════════
 function Landing({ onViewSession, onCreate, creating, createError, onClearCreateError, onStrategyBacktest }) {
+  const { activeMode } = useAuth();
+  const isForex = activeMode === 'forex';
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [q, setQ] = useState('');
   const [filterMode, setFilterMode] = useState('all');
   const [filterStatus, setFilterStatus] = useState('all');
@@ -533,6 +601,10 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
   const [compareOpen, setCompareOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
+  const actionInputRef = useRef(null);
+  const actionConfirmRef = useRef(null);
+  const actionModalRef = useRef(null);
+  const compareModalRef = useRef(null);
 
   const notify = useCallback((msg) => {
     setToast(msg);
@@ -543,12 +615,17 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
 
   const loadSessions = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const d = await api.get('/api/backtest');
-      if (d.ok) setSessions(d.sessions || []);
-    } catch { /* the list is best-effort */ }
+      if (d.ok) setSessions((d.sessions || []).filter((s) => (s.assetClass === 'forex') === isForex));
+    } catch (e) {
+      // Keep this separate from the empty state: "could not load" is not the
+      // same thing as "you have no sessions yet".
+      setLoadError(e?.message || 'Could not load your sessions.');
+    }
     setLoading(false);
-  }, []);
+  }, [isForex]);
   useEffect(() => { loadSessions(); }, [loadSessions]);
 
   const pairs = useMemo(() => [...new Set(sessions.map((s) => s.symbol))].sort(), [sessions]);
@@ -613,6 +690,28 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
     return () => window.removeEventListener('keydown', onKey);
   }, [compareOpen]);
 
+  // Rename / delete dialog: Esc closes it, and focus moves into the dialog
+  // when it opens (the modal stays mounted, so autoFocus alone never fired).
+  const actionKind = action?.kind || '';
+  const actionSessionId = action?.session?._id || '';
+  useEffect(() => {
+    if (!actionKind) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setAction(null); };
+    window.addEventListener('keydown', onKey);
+    if (actionKind === 'rename') {
+      actionInputRef.current?.focus();
+      actionInputRef.current?.select();
+    } else {
+      actionConfirmRef.current?.focus();
+    }
+    return () => window.removeEventListener('keydown', onKey);
+  }, [actionKind, actionSessionId]);
+
+  // Tab / Shift+Tab stay inside the open dialog; closing hands focus back to
+  // the button that opened it (Compare selected / Rename / Delete …).
+  useFocusTrap(compareModalRef, compareOpen && compareSessions.length >= 2);
+  useFocusTrap(actionModalRef, Boolean(actionKind));
+
   function openWizard() {
     onClearCreateError?.();
     setWizardOpen(true);
@@ -659,6 +758,9 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         timeframe: session.timeframe,
         startDate: session.startDate,
         startBalance: session.startBalance,
+        // Keep the market class: without it a forex replay was duplicated as a
+        // crypto session (and landed in the other mode's list).
+        assetClass: session.assetClass === 'forex' || session.venue === 'oanda' ? 'forex' : 'crypto',
       });
       if (!d.ok) throw new Error(d.error || 'Duplicate failed');
       notify('Session duplicated.');
@@ -685,7 +787,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         <article className="bt-summary-card">
           <span><i className="fa-solid fa-layer-group" /> Total sessions</span>
           <strong>{sessions.length}</strong>
-          <small>Across both modes</small>
+          <small>{isForex ? 'In forex mode' : 'In crypto mode'}</small>
         </article>
         <article className="bt-summary-card">
           <span><i className="fa-solid fa-circle-check" /> Completed</span>
@@ -700,7 +802,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         <article className="bt-summary-card">
           <span><i className="fa-solid fa-chart-line" /> Aggregate P&amp;L</span>
           <strong className={stats.pnl >= 0 ? 'positive' : 'negative'}>{signed(stats.pnl)}</strong>
-          <small>All closed sessions · USDT</small>
+          <small>All closed sessions · {isForex ? 'USD' : 'USDT'}</small>
         </article>
       </section>
 
@@ -712,7 +814,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
           </div>
           <div className="bt-sessions-head-right">
             <div className="bt-session-count">
-              {loading ? 'Loading…' : `${visible.length} of ${sessions.length} sessions`}
+              {loading ? 'Loading…' : loadError && sessions.length === 0 ? 'Sessions unavailable' : `${visible.length} of ${sessions.length} sessions`}
             </div>
             {!loading && sessions.length > 1 && (
               <button
@@ -779,6 +881,15 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
 
         {loading ? (
           <div className="bt-empty-state"><span><i className="fa-solid fa-circle-notch fa-spin" /></span><h3>Loading sessions…</h3></div>
+        ) : loadError && sessions.length === 0 ? (
+          <div className="bt-empty-state bt-error-state" role="alert">
+            <span><i className="fa-solid fa-triangle-exclamation" /></span>
+            <h3>Couldn’t load your sessions</h3>
+            <p>{loadError} Nothing was lost — your replays are still saved on your account.</p>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={loadSessions}>
+              <i className="fa-solid fa-rotate-right" /> Try again
+            </button>
+          </div>
         ) : sessions.length === 0 ? (
           <div className="bt-empty-state">
             <span><i className="fa-solid fa-flask" /></span>
@@ -820,7 +931,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
                     </div>
                     <h3>{sessionTitle(s)}</h3>
                     <div className="bt-card-market">
-                      <strong>{s.symbol}</strong><span>·</span><span>Binance</span><span>·</span><span>{s.timeframe}</span>
+                      <strong>{s.symbol}</strong><span>·</span><span>{s.assetClass === 'forex' ? 'Yahoo Finance' : 'Binance'}</span><span>·</span><span>{s.timeframe}</span>
                     </div>
                     <div className="bt-card-detail-grid">
                       <div className="bt-card-detail">
@@ -829,16 +940,16 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
                       </div>
                       <div className="bt-card-detail">
                         <span>Balance · virtual</span>
-                        <strong>{money(s.currentEquity ?? s.startBalance)}</strong>
+                        <strong>{money(s.currentEquity ?? s.startBalance, 2, currencyOf(s))}</strong>
                       </div>
                       <div className="bt-card-detail">
                         <span>Net P&amp;L · {s.tradeCount || 0} trades</span>
-                        <strong className={net >= 0 ? 'positive' : 'negative'}>{signed(net)} USDT</strong>
+                        <strong className={net >= 0 ? 'positive' : 'negative'}>{signed(net)} {currencyOf(s)}</strong>
                       </div>
                       <div className="bt-card-detail">
                         <span>ROI · win rate</span>
                         <strong className={roi >= 0 ? 'positive' : 'negative'}>
-                          {roi >= 0 ? '+' : ''}{roi.toFixed(2)}% <span style={{ color: 'var(--text-disabled)' }}>· {won == null ? '—' : `${won}%`}</span>
+                          {roi >= 0 ? '+' : ''}{roi.toFixed(2)}% <span style={{ color: 'var(--text-tertiary)' }}>· {won == null ? '—' : `${won}%`}</span>
                         </strong>
                       </div>
                     </div>
@@ -876,7 +987,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
       </section>
 
       <p className="bt-footnote">
-        <i className="fa-solid fa-circle-info" /> All activity here is simulated. Historical candles come from Binance and no live order is ever placed.
+        <i className="fa-solid fa-circle-info" /> All activity here is simulated. Historical candles come from {isForex ? 'Yahoo Finance' : 'Binance'} and no live order is ever placed.
       </p>
 
       <CreateWizard
@@ -903,7 +1014,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
           { label: 'Started', value: (s) => fmtDate(s.startDate) },
           { label: 'Starting balance', value: (s) => money(s.startBalance), mono: true },
           { label: 'Current equity', value: (s) => money(s.currentEquity ?? s.startBalance), mono: true },
-          { label: 'Net P&L', value: (s) => `${signed(s.totalPnl || 0)} USDT`, tone: (s) => ((s.totalPnl || 0) >= 0 ? 'positive' : 'negative'), best: (s) => (s.totalPnl || 0) === bestPnl && compareSessions.length > 1 },
+          { label: 'Net P&L', value: (s) => `${signed(s.totalPnl || 0)} ${currencyOf(s)}`, tone: (s) => ((s.totalPnl || 0) >= 0 ? 'positive' : 'negative'), best: (s) => (s.totalPnl || 0) === bestPnl && compareSessions.length > 1 },
           { label: 'ROI', value: (s) => `${sessionRoi(s) >= 0 ? '+' : ''}${sessionRoi(s).toFixed(2)}%`, tone: (s) => (sessionRoi(s) >= 0 ? 'positive' : 'negative'), best: (s) => sessionRoi(s) === bestRoi && compareSessions.length > 1 },
           { label: 'Win rate', value: (s) => { const r = sessionWinRate(s); return r == null ? '—' : `${r}%`; }, best: (s) => bestWin != null && sessionWinRate(s) === bestWin && compareSessions.length > 1 },
           { label: 'Trades closed', value: (s) => String(s.tradeCount || 0), mono: true },
@@ -911,13 +1022,13 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         ];
         return (
           <div className="bt-modal-backdrop open" onClick={(e) => { if (e.target === e.currentTarget) setCompareOpen(false); }}>
-            <section className="bt-modal bt-compare-modal" role="dialog" aria-modal="true" aria-label="Compare backtest sessions">
+            <section className="bt-modal bt-compare-modal" ref={compareModalRef} role="dialog" aria-modal="true" aria-label="Compare backtest sessions">
               <div className="bt-modal-head">
                 <div>
                   <h2>Compare sessions</h2>
                   <p className="bt-compare-sub">Side-by-side results for {compareSessions.length} simulations · best value in each row is highlighted</p>
                 </div>
-                <button type="button" className="bt-icon-btn" onClick={() => setCompareOpen(false)} aria-label="Close comparison">
+                <button type="button" className="bt-icon-btn" onClick={() => setCompareOpen(false)} aria-label="Close comparison" autoFocus>
                   <i className="fa-solid fa-xmark" />
                 </button>
               </div>
@@ -950,7 +1061,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
                 </table>
               </div>
               <div className="bt-modal-foot">
-                <span className="bt-compare-hint"><i className="fa-solid fa-circle-info" /> All figures are simulated · USDT</span>
+                <span className="bt-compare-hint"><i className="fa-solid fa-circle-info" /> All figures are simulated · {isForex ? 'USD' : 'USDT'}</span>
                 <div>
                   <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setCompareOpen(false); setCompareIds([]); }}>Clear selection</button>
                   <button type="button" className="btn btn-primary btn-sm" onClick={() => setCompareOpen(false)}>Done</button>
@@ -967,9 +1078,9 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
         aria-hidden={action ? 'false' : 'true'}
         onClick={(e) => { if (e.target === e.currentTarget) setAction(null); }}
       >
-        <section className="bt-modal bt-action-modal" role="dialog" aria-modal="true">
+        <section className="bt-modal bt-action-modal" ref={actionModalRef} role="dialog" aria-modal="true" aria-labelledby="btActionTitle">
           <div className="bt-modal-head">
-            <h2>{action?.kind === 'delete' ? 'Delete session?' : 'Rename session'}</h2>
+            <h2 id="btActionTitle">{action?.kind === 'delete' ? 'Delete session?' : 'Rename session'}</h2>
             <button type="button" className="bt-icon-btn" onClick={() => setAction(null)} aria-label="Close">
               <i className="fa-solid fa-xmark" />
             </button>
@@ -986,7 +1097,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
                 <label className="field">
                   <span className="field-label">Session name</span>
                   <input
-                    className="input" maxLength={60} autoFocus value={action?.value || ''}
+                    className="input" maxLength={60} ref={actionInputRef} value={action?.value || ''}
                     onChange={(e) => setAction((prev) => ({ ...prev, value: e.target.value }))}
                   />
                 </label>
@@ -997,6 +1108,7 @@ function Landing({ onViewSession, onCreate, creating, createError, onClearCreate
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAction(null)}>Cancel</button>
             <button
               type="button"
+              ref={actionConfirmRef}
               className={`btn btn-sm ${action?.kind === 'delete' ? 'btn-danger' : 'btn-primary'}`}
               disabled={actionBusy}
               onClick={confirmAction}
@@ -1057,7 +1169,7 @@ function buildDailyBuckets(trades) {
     });
 }
 
-function PerformanceBars({ data, emptyText }) {
+function PerformanceBars({ data, emptyText, unit = 'USDT' }) {
   if (!data.length) return <div className="bts-empty-chart">{emptyText}</div>;
   const max = Math.max(...data.map((item) => Math.abs(item.value)), 1);
   return (
@@ -1065,7 +1177,7 @@ function PerformanceBars({ data, emptyText }) {
       {data.map((item) => {
         const height = Math.max(3, (Math.abs(item.value) / max) * 46);
         return (
-          <div className="bts-bar-col" key={item.key} title={`${item.label}: ${signed(item.value)} USDT`}>
+          <div className="bts-bar-col" key={item.key} title={`${item.label}: ${signed(item.value)} ${unit}`}>
             <span className="bts-bar-value">{item.value ? signed(item.value, 0) : ''}</span>
             <div className="bts-bar-track">
               <div
@@ -1083,6 +1195,7 @@ function PerformanceBars({ data, emptyText }) {
 
 function SessionDetail({ session, onBack, onOpenChart, opening }) {
   const trades = session.trades || [];
+  const unit = currencyOf(session);
   const status = sessionStatus(session);
 
   const closedTrades = useMemo(
@@ -1130,7 +1243,7 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
   const lastTrade = closedTrades[0] || null;
 
   const statCards = [
-    { label: 'Total P&L', value: `${signed(metrics.totalPnl)} USDT`, tone: metrics.totalPnl >= 0 ? 'pos' : 'neg' },
+    { label: 'Total P&L', value: `${signed(metrics.totalPnl)} ${unit}`, tone: metrics.totalPnl >= 0 ? 'pos' : 'neg' },
     { label: 'Win rate', value: `${metrics.winRate.toFixed(1)}%` },
     { label: 'Risk / reward', value: metrics.riskReward === Infinity ? '∞' : metrics.riskReward.toFixed(2) },
     { label: 'Wins', value: metrics.wins, tone: 'pos' },
@@ -1162,7 +1275,7 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
         <div>
           <span className="bts-eyebrow">SESSION SUMMARY</span>
           <h1>{sessionTitle(session)}</h1>
-          <p>{session.symbol} · Binance USDT-M futures · {session.timeframe} · Historical from {fmtDate(session.startDate)}</p>
+          <p>{session.symbol} · {session.assetClass === 'forex' ? 'Yahoo Finance · forex / metals' : 'Binance USDT-M futures'} · {session.timeframe} · Historical from {fmtDate(session.startDate)}</p>
         </div>
       </div>
 
@@ -1170,7 +1283,7 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
         <section className="bts-card bts-session-card">
           <span className="bts-eyebrow">MANUAL REPLAY</span>
           <h2>{sessionTitle(session)}</h2>
-          <div className="bts-meta-line">{session.symbol} · Binance · {session.timeframe}</div>
+          <div className="bts-meta-line">{session.symbol} · {session.assetClass === 'forex' ? 'Yahoo Finance' : 'Binance'} · {session.timeframe}</div>
           <div className="bts-meta-line">Started {fmtDate(session.startDate)}</div>
           <div className="bts-meta-line">
             {lastTrade ? `Last trade ${fmtTime(lastTrade.exitTime)}` : 'No closed trades yet'}
@@ -1180,11 +1293,11 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
 
         <section className="bts-card bts-balance-card">
           <span className="bts-label">Account balance</span>
-          <strong className="bts-balance-value">{money(balance)}</strong>
-          <div className="bts-balance-sub">Starting balance <strong>{money(session.startBalance)}</strong></div>
+          <strong className="bts-balance-value">{money(balance, 2, unit)}</strong>
+          <div className="bts-balance-sub">Starting balance <strong>{money(session.startBalance, 2, unit)}</strong></div>
           <div className="bts-balance-sub">
             Total P&L
-            <strong className={metrics.totalPnl >= 0 ? 'pos' : 'neg'}>{signed(metrics.totalPnl)} USDT</strong>
+            <strong className={metrics.totalPnl >= 0 ? 'pos' : 'neg'}>{signed(metrics.totalPnl)} {unit}</strong>
           </div>
           <div className="bts-balance-sub">
             ROI
@@ -1195,7 +1308,7 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
         <section className="bts-card bts-details-card">
           <span className="bts-label">Session details</span>
           <div className="bts-detail-row"><span>Mode</span><strong>Manual replay</strong></div>
-          <div className="bts-detail-row"><span>Market</span><strong>Binance USDT-M</strong></div>
+          <div className="bts-detail-row"><span>Market</span><strong>{session.assetClass === 'forex' ? 'Yahoo Finance · forex' : 'Binance USDT-M'}</strong></div>
           <div className="bts-detail-row"><span>Timeframe</span><strong>{session.timeframe}</strong></div>
           <div className="bts-detail-row"><span>Closed trades</span><strong>{metrics.total}</strong></div>
           <div className="bts-detail-row"><span>Win rate</span><strong>{metrics.winRate.toFixed(1)}%</strong></div>
@@ -1207,17 +1320,17 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
           <div className="bts-card-head"><h3>Equity</h3><span>{metrics.total} closed trades</span></div>
           <EquityCurve points={equityPoints} />
           <div className="bts-equity-meta">
-            <span>Start <strong>{money(equityPoints[0])}</strong></span>
-            <span>Now <strong className={balance >= equityPoints[0] ? 'pos' : 'neg'}>{money(balance)}</strong></span>
+            <span>Start <strong>{money(equityPoints[0], 2, unit)}</strong></span>
+            <span>Now <strong className={balance >= equityPoints[0] ? 'pos' : 'neg'}>{money(balance, 2, unit)}</strong></span>
           </div>
         </section>
         <section className="bts-card">
           <div className="bts-card-head"><h3>Monthly performance</h3></div>
-          <PerformanceBars data={monthly} emptyText="No closed trades yet." />
+          <PerformanceBars data={monthly} emptyText="No closed trades yet." unit={unit} />
         </section>
         <section className="bts-card">
           <div className="bts-card-head"><h3>Daily performance</h3></div>
-          <PerformanceBars data={daily} emptyText="No closed trades yet." />
+          <PerformanceBars data={daily} emptyText="No closed trades yet." unit={unit} />
         </section>
       </div>
 
@@ -1256,7 +1369,7 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
                     <td className={trade.direction === 'long' ? 'bts-long' : 'bts-short'}>{trade.direction.toUpperCase()}</td>
                     <td>{fmtPrice(trade.entryPrice)}</td>
                     <td>{fmtPrice(trade.exitPrice)}</td>
-                    <td>{Number(trade.size || 0).toFixed(4)}</td>
+                    <td>{session.assetClass === 'forex' ? `${Number(trade.size || 0).toFixed(2)} lots` : Number(trade.size || 0).toFixed(4)}</td>
                     <td className={trade.pnl >= 0 ? 'pos' : 'neg'}>{signed(trade.pnl)}</td>
                     <td>{trade.rMultiple != null ? `${trade.rMultiple >= 0 ? '+' : ''}${trade.rMultiple.toFixed(2)}` : '—'}</td>
                     <td className={result === 'Win' ? 'pos' : result === 'Loss' ? 'neg' : ''}>{result}</td>
@@ -1284,27 +1397,27 @@ const INDICATOR_DEFS = {
   volume: { label: 'Volume', short: 'Volume', group: 'Volume', color: '#64748b' },
 
   ema20: { label: 'EMA 20', short: 'EMA 20', group: 'Overlays', color: '#f59e0b' },
-  ema50: { label: 'EMA 50', short: 'EMA 50', group: 'Overlays', color: '#4f8cff' },
-  ema200: { label: 'EMA 200', short: 'EMA 200', group: 'Overlays', color: '#a78bfa' },
+  ema50: { label: 'EMA 50', short: 'EMA 50', group: 'Overlays', color: '#2b7fff' },
+  ema200: { label: 'EMA 200', short: 'EMA 200', group: 'Overlays', color: '#5598ff' },
   sma20: { label: 'SMA 20', short: 'SMA 20', group: 'Overlays', color: '#22c55e' },
   sma50: { label: 'SMA 50', short: 'SMA 50', group: 'Overlays', color: '#fb923c' },
   vwap: { label: 'VWAP (rolling 20)', short: 'VWAP', group: 'Overlays', color: '#14b8a6' },
-  bb20: { label: 'Bollinger Bands 20, 2', short: 'BB 20', group: 'Overlays', color: '#38bdf8' },
+  bb20: { label: 'Bollinger Bands 20, 2', short: 'BB 20', group: 'Overlays', color: '#2b7fff' },
   supertrend: { label: 'Supertrend 10, 3', short: 'Supertrend', group: 'Overlays', color: '#22c585' },
   ichimoku: { label: 'Ichimoku Cloud 9, 26, 52', short: 'Ichimoku', group: 'Overlays', color: '#f59e0b' },
   psar: { label: 'Parabolic SAR 0.02, 0.2', short: 'PSAR', group: 'Overlays', color: '#f0b90b' },
 
-  rsi: { label: 'RSI 14', short: 'RSI', group: 'Oscillators', pane: 'osc', color: '#c084fc', guides: [70, 30] },
-  macd: { label: 'MACD 12, 26, 9', short: 'MACD', group: 'Oscillators', pane: 'osc', color: '#4f8cff' },
+  rsi: { label: 'RSI 14', short: 'RSI', group: 'Oscillators', pane: 'osc', color: '#5598ff', guides: [70, 30] },
+  macd: { label: 'MACD 12, 26, 9', short: 'MACD', group: 'Oscillators', pane: 'osc', color: '#2b7fff' },
   atr: { label: 'ATR 14', short: 'ATR', group: 'Oscillators', pane: 'osc', color: '#f59e0b' },
-  stochastic: { label: 'Stochastic 14, 3', short: 'Stoch', group: 'Oscillators', pane: 'osc', color: '#4f8cff', guides: [80, 20] },
+  stochastic: { label: 'Stochastic 14, 3', short: 'Stoch', group: 'Oscillators', pane: 'osc', color: '#2b7fff', guides: [80, 20] },
   adx: { label: 'ADX 14', short: 'ADX', group: 'Oscillators', pane: 'osc', color: '#f0b90b', guides: [25] },
   dmi: { label: 'DMI (+DI / −DI) 14', short: 'DMI', group: 'Oscillators', pane: 'osc', color: '#22c585' },
-  stochRsi: { label: 'Stochastic RSI 14, 14', short: 'StochRSI', group: 'Oscillators', pane: 'osc', color: '#c084fc', guides: [80, 20] },
-  cci: { label: 'CCI 20', short: 'CCI', group: 'Oscillators', pane: 'osc', color: '#38bdf8', guides: [100, -100] },
+  stochRsi: { label: 'Stochastic RSI 14, 14', short: 'StochRSI', group: 'Oscillators', pane: 'osc', color: '#5598ff', guides: [80, 20] },
+  cci: { label: 'CCI 20', short: 'CCI', group: 'Oscillators', pane: 'osc', color: '#2b7fff', guides: [100, -100] },
   williamsR: { label: 'Williams %R 14', short: 'W%R', group: 'Oscillators', pane: 'osc', color: '#fb923c', guides: [-20, -80] },
   mfi: { label: 'MFI 14', short: 'MFI', group: 'Oscillators', pane: 'osc', color: '#22c585', guides: [80, 20] },
-  obv: { label: 'OBV + EMA 20', short: 'OBV', group: 'Oscillators', pane: 'osc', color: '#38bdf8' },
+  obv: { label: 'OBV + EMA 20', short: 'OBV', group: 'Oscillators', pane: 'osc', color: '#2b7fff' },
   volumeRatio: { label: 'Volume ratio (20)', short: 'Vol ×', group: 'Oscillators', pane: 'osc', color: '#f59e0b', guides: [1] },
 };
 const INDICATOR_GROUPS = ['Overlays', 'Oscillators', 'Volume'];
@@ -1320,8 +1433,8 @@ function indicatorSpecs(id, candles) {
 
   switch (id) {
     case 'ema20': return [line('ema20', '#f59e0b', emaSeries(closes, 20))];
-    case 'ema50': return [line('ema50', '#4f8cff', emaSeries(closes, 50))];
-    case 'ema200': return [line('ema200', '#a78bfa', emaSeries(closes, 200))];
+    case 'ema50': return [line('ema50', '#2b7fff', emaSeries(closes, 50))];
+    case 'ema200': return [line('ema200', '#5598ff', emaSeries(closes, 200))];
     case 'sma20': return [line('sma20', '#22c55e', smaSeries(closes, 20))];
     case 'sma50': return [line('sma50', '#fb923c', smaSeries(closes, 50))];
     case 'vwap': return [line('vwap', '#14b8a6', vwapSeries(candles, 20))];
@@ -1329,9 +1442,9 @@ function indicatorSpecs(id, candles) {
     case 'bb20': {
       const bands = bollingerSeries(closes, 20, 2);
       return [
-        line('bb20:upper', 'rgba(56,189,248,0.75)', bands.upper, { width: 1, style: LineStyle.Dashed }),
-        line('bb20:middle', '#38bdf8', bands.middle),
-        line('bb20:lower', 'rgba(56,189,248,0.75)', bands.lower, { width: 1, style: LineStyle.Dashed }),
+        line('bb20:upper', 'rgba(43, 127, 255, 0.75)', bands.upper, { width: 1, style: LineStyle.Dashed }),
+        line('bb20:middle', '#2b7fff', bands.middle),
+        line('bb20:lower', 'rgba(43, 127, 255, 0.75)', bands.lower, { width: 1, style: LineStyle.Dashed }),
       ];
     }
 
@@ -1353,7 +1466,7 @@ function indicatorSpecs(id, candles) {
       const cloud = ichimokuSeries(candles, 9, 26, 52);
       return [
         line('ichimoku:tenkan', '#f59e0b', cloud.tenkan, { width: 1 }),
-        line('ichimoku:kijun', '#4f8cff', cloud.kijun, { width: 1 }),
+        line('ichimoku:kijun', '#2b7fff', cloud.kijun, { width: 1 }),
         line('ichimoku:senkouA', 'rgba(34,197,133,0.85)', cloud.senkouA, { width: 1, style: LineStyle.Dotted }),
         line('ichimoku:senkouB', 'rgba(244,73,95,0.85)', cloud.senkouB, { width: 1, style: LineStyle.Dotted }),
       ];
@@ -1371,7 +1484,7 @@ function indicatorSpecs(id, candles) {
       }];
     }
 
-    case 'rsi': return [line('rsi', '#c084fc', rsiSeries(closes, 14))];
+    case 'rsi': return [line('rsi', '#5598ff', rsiSeries(closes, 14))];
     case 'atr': return [line('atr', '#f59e0b', atrSeries(candles, 14))];
 
     case 'macd': {
@@ -1386,7 +1499,7 @@ function indicatorSpecs(id, candles) {
               : { time: c.time, value: macd.hist[i], color: macd.hist[i] >= 0 ? 'rgba(34,197,133,0.55)' : 'rgba(244,73,95,0.55)' }
           )),
         },
-        line('macd:line', '#4f8cff', macd.macd, { width: 2 }),
+        line('macd:line', '#2b7fff', macd.macd, { width: 2 }),
         line('macd:signal', '#f59e0b', macd.signal, { width: 1, style: LineStyle.Dashed }),
       ];
     }
@@ -1394,7 +1507,7 @@ function indicatorSpecs(id, candles) {
     case 'stochastic': {
       const stoch = stochasticSeries(candles, 14, 3);
       return [
-        line('stochastic:k', '#4f8cff', stoch.k),
+        line('stochastic:k', '#2b7fff', stoch.k),
         line('stochastic:d', '#f59e0b', stoch.d, { width: 1, style: LineStyle.Dashed }),
       ];
     }
@@ -1415,19 +1528,19 @@ function indicatorSpecs(id, candles) {
     case 'stochRsi': {
       const stoch = stochRsiSeries(candles, 14, 14, 3, 3);
       return [
-        line('stochRsi:k', '#c084fc', stoch.k),
+        line('stochRsi:k', '#5598ff', stoch.k),
         line('stochRsi:d', '#f59e0b', stoch.d, { width: 1, style: LineStyle.Dashed }),
       ];
     }
 
-    case 'cci': return [line('cci', '#38bdf8', cciSeries(candles, 20))];
+    case 'cci': return [line('cci', '#2b7fff', cciSeries(candles, 20))];
     case 'williamsR': return [line('williamsR', '#fb923c', williamsRSeries(candles, 14))];
     case 'mfi': return [line('mfi', '#22c585', mfiSeries(candles, 14))];
 
     case 'obv': {
       const obv = obvSeries(candles, 20);
       return [
-        line('obv', '#38bdf8', obv.obv),
+        line('obv', '#2b7fff', obv.obv),
         line('obv:ema', '#f59e0b', obv.ema, { width: 1, style: LineStyle.Dashed }),
       ];
     }
@@ -1496,7 +1609,7 @@ function fmtVolume(value) {
 // ═══════════════════════════════════════════════════════════════════════
 function PositionLevelHandles({
   position, lastPrice, seriesRef, containerRef, priceLinesRef,
-  onCommit, onAddBracket, onRemoveBracket, onClose,
+  onCommit, onAddBracket, onRemoveBracket, onClose, fxInfo = null,
 }) {
   const entryRef = useRef(null);
   const slRef = useRef(null);
@@ -1508,11 +1621,7 @@ function PositionLevelHandles({
 
   const fmtSize = (value) => Number(value).toLocaleString('en-US', { maximumFractionDigits: 4 });
   const fmtMoney = (value) => `${value >= 0 ? '+' : '-'}$${Math.abs(value).toFixed(2)}`;
-  const pnlAt = (price) => (
-    position.direction === 'long'
-      ? (price - position.entryPrice) * position.size
-      : (position.entryPrice - price) * position.size
-  );
+  const pnlAt = (price) => replayPnl(Boolean(fxInfo), fxInfo, position.direction, position.entryPrice, price, position.size);
 
   // The chart can pan/zoom underneath the lines, so their Y position is
   // updated directly in a rAF loop instead of forcing a React re-render.
@@ -1712,6 +1821,7 @@ function PositionLevelHandles({
         title={`Drag the ${type.toUpperCase()} line to move it`}
       >
         <div className={`btv-level-pill ${type}`}>
+          <span className="btv-level-tag" aria-hidden="true">{type.toUpperCase()}</span>
           <span className="btv-line-size">{fmtSize(position.size)}</span>
           <span data-pnl className={`btv-line-pnl ${pnl >= 0 ? 'up' : 'down'}`}>{fmtMoney(pnl)}</span>
           <button
@@ -1786,6 +1896,46 @@ function newPositionId() {
   return `pos_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// ── Replay P&L math: crypto qty vs forex lots ──────────────────────────────
+// Crypto positions are sized in coin units (PnL = price move × qty).
+// Forex positions are sized in lots: 1 lot = 100,000 units for FX pairs
+// (100 oz for gold, 5,000 oz for silver). PnL is realised in the quote
+// currency and converted to USD: quote USD ×1, USD-base pairs ÷ exit price;
+// for other crosses the quote-currency amount is used as-is.
+function replayFxInfo(symbol) {
+  const parts = String(symbol || '').toUpperCase().split('_');
+  const base = parts[0] || '';
+  const quote = parts[1] || 'USD';
+  const unitsPerLot = base === 'XAU' ? 100 : base === 'XAG' ? 5000 : 100000;
+  const precision = quote === 'JPY' ? 3 : base === 'XAU' ? 2 : base === 'XAG' ? 3 : 5;
+  return {
+    base,
+    quote,
+    unitsPerLot,
+    precision,
+    toUsd: (price) => (quote === 'USD' ? 1 : (base === 'USD' && Number(price) > 0 ? 1 / Number(price) : 1)),
+  };
+}
+
+function replayPnl(isFx, fxInfo, direction, entryPrice, exitPrice, size) {
+  const dir = direction === 'long' ? 1 : -1;
+  if (!isFx) return (Number(exitPrice) - Number(entryPrice)) * Number(size) * dir;
+  const rawQuote = (Number(exitPrice) - Number(entryPrice)) * Number(size) * fxInfo.unitsPerLot * dir;
+  return rawQuote * fxInfo.toUsd(exitPrice);
+}
+
+function replayRisk(isFx, fxInfo, entryPrice, stopPrice, size) {
+  const dist = Math.abs(Number(entryPrice) - Number(stopPrice));
+  if (!isFx) return dist * Number(size);
+  return dist * Number(size) * fxInfo.unitsPerLot * fxInfo.toUsd(stopPrice);
+}
+
+// Lots needed to risk `riskAmount` USD with a stop `dist` away (1 lot = fxInfo.unitsPerLot units).
+function replayFxLotsForRisk(fxInfo, riskAmount, dist, price) {
+  const riskPerLot = dist * fxInfo.unitsPerLot * fxInfo.toUsd(price);
+  return riskPerLot > 0 ? riskAmount / riskPerLot : 0;
+}
+
 function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCursorTime, initialTrades, initialOpenPositions, onExit, strategyMode = false, initialTradeIndex = null }) {
   const containerRef = useRef(null);
   const chartRef = useRef(null);
@@ -1851,6 +2001,9 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const candleMapRef = useRef(new Map());
   const chartToolRef = useRef('cursor');
   const checkpointTimerRef = useRef(null);
+  const lastCheckpointRef = useRef('');
+  const checkpointDirtyRef = useRef(false);
+  const wasPlayingRef = useRef(false);
   const viewRangeRef = useRef({
     from: session.viewFrom != null && Number.isFinite(Number(session.viewFrom)) ? Number(session.viewFrom) : null,
     to: session.viewTo != null && Number.isFinite(Number(session.viewTo)) ? Number(session.viewTo) : null,
@@ -1886,6 +2039,11 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
   const equityRef = useRef(session.startBalance);
 
+  // Forex replays are sized in lots and priced to pip precision.
+  const isFxSession = session.assetClass === 'forex' || session.venue === 'oanda';
+  const fxInfo = useMemo(() => replayFxInfo(session.symbol), [session.symbol]);
+  const fxFmtPrice = (v) => (v == null || !Number.isFinite(Number(v)) ? '—' : Number(v).toFixed(fxInfo.precision));
+
   const showToast = useCallback((msg) => {
     setToast(msg);
     clearTimeout(toastTimer.current);
@@ -1903,12 +2061,10 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const unrealizedPnl = useMemo(() => {
     if (lastPrice == null) return 0;
     return openPositions.reduce((sum, position) => {
-      const pnl = position.direction === 'long'
-        ? (lastPrice - position.entryPrice) * position.size
-        : (position.entryPrice - lastPrice) * position.size;
+      const pnl = replayPnl(isFxSession, fxInfo, position.direction, position.entryPrice, lastPrice, position.size);
       return sum + pnl;
     }, 0);
-  }, [openPositions, lastPrice]);
+  }, [openPositions, lastPrice, isFxSession, fxInfo]);
   const equity = session.startBalance + realizedPnl + unrealizedPnl;
   useEffect(() => { equityRef.current = equity; }, [equity]);
 
@@ -1948,15 +2104,26 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       payload.viewFrom = Math.round(view.from);
       payload.viewTo = Math.round(view.to);
     }
+    // Several triggers fire together (mount, chart fit, pause effect, unmount).
+    // Skip a save whose payload matches the last one that went out, so opening
+    // a replay no longer sends a burst of identical PUTs.
+    const signature = JSON.stringify(payload);
+    if (signature === lastCheckpointRef.current) return;
+    lastCheckpointRef.current = signature;
+    checkpointDirtyRef.current = false;
     // keepalive lets the PUT finish when the user signs out, closes the tab,
     // or navigates away in the middle of a replay.
     api.put(`/api/backtest/${session._id}`, payload, { keepalive: true })
-      .catch(() => { /* best-effort — replay state stays correct locally either way */ });
+      .catch(() => {
+        // Let a later save retry the same state after a failed write.
+        if (lastCheckpointRef.current === signature) lastCheckpointRef.current = '';
+      });
   }, [session._id, strategyMode]);
 
   // Throttled checkpoint while the replay is running. A full save happens on
   // pause, exit, tab hide, and unmount.
   const scheduleCheckpoint = useCallback(() => {
+    checkpointDirtyRef.current = true;
     if (checkpointTimerRef.current) return;
     checkpointTimerRef.current = window.setTimeout(() => {
       checkpointTimerRef.current = null;
@@ -1985,11 +2152,11 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       },
       crosshair: {
         mode: CrosshairMode.Normal,
-        vertLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#1b2432' },
-        horzLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#1b2432' },
+        vertLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#14171f' },
+        horzLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#14171f' },
       },
-      rightPriceScale: { borderColor: '#1b2230', scaleMargins: { top: 0.08, bottom: 0.24 } },
-      timeScale: { borderColor: '#1b2230', timeVisible: true, secondsVisible: false, rightOffset: 5, minBarSpacing: 0.02 },
+      rightPriceScale: { borderColor: '#14171f', scaleMargins: { top: 0.08, bottom: 0.24 } },
+      timeScale: { borderColor: '#14171f', timeVisible: true, secondsVisible: false, rightOffset: 5, minBarSpacing: 0.02 },
     });
     chart.timeScale().applyOptions({ minBarSpacing: 0.02 });
     initialFrameRef.current = true;
@@ -2276,7 +2443,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         next.push({
           time: entry,
           position: long ? 'belowBar' : 'aboveBar',
-          color: long ? '#8b7cff' : '#f4495f',
+          color: long ? '#2b7fff' : '#f4495f',
           shape: long ? 'arrowUp' : 'arrowDown',
           text: selected ? (long ? 'LONG' : 'SHORT') : '',
           size: selected ? 1.4 : 0.8,
@@ -2351,7 +2518,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     const lines = [];
     lines.push(series.createPriceLine({
       price: trade.entryPrice,
-      color: '#8b7cff',
+      color: '#2b7fff',
       lineWidth: 1,
       lineStyle: LineStyle.Solid,
       axisLabelVisible: true,
@@ -2380,7 +2547,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (trade.exitPrice != null) {
       lines.push(series.createPriceLine({
         price: trade.exitPrice,
-        color: '#d6e6ff',
+        color: '#aacaff',
         lineWidth: 1,
         lineStyle: LineStyle.Dotted,
         axisLabelVisible: true,
@@ -2461,7 +2628,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   function placePriceLines(position) {
     const s = seriesRef.current;
     if (!s || !position?.positionId) return;
-    const entryColor = '#8b7cff';
+    const entryColor = '#2b7fff';
     const lines = {};
     lines.entry = s.createPriceLine({
       price: position.entryPrice,
@@ -2490,7 +2657,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (type === 'sl' && pos.sl == null) return;
     if (type === 'tp' && pos.tp == null) return;
     const next = { ...pos, [type]: price };
-    next.initialRisk = next.sl != null ? Math.abs(next.entryPrice - next.sl) * next.size : null;
+    next.initialRisk = next.sl != null ? replayRisk(isFxSession, fxInfo, next.entryPrice, next.sl, next.size) : null;
     const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
     setOpenPositions(nextPositions);
     syncPositionLines(nextPositions);
@@ -2520,7 +2687,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     setTfLoading(true);
     setPendingTf(nextTf);
     try {
-      const next = await fetchReplayCandles(session.symbol, session.startDate, nextTf);
+      const next = await fetchReplayCandles(session.symbol, session.startDate, nextTf, session.assetClass);
       if (next.length < 2) throw new Error(`no ${nextTf} history from this replay date`);
 
       let anchor = anchorSecRef.current;
@@ -2596,7 +2763,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   function closePositionById(positionId, exitPrice, exitTime, reason, silent = false) {
     const pos = openPositionsRef.current.find((position) => position.positionId === positionId);
     if (!pos) return 0;
-    const pnl = pos.direction === 'long' ? (exitPrice - pos.entryPrice) * pos.size : (pos.entryPrice - exitPrice) * pos.size;
+    const pnl = replayPnl(isFxSession, fxInfo, pos.direction, pos.entryPrice, exitPrice, pos.size);
     const rMultiple = pos.initialRisk ? pnl / pos.initialRisk : null;
     const localId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const tradeRecord = {
@@ -2612,7 +2779,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     persistTrade(localId, tradeRecord);
     saveCheckpoint();
     if (!silent) {
-      showToast(`${pos.direction.toUpperCase()} closed ${reason === 'sl' ? 'at stop-loss' : reason === 'tp' ? 'at take-profit' : 'manually'} — ${signed(pnl)} USDT`);
+      showToast(`${pos.direction.toUpperCase()} closed ${reason === 'sl' ? 'at stop-loss' : reason === 'tp' ? 'at take-profit' : 'manually'} — ${signed(pnl)} ${currencyOf(session)}`);
     }
     return pnl;
   }
@@ -2646,9 +2813,13 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     return () => clearInterval(id);
   }, [playing, speed, revealOne]);
 
-  // Checkpoint on pause and on leaving the page.
+  // Checkpoint when playback pauses — not on the initial mount, and not on
+  // unmount unless something changed since the last save (see the flush below).
   useEffect(() => {
-    if (!playing) saveCheckpoint();
+    if (playing) { wasPlayingRef.current = true; return; }
+    if (!wasPlayingRef.current) return;
+    wasPlayingRef.current = false;
+    saveCheckpoint();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing]);
 
@@ -2670,13 +2841,13 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     };
   }, [saveCheckpoint]);
 
-  // Final flush on unmount.
+  // Final flush on unmount — only if a change has not been saved yet.
   useEffect(() => () => {
     if (checkpointTimerRef.current) {
       clearTimeout(checkpointTimerRef.current);
       checkpointTimerRef.current = null;
     }
-    saveCheckpoint();
+    if (checkpointDirtyRef.current) saveCheckpoint();
   }, [saveCheckpoint]);
 
   function handleStepForward() {
@@ -2713,14 +2884,15 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       const riskAmt = equityRef.current * (pct / 100);
       const dist = Math.abs(entryPrice - sl);
       if (dist <= 0) { showToast('Stop-loss must be different from entry price.'); return false; }
-      size = riskAmt / dist;
+      // Crypto: qty = risk / price distance. Forex: lots = risk / (distance × units per lot × quote→USD).
+      size = isFxSession ? replayFxLotsForRisk(fxInfo, riskAmt, dist, entryPrice) : riskAmt / dist;
     } else {
       size = parseFloat(qty);
-      if (!size || size <= 0) { showToast('Enter a valid quantity.'); return false; }
+      if (!size || size <= 0) { showToast(isFxSession ? 'Enter a valid lot size.' : 'Enter a valid quantity.'); return false; }
     }
-    if (!Number.isFinite(size) || size <= 0) { showToast('Enter a valid quantity.'); return false; }
+    if (!Number.isFinite(size) || size <= 0) { showToast(isFxSession ? 'Enter a valid lot size.' : 'Enter a valid quantity.'); return false; }
 
-    const initialRisk = sl != null ? Math.abs(entryPrice - sl) * size : null;
+    const initialRisk = sl != null ? replayRisk(isFxSession, fxInfo, entryPrice, sl, size) : null;
     const position = {
       positionId: newPositionId(),
       direction: dir,
@@ -2735,16 +2907,18 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     setOpenPositions(nextPositions);
     syncPositionLines(nextPositions);
     saveCheckpoint();
-    showToast(`${dir.toUpperCase()} opened @ ${fmtPrice(entryPrice)} — size ${size.toFixed(4)}`);
+    showToast(isFxSession
+      ? `${dir.toUpperCase()} opened @ ${fxFmtPrice(entryPrice)} — ${size.toFixed(2)} lots`
+      : `${dir.toUpperCase()} opened @ ${fmtPrice(entryPrice)} — size ${size.toFixed(4)}`);
     return true;
   }
 
-  // The bottom bar is a fast market-order ticket: side + lot size only.
+  // The bottom bar is a fast market-order ticket: side + lot/qty only.
   function placeQuickOrder(dir) {
     if (revealIndexRef.current < 1 || lastPrice == null) { showToast('Press Play or Step first — no candle revealed yet.'); return false; }
     if (atEnd) { showToast('Replay is complete — no more candles to trade.'); return false; }
     const size = parseFloat(quickQty);
-    if (!Number.isFinite(size) || size <= 0) { showToast('Enter a valid lot size.'); return false; }
+    if (!Number.isFinite(size) || size <= 0) { showToast(isFxSession ? 'Enter a valid lot size.' : 'Enter a valid quantity.'); return false; }
     const position = {
       positionId: newPositionId(),
       direction: dir,
@@ -2759,7 +2933,9 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     setOpenPositions(nextPositions);
     syncPositionLines(nextPositions);
     saveCheckpoint();
-    showToast(`${dir.toUpperCase()} opened @ ${fmtPrice(lastPrice)} — ${size} lots`);
+    showToast(isFxSession
+      ? `${dir.toUpperCase()} opened @ ${fxFmtPrice(lastPrice)} — ${size} lots`
+      : `${dir.toUpperCase()} opened @ ${fmtPrice(lastPrice)} — size ${size}`);
     return true;
   }
 
@@ -2850,14 +3026,18 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     }
     if (!lastPrice) return;
     const notional = equity * fraction;
+    if (isFxSession) {
+      // Lots whose notional value equals `fraction` of equity (USD notional = lots × unitsPerLot × price × quote→USD).
+      const perLot = fxInfo.unitsPerLot * lastPrice * fxInfo.toUsd(lastPrice);
+      setQty(String(Math.max(0.01, Math.round((notional / (perLot || 1)) * 100) / 100)));
+      return;
+    }
     setQty((notional / lastPrice).toFixed(4));
   }
 
   function pnlForPosition(position, price = lastPrice) {
     if (!position || price == null) return 0;
-    return position.direction === 'long'
-      ? (price - position.entryPrice) * position.size
-      : (position.entryPrice - price) * position.size;
+    return replayPnl(isFxSession, fxInfo, position.direction, position.entryPrice, price, position.size);
   }
 
   function handleManualClose(positionId) {
@@ -2873,7 +3053,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     positions.forEach((position) => {
       total += closePositionById(position.positionId, lastPrice, exitTime, 'manual', true);
     });
-    showToast(`${positions.length} position${positions.length === 1 ? '' : 's'} closed manually — ${signed(total)} USDT`);
+    showToast(`${positions.length} position${positions.length === 1 ? '' : 's'} closed manually — ${signed(total)} ${currencyOf(session)}`);
   }
 
   function bracketPrice(pos, type) {
@@ -2898,7 +3078,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       ...pos,
       sl,
       tp,
-      initialRisk: Math.abs(pos.entryPrice - sl) * pos.size,
+      initialRisk: replayRisk(isFxSession, fxInfo, pos.entryPrice, sl, pos.size),
     };
   }
 
@@ -2925,7 +3105,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     const next = {
       ...pos,
       [type]: price,
-      ...(type === 'sl' ? { initialRisk: Math.abs(pos.entryPrice - price) * pos.size } : {}),
+      ...(type === 'sl' ? { initialRisk: replayRisk(isFxSession, fxInfo, pos.entryPrice, price, pos.size) } : {}),
     };
     const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
     setOpenPositions(nextPositions);
@@ -2971,13 +3151,14 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (sizeMode === 'risk') {
       const pct = parseFloat(riskPct);
       if (!sl || !Number.isFinite(pct) || pct <= 0 || Math.abs(lastPrice - sl) === 0) return 0;
-      return (equity * (pct / 100)) / Math.abs(lastPrice - sl);
+      const riskAmt = equity * (pct / 100);
+      return isFxSession ? replayFxLotsForRisk(fxInfo, riskAmt, Math.abs(lastPrice - sl), lastPrice) : riskAmt / Math.abs(lastPrice - sl);
     }
     const q = parseFloat(qty);
     return Number.isFinite(q) ? q : 0;
   })();
-  const previewRisk = previewSize && slInput !== '' && lastPrice != null
-    ? Math.abs(lastPrice - parseFloat(slInput)) * previewSize
+  const previewRisk = previewSize && slInput !== '' && lastPrice != null && Number.isFinite(parseFloat(slInput))
+    ? replayRisk(isFxSession, fxInfo, lastPrice, parseFloat(slInput), previewSize)
     : 0;
   const quickDisabled = atEnd || revealIndex < 1;
   const directionUp = direction === 'long';
@@ -2987,7 +3168,8 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
   return (
     <div className={`btv-page${isFullscreen ? ' is-fullscreen' : ''}`} ref={pageRef}>
-      <header className="btv-topbar">
+      <h1 className="visually-hidden">{strategyMode ? 'Strategy replay' : 'Manual replay'} — {sessionTitle(session)}</h1>
+      <header className={`btv-topbar${strategyMode ? ' is-strategy' : ''}`}>
         <button
           type="button"
           className="btv-icon-btn"
@@ -2999,8 +3181,8 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         </button>
 
         <div className="btv-symbol-block">
-          <strong>{session.symbol.replace('USDT', '')}<span>/USDT</span></strong>
-          <small>Binance Futures</small>
+          <strong>{session.assetClass === 'forex' ? session.symbol.replace('_', '/') : <>{session.symbol.replace('USDT', '')}<span>/USDT</span></>}</strong>
+          <small>{session.assetClass === 'forex' ? 'Yahoo Finance · forex' : 'Binance Futures'}</small>
         </div>
 
         <select
@@ -3129,6 +3311,25 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         </button>
       </header>
 
+      <div className="btv-mobile-balance">
+        <div className="btv-balance-pill" title="Account balance and session P&L">
+          <i className="fa-solid fa-wallet" />
+          <span className="btv-balance-label">Equity</span>
+          <strong>{balanceText}</strong>
+          <span className={`btv-balance-dot ${sessionPnl >= 0 ? 'up' : 'down'}`} />
+          <span className={`btv-balance-pnl ${sessionPnl >= 0 ? 'up' : 'down'}`}>{pnlText}</span>
+        </div>
+        <button
+          type="button"
+          className="btv-meta-btn"
+          onClick={() => setHideBalance((hidden) => !hidden)}
+          title={hideBalance ? 'Show balance' : 'Hide balance'}
+          aria-label={hideBalance ? 'Show balance' : 'Hide balance'}
+        >
+          <i className={`fa-solid ${hideBalance ? 'fa-eye-slash' : 'fa-eye'}`} />
+        </button>
+      </div>
+
       <div className="btv-body">
         <aside className="btv-left-rail" aria-label="Chart tools">
           <button
@@ -3185,6 +3386,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
               seriesRef={seriesRef}
               containerRef={containerRef}
               priceLinesRef={priceLinesRef}
+              fxInfo={isFxSession ? fxInfo : null}
               onCommit={updatePositionLevel}
               onAddBracket={addBracket}
               onRemoveBracket={removeBracket}
@@ -3200,7 +3402,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             <div className="btv-legend-head">
               <strong>{session.symbol}</strong>
               <span>{timeframe}</span>
-              <span className="btv-legend-muted">Binance · USDT-M</span>
+              <span className="btv-legend-muted">{session.assetClass === 'forex' ? 'Yahoo Finance · Forex' : 'Binance · USDT-M'}</span>
             </div>
             {displayCandle ? (
               <>
@@ -3271,7 +3473,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
                         <div className="btv-open-row" key={position.positionId}>
                           <div className="btv-open-row-main">
                             <span className={position.direction}>{position.direction.toUpperCase()}</span>
-                            <strong>{position.size.toFixed(4)} @ {fmtPrice(position.entryPrice)}</strong>
+                            <strong>{isFxSession ? `${position.size.toFixed(2)} lots @ ${fxFmtPrice(position.entryPrice)}` : `${position.size.toFixed(4)} @ ${fmtPrice(position.entryPrice)}`}</strong>
                             <small className={pnl >= 0 ? 'up' : 'down'}>{signed(pnl)}</small>
                           </div>
                           <div className="btv-open-row-actions">
@@ -3302,16 +3504,16 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
                 <div className="btv-seg">
                   <button type="button" className={sizeMode === 'risk' ? 'active' : ''} onClick={() => setSizeMode('risk')}>Risk %</button>
-                  <button type="button" className={sizeMode === 'qty' ? 'active' : ''} onClick={() => setSizeMode('qty')}>Fixed qty</button>
+                  <button type="button" className={sizeMode === 'qty' ? 'active' : ''} onClick={() => setSizeMode('qty')}>{isFxSession ? 'Lots' : 'Fixed qty'}</button>
                 </div>
 
                 <label className="btv-field">
                   <span>
-                    {sizeMode === 'risk' ? 'Risk % of equity' : 'Position size'}
+                    {sizeMode === 'risk' ? 'Risk % of equity' : (isFxSession ? 'Position size (lots)' : 'Position size')}
                     <small>
                       {sizeMode === 'risk'
                         ? fmtUsd(equity * ((parseFloat(riskPct) || 0) / 100))
-                        : session.symbol.replace('USDT', '')}
+                        : (session.assetClass === 'forex' ? session.symbol.replace('_', '/') : session.symbol.replace('USDT', ''))}
                     </small>
                   </span>
                   {sizeMode === 'risk' ? (
@@ -3355,7 +3557,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
                 <div className="btv-summary">
                   <span>Est. size / risk</span>
-                  <strong>{previewSize ? `${previewSize.toFixed(4)} · ${fmtUsd(previewRisk)}` : '—'}</strong>
+                  <strong>{previewSize ? `${isFxSession ? `${previewSize.toFixed(2)} lots` : previewSize.toFixed(4)} · ${fmtUsd(previewRisk)}` : '—'}</strong>
                 </div>
 
                 <button
@@ -3366,7 +3568,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
                 >
                   {directionUp ? 'Buy / Long' : 'Sell / Short'} · Virtual
                 </button>
-                <p className="btv-last-price">Last {fmtPrice(lastPrice)}</p>
+                <p className="btv-last-price">Last {isFxSession ? fxFmtPrice(lastPrice) : fmtPrice(lastPrice)}</p>
               </div>
             </aside>
           )}
@@ -3385,7 +3587,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
                   <p className="btv-empty-text">No open positions.</p>
                 ) : openPositions.map((position) => (
                   <div className="btv-object-row" key={position.positionId}>
-                    <span className={position.direction}>{position.direction.toUpperCase()} {position.size.toFixed(4)}</span>
+                    <span className={position.direction}>{position.direction.toUpperCase()} {isFxSession ? `${position.size.toFixed(2)} lots` : position.size.toFixed(4)}</span>
                     <div className="btv-object-actions">
                       {(position.sl == null || position.tp == null) && (
                         <button type="button" onClick={() => setDefaultBrackets(position.positionId)}>+ SL/TP</button>
@@ -3486,25 +3688,17 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
               Sell
             </button>
             <label className="btv-lot">
-              <span>Lots</span>
+              <span>{isFxSession ? 'Lots' : 'Qty'}</span>
               <div>
-                <button type="button" onClick={() => adjustQuickQty(-0.01)} aria-label="Decrease lot size">−</button>
+                <button type="button" onClick={() => adjustQuickQty(-0.01)} aria-label={isFxSession ? 'Decrease lot size' : 'Decrease quantity'}>−</button>
                 <input
                   type="number" min="0.01" step="0.01" value={quickQty}
                   onChange={(e) => setQuickQty(e.target.value)}
-                  aria-label="Lot size"
+                  aria-label={isFxSession ? 'Lot size' : 'Quantity'}
                 />
-                <button type="button" onClick={() => adjustQuickQty(0.01)} aria-label="Increase lot size">+</button>
+                <button type="button" onClick={() => adjustQuickQty(0.01)} aria-label={isFxSession ? 'Increase lot size' : 'Increase quantity'}>+</button>
               </div>
             </label>
-            {openPositions.length > 0 && (
-              <button type="button" className="btv-bottom-close" onClick={handleCloseAll}>
-                {openPositions.length === 1
-                  ? `Close ${openPositions[0].direction.toUpperCase()}`
-                  : `Close all (${openPositions.length})`}
-                <strong className={unrealizedPnl >= 0 ? 'up' : 'down'}>{signed(unrealizedPnl)}</strong>
-              </button>
-            )}
           </div>
         )}
 
@@ -3592,11 +3786,14 @@ function StrategyReplayLoader({ runId, initialTradeIndex, onBack }) {
         if (!data?.run) throw new Error('Backtest run not found.');
         const run = data.run;
         if (run.status !== 'complete') throw new Error('This backtest run is not complete yet.');
-        const candles = await fetchBinanceKlinesRange(
+        const runSettings = run.settings || {};
+        const isFxRun = runSettings.assetClass === 'forex' || run.venue === 'oanda';
+        const candles = await fetchReplayCandlesRange(
           run.symbol,
           run.timeframe,
           new Date(run.dateFrom).getTime(),
           new Date(run.dateTo).getTime(),
+          isFxRun ? 'forex' : 'crypto',
         );
         if (!Array.isArray(candles) || candles.length < 2) {
           throw new Error('No historical candles were returned for this run.');
@@ -3697,11 +3894,7 @@ function StrategyReplayLoader({ runId, initialTradeIndex, onBack }) {
 }
 
 export default function Backtest() {
-  return (
-    <PremiumGate>
-      <BacktestContent />
-    </PremiumGate>
-  );
+  return <BacktestContent />;
 }
 
 function BacktestContent() {
@@ -3717,6 +3910,7 @@ function BacktestContent() {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState(null);
   const [openingId, setOpeningId] = useState(null);
+  const [refreshingSummary, setRefreshingSummary] = useState(false);
 
   // Clicking a session card loads the session summary first. The chart is only
   // loaded (and candles fetched) after the explicit "Go to chart" action.
@@ -3727,6 +3921,7 @@ function BacktestContent() {
       if (!d.ok) throw new Error(d.error || 'Could not load session');
       setSessionDetail(d.session);
       setMode('session');
+      window.scrollTo({ top: 0, behavior: 'auto' });
       return true;
     } finally {
       setOpeningId(null);
@@ -3742,7 +3937,7 @@ function BacktestContent() {
       if (!d.ok) throw new Error(d.error || 'Could not load session');
       const session = d.session;
       const tf = normalizeTimeframe(session.timeframe);
-      const candles = await fetchReplayCandles(session.symbol, session.startDate, tf);
+      const candles = await fetchReplayCandles(session.symbol, session.startDate, tf, session.assetClass);
       if (candles.length < 10) {
         throw new Error('Not enough historical data for that symbol/date — try a more recent date or a different symbol.');
       }
@@ -3755,6 +3950,7 @@ function BacktestContent() {
         initialCursorTime,
         initialTrades: (session.trades || []).map((t) => ({ ...t })),
       });
+      window.scrollTo({ top: 0, behavior: 'auto' });
       setMode('replay');
       return true;
     } finally {
@@ -3790,27 +3986,34 @@ function BacktestContent() {
   const backToLibrary = useCallback(() => {
     setSessionDetail(null);
     setMode('setup');
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   // Leaving the chart returns to the updated session summary, not the library.
   const handleExit = useCallback(async () => {
     const sessionId = replayData?.session?._id || sessionDetail?._id || null;
     setReplayData(null);
+    window.scrollTo({ top: 0, behavior: 'auto' });
     if (!sessionId) {
       setMode('setup');
       return;
     }
-    // Avoid flashing the session library while the fresh summary is fetched.
-    if (sessionDetail) setMode('session');
+    // Keep the summary frame mounted (no library flash) and cover it with the
+    // loading card until the fresh numbers arrive — the old snapshot (pre-replay
+    // balance, no new trades) used to be visible for a beat after leaving the chart.
+    setMode('session');
+    setRefreshingSummary(true);
     // Trade POSTs and the checkpoint PUT are fire-and-forget; give them a
     // moment to land before re-reading the summary.
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await new Promise((resolve) => setTimeout(resolve, 400));
     try {
       const d = await api.get(`/api/backtest/${sessionId}`);
       if (d.ok) setSessionDetail(d.session);
       setMode('session');
     } catch {
       setMode('setup');
+    } finally {
+      setRefreshingSummary(false);
     }
   }, [replayData, sessionDetail]);
 
@@ -3868,13 +4071,13 @@ function BacktestContent() {
         />
       )}
 
-      {openingId && (
+      {(openingId || refreshingSummary) && (
         <div className="bt-loading-overlay" role="status">
           <div className="bt-loading-card">
             <i className="fa-solid fa-circle-notch fa-spin" />
             <div>
-              <strong>{mode === 'session' ? 'Loading chart…' : 'Loading session…'}</strong>
-              <span>{mode === 'session' ? 'Fetching candles and restoring your replay position' : 'Getting your session summary'}</span>
+              <strong>{refreshingSummary ? 'Updating session summary…' : mode === 'session' ? 'Loading chart…' : 'Loading session…'}</strong>
+              <span>{refreshingSummary ? 'Applying your latest trades and balance' : mode === 'session' ? 'Fetching candles and restoring your replay position' : 'Getting your session summary'}</span>
             </div>
           </div>
         </div>

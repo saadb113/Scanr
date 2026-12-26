@@ -24,8 +24,8 @@ export default function CoinRow({
   if (f.mxBear) tags.push(['#fc8181', '#fff', 'MX↓']);
   if (f.rdivBull) tags.push(['#f6ad55', '#000', 'R↑']);
   if (f.rdivBear) tags.push(['#e05c00', '#fff', 'R↓']);
-  if (f.mdivBull) tags.push(['#63b3ed', '#000', 'M↑']);
-  if (f.mdivBear) tags.push(['#3a7bd5', '#fff', 'M↓']);
+  if (f.mdivBull) tags.push(['#2b7fff', '#000', 'M↑']);
+  if (f.mdivBear) tags.push(['#1d6fee', '#fff', 'M↓']);
   if (f.rsiGolden) tags.push(['#ffd700', '#000', 'G✦']);
   if (f.rsiDeath) tags.push(['#c0392b', '#fff', 'D✦']);
 

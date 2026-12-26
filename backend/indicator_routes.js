@@ -26,6 +26,7 @@ function outputSummary(steps) {
     lineStyle: p.lineStyle || 'solid',
     min: p.min ?? 0,
     max: p.max ?? 100,
+    fillOpacity: p.fillOpacity ?? 0.15,
   };
 }
 
@@ -93,11 +94,25 @@ function overlapsCandleRange(values, candles) {
 function isNonPriceSeries(computed, candles) {
     const style = computed?.style;
     if (style !== 'line' && style !== 'band') return false;
+    // Semantic check first: oscillators / momentum / normalized series (RSI 0–100,
+    // ATR, OBV…) always get their own pane. The numeric overlap test below would
+    // misclassify them when the instrument itself trades inside their value range
+    // (for example an RSI hovering at 45–65 on an asset priced near 50).
+    if (computed.nonPrice) return true;
     if (computed.isBoolean) return true;
     const values = style === 'band'
         ? [...(computed.band?.upper?.values || []), ...(computed.band?.lower?.values || [])]
         : computed.values;
     return !overlapsCandleRange(values, candles);
+}
+
+// Every :id route must reject malformed ids before Mongoose tries to cast them —
+// otherwise it throws a CastError and leaks a 500 for what is simply "not found".
+const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
+function hasValidId(req, res) {
+    if (OBJECT_ID_RE.test(String(req.params.id || ''))) return true;
+    res.status(404).json({ ok: false, error: 'Indicator not found.' });
+    return false;
 }
 
 // POST /api/indicators/preview - compute against supplied candles
@@ -130,6 +145,7 @@ router.post('/preview', (req, res) => {
           values: computed.values,
           series: computed.series,
           band: computed.band,
+          zones: computed.zones || null,
           isBoolean: computed.isBoolean,
           autoPane,
         },
@@ -191,6 +207,7 @@ router.post('/', async (req, res) => {
 
 // PUT /api/indicators/:id
 router.put('/:id', async (req, res) => {
+  if (!hasValidId(req, res)) return undefined;
   try {
     const userId = req.session.userId;
     const doc = await CustomIndicator.findOne({ _id: req.params.id, userId });
@@ -219,6 +236,7 @@ router.put('/:id', async (req, res) => {
 
 // POST /api/indicators/:id/duplicate — clone as a starting point
 router.post('/:id/duplicate', async (req, res) => {
+  if (!hasValidId(req, res)) return undefined;
   try {
     const userId = req.session.userId;
     const src = await CustomIndicator.findOne({ _id: req.params.id, userId }).lean();
@@ -241,6 +259,7 @@ router.post('/:id/duplicate', async (req, res) => {
 
 // GET /api/indicators/:id/export — portable JSON definition
 router.get('/:id/export', async (req, res) => {
+  if (!hasValidId(req, res)) return undefined;
   try {
     const doc = await CustomIndicator.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
     if (!doc) return res.status(404).json({ ok: false, error: 'Indicator not found.' });
@@ -260,6 +279,7 @@ router.get('/:id/export', async (req, res) => {
 
 // GET /api/indicators/:id/pine
 router.get('/:id/pine', async (req, res) => {
+  if (!hasValidId(req, res)) return undefined;
   try {
     const doc = await CustomIndicator.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
     if (!doc) return res.status(404).json({ ok: false, error: 'Indicator not found.' });
@@ -271,6 +291,7 @@ router.get('/:id/pine', async (req, res) => {
 
 // DELETE /api/indicators/:id
 router.delete('/:id', async (req, res) => {
+  if (!hasValidId(req, res)) return undefined;
   try {
     const removed = await CustomIndicator.findOneAndDelete({ _id: req.params.id, userId: req.session.userId });
     if (!removed) return res.status(404).json({ ok: false, error: 'Indicator not found.' });

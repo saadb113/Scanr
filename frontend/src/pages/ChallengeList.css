@@ -1,57 +1,97 @@
-.ch-wrap { max-width: 800px; margin: 0 auto; padding: 1rem 1rem 3rem; }
+/* Challenges hub + create wizard.
+   The layout, cards, filter bar, empty states and modal shell reuse the
+   Backtest page classes (bt-*, imported before this file) so both pages share
+   one visual language. Only challenge-specific pieces live here. */
 
-.ch-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 0.75rem; }
-.ch-title { font-size: 1.4rem; font-weight: 800; letter-spacing: -0.5px; }
-.ch-add-btn {
-  background: linear-gradient(135deg, #1d3a6e, #4a86f0); color: #fff; border: none;
-  border-radius: var(--radius-sm); padding: 0.45rem 1rem; font-size: 0.82rem; font-weight: 700;
-  cursor: pointer; font-family: inherit; transition: opacity .15s;
+.ch-hub .ch-dim {
+  color: var(--text-disabled);
+  font-weight: 500;
 }
-.ch-add-btn:hover { opacity: 0.85; }
 
-.ch-form-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 1.25rem; margin-bottom: 1.5rem; display: none; }
-.ch-form-card.open { display: block; }
-.ch-form-title { font-size: 1rem; font-weight: 700; margin-bottom: 1rem; color: var(--text-primary); }
-.ch-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
-@media (max-width: 500px) { .ch-form-grid { grid-template-columns: 1fr; } }
-.ch-field label { display: block; font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 0.3rem; }
-.ch-field input {
-  width: 100%; background: var(--bg-input); border: 1px solid var(--border);
-  border-radius: var(--radius-sm); padding: 0.45rem 0.65rem; color: var(--text-primary);
-  font-family: var(--font-mono); font-size: 0.88rem; transition: border-color .15s; box-sizing: border-box;
+/* Status pill modifier for a failed challenge (the other three reuse
+   bt-status-pill's in-progress / paused / completed tones). */
+.bt-status-pill.failed {
+  border-color: rgba(244, 73, 95, 0.3);
+  background: rgba(244, 73, 95, 0.08);
+  color: #ff98a7;
 }
-.ch-field input:focus { outline: none; border-color: var(--border-mid); }
-.ch-field.wide { grid-column: 1 / -1; }
-.ch-form-btns { margin-top: 1rem; display: flex; gap: 0.5rem; justify-content: flex-end; }
-.ch-save-btn { background: var(--accent-500); color: #fff; border: none; border-radius: var(--radius-sm); padding: 0.45rem 1.1rem; font-size: 0.85rem; font-weight: 800; cursor: pointer; font-family: inherit; transition: opacity .15s; }
-.ch-save-btn:hover { opacity: 0.85; }
-.ch-cancel-btn { background: var(--bg-raised); border: 1px solid var(--border); color: var(--text-secondary); border-radius: var(--radius-sm); padding: 0.45rem 0.9rem; font-size: 0.85rem; font-weight: 700; cursor: pointer; font-family: inherit; transition: color .15s, border-color .15s; }
-.ch-cancel-btn:hover { color: var(--text-primary); border-color: var(--border-mid); }
-.ch-msg { font-size: 0.78rem; color: var(--red); margin-top: 0.5rem; }
+.bt-status-pill.failed i { color: #ff7d8d; }
 
-.ch-list { display: flex; flex-direction: column; gap: 1.25rem; }
-.ch-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 1.25rem; position: relative; cursor: pointer; transition: border-color .15s; }
-.ch-card:hover { border-color: var(--border-mid); }
-.ch-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; padding-right: 2rem; }
-.ch-card-title { font-size: 1.05rem; font-weight: 800; color: var(--text-primary); }
-.ch-card-meta { font-size: 0.72rem; color: var(--text-muted); margin-top: 0.2rem; }
-.ch-badge { font-size: 0.72rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; padding: 0.25rem 0.65rem; border-radius: 15px; white-space: nowrap; }
-.ch-badge.on-track { background: var(--green-dim); color: var(--green); border: 1px solid #0a3320; }
-.ch-badge.at-risk { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(245,166,35,0.3); }
-.ch-badge.passed { background: var(--green-dim); color: var(--green); border: 1px solid #0a3320; }
-.ch-badge.failed { background: var(--red-dim); color: var(--red); border: 1px solid rgba(255,77,106,0.3); }
+/* Card mini progress (replaces the equity sparkline in the same 44px slot) */
+.ch-hub .ch-card-progress {
+  display: grid;
+  align-content: center;
+  gap: 4px;
+  padding: 6px 9px;
+}
+.ch-mini-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 30px;
+  align-items: center;
+  gap: 6px;
+}
+.ch-mini-row > span {
+  color: var(--text-tertiary);
+  font: 600 9px var(--font-ui);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.ch-mini-row > b {
+  font: 600 9px var(--font-mono, monospace);
+  text-align: right;
+  white-space: nowrap;
+}
+.ch-mini-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.ch-mini-track > i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+  transition: width 0.25s ease;
+}
+[data-theme="light"] .ch-mini-track { background: rgba(15, 23, 42, 0.09); }
 
-.ch-meters { display: flex; flex-direction: column; gap: 0.65rem; }
-.ch-meter-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.25rem; }
-.ch-meter-label { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-muted); }
-.ch-meter-val { font-family: var(--font-mono); font-size: 0.8rem; font-weight: 700; }
-.ch-bar-bg { height: 6px; background: var(--bg-raised); border-radius: 3px; overflow: hidden; }
-.ch-bar-fill { height: 100%; border-radius: 3px; transition: width .3s; min-width: 0; }
+/* Wizard extras */
+.ch-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.ch-preset {
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font: 600 11.5px var(--font-ui);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.ch-preset:hover { border-color: rgba(43, 127, 255, 0.5); color: var(--text-primary); }
+.ch-preset.on {
+  border-color: rgba(43, 127, 255, 0.65);
+  background: rgba(43, 127, 255, 0.14);
+  color: #d6e7ff;
+}
+[data-theme="light"] .ch-preset.on { color: #1d6fee; background: rgba(43, 127, 255, 0.12); }
 
-.ch-days-row { display: flex; align-items: center; gap: 0.75rem; margin-top: 0.85rem; flex-wrap: wrap; }
-.ch-days-chip { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0.3rem 0.75rem; font-size: 0.78rem; font-weight: 700; color: var(--text-secondary); font-family: var(--font-mono); }
-.ch-delete-btn { position: absolute; top: 1rem; right: 1rem; background: none; border: none; color: var(--text-muted); font-size: 0.8rem; cursor: pointer; padding: 0.2rem 0.4rem; border-radius: var(--radius-sm); transition: color .15s, background .15s; }
-.ch-delete-btn:hover { color: var(--red); background: var(--red-dim); }
+.ch-wizard .ch-rule-preview {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 12px;
+}
+.ch-wizard .bt-modal-content { overscroll-behavior: contain; }
+.ch-wizard .bt-form-grid .input { font-size: 12.5px; }
+.ch-wizard .ch-wizard-title { font-weight: 600; }
 
-.ch-empty { text-align: center; padding: 3rem 1rem; color: var(--text-muted); font-size: 0.9rem; }
-.ch-loading { text-align: center; padding: 2rem; color: var(--text-muted); }
+@media (max-width: 680px) {
+  .ch-hub .bt-card-detail-grid { gap: 8px 10px; }
+  .ch-wizard .ch-rule-preview { grid-template-columns: 1fr; }
+  .ch-preset { flex: 1 1 calc(33.33% - 6px); justify-content: center; padding: 0 6px; }
+}

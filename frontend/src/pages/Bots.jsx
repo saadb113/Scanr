@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import CoinIcon from '../components/CoinIcon';
 import BotPerformance from '../components/bots/BotPerformance';
-import PremiumGate from '../components/PremiumGate';
 import './Bots.css';
 
 const PKT_OFFSET = 5 * 60 * 60 * 1000;
@@ -185,6 +185,11 @@ function collectActions(blocks, out = []) {
   return out;
 }
 
+function isForexTrade(trade) {
+  const symbol = String(trade?.symbol || '');
+  return trade?.assetClass === 'forex' || trade?.exchange === 'oanda' || symbol.includes('_');
+}
+
 function strategyMeta(strategy) {
   const ifBlocks = strategy?.blocks?.ifBlocks || [];
   let actions = collectActions(ifBlocks);
@@ -200,8 +205,9 @@ function strategyMeta(strategy) {
   const leverage = entry?.type === 'ENTER_POSITION'
     ? Math.max(1, Number(entry.params?.leverage) || 1)
     : 1;
+  const isFxMeta = strategy?.assetClass === 'forex' || strategy?.venue === 'oanda' || strategy?.exchange === 'oanda';
   const size = entry?.type === 'ENTER_POSITION'
-    ? `${entry.params?.sizeValue ?? 2}${entry.params?.sizeType === 'fixed_usdt' ? ' USDT' : '%'}`
+    ? `${entry.params?.sizeValue ?? 2}${entry.params?.sizeType === 'fixed_usdt' ? (isFxMeta ? ' acct ccy' : ' USDT') : '%'}`
     : null;
   const timeframe = (ifBlocks[0]?.timeframe || strategy?.timeframe || '5m').toUpperCase();
   const maxTrades = Number(strategy?.maxTradesPerDay) || 3;
@@ -226,16 +232,35 @@ function strategyMeta(strategy) {
   };
 }
 
-function buildAccounts(bybitStore, binanceStore) {
-  // Scanr trades only on Binance now.
+function buildAccounts(bybitStore, binanceStore, oandaStore = null, demoStore = null) {
+  // Live execution accounts plus the user's own Scanr Demo (paper) account.
+  // The page filters this list to the active market mode.
   const list = [];
   if (binanceStore?.connected) {
-    const env = binanceStore.testnet === false ? 'mainnet' : 'testnet';
     list.push({
-      id: `binance:${env}`,
+      id: 'binance:mainnet',
       exchange: 'binance',
-      env,
-      label: `Binance · ${env === 'testnet' ? 'Demo' : 'Live'}`,
+      env: 'mainnet',
+      kind: 'live',
+      label: 'Binance Live',
+    });
+  }
+  if (oandaStore?.connected) {
+    list.push({
+      id: 'oanda:live',
+      exchange: 'oanda',
+      env: 'live',
+      kind: 'live',
+      label: 'OANDA Live',
+    });
+  }
+  if (demoStore?.connected) {
+    list.push({
+      id: 'demo:paper',
+      exchange: 'demo',
+      env: 'paper',
+      kind: 'demo',
+      label: 'Scanr Demo',
     });
   }
   return list;
@@ -243,30 +268,35 @@ function buildAccounts(bybitStore, binanceStore) {
 
 function strategyAccountId(strategy, accounts, bybitStore) {
   if (!strategy) return '';
-  const binanceAccounts = accounts.filter((account) => account.exchange === 'binance');
+  const isFx = strategy.assetClass === 'forex' || strategy.venue === 'oanda' || strategy.exchange === 'oanda';
+  const venueAccounts = accounts.filter((account) => account.exchange === (isFx ? 'oanda' : 'binance') || account.exchange === 'demo');
   const saved = String(strategy.exchangeAccount || '');
-  if (saved && saved.startsWith('binance:')) {
-    const savedAccount = binanceAccounts.find((account) => account.id === saved);
+  const isDemo = saved.toLowerCase().startsWith('demo:');
+  if (saved && (isDemo || saved.startsWith(isFx ? 'oanda:' : 'binance:'))) {
+    const savedAccount = venueAccounts.find((account) => account.id === saved);
     return savedAccount ? savedAccount.id : '';
   }
-  return binanceAccounts[0]?.id || '';
+  return venueAccounts[0]?.id || '';
 }
 
 function executionInfo(strategy, accounts, bybitStore) {
-  if (!strategy) return { connected: false, exchange: 'Binance', label: 'Alert-only', accountId: '' };
+  const isFx = strategy?.assetClass === 'forex' || strategy?.venue === 'oanda' || strategy?.exchange === 'oanda'
+    || accounts[0]?.exchange === 'oanda';
+  const venueLabel = isFx ? 'OANDA' : 'Binance';
+  if (!strategy) return { connected: false, exchange: venueLabel, label: 'Alert-only', accountId: '' };
   const accountId = strategyAccountId(strategy, accounts, bybitStore);
   const account = accounts.find((item) => item.id === accountId);
   if (!account) {
     return {
       connected: false,
-      exchange: 'Binance',
-      label: 'Alert-only',
+      exchange: venueLabel,
+      label: isFx ? 'Not connected' : 'Alert-only',
       accountId: '',
     };
   }
   return {
     connected: true,
-    exchange: 'Binance',
+    exchange: account.kind === 'demo' ? 'Scanr Demo' : venueLabel,
     label: account.label,
     accountId,
   };
@@ -283,16 +313,14 @@ function logMeta(level) {
 }
 
 export default function Bots() {
-  return (
-    <PremiumGate>
-      <BotsContent />
-    </PremiumGate>
-  );
+  return <BotsContent />;
 }
 
 function BotsContent() {
   const navigate = useNavigate();
-
+  const { activeMode, setActiveMode } = useAuth();
+  const isForex = activeMode === 'forex';
+  
   const [strategies, setStrategies] = useState([]);
   const [status, setStatus] = useState({ running: false });
   const [logs, setLogs] = useState([]);
@@ -303,7 +331,9 @@ function BotsContent() {
   const [livePositionsLoaded, setLivePositionsLoaded] = useState(false);
   const [bybitStore, setBybitStore] = useState({});
   const [binanceStore, setBinanceStore] = useState({});
-
+  const [oandaStore, setOandaStore] = useState({});
+  const [demoStore, setDemoStore] = useState({});
+  
   const [coreLoading, setCoreLoading] = useState(true);
   const [logsLoading, setLogsLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -338,6 +368,12 @@ function BotsContent() {
   const [historyQuery, setHistoryQuery] = useState('');
   const [historyPage, setHistoryPage] = useState(1);
   const [historyStrategyId, setHistoryStrategyId] = useState('all');
+  const [historySide, setHistorySide] = useState('all');
+  const [historyCoin, setHistoryCoin] = useState('all');
+  const [historyFrom, setHistoryFrom] = useState('');
+  const [historyTo, setHistoryTo] = useState('');
+  const [historySort, setHistorySort] = useState('newest');
+  const [historyFiltersOpen, setHistoryFiltersOpen] = useState(false);
   const [logHistoryOpen, setLogHistoryOpen] = useState(false);
   const [logQuery, setLogQuery] = useState('');
   const [logPage, setLogPage] = useState(1);
@@ -353,19 +389,33 @@ function BotsContent() {
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
   const loadCore = useCallback(async () => {
-    const [strategyRes, statusRes, tradesRes, binanceRes] = await Promise.allSettled([
+    const [strategyRes, statusRes, tradesRes, binanceRes, oandaRes, demoRes] = await Promise.allSettled([
       api.get('/api/strategy'),
       api.get('/api/strategy/bot/status'),
       api.get('/api/strategy/bot/trades'),
       api.get('/api/binance-store'),
+      api.get('/api/oanda-store'),
+      api.get('/api/demo-store'),
     ]);
 
-    if (strategyRes.status === 'fulfilled') setStrategies(strategyRes.value?.strategies || []);
+    if (strategyRes.status === 'fulfilled') {
+      setStrategies((strategyRes.value?.strategies || []).filter((s) => (s.assetClass === 'forex') === isForex));
+    }
     if (statusRes.status === 'fulfilled') setStatus(statusRes.value || { running: false });
-    if (tradesRes.status === 'fulfilled') setTrades(tradesRes.value?.trades || []);
+    if (tradesRes.status === 'fulfilled') {
+      // Bot trades belong to one market mode: forex (OANDA / BASE_QUOTE) or
+      // crypto (Binance / *USDT). Never mix them across modes.
+      setTrades((tradesRes.value?.trades || []).filter((t) => isForexTrade(t) === isForex));
+    }
 
     if (binanceRes.status === 'fulfilled') {
       setBinanceStore(binanceRes.value && typeof binanceRes.value === 'object' ? binanceRes.value : {});
+    }
+    if (oandaRes.status === 'fulfilled') {
+      setOandaStore(oandaRes.value && typeof oandaRes.value === 'object' ? oandaRes.value : {});
+    }
+    if (demoRes.status === 'fulfilled') {
+      setDemoStore(demoRes.value && typeof demoRes.value === 'object' ? demoRes.value : {});
     }
 
     if (strategyRes.status === 'rejected' || statusRes.status === 'rejected') {
@@ -374,11 +424,13 @@ function BotsContent() {
       setLoadError('');
     }
     setCoreLoading(false);
-  }, []);
+  }, [isForex]);
 
   const loadLogs = useCallback(async () => {
     try {
-      const data = await api.get('/api/strategy/bot/logs?limit=2000');
+      // Logs belong to the mode of the strategy that produced them, so one
+      // market mode never shows the other mode's bot activity.
+      const data = await api.get(`/api/strategy/bot/logs?limit=2000&assetClass=${isForex ? 'forex' : 'crypto'}`);
       const list = data?.logs || [];
       setLogs(list);
       setKeyLogs(list.filter((log) => ['trade', 'signal', 'warn', 'error'].includes(log.level)));
@@ -387,7 +439,7 @@ function BotsContent() {
     } finally {
       setLogsLoading(false);
     }
-  }, []);
+  }, [isForex]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([loadCore(), loadLogs()]);
@@ -402,11 +454,19 @@ function BotsContent() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Full Binance USD-M perpetual universe for the coin combobox. The bundled
-  // popular list stays usable if the public endpoint is unreachable.
+  // Coin combobox universe. Crypto pulls the Binance USD-M perpetual list;
+  // forex uses the OANDA instrument registry (EUR_USD, GBP_USD, XAU_USD, ...).
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
+    if (isForex) {
+      api.get('/api/instruments?assetClass=forex').then((d) => {
+        if (cancelled) return;
+        const list = (d?.instruments || []).map((i) => i.symbol).filter(Boolean);
+        if (list.length) setCoinUniverse(list);
+      }).catch(() => { /* keep the popular list */ });
+      return () => { cancelled = true; };
+    }
     fetch('https://fapi.binance.com/fapi/v1/exchangeInfo', { signal: controller.signal })
       .then((response) => (response.ok ? response.json() : null))
       .then((data) => {
@@ -427,7 +487,7 @@ function BotsContent() {
       cancelled = true;
       controller.abort();
     };
-  }, []);
+  }, [isForex]);
 
   useEffect(() => {
     if (!coinOpen) return undefined;
@@ -445,25 +505,38 @@ function BotsContent() {
     }
   }, [deployOpen]);
 
-  const running = Boolean(status?.running);
-  const paused = running && Boolean(status?.paused);
+  const engineRunning = Boolean(status?.running);
   const activeId = status?.strategyId ? String(status.strategyId) : '';
-  const accounts = useMemo(() => buildAccounts(bybitStore, binanceStore), [bybitStore, binanceStore]);
+  // The engine has one bot slot per account, not per market mode. Only treat
+  // it as running on this page when its strategy belongs to the current mode;
+  // a bot running in the other mode is surfaced as a switch-mode banner below.
+  const runningStrategy = useMemo(() => {
+    if (!engineRunning) return null;
+    return strategies.find((s) => String(s._id) === activeId)
+      || strategies.find((s) => s.isActive)
+      || null;
+  }, [engineRunning, strategies, activeId]);
+  const otherModeRunning = engineRunning && !runningStrategy;
+  const running = engineRunning && !otherModeRunning;
+  const paused = running && Boolean(status?.paused);
+  const accounts = useMemo(() => buildAccounts(bybitStore, binanceStore, oandaStore, demoStore)
+    .filter((account) => account.exchange === (isForex ? 'oanda' : 'binance') || account.exchange === 'demo'), [bybitStore, binanceStore, oandaStore, demoStore, isForex]);
   const hasOpenTrades = trades.some((trade) => trade.status === 'open');
 
   useEffect(() => {
-    if (!running && !hasOpenTrades) return undefined;
+    if (!engineRunning && !hasOpenTrades) return undefined;
     let cancelled = false;
+    const logMode = isForex ? 'forex' : 'crypto';
     const timer = window.setInterval(async () => {
       try {
         const [statusData, tradeData, logData] = await Promise.all([
           api.get('/api/strategy/bot/status'),
           api.get('/api/strategy/bot/trades'),
-          api.get('/api/strategy/bot/logs?limit=2000'),
+          api.get(`/api/strategy/bot/logs?limit=2000&assetClass=${logMode}`),
         ]);
         if (cancelled) return;
         setStatus(statusData || { running: false });
-        setTrades(tradeData?.trades || []);
+        setTrades((tradeData?.trades || []).filter((t) => isForexTrade(t) === isForex));
         const list = logData?.logs || [];
         setLogs(list);
         setKeyLogs(list.filter((log) => ['trade', 'signal', 'warn', 'error'].includes(log.level)));
@@ -475,7 +548,7 @@ function BotsContent() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [running, hasOpenTrades]);
+  }, [engineRunning, hasOpenTrades, isForex]);
 
   useEffect(() => {
     const locked = deployOpen || Boolean(confirm) || historyOpen || logHistoryOpen;
@@ -509,13 +582,6 @@ function BotsContent() {
     });
     return list;
   }, [strategies, running, activeId]);
-
-  const runningStrategy = useMemo(() => {
-    if (!running) return null;
-    return strategies.find((s) => String(s._id) === activeId)
-      || strategies.find((s) => s.isActive)
-      || null;
-  }, [running, strategies, activeId]);
 
   const runningMeta = useMemo(
     () => (runningStrategy ? strategyMeta(runningStrategy) : null),
@@ -596,20 +662,78 @@ function BotsContent() {
     strategies.find((strategy) => String(strategy._id) === String(id))?.name || 'Deleted strategy'
   ), [strategies]);
 
+  const historyCoins = useMemo(
+    () => [...new Set(closedTrades.map((trade) => String(trade.symbol || '').toUpperCase()).filter(Boolean))].sort(),
+    [closedTrades],
+  );
+
+  const historyStrategyOptions = useMemo(() => {
+    const list = strategies.map((s) => ({ id: String(s._id), name: s.name || 'Untitled Strategy' }));
+    const known = new Set(list.map((s) => s.id));
+    for (const trade of closedTrades) {
+      const id = String(trade.strategyId || '');
+      if (id && !known.has(id)) {
+        known.add(id);
+        list.push({ id, name: strategyName(id) });
+      }
+    }
+    return list.sort((a, b) => a.name.localeCompare(b.name));
+  }, [strategies, closedTrades, strategyName]);
+
   const historyTrades = useMemo(() => {
-    const scoped = historyStrategyId === 'all'
-      ? closedTrades
-      : closedTrades.filter((trade) => String(trade.strategyId) === historyStrategyId);
     const query = historyQuery.trim().toLowerCase();
-    if (!query) return scoped;
-    return scoped.filter((trade) => {
+    const fromMs = historyFrom ? new Date(`${historyFrom}T00:00:00`).getTime() : null;
+    const toMs = historyTo ? new Date(`${historyTo}T23:59:59.999`).getTime() : null;
+    const filtered = closedTrades.filter((trade) => {
+      if (historyStrategyId !== 'all' && String(trade.strategyId) !== historyStrategyId) return false;
+      if (historySide !== 'all') {
+        const isShort = /sell|short/i.test(String(trade.side || ''));
+        if (historySide === 'short' ? !isShort : isShort) return false;
+      }
+      if (historyCoin !== 'all' && String(trade.symbol || '').toUpperCase() !== historyCoin) return false;
+      if (fromMs != null || toMs != null) {
+        const closedMs = new Date(trade.closedAt || 0).getTime();
+        if (!Number.isFinite(closedMs)) return false;
+        if (fromMs != null && closedMs < fromMs) return false;
+        if (toMs != null && closedMs > toMs) return false;
+      }
+      if (!query) return true;
       const name = strategyName(trade.strategyId).toLowerCase();
       return String(trade.symbol || '').toLowerCase().includes(query)
         || name.includes(query)
         || String(trade.side || '').toLowerCase().includes(query)
         || String(trade.closedAt || '').slice(0, 10).includes(query);
     });
-  }, [closedTrades, historyQuery, historyStrategyId, strategyName]);
+    const sorted = [...filtered];
+    if (historySort === 'oldest') sorted.sort((a, b) => new Date(a.closedAt || 0) - new Date(b.closedAt || 0));
+    else if (historySort === 'pnl_desc') sorted.sort((a, b) => (Number(b.pnl) || 0) - (Number(a.pnl) || 0));
+    else if (historySort === 'pnl_asc') sorted.sort((a, b) => (Number(a.pnl) || 0) - (Number(b.pnl) || 0));
+    else if (historySort === 'symbol') sorted.sort((a, b) => String(a.symbol || '').localeCompare(String(b.symbol || '')));
+    else sorted.sort((a, b) => new Date(b.closedAt || 0) - new Date(a.closedAt || 0));
+    return sorted;
+  }, [closedTrades, historyQuery, historyStrategyId, historySide, historyCoin, historyFrom, historyTo, historySort, strategyName]);
+
+  const historyFiltersActive = historyQuery.trim() !== '' || historyStrategyId !== 'all'
+    || historySide !== 'all' || historyCoin !== 'all' || historyFrom !== '' || historyTo !== '' || historySort !== 'newest';
+  const historyFilterCount = [
+    historyStrategyId !== 'all',
+    historySide !== 'all',
+    historyCoin !== 'all',
+    historyFrom !== '',
+    historyTo !== '',
+    historySort !== 'newest',
+  ].filter(Boolean).length;
+
+  const resetHistoryFilters = useCallback(() => {
+    setHistoryQuery('');
+    setHistoryStrategyId('all');
+    setHistorySide('all');
+    setHistoryCoin('all');
+    setHistoryFrom('');
+    setHistoryTo('');
+    setHistorySort('newest');
+    setHistoryPage(1);
+  }, []);
 
   const historyPageCount = Math.max(1, Math.ceil(historyTrades.length / HISTORY_PAGE_SIZE));
   const historyPageRows = historyTrades.slice(
@@ -625,7 +749,7 @@ function BotsContent() {
 
   useEffect(() => {
     setHistoryPage(1);
-  }, [historyQuery]);
+  }, [historyQuery, historyStrategyId, historySide, historyCoin, historyFrom, historyTo, historySort]);
 
   useEffect(() => {
     if (historyPage > historyPageCount) setHistoryPage(historyPageCount);
@@ -718,7 +842,7 @@ function BotsContent() {
   const selectedExecution = selectedAccount
     ? {
       connected: true,
-      exchange: 'Binance',
+      exchange: selectedAccount.kind === 'demo' ? 'Scanr Demo' : (isForex ? 'OANDA Live' : 'Binance Live'),
       label: selectedAccount.label,
       accountId: selectedAccount.id,
     }
@@ -729,14 +853,18 @@ function BotsContent() {
     : '';
   const selectedAccountChanged = Boolean(deployAccountId && deployAccountId !== effectiveSelectedAccount);
   const deployCoinList = parseCoins(deployCoins);
-  const invalidCoin = deployCoinList.find((coin) => !/^[A-Z0-9]{2,20}USDT$/.test(coin));
+  const invalidCoin = deployCoinList.find((coin) => (isForex
+    ? !/^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(coin)
+    : !/^[A-Z0-9]{2,20}USDT$/.test(coin)));
   const scanParse = parseScanInterval(deployScanInterval);
   const maxTradesParse = parseIntegerField(deployMaxTrades, 1, 100, 'Max trades per day');
   const maxPositionsParse = parseIntegerField(deployMaxPositions, 1, 20, 'Max concurrent positions');
   const dailyDdParse = parseMoneyField(deployDailyDrawdown, 'Max daily drawdown');
   const maxDdParse = parseMoneyField(deployMaxDrawdown, 'Max drawdown');
   const coinsError = invalidCoin
-    ? `"${invalidCoin}" is not a USDT pair. Use symbols like BTCUSDT.`
+    ? (isForex
+      ? `"${invalidCoin}" is not an OANDA pair. Use BASE_QUOTE symbols like EUR_USD.`
+      : `"${invalidCoin}" is not a USDT pair. Use symbols like BTCUSDT.`)
     : '';
   const deployValidation = {
     scanSeconds: scanParse.seconds,
@@ -771,6 +899,25 @@ function BotsContent() {
   const coinSuggestions = useMemo(() => {
     const selectedCoins = new Set(parseCoins(deployCoins));
     const query = coinQuery.trim().toUpperCase().replace(/\s+/g, '');
+    if (isForex) {
+      const compactQuery = query.replace(/[\/_-]/g, '');
+      if (!query) return coinUniverse.filter((coin) => !selectedCoins.has(coin)).slice(0, 12);
+      const matches = coinUniverse
+        .filter((coin) => !selectedCoins.has(coin))
+        .map((symbol) => {
+          const compact = symbol.replace(/_/g, '');
+          let rank = 99;
+          if (compact === compactQuery) rank = 0;
+          else if (compact.startsWith(compactQuery)) rank = 1;
+          else if (compact.includes(compactQuery)) rank = 3;
+          return { symbol, rank };
+        })
+        .filter((item) => item.rank < 99)
+        .sort((a, b) => a.rank - b.rank || a.symbol.localeCompare(b.symbol))
+        .slice(0, 30)
+        .map((item) => item.symbol);
+      return matches;
+    }
     if (!query) {
       return POPULAR_COINS.filter((coin) => !selectedCoins.has(coin)).slice(0, 12);
     }
@@ -795,11 +942,16 @@ function BotsContent() {
       matches.unshift(query);
     }
     return matches.slice(0, 30);
-  }, [coinUniverse, coinQuery, deployCoins]);
+  }, [coinUniverse, coinQuery, deployCoins, isForex]);
 
   function addCoin(symbol) {
-    const coin = String(symbol || '').trim().toUpperCase();
+    let coin = String(symbol || '').trim().toUpperCase();
     if (!coin) return;
+    if (isForex) {
+      coin = coin.replace(/^OANDA:/, '').replace(/[^A-Z0-9_]/g, '');
+      if (/^[A-Z]{6}$/.test(coin)) coin = `${coin.slice(0, 3)}_${coin.slice(3)}`;
+      if (!/^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(coin)) return;
+    }
     setDeployCoins((current) => {
       const list = parseCoins(current);
       return list.includes(coin) ? current : [...list, coin].join(', ');
@@ -831,7 +983,8 @@ function BotsContent() {
       event.preventDefault();
       const pick = coinSuggestions[coinHighlight];
       if (pick) addCoin(pick);
-      else if (/^[A-Z0-9]{2,20}USDT$/.test(query)) addCoin(query);
+      else if (isForex && /^[A-Z]{6}$/.test(query.replace(/[^A-Z]/g, ''))) addCoin(query);
+      else if (!isForex && /^[A-Z0-9]{2,20}USDT$/.test(query)) addCoin(query);
       return;
     }
     if (event.key === 'Backspace' && !coinQuery && deployCoinList.length) {
@@ -844,7 +997,7 @@ function BotsContent() {
     }
   }
 
-  const confirmExchange = confirm?.type === 'close' ? 'Binance' : execution.exchange;
+  const confirmExchange = isForex ? 'OANDA' : 'Binance';
   const confirmLogCount = confirm?.ids?.length || 0;
   const maxToday = runningMeta?.maxTrades || 3;
   const tradeMeter = Math.min(100, Math.round((activeTradesToday / Math.max(1, maxToday)) * 100));
@@ -912,6 +1065,12 @@ function BotsContent() {
     // Called from a click handler could pass the event; only a real id scopes it.
     setHistoryStrategyId(typeof strategyId === 'string' && strategyId ? strategyId : 'all');
     setHistoryQuery('');
+    setHistorySide('all');
+    setHistoryCoin('all');
+    setHistoryFrom('');
+    setHistoryTo('');
+    setHistorySort('newest');
+    setHistoryFiltersOpen(false);
     setHistoryPage(1);
     setHistoryOpen(true);
   }
@@ -1010,7 +1169,7 @@ function BotsContent() {
           maxConcurrentPositions: deployValidation.maxPositions,
         };
         if (selectedAccount) {
-          payload.exchange = selectedAccount.exchange;
+          payload.exchange = isForex ? 'oanda' : 'binance';
           payload.exchangeAccount = selectedAccount.id;
         }
         const updated = await api.put(`/api/strategy/${selectedStrategy._id}`, payload);
@@ -1092,7 +1251,7 @@ function BotsContent() {
     setActionBusy(true);
     setConfirmError('');
     try {
-      const result = await api.del('/api/strategy/bot/logs');
+      const result = await api.del(`/api/strategy/bot/logs?assetClass=${isForex ? 'forex' : 'crypto'}`);
       if (result && result.ok === false) throw new Error(result.error || 'Could not clear logs');
       const deleted = Number(result?.deleted) || 0;
       setLogs([]);
@@ -1114,7 +1273,7 @@ function BotsContent() {
     setActionBusy(true);
     setConfirmError('');
     try {
-      const result = await api.del('/api/strategy/bot/logs', { ids });
+      const result = await api.del(`/api/strategy/bot/logs?assetClass=${isForex ? 'forex' : 'crypto'}`, { ids });
       if (result && result.ok === false) throw new Error(result.error || 'Could not delete logs');
       const deleted = Number(result?.deleted) || 0;
       const deletedSet = new Set(ids);
@@ -1157,6 +1316,22 @@ function BotsContent() {
           <i className="fa-solid fa-triangle-exclamation" />
           <span>{loadError}</span>
           <button type="button" onClick={refreshAll}>Retry</button>
+        </div>
+      )}
+
+      {otherModeRunning && (
+        <div className="bots-banner bots-banner-mode" role="status">
+          <i className="fa-solid fa-circle-info" />
+          <span>
+            A {isForex ? 'crypto' : 'forex'} bot is running in your other market mode. Scanr runs one
+            bot at a time per account, so manage it from {isForex ? 'Crypto' : 'Forex'} mode.
+          </span>
+          <button
+            type="button"
+            onClick={() => { setActiveMode(isForex ? 'crypto' : 'forex').catch(() => {}); }}
+          >
+            Switch to {isForex ? 'Crypto' : 'Forex'}
+          </button>
         </div>
       )}
 
@@ -1684,11 +1859,17 @@ function BotsContent() {
             </div>
 
             <div className="bots-modal-body">
-              {running && !selectedIsRunning && (
+              {(running || otherModeRunning) && !selectedIsRunning && (
                 <div className="bots-modal-warn">
                   <i className="fa-solid fa-triangle-exclamation" />
                   <span>
-                    Starting a new bot stops <strong>{runningStrategy?.name || 'the running bot'}</strong>.
+                    Starting a new bot stops{' '}
+                    <strong>
+                      {running
+                        ? (runningStrategy?.name || 'the running bot')
+                        : `your ${isForex ? 'crypto' : 'forex'} bot`}
+                    </strong>
+                    {otherModeRunning ? ` running in ${isForex ? 'Crypto' : 'Forex'} mode` : ''}.
                     Only one bot runs at a time.
                   </span>
                 </div>
@@ -1763,8 +1944,8 @@ function BotsContent() {
                       ) : (
                         <div className="bots-modal-note compact">
                           <i className="fa-solid fa-plug" />
-                          No exchange account connected.
-                          <button type="button" onClick={() => navigate('/settings')}>Connect</button>
+                          No live exchange connected.
+                          <button type="button" onClick={() => navigate('/settings')}>Connect or create Demo</button>
                         </div>
                       )}
                     </label>
@@ -1777,13 +1958,13 @@ function BotsContent() {
                     </div>
                     <div className="bots-settings-grid">
                       <div className="bots-field wide">
-                        <span>Coins to run on</span>
+                        <span>{isForex ? 'Pairs to run on' : 'Coins to run on'}</span>
                         <div className={`bots-coin-select${coinOpen ? ' is-open' : ''}`} ref={coinBoxRef}>
                           <div
                             className={`bots-coin-box${deployValidation.coinsError ? ' is-invalid' : ''}`}
                             onClick={() => coinInputRef.current?.focus()}
                             role="group"
-                            aria-label="Coins the bot should run on"
+                            aria-label={isForex ? 'Pairs the bot should run on' : 'Coins the bot should run on'}
                           >
                             {deployCoinList.map((coin) => (
                               <span key={coin} className="bots-coin-chip">
@@ -1812,8 +1993,8 @@ function BotsContent() {
                               }}
                               onFocus={() => setCoinOpen(true)}
                               onKeyDown={onCoinKeyDown}
-                              placeholder={deployCoinList.length ? 'Add another coin…' : 'Search coins, e.g. BTC'}
-                              aria-label="Search coins to add"
+                              placeholder={deployCoinList.length ? (isForex ? 'Add another pair…' : 'Add another coin…') : (isForex ? 'Search pairs, e.g. EUR/USD' : 'Search coins, e.g. BTC')}
+                              aria-label={isForex ? 'Search pairs to add' : 'Search coins to add'}
                               role="combobox"
                               aria-autocomplete="list"
                               aria-expanded={coinOpen}
@@ -1830,7 +2011,7 @@ function BotsContent() {
                           {coinOpen && (
                             <div id="botCoinMenu" className="bots-coin-menu" role="listbox" aria-label="Coin suggestions">
                               <div className="bots-coin-menu-head">
-                                <span>{coinQuery.trim() ? 'Matches' : 'Popular USDT pairs'}</span>
+                                <span>{coinQuery.trim() ? 'Matches' : (isForex ? 'Popular OANDA pairs' : 'Popular USDT pairs')}</span>
                                 <small>{coinSuggestions.length}</small>
                               </div>
                               {coinSuggestions.length > 0 ? (
@@ -1846,16 +2027,18 @@ function BotsContent() {
                                     onMouseEnter={() => setCoinHighlight(index)}
                                     onClick={() => addCoin(symbol)}
                                   >
-                                    <CoinIcon symbol={symbol} size={18} />
-                                    <span>{symbol}</span>
-                                    <small>{symbol.replace(/USDT$/, '')} · USDT-M</small>
+                                    {isForex ? (
+                                      <span className="cell-fx-mark" aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 18, height: 18, borderRadius: 5, background: 'rgba(43,182,115,.18)', color: '#22c585', fontSize: 8, fontWeight: 800 }}>FX</span>
+                                    ) : <CoinIcon symbol={symbol} size={18} />}
+                                    <span>{isForex ? symbol.replace('_', '/') : symbol}</span>
+                                    <small>{isForex ? 'OANDA · units' : `${symbol.replace(/USDT$/, '')} · USDT-M`}</small>
                                     <i className="fa-solid fa-plus" />
                                   </button>
                                 ))
                               ) : (
                                 <div className="bots-coin-empty">
                                   {coinQuery.trim()
-                                    ? `No USDT pair matches “${coinQuery.trim().toUpperCase()}”. Type the full symbol to add it.`
+                                    ? `No ${isForex ? 'OANDA pair' : 'USDT pair'} matches “${coinQuery.trim().toUpperCase()}”. Type the full symbol to add it.`
                                     : 'All popular pairs are already selected.'}
                                 </div>
                               )}
@@ -1866,7 +2049,7 @@ function BotsContent() {
                           {deployValidation.coinsError
                             || (deployCoinList.length
                               ? `${deployCoinList.length} pair${deployCoinList.length === 1 ? '' : 's'} selected`
-                              : 'Empty uses the default pairs, BTCUSDT and ETHUSDT.')}
+                              : (isForex ? 'Empty uses the default pair, EUR_USD.' : 'Empty uses the default pairs, BTCUSDT and ETHUSDT.'))}
                         </small>
                       </div>
 
@@ -2059,6 +2242,18 @@ function BotsContent() {
                     aria-label="Search trade history"
                   />
                 </label>
+                <button
+                  type="button"
+                  className={`bots-history-filter-toggle${historyFiltersOpen ? ' is-open' : ''}${historyFilterCount > 0 ? ' has-active' : ''}`}
+                  onClick={() => setHistoryFiltersOpen((open) => !open)}
+                  aria-expanded={historyFiltersOpen}
+                  aria-controls="botsHistoryFilters"
+                >
+                  <i className="fa-solid fa-sliders" aria-hidden="true" />
+                  <span>Filters</span>
+                  {historyFilterCount > 0 && <b className="bots-hfilter-count">{historyFilterCount}</b>}
+                  <i className={`fa-solid fa-chevron-${historyFiltersOpen ? 'up' : 'down'}`} aria-hidden="true" />
+                </button>
                 <div className="bots-history-summary">
                   <span><strong>{historyTrades.length}</strong> trades</span>
                   <span><b className="pos">{historyStats.wins}</b> win</span>
@@ -2069,6 +2264,63 @@ function BotsContent() {
                   </span>
                 </div>
               </div>
+
+              {historyFiltersOpen && (
+              <div id="botsHistoryFilters" className="bots-history-filters" role="group" aria-label="Filter trade history">
+                <label className="bots-hfilter">
+                  <span>Strategy</span>
+                  <select value={historyStrategyId} onChange={(event) => setHistoryStrategyId(event.target.value)} aria-label="Filter by strategy">
+                    <option value="all">All strategies</option>
+                    {historyStrategyOptions.map((option) => (
+                      <option key={option.id} value={option.id}>{option.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="bots-hfilter">
+                  <span>Side</span>
+                  <select value={historySide} onChange={(event) => setHistorySide(event.target.value)} aria-label="Filter by buy or sell">
+                    <option value="all">Buy &amp; Sell</option>
+                    <option value="long">Buy (Long)</option>
+                    <option value="short">Sell (Short)</option>
+                  </select>
+                </label>
+                <label className="bots-hfilter">
+                  <span>Coin</span>
+                  <select value={historyCoin} onChange={(event) => setHistoryCoin(event.target.value)} aria-label="Filter by coin">
+                    <option value="all">All coins</option>
+                    {historyCoins.map((coin) => (
+                      <option key={coin} value={coin}>{coin}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="bots-hfilter">
+                  <span>Sort by</span>
+                  <select value={historySort} onChange={(event) => setHistorySort(event.target.value)} aria-label="Sort trades">
+                    <option value="newest">Newest first</option>
+                    <option value="oldest">Oldest first</option>
+                    <option value="pnl_desc">Highest P&amp;L</option>
+                    <option value="pnl_asc">Lowest P&amp;L</option>
+                    <option value="symbol">Coin A–Z</option>
+                  </select>
+                </label>
+                <label className="bots-hfilter">
+                  <span>From</span>
+                  <input type="date" value={historyFrom} max={historyTo || undefined} onChange={(event) => setHistoryFrom(event.target.value)} aria-label="Closed from date" />
+                </label>
+                <label className="bots-hfilter">
+                  <span>To</span>
+                  <input type="date" value={historyTo} min={historyFrom || undefined} onChange={(event) => setHistoryTo(event.target.value)} aria-label="Closed to date" />
+                </label>
+                <button
+                  type="button"
+                  className="bots-hfilter-reset"
+                  onClick={resetHistoryFilters}
+                  disabled={!historyFiltersActive}
+                >
+                  <i className="fa-solid fa-rotate-left" aria-hidden="true" /> Reset
+                </button>
+              </div>
+              )}
 
               {historyTrades.length ? (
                 <>
@@ -2151,7 +2403,10 @@ function BotsContent() {
                 <div className="bots-empty compact">
                   <i className="fa-solid fa-clock-rotate-left" />
                   <strong>No trades match</strong>
-                  <span>Try a different symbol, strategy or date.</span>
+                  <span>Try a different symbol, strategy, side, coin or date range.</span>
+                  {historyFiltersActive && (
+                    <button type="button" className="btn btn-sm" onClick={resetHistoryFilters}>Clear filters</button>
+                  )}
                 </div>
               )}
             </div>
@@ -2338,8 +2593,8 @@ function BotsContent() {
                   </>
                 ) : confirm.type === 'clearLogs' ? (
                   <>
-                    This permanently removes the activity history for this account. It does not stop the
-                    bot or close any open positions.
+                    This permanently removes the activity history for {isForex ? 'Forex' : 'Crypto'} mode.
+                    It does not stop the bot or close any open positions.
                   </>
                 ) : (
                   <>

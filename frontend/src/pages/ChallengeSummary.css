@@ -1,0 +1,161 @@
+/* Challenge summary — mirrors the backtest session summary (bts-* classes
+   from Backtest.css). Only challenge-specific pieces live here. */
+
+.ch-summary.bts-page {
+  min-height: calc(100vh - 106px);
+  min-height: calc(100dvh - 106px);
+  border-radius: 22px;
+  border: 1px solid #14171f;
+}
+
+.ch-summary .pos { color: #46d39a; }
+.ch-summary .neg { color: #ff7d8d; }
+
+.ch-summary .bt-status-pill {
+  height: 28px;
+  padding: 0 9px;
+  background: rgba(13, 17, 23, 0.85);
+  font: 600 10px var(--font-ui);
+}
+.ch-summary .bt-status-pill.failed {
+  border-color: rgba(244, 73, 95, 0.32);
+  background: rgba(244, 73, 95, 0.1);
+  color: #ff98a7;
+}
+
+.ch-summary-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 320px;
+  color: #7f8da0;
+  font-size: 12px;
+}
+.ch-summary-state.ch-summary-error {
+  flex-direction: column;
+  text-align: center;
+  gap: 8px;
+}
+.ch-summary-state.ch-summary-error > i { font-size: 24px; color: #ff7d8d; }
+.ch-summary-state.ch-summary-error strong { color: #e5edf6; font: 600 15px var(--font-display); }
+.ch-summary-state-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 8px; }
+
+.ch-summary-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border: 1px solid rgba(231, 173, 81, 0.24);
+  border-radius: 8px;
+  background: rgba(231, 173, 81, 0.07);
+  color: #e6bf79;
+  font-size: 11px;
+}
+.ch-summary-note button {
+  border: 0;
+  background: transparent;
+  color: #aacaff;
+  font: 600 11px var(--font-ui);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* Progress meters */
+.ch-progress-card { display: flex; flex-direction: column; gap: 12px; }
+.ch-meter { display: grid; gap: 6px; }
+.ch-meter-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ch-meter-head span { color: #7d8b9e; font: 600 10px var(--font-ui); }
+.ch-meter-head strong { font: 600 10px var(--font-mono, monospace); white-space: nowrap; }
+.ch-meter-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+.ch-meter-track > i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+  transition: width 0.25s ease;
+}
+.ch-meter-foot { color: #5f6e82; font: 500 9px var(--font-mono, monospace); }
+
+/* Daily P&L card */
+.ch-daily-card { display: flex; flex-direction: column; }
+.ch-summary-pnl.cd-pnl-chart { height: 166px; }
+
+.ch-card-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 166px;
+  padding: 8px 6px;
+  color: #5b6a7d;
+  font-size: 10px;
+  text-align: center;
+}
+.ch-card-empty-col { flex-direction: column; }
+.ch-card-empty-col small { color: #4e5d70; font-size: 9.5px; }
+
+/* Open positions preview */
+.ch-open-list { display: grid; gap: 6px; }
+.ch-open-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid #14171f;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.55);
+}
+.ch-open-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.ch-open-main strong { color: #e5edf6; font: 600 11px var(--font-mono, monospace); }
+.ch-open-main small { color: #62718a; font-size: 9px; white-space: nowrap; }
+.ch-open-row > b { font: 600 11px var(--font-mono, monospace); white-space: nowrap; }
+.ch-open-more { color: #62718a; font-size: 9.5px; padding: 0 2px; }
+.ch-open-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 11px;
+  color: #6d7c8f;
+  font-size: 10px;
+}
+.ch-open-foot strong { font: 600 10px var(--font-mono, monospace); margin-left: 3px; }
+.ch-open-foot .bts-btn { min-height: 30px; padding: 0 11px; font-size: 10px; }
+
+.ch-locked-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid #1b1f2a;
+  border-radius: 7px;
+  color: #8b9ab0;
+  font-size: 10.5px;
+}
+
+.ch-summary-foot { margin-top: 14px; color: #56657a; }
+.ch-summary-foot i { color: #2b7fff; }
+
+@media (max-width: 1100px) {
+  .ch-open-foot { margin-top: 10px; }
+}
+@media (max-width: 700px) {
+  .ch-summary.bts-page {
+    min-height: calc(100vh - 89px);
+    min-height: calc(100dvh - 89px);
+    border-radius: 18px;
+  }
+  .ch-summary .bts-topbar-actions .bt-status-pill { flex: 0 0 auto; }
+}

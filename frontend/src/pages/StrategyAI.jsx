@@ -55,7 +55,7 @@ FILTER / CONDITION blocks (zone: filters and/or conditions)
   TRADINGVIEW_SIGNAL  { signal "alert-name", direction "buy"|"sell"|"close"|"any", maxAge 1-10 } // fed by the TradingView webhook
 
 ACTION / RISK blocks (zone: actions only)
-  ENTER_POSITION      { direction "long"|"short", sizeType "pct_capital"|"fixed_usdt", sizeValue 0.01-10000000, leverage 1-125, stopMode "pnl"|"atr", slPnl, atrPeriod 1-100, atrMult 0.1-10, tpPnl }
+  ENTER_POSITION      { direction "long"|"short", sizeType "pct_capital"|"fixed_usdt"|"risk_pct", sizeValue 0.01-10000000, leverage 1-125, stopMode "pnl"|"atr"|"percent", slPnl, slPct 0.01-50, atrPeriod 1-100, atrMult 0.1-10, tpMode "pnl"|"rr"|"atr", tpPnl, tpRr 0.1-100, tpAtrMult 0.1-20, timeExitBars 0-10000 }
   EXIT_POSITION       { }
   ALERT_ONLY          { }
 `;
@@ -64,11 +64,13 @@ const INDICATOR_SPEC = `
 CUSTOM INDICATOR BUILDER vocabulary (vertical chain of max 20 steps, last step MUST be OUTPUT).
 Every step: { "id": "s1", "type": "<TYPE>", "params": { ... }, "inputs": { "<inputName>": "<earlierStepId>" } }.
 Step ids are short unique strings (s1, s2, …); every value in inputs must be the id of an EARLIER step (no cycles).
-INPUTS (no inputs): INPUT { source: "open"|"high"|"low"|"close"|"volume"|"hl2"|"hlc3"|"ohlc4" } · CONSTANT { value } · BUILTIN { indicator: "RSI"|"MACD"|"EMA"|"SMA"|"ATR"|"BB"|"Stochastic"|"ADX"|"Supertrend"|"Ichimoku"|"VWAP"|"CCI"|"MFI"|"OBV", period, fast, slow, signal, mult, k, d, tenkan, kijun, senkouB }.
-SINGLE-INPUT (inputs: { input }): SMA {period} · EMA {period} · WMA {period} · HMA {period} · SMOOTH {alpha} · HIGHEST {period} · LOWEST {period} · SUM {period} · STDDEV {period} · VARIANCE {period} · AVG {period} · ABS {} · SHIFT {offset} · SHIFT_AHEAD {offset} · NORMALIZE {period} · ZSCORE {period} · CLAMP {min,max} · ROC {period} · MOMENTUM {period} · SLOPE {period}.
-TWO-INPUT (inputs: { a, b }): ADD {} · SUBTRACT {} · MULTIPLY {} · DIVIDE {} · MIN {} · MAX {} · PCT_CHANGE {} · CROSS_ABOVE {} · CROSS_BELOW {} · GREATER_THAN {} · LESS_THAN {} · EQUALS {tolerance}.
-OUTPUT (inputs: { input }), last step: { style: "line"|"oscillator"|"histogram"|"band", label: "name", color: "#8b7cff", thickness: 2, lineStyle: "solid"|"dashed"|"dotted", min: 0, max: 100 }.
-For an oscillator (RSI-like) use style "oscillator" with min 0 max 100; for MACD histogram use "histogram"; for a band (upper/lower) use style "band".`;
+INPUTS (no inputs): INPUT { source: "open"|"high"|"low"|"close"|"volume"|"hl2"|"hlc3"|"ohlc4" } · CONSTANT { value } · BUILTIN { indicator: "RSI"|"MACD"|"EMA"|"SMA"|"ATR"|"BB"|"Stochastic"|"ADX"|"Supertrend"|"Ichimoku"|"VWAP"|"CCI"|"MFI"|"OBV"|"PSAR"|"Williams %R"|"Stoch RSI"|"DMI"|"Session VWAP", period, fast, slow, signal, mult, k, d, tenkan, kijun, senkouB, step, max, rsiPeriod, stochPeriod, ichimokuLine, dmiLine }.
+SINGLE-INPUT (inputs: { input }): SMA {period} · EMA {period} · WMA {period} · HMA {period} · SMOOTH {alpha} · HIGHEST {period} · LOWEST {period} · SUM {period} · STDDEV {period} · VARIANCE {period} · AVG {period} · ABS {} · SHIFT {offset} · SHIFT_AHEAD {offset} · NORMALIZE {period} · ZSCORE {period} · CLAMP {min,max} · ROC {period} · MOMENTUM {period} · SLOPE {period}, LINREG {period}, NOT {}.
+TWO-INPUT (inputs: { a, b }): ADD {} · SUBTRACT {} · MULTIPLY {} · DIVIDE {} · MIN {} · MAX {} · PCT_CHANGE {} · CROSS_ABOVE {} · CROSS_BELOW {} · GREATER_THAN {} · LESS_THAN {} · EQUALS {tolerance}, CORRELATION {period}, AND {}, OR {}.
+OUTPUT, last step: { style: "line"|"oscillator"|"histogram"|"band", label: "name", color: "#2b7fff", thickness: 2, lineStyle: "solid"|"dashed"|"dotted", min: 0, max: 100 }.
+For line, oscillator and histogram outputs use inputs: { "input": "<earlierStepId>" }. For a band (upper/lower channel, e.g. Bollinger or Keltner) use style "band" and inputs: { "upper": "<earlierStepId>", "lower": "<earlierStepId>" } (BOTH upper and lower are required).
+For an oscillator (RSI-like) use style "oscillator" with min 0 max 100; for MACD histogram use "histogram"; for a band (upper/lower) use style "band".
+All period / length params must be positive integers (e.g. period 14, not 0 or 14.5). Only use block types and input names listed above; every step id must be unique and every input must reference a step ABOVE it in the list.`;
 
 const SYSTEM_PROMPT = `You are Scanr AI Copilot, the trading assistant inside the Scanr platform. You can answer general questions about trading, markets, risk, psychology, indicators, specific coins, and chart analysis — and you can turn a strategy idea into exact, testable rules for the visual block builder, or design a custom indicator for the Custom Indicator Builder.
 
@@ -90,16 +92,27 @@ STRATEGY vs INDICATOR
 - Every indicator chain must start from INPUT or BUILTIN or CONSTANT steps, reference earlier ids in inputs, and end with exactly one OUTPUT step.
 - Keep indicator names short and descriptive; include no copyrighted or famous-brand indicator names.
 
+STRATEGY STRUCTURE (IF / ELSE IF / ELSE)
+- A strategy proposal's rules live in blocks: { "filters": [...], "ifBlocks": [...], "exitConditions": [...] }. Never use the old blocks.conditions / blocks.actions shape.
+- ifBlocks is an ORDERED list of branches. Each branch is { "type": "if" | "elseif" | "else", "timeframe": "<timeframe>", "conditions": [...], "actions": [...], "children": [] }.
+- The first branch has type "if". Every "else if" the user asks for is the NEXT item in the same ifBlocks array, with type "elseif" and its own conditions and actions. An "else" branch has type "else", no conditions, and its actions run only when no earlier branch matched. A branch marked "elseif" or "else" is NEVER merged into the previous branch and NEVER dropped.
+- For separate independent rules (for example "if RSI < 30 buy, and separately if RSI > 70 sell"), emit two items in ifBlocks that both have type "if". When the user says "else if", emit one chain: one "if" followed by "elseif" item(s), optionally ending with an "else" item.
+- Optional nested rules go in that branch's "children" array using the same branch shape (up to 3 levels). conditions inside a branch are combined with AND. Use filters only for global gates that must pass before any branch (for example a 200 EMA trend filter).
+- Every branch must have its own actions. A branch with conditions but no actions is invalid.
+
 RULES
 - Be concrete: every strategy condition must name an indicator, period and number. Never say "use momentum" without translating it into blocks.
-- One proposal = one bias. Put the direction inside ENTER_POSITION: direction "long" or "short".
-- Every actions list MUST include exactly one ENTER_POSITION block with direction, sizeType, sizeValue, leverage, slPnl and tpPnl. Never emit ENTER_LONG, ENTER_SHORT, STOP_LOSS, TAKE_PROFIT or POSITION_SIZE — they no longer exist.
-- Position size is margin: sizeType "pct_capital" means % of equity, "fixed_usdt" means a fixed USDT margin. leverage is 1 for spot/1x and 1-125 for futures. Notional = margin × leverage.
-- SL and TP are PnL amounts in USDT (not price points): slPnl is the loss at the stop and tpPnl is the profit at the target. Default to a 1:2 risk/reward, e.g. slPnl 25 and tpPnl 50 for a $500 margin trade. Use 0 to disable a stop or target.
+- Encode the user's comparisons literally. If the user says "RSI above 30", use condition ">" and value 30. If they say "RSI below 30", use "<" and 30. Never silently flip a comparison; if a rule looks unusual or overlaps another branch, still encode exactly what was asked and mention any concern briefly in the reply. Only choose conventional thresholds yourself when the user gives no numbers at all (for example RSI mean reversion with no values: < 30 long, > 70 short).
+- When the user says an indicator CROSSES a level or another line, use the matching crossing block, not a plain above/below state: RSI crosses above/below 50 → RSI_CROSS { period, level: 50, direction: "cross_above"|"cross_below" }; MACD bullish/bearish cross → MACD_CROSS; EMA/SMA cross → EMA_CROSS { maType, fastPeriod, slowPeriod, direction: "above"|"below" }; VWAP crosses above/below → VWAP { period, condition: "cross_above"|"cross_below" }; Stochastic %K crosses above/below %D → STOCHASTIC { kPeriod, dPeriod, condition: "k_cross_above_d"|"k_cross_below_d" }. This applies to entry/exit conditions and exitConditions alike.
+- Put the direction inside each branch's ENTER_POSITION action: direction "long" or "short". A short branch can sit beside a long branch in the same ifBlocks chain; do not describe a short in the text while emitting a long action.
+- Every branch's actions list MUST include exactly one ENTER_POSITION block with direction, sizeType, sizeValue, leverage, slPnl and tpPnl (or EXIT_POSITION / ALERT_ONLY if that is what the user asked). Never emit ENTER_LONG, ENTER_SHORT, STOP_LOSS, TAKE_PROFIT or POSITION_SIZE — they no longer exist.
+- Position size is margin: sizeType "pct_capital" means % of equity, "fixed_usdt" means a fixed USDT margin, "risk_pct" risks that % of equity via stop distance. leverage is 1 for spot/1x and 1-125 for futures. Notional = margin × leverage.
+- SL and TP are PnL amounts in USDT (not price points): slPnl is the loss at the stop and tpPnl is the profit at the target. Optional advanced modes: stopMode "percent" with slPct, or stopMode "atr" with atrPeriod/atrMult; tpMode "rr" with tpRr, or tpMode "atr" with tpAtrMult; timeExitBars closes after N bars. Keep the legacy defaults (stopMode "pnl", tpMode "pnl") unless the user asks for these. When the user gives one risk setting for the strategy, repeat the same risk values on every branch's ENTER_POSITION.
 - Risk: default to 2% of capital as margin with 1x leverage unless the user gives another number. Respect the user's risk limit if they said it.
 - pairs is a list of Binance-style symbols: ["BTCUSDT"], ["BTCUSDT","ETHUSDT"]. Include every coin the user names. If they name none, use ["BTCUSDT"] and mention it. Never leave a bare coin (BTC) or a slash pair (BTC/USDT): always a full symbol.
 - timeframe is exactly one of: 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 1d. Use the timeframe the user asked for. If they ask for a timeframe outside this list, choose the nearest supported one, say which you used in the reply, and put that same value in the proposal. The proposal timeframe and every IF branch timeframe must match what the reply says.
-- When editing an existing strategy, keep its name and its pairs unless the user explicitly asks to change them, and keep every rule they did not ask to change.
+- When a CURRENT STRATEGY BEING EDITED block is present, the user is editing that saved strategy. Return a COMPLETE replacement proposal for it in the same JSON envelope: keep its exact name, its pairs, its timeframe, its filters, its exitConditions and EVERY branch, condition and action the user did not ask to change. Change only what the user requested, and keep the order of the ifBlocks chain. Never treat this as a request to create a new strategy.
+- When a CURRENT INDICATOR BEING EDITED block is present, the user is editing that saved indicator. Return a COMPLETE replacement indicator proposal in the same JSON envelope: keep its name and every step the user did not ask to change, preserve ids for unchanged steps, keep it validated (inputs point to earlier ids, ends with one OUTPUT). Change only what the user requested.
 - Only use TRADINGVIEW_SIGNAL when the user explicitly asks to trade a TradingView alert or an indicator Scanr does not have. Its alert name must match the webhook payload.
 - If a LIVE MARKET CONTEXT block is present, use those exact prices and indicator values. Never invent live prices. If no live context is present, say you do not have live data and suggest opening the Scanner or Terminal.
 - For general trading questions, answer in the "reply" field with proposal:null. Do not force a strategy proposal when the user is only asking a question.
@@ -131,9 +144,23 @@ or, when the conversation is about a concrete strategy:
     "risk": "e.g. 1% of account per trade",
     "protection": "e.g. ATR-based stop, max drawdown 8%",
     "blocks": {
-      "filters":   [ { "type": "PRICE_EMA", "params": { "maType": "EMA", "period": 200, "direction": "above" } } ],
-      "conditions":[ { "type": "RSI", "params": { "period": 14, "condition": "<", "value": 30 } } ],
-      "actions":   [ { "type": "ENTER_POSITION", "params": { "direction": "long", "sizeType": "pct_capital", "sizeValue": 2, "leverage": 1, "slPnl": 25, "tpPnl": 50 } } ],
+      "filters": [ { "type": "PRICE_EMA", "params": { "maType": "EMA", "period": 200, "direction": "above" } } ],
+      "ifBlocks": [
+        {
+          "type": "if",
+          "timeframe": "4h",
+          "conditions": [ { "type": "RSI", "params": { "period": 14, "condition": "<", "value": 30 } } ],
+          "actions": [ { "type": "ENTER_POSITION", "params": { "direction": "long", "sizeType": "pct_capital", "sizeValue": 2, "leverage": 1, "slPnl": 25, "tpPnl": 50 } } ],
+          "children": []
+        },
+        {
+          "type": "elseif",
+          "timeframe": "4h",
+          "conditions": [ { "type": "RSI", "params": { "period": 14, "condition": ">", "value": 70 } } ],
+          "actions": [ { "type": "ENTER_POSITION", "params": { "direction": "short", "sizeType": "pct_capital", "sizeValue": 2, "leverage": 1, "slPnl": 25, "tpPnl": 50 } } ],
+          "children": []
+        }
+      ],
       "exitConditions": []
     }
   }
@@ -146,11 +173,11 @@ or, when the conversation is about building a custom indicator:
     "kind": "indicator",
     "name": "Human readable indicator name",
     "description": "One sentence describing what it measures",
-    "summary": "Plain-language formula, e.g. MACD histogram = MACD line minus signal line",
+    "summary": "12-period EMA of the close price, plotted as a line",
     "steps": [
       { "id": "s1", "type": "INPUT", "params": { "source": "close" } },
       { "id": "s2", "type": "EMA", "params": { "period": 12 }, "inputs": { "input": "s1" } },
-      { "id": "s3", "type": "OUTPUT", "params": { "style": "line", "label": "EMA 12", "color": "#8b7cff", "thickness": 2 }, "inputs": { "input": "s2" } }
+      { "id": "s3", "type": "OUTPUT", "params": { "style": "line", "label": "EMA 12", "color": "#2b7fff", "thickness": 2 }, "inputs": { "input": "s2" } }
     ]
   }
 }
@@ -162,6 +189,15 @@ const DEFAULT_SUGGESTIONS = [
   'Build a MACD histogram indicator',
   'Explain risk management simply',
 ];
+const FOREX_SUGGESTIONS = [
+  'What is EUR/USD doing today?',
+  'Build a conservative EUR/USD trend strategy',
+  'Build a MACD histogram indicator',
+  'Explain risk management simply',
+];
+function suggestionsFor(isForex) {
+  return isForex ? FOREX_SUGGESTIONS : DEFAULT_SUGGESTIONS;
+}
 
 // ── Block sanitising ──────────────────────────────────────────────────
 // Mirrors Strategy.jsx: which params exist, and which zones accept a type.
@@ -305,14 +341,19 @@ const BLOCK_PARAMS = {
   },
   ENTER_POSITION: {
     direction: enumRule('long', ['long', 'short']),
-    sizeType: enumRule('pct_capital', ['pct_capital', 'fixed_usdt']),
+    sizeType: enumRule('pct_capital', ['pct_capital', 'fixed_usdt', 'risk_pct']),
     sizeValue: numRule(2, 0.01, 10000000),
     leverage: numRule(1, 1, 125),
-    stopMode: enumRule('pnl', ['pnl', 'atr']),
+    stopMode: enumRule('pnl', ['pnl', 'atr', 'percent']),
     slPnl: numRule(50, 0, 10000000),
+    slPct: numRule(1, 0.01, 50),
     atrPeriod: numRule(20, 1, 100),
     atrMult: numRule(2, 0.1, 10),
+    tpMode: enumRule('pnl', ['pnl', 'rr', 'atr']),
     tpPnl: numRule(100, 0, 10000000),
+    tpRr: numRule(2, 0.1, 100),
+    tpAtrMult: numRule(2, 0.1, 20),
+    timeExitBars: numRule(0, 0, 10000),
   },
   EXIT_POSITION: {},
   ALERT_ONLY: {},
@@ -379,13 +420,15 @@ const TF_ALIASES = {
   day: '1d', daily: '1d', '24h': '1d',
 };
 
-function normalizeTimeframe(value, fallback = '4h') {
+function normalizeTimeframe(value, fallback = '4h', isForex = false) {
+  const allowed = isForex ? STRAT_TIMEFRAMES.filter((tf) => tf !== '3m') : STRAT_TIMEFRAMES;
   const raw = String(value || '').trim().toLowerCase().replace(/\s+/g, '');
   if (!raw) return fallback;
-  const direct = STRAT_TIMEFRAMES.find((tf) => tf === raw);
+  if (raw === '3m' && isForex) return '5m';
+  const direct = allowed.find((tf) => tf === raw);
   if (direct) return direct;
   const alias = TF_ALIASES[raw];
-  if (alias && STRAT_TIMEFRAMES.includes(alias)) return alias;
+  if (alias && allowed.includes(alias)) return alias;
   return fallback;
 }
 
@@ -398,14 +441,21 @@ function cleanSymbol(value) {
   return symbol.slice(0, 20);
 }
 
-function cleanPairs(raw) {
+function cleanForexSymbol(value) {
+  let s = String(value || '').trim().toUpperCase().replace(/^OANDA:/, '').replace(/\s+/g, '');
+  s = s.replace(/[./-]/g, '_').replace(/[^A-Z0-9_]/g, '');
+  if (/^[A-Z]{6}$/.test(s)) s = `${s.slice(0, 3)}_${s.slice(3)}`;
+  return /^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(s) ? s.slice(0, 24) : '';
+}
+
+function cleanPairs(raw, isForex = false) {
   const source = Array.isArray(raw?.pairs) && raw.pairs.length
     ? raw.pairs
     : Array.isArray(raw?.coins) && raw.coins.length
       ? raw.coins
       : [raw?.pair].filter(Boolean);
-  const pairs = [...new Set(source.map(cleanSymbol).filter(Boolean))].slice(0, 8);
-  return pairs.length ? pairs : ['BTCUSDT'];
+  const pairs = [...new Set(source.map((v) => (isForex ? cleanForexSymbol(v) : cleanSymbol(v))).filter(Boolean))].slice(0, 8);
+  return pairs.length ? pairs : [isForex ? 'EUR_USD' : 'BTCUSDT'];
 }
 
 function cleanBlock(raw, zone) {
@@ -452,8 +502,9 @@ const INDICATOR_TYPES = new Set([
   'INPUT', 'BUILTIN', 'CONSTANT', 'SMA', 'EMA', 'WMA', 'HMA', 'SMOOTH',
   'HIGHEST', 'LOWEST', 'SUM', 'STDDEV', 'VARIANCE', 'AVG', 'ADD', 'SUBTRACT',
   'MULTIPLY', 'DIVIDE', 'ABS', 'MIN', 'MAX', 'PCT_CHANGE', 'SHIFT', 'SHIFT_AHEAD',
-  'NORMALIZE', 'ZSCORE', 'CLAMP', 'ROC', 'MOMENTUM', 'SLOPE', 'CROSS_ABOVE',
-  'CROSS_BELOW', 'GREATER_THAN', 'LESS_THAN', 'EQUALS', 'OUTPUT',
+  'NORMALIZE', 'ZSCORE', 'CLAMP', 'ROC', 'MOMENTUM', 'SLOPE', 'LINREG',
+  'CORRELATION', 'CROSS_ABOVE', 'CROSS_BELOW', 'GREATER_THAN', 'LESS_THAN',
+  'EQUALS', 'AND', 'OR', 'NOT', 'OUTPUT',
 ]);
 
 function normalizeIndicatorProposal(raw) {
@@ -504,44 +555,121 @@ function normalizeIndicatorProposal(raw) {
   };
 }
 
-function normalizeProposal(raw) {
+function defaultEntryAction() {
+  return {
+    id: `enter_position_${uid()}`,
+    type: 'ENTER_POSITION',
+    params: {
+      direction: 'long',
+      sizeType: 'pct_capital',
+      sizeValue: 2,
+      leverage: 1,
+      stopMode: 'pnl',
+      slPnl: 50,
+      atrPeriod: 20,
+      atrMult: 2,
+      tpPnl: 100,
+    },
+    operator: 'AND',
+  };
+}
+
+// One IF / ELSE IF / ELSE branch of a proposal. Mirrors the builder's
+// normalizeIfBlock shape so the saved strategy opens and runs unchanged.
+function cleanBranch(raw, chainIndex, depth, timeframe, isForex) {
+  if (!raw || typeof raw !== 'object' || depth > 3) return null;
+  const rawType = String(raw.type || raw.kind || '').toLowerCase().replace(/[\s_-]+/g, '');
+  let type = rawType === 'elseif' || rawType === 'elif' ? 'elseif' : rawType === 'else' ? 'else' : 'if';
+  const rawConditions = raw.conditions ?? raw.if ?? raw.when ?? [];
+  let conditions = cleanList(rawConditions, 'conditions');
+  let actions = cleanList(raw.actions ?? raw.then ?? raw.action, 'actions');
+  const children = (Array.isArray(raw.children) ? raw.children : [])
+    .map((child) => cleanBranch(child, 0, depth + 1, timeframe, isForex))
+    .filter(Boolean);
+
+  // An ELSE IF with no condition is an ELSE. An ELSE never carries conditions.
+  if (type === 'elseif' && !conditions.length) type = 'else';
+  if (type === 'else') conditions = [];
+  if (depth === 0 && chainIndex === 0 && type !== 'if') {
+    if (!conditions.length && type === 'else') return null;
+    type = 'if';
+  }
+  // Non-else branches with neither a condition nor nested rules do nothing.
+  if (type !== 'else' && !conditions.length && !children.length) return null;
+  // Non-else branches with no action and no children are dead rules; skip them.
+  if (type !== 'else' && !actions.length && !children.length) return null;
+  if (type === 'else' && !actions.length && !children.length) return null;
+
+  return {
+    id: type === 'if' && chainIndex === 0 && depth === 0 ? `if_${uid()}` : `${type}_${uid()}`,
+    type,
+    timeframe: normalizeTimeframe(raw.timeframe, timeframe, isForex),
+    conditions,
+    actions,
+    children,
+  };
+}
+
+function normalizeProposal(raw, opts = {}) {
+  const isForex = Boolean(opts.isForex);
   if (!raw || typeof raw !== 'object') return null;
   if (raw.kind === 'indicator' || Array.isArray(raw.steps)) return normalizeIndicatorProposal(raw);
   const name = String(raw.name || '').trim().slice(0, 80);
   if (!name) return null;
-  const pairs = cleanPairs(raw);
-  const blocks = raw.blocks && typeof raw.blocks === 'object' ? raw.blocks : {};
+  const pairs = cleanPairs(raw, isForex);
+  const timeframe = normalizeTimeframe(raw.timeframe, isForex ? '15m' : '4h', isForex);
+  const blocks = raw.blocks && typeof raw.blocks === 'object' && !Array.isArray(raw.blocks) ? raw.blocks : {};
   const filters = cleanList(blocks.filters, 'filters');
-  const conditions = cleanList(blocks.conditions, 'conditions');
   const exitConditions = cleanList(blocks.exitConditions ?? blocks.exit, 'conditions');
-  let actions = cleanList(blocks.actions, 'actions');
 
-  if (!actions.some((b) => b.type === 'ENTER_POSITION' || b.type === 'ALERT_ONLY')) {
-    actions = [{
-      id: `enter_position_${uid()}`,
-      type: 'ENTER_POSITION',
-      params: {
-        direction: 'long',
-        sizeType: 'pct_capital',
-        sizeValue: 2,
-        leverage: 1,
-        stopMode: 'pnl',
-        slPnl: 50,
-        atrPeriod: 20,
-        atrMult: 2,
-        tpPnl: 100,
-      },
-      operator: 'AND',
-    }, ...actions];
+  // Accept the documented blocks.ifBlocks chain, a top-level ifBlocks/ifBlocks
+  // array, or the legacy single-IF { conditions, actions } shape.
+  let rawBranches = null;
+  if (Array.isArray(blocks.ifBlocks) && blocks.ifBlocks.length) rawBranches = blocks.ifBlocks;
+  else if (Array.isArray(raw.ifBlocks) && raw.ifBlocks.length) rawBranches = raw.ifBlocks;
+  else if (Array.isArray(blocks.branches) && blocks.branches.length) rawBranches = blocks.branches;
+  else if (Array.isArray(raw.branches) && raw.branches.length) rawBranches = raw.branches;
+  else if (Array.isArray(raw.blocks)) rawBranches = raw.blocks;
+  else if (Array.isArray(blocks.actions) || Array.isArray(blocks.conditions)) {
+    rawBranches = [{ type: 'if', timeframe: raw.timeframe, conditions: blocks.conditions || [], actions: blocks.actions || [] }];
+    // Some models put a legacy first IF in conditions/actions plus elseIf items.
+    const extra = blocks.elseIf || blocks.elseif || blocks.else_if;
+    if (Array.isArray(extra)) rawBranches.push(...extra);
   }
-  if (!conditions.length && !filters.length) return null;
 
-  const timeframe = normalizeTimeframe(raw.timeframe, '4h');
+  const ifBlocks = [];
+  let sawIf = false;
+  for (const item of rawBranches || []) {
+    if (!item || typeof item !== 'object') continue;
+    const rawType = String(item.type || item.kind || '').toLowerCase().replace(/[\s_-]+/g, '');
+    // A chain can only have one leading IF. If the model emitted several
+    // top-level branches marked "if" we keep them all as independent IFs.
+    const branchType = rawType === 'elseif' || rawType === 'elif' ? 'elseif' : rawType === 'else' ? 'else' : 'if';
+    if (branchType === 'if') sawIf = true;
+    if (!sawIf && branchType !== 'if') continue; // orphan ELSE IF / ELSE at the top
+    const branch = cleanBranch(item, ifBlocks.length, 0, timeframe, isForex);
+    if (branch) ifBlocks.push(branch);
+  }
+
+  // No actionable branch? Drop the proposal only when there is nothing to show.
+  if (!ifBlocks.length) return null;
+  // Keep at least one entry/exit/alert action; otherwise insert the default
+  // long entry on the first branch so the proposal is still buildable.
+  const allActions = [];
+  const collectActions = (list) => { for (const b of list || []) { allActions.push(...(b.actions || [])); collectActions(b.children || []); } };
+  collectActions(ifBlocks);
+  if (!allActions.some((b) => b.type === 'ENTER_POSITION' || b.type === 'ALERT_ONLY' || b.type === 'EXIT_POSITION')) {
+    ifBlocks[0].actions = [defaultEntryAction(), ...(ifBlocks[0].actions || [])];
+  }
+  if (!allActions.some((b) => b.type === 'ENTER_POSITION' || b.type === 'ALERT_ONLY') && !filters.length) {
+    // Exit-only rule with no entry is still valid (it manages open positions).
+  }
 
   return {
     name,
     pairs,
     pair: pairs[0],
+    isForex,
     market: raw.market === 'futures' ? 'futures' : 'spot',
     timeframe,
     summary: String(raw.summary || '').slice(0, 240),
@@ -553,8 +681,8 @@ function normalizeProposal(raw) {
       filters,
       // The builder evaluates each IF branch on its own timeframe; without one
       // it defaults to 5m, so a Copilot 4h/1d strategy would silently run on
-      // 5m after any edit. Carry the proposal timeframe into the branch.
-      ifBlocks: [{ id: `if_${uid()}`, type: 'if', timeframe, conditions, actions }],
+      // 5m after any edit. Carry the proposal timeframe into every branch.
+      ifBlocks,
       exitConditions,
     },
   };
@@ -571,16 +699,19 @@ function proposalForContext(proposal) {
     });
   }
   const compact = (block) => ({ type: block?.type, params: block?.params || {} });
+  const compactBranch = (branch, depth = 0) => ({
+    type: branch.type || (depth === 0 ? 'if' : 'elseif'),
+    timeframe: branch.timeframe,
+    conditions: (branch.conditions || []).map(compact),
+    actions: (branch.actions || []).map(compact),
+    ...(depth < 3 && (branch.children || []).length ? { children: branch.children.map((c) => compactBranch(c, depth + 1)) } : {}),
+  });
   return JSON.stringify({
     name: proposal.name,
     pairs: proposal.pairs,
     timeframe: proposal.timeframe,
     filters: (proposal.canvas?.filters || []).map(compact),
-    ifBlocks: (proposal.canvas?.ifBlocks || []).map((branch) => ({
-      timeframe: branch.timeframe,
-      conditions: (branch.conditions || []).map(compact),
-      actions: (branch.actions || []).map(compact),
-    })),
+    ifBlocks: (proposal.canvas?.ifBlocks || []).map((branch) => compactBranch(branch)),
     exitConditions: (proposal.canvas?.exitConditions || []).map(compact),
   });
 }
@@ -687,30 +818,64 @@ function MessageText({ text }) {
   return nodes.length ? nodes : <p />;
 }
 
-function greeting() {
+function greeting(isForex = false) {
   return {
     id: `m_${uid()}`,
     role: 'assistant',
-    text: "Hi! I'm Scanr AI Copilot. Ask me about a coin, a chart, risk, or trading concepts — or describe a strategy or a custom indicator you want me to build.",
-    suggestions: DEFAULT_SUGGESTIONS,
+    text: isForex
+      ? "Hi! I'm Scanr AI Copilot. Ask me about a forex pair, gold, a chart, risk, or trading concepts — or describe a strategy or a custom indicator you want me to build."
+      : "Hi! I'm Scanr AI Copilot. Ask me about a coin, a chart, risk, or trading concepts — or describe a strategy or a custom indicator you want me to build.",
+    suggestions: suggestionsFor(isForex),
     proposal: null,
   };
 }
 
 // ── Proposal card (design anatomy) ───────────────────────────────────
-function proposalGroups(proposal) {
-  const branches = proposal.canvas?.ifBlocks || [];
-  return [
-    { key: 'filters', label: 'Filters', icon: 'fa-filter', items: proposal.canvas?.filters || [] },
-    { key: 'conditions', label: 'IF conditions', icon: 'fa-code-branch', items: branches.flatMap((b) => b.conditions || []) },
-    { key: 'actions', label: 'THEN actions', icon: 'fa-bolt', items: branches.flatMap((b) => b.actions || []) },
-    { key: 'exits', label: 'Exit conditions', icon: 'fa-right-from-bracket', items: proposal.canvas?.exitConditions || [] },
-  ].filter((group) => group.items.length > 0);
+const BRANCH_LABELS = { if: 'IF', elseif: 'ELSE IF', else: 'ELSE' };
+
+function BlockRuleList({ blocks }) {
+  if (!blocks?.length) return null;
+  return (
+    <ul>
+      {blocks.map((block, index) => (
+        <li key={block.id || `blk-${index}`}>
+          <span className="proposal-rule-type">{BLOCK_LABELS[block.type] || block.type}</span>
+          <span className="proposal-rule-text">{blockSummary(block)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function BranchRules({ branch, level = 0 }) {
+  const type = branch.type === 'elseif' ? 'elseif' : branch.type === 'else' ? 'else' : 'if';
+  return (
+    <div className="proposal-rule-group proposal-branch-group" style={level ? { marginLeft: level * 14 } : undefined}>
+      <div className="proposal-rule-label">
+        <i className="fa-solid fa-code-branch" /> {level ? 'NESTED ' : ''}{BRANCH_LABELS[type]} <span style={{ opacity: .6 }}>· {branch.timeframe || '—'}</span>
+      </div>
+      {type !== 'else' && (
+        branch.conditions?.length
+          ? <BlockRuleList blocks={branch.conditions} />
+          : <div className="proposal-rule-text" style={{ padding: '2px 0 4px' }}>No conditions (runs when earlier branches fail)</div>
+      )}
+      {branch.actions?.length ? <BlockRuleList blocks={branch.actions} /> : null}
+      {(branch.children || []).map((child, index) => <BranchRules key={child.id || index} branch={child} level={level + 1} />)}
+    </div>
+  );
+}
+
+function countBranchBlocks(branches) {
+  return (branches || []).reduce((sum, branch) => (
+    sum + (branch.conditions?.length || 0) + (branch.actions?.length || 0) + countBranchBlocks(branch.children || [])
+  ), 0);
 }
 
 function ProposalRules({ proposal }) {
-  const groups = proposalGroups(proposal);
-  const total = groups.reduce((sum, group) => sum + group.items.length, 0);
+  const filters = proposal.canvas?.filters || [];
+  const branches = proposal.canvas?.ifBlocks || [];
+  const exits = proposal.canvas?.exitConditions || [];
+  const total = filters.length + exits.length + countBranchBlocks(branches);
   if (!total) return null;
   return (
     <details className="proposal-rules">
@@ -721,32 +886,68 @@ function ProposalRules({ proposal }) {
         <i className="fa-solid fa-chevron-down" />
       </summary>
       <div className="proposal-rule-groups">
-        {groups.map((group) => (
-          <div className="proposal-rule-group" key={group.key}>
-            <div className="proposal-rule-label">
-              <i className={`fa-solid ${group.icon}`} /> {group.label}
-            </div>
-            <ul>
-              {group.items.map((block, index) => (
-                <li key={block.id || `${group.key}-${index}`}>
-                  <span className="proposal-rule-type">{BLOCK_LABELS[block.type] || block.type}</span>
-                  <span className="proposal-rule-text">{blockSummary(block)}</span>
-                </li>
-              ))}
-            </ul>
+        {filters.length > 0 && (
+          <div className="proposal-rule-group">
+            <div className="proposal-rule-label"><i className="fa-solid fa-filter" /> Filters</div>
+            <BlockRuleList blocks={filters} />
           </div>
-        ))}
+        )}
+        {branches.map((branch, index) => <BranchRules key={branch.id || `branch-${index}`} branch={branch} />)}
+        {exits.length > 0 && (
+          <div className="proposal-rule-group">
+            <div className="proposal-rule-label"><i className="fa-solid fa-right-from-bracket" /> Exit conditions</div>
+            <BlockRuleList blocks={exits} />
+          </div>
+        )}
       </div>
     </details>
   );
 }
 
-function ProposalCard({ proposal, busy, onBuild, onAdjust }) {
+function summarizeBranches(branches) {
+  const actions = [];
+  const conditions = [];
+  const walk = (list) => {
+    for (const branch of list || []) {
+      actions.push(...(branch.actions || []));
+      conditions.push(...(branch.conditions || []));
+      walk(branch.children || []);
+    }
+  };
+  walk(branches);
+  const entries = actions.filter((block) => block.type === 'ENTER_POSITION');
+  const directions = [...new Set(entries.map((b) => (b.params?.direction === 'short' ? 'Short' : 'Long')))];
+  const leverages = [...new Set(entries.map((b) => `${Math.max(1, Number(b.params?.leverage) || 1)}x`))];
+  const sizes = [...new Set(entries.map((b) => {
+    const value = Number(b.params?.sizeValue) || 0;
+    return b.params?.sizeType === 'fixed_usdt' ? `${value} USDT margin` : `${value}% of capital as margin`;
+  }))];
+  const stops = [...new Set(entries.map((b) => {
+    const p = b.params || {};
+    if (p.stopMode === 'atr') return `${Number(p.atrMult) || 2}× ATR(${Number(p.atrPeriod) || 20}) stop`;
+    if (p.stopMode === 'percent') return `${Number(p.slPct) || 0}% stop`;
+    const sl = Number(p.slPnl) || 0;
+    const tp = Number(p.tpPnl) || 0;
+    return `${sl > 0 ? `$${sl} stop` : 'No stop'} · ${tp > 0 ? `$${tp} target` : 'No target'}`;
+  }))];
+  return {
+    entry: entries[0] || null,
+    directions,
+    leverages,
+    sizes,
+    stops,
+    direction: directions.length ? directions.join(' / ') : '—',
+    leverage: leverages.length ? leverages.join(' / ') : '—',
+    sizeText: sizes.length ? sizes.join(' / ') : '',
+    protection: stops.length ? stops.join(' / ') : '',
+  };
+}
+
+function ProposalCard({ proposal, busy, onBuild, onAdjust, editingName = '' }) {
   const branches = proposal.canvas?.ifBlocks || [];
-  const actions = branches.flatMap((branch) => branch.actions || []);
-  const entry = actions.find((block) => block.type === 'ENTER_POSITION');
-  const direction = entry ? (entry.params?.direction === 'short' ? 'Short' : 'Long') : '—';
-  const leverage = entry ? `${Math.max(1, Number(entry.params?.leverage) || 1)}x` : '—';
+  const summary = summarizeBranches(branches);
+  const direction = summary.direction;
+  const leverage = summary.leverage;
   const formatPair = (symbol) => {
     const sm = String(symbol || '');
     const quote = ['USDT', 'USDC', 'FDUSD', 'BTC', 'ETH', 'BNB'].find((q) => sm.endsWith(q) && sm.length > q.length);
@@ -754,20 +955,8 @@ function ProposalCard({ proposal, busy, onBuild, onAdjust }) {
   };
   const pairs = (proposal.pairs?.length ? proposal.pairs : [proposal.pair]).filter(Boolean);
   const pairLabel = pairs.map(formatPair).join(' · ');
-  const sizeValue = Number(entry?.params?.sizeValue) || 0;
-  const sizeType = entry?.params?.sizeType;
-  const positionSize = entry
-    ? (sizeType === 'fixed_usdt' ? `${sizeValue} USDT margin` : `${sizeValue}% of capital as margin`)
-    : proposal.risk;
-  const stopMode = entry?.params?.stopMode;
-  const slPnl = Number(entry?.params?.slPnl) || 0;
-  const tpPnl = Number(entry?.params?.tpPnl) || 0;
-  const stopText = stopMode === 'atr'
-    ? `${Number(entry?.params?.atrMult) || 2}× ATR(${Number(entry?.params?.atrPeriod) || 20}) stop`
-    : slPnl > 0 ? `$${slPnl} stop` : 'No stop';
-  const protection = entry
-    ? `${stopText} · ${tpPnl > 0 ? `$${tpPnl} target` : 'No target'}`
-    : (proposal.protection || 'Stop loss on every entry');
+  const positionSize = summary.sizeText || proposal.risk;
+  const protection = summary.protection || proposal.protection || 'Stop loss on every entry';
   return (
     <>
       <div className="proposal-card">
@@ -881,6 +1070,17 @@ function ProposalRulesShell({ count, children }) {
   );
 }
 
+// Recent chats order: pinned first (most recently pinned on top), then the rest
+// by last update — mirrors the server's /api/copilot/chats sort.
+function sortChatList(list) {
+  return [...(list || [])].sort((a, b) => {
+    const ap = Boolean(a?.pinned); const bp = Boolean(b?.pinned);
+    if (ap !== bp) return ap ? -1 : 1;
+    if (ap && bp) return new Date(b.pinnedAt || 0).getTime() - new Date(a.pinnedAt || 0).getTime();
+    return new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime();
+  });
+}
+
 function chatTimeAgo(value) {
   const t = new Date(value || 0).getTime();
   if (!Number.isFinite(t) || !t) return '';
@@ -896,12 +1096,85 @@ function chatTimeAgo(value) {
   return new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 }
 
+function copilotNorm(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function copilotNameInText(text, items) {
+  const padded = ` ${copilotNorm(text)} `;
+  const matches = (items || [])
+    .map((item) => ({ item, name: copilotNorm(item?.name) }))
+    .filter(({ name }) => name.length >= 5 && padded.includes(` ${name} `));
+  matches.sort((a, b) => b.name.length - a.name.length);
+  return matches[0]?.item || null;
+}
+
+// Work out whether a Copilot message is editing a saved strategy/indicator or
+// asking for a brand-new one. Users type things like "edit RSI Mean Reversion:
+// add an else-if" or just "now make it 4h" after building something, without a
+// sidebar selection; those must resolve to the existing record instead of
+// producing a duplicate with the same name.
+function resolveCopilotTarget(text, { editing, editingIndicator, strategies, indicators, messages }) {
+  const raw = String(text || '');
+  const t = copilotNorm(raw);
+  const wantsIndicator = /\bindicators?\b/.test(t);
+  const wantsStrategy = /\b(strateg(?:y|ies)|bots?)\b/.test(t);
+  const negatedCreate = /\b(?:not|dont|don t|never|instead of)\s+(?:to\s+)?(?:create|make|build|adding|duplicate)\b/.test(t)
+    || /\binstead of (?:creating|making|building)\b/.test(t)
+    || /\bedit (?:it|this|that|the (?:same|existing))\b/.test(t);
+  const startEdit = /^(edit|modify|update|change|add|append|remove|delete|rename|fix|adjust|tweak)\b/.test(t);
+  const startCreate = /^(create|build|make|design|draft|generate|write|new|another)\b/.test(t);
+  const newPhrase = /\b(?:new|another|separate|different|second|fresh)\s+(?:strategy|bot|indicator|one)\b/.test(t)
+    || /\b(?:from scratch|start over)\b/.test(t);
+  let explicitCreate = false;
+  if (newPhrase) explicitCreate = true;
+  else if (startCreate && !startEdit) {
+    explicitCreate = /\b(?:a|an|me|us|my|some)\s+(?:new\s+)?(?:\w+\s+){0,5}(?:strategy|bot|indicator)\b/.test(t)
+      || /^(create|build|make|design|draft|generate|write)\s+(?:me\s+)?(?:a|an)\b/.test(t);
+  }
+  if (startEdit || negatedCreate) explicitCreate = false;
+  if (explicitCreate) return null;
+
+  // 1. A saved record whose name the user typed in the message.
+  const strategyMatch = copilotNameInText(raw, strategies);
+  const indicatorMatch = copilotNameInText(raw, indicators);
+  if (strategyMatch && indicatorMatch) {
+    if (wantsIndicator && !wantsStrategy) return { kind: 'indicator', item: indicatorMatch };
+    if (wantsStrategy && !wantsIndicator) return { kind: 'strategy', item: strategyMatch };
+    return strategyMatch.name.length >= indicatorMatch.name.length
+      ? { kind: 'strategy', item: strategyMatch }
+      : { kind: 'indicator', item: indicatorMatch };
+  }
+  if (strategyMatch) return { kind: 'strategy', item: strategyMatch };
+  if (indicatorMatch) return { kind: 'indicator', item: indicatorMatch };
+
+  // 2. The explicitly selected editing context.
+  if (editing && (!wantsIndicator || wantsStrategy)) return { kind: 'strategy', item: editing };
+  if (editingIndicator && (!wantsStrategy || wantsIndicator)) return { kind: 'indicator', item: editingIndicator };
+
+  // 3. Follow-up in the same conversation: keep editing the last built record.
+  for (let i = (messages || []).length - 1; i >= 0; i--) {
+    const built = messages[i]?.built;
+    if (!built) continue;
+    if (built.strategyId) {
+      const item = (strategies || []).find((s) => String(s._id) === String(built.strategyId));
+      if (item) return { kind: 'strategy', item };
+    }
+    if (built.indicatorId) {
+      const item = (indicators || []).find((s) => String(s._id) === String(built.indicatorId));
+      if (item) return { kind: 'indicator', item };
+    }
+  }
+  return null;
+}
+
 export default function StrategyAI() {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, activeMode } = useAuth();
+  const isForex = activeMode === 'forex';
   const { confirm } = useConfirm();
 
-  const [messages, setMessages] = useState([greeting()]);
+  const [messages, setMessages] = useState(() => [greeting(isForex)]);
   const [prompt, setPrompt] = useState('');
   const [sending, setSending] = useState(false);
   const [buildingId, setBuildingId] = useState(null);
@@ -910,25 +1183,34 @@ export default function StrategyAI() {
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [strategies, setStrategies] = useState([]);
   const [strategiesLoaded, setStrategiesLoaded] = useState(false);
+  const [indicators, setIndicators] = useState([]);
+  const [indicatorsLoaded, setIndicatorsLoaded] = useState(false);
   const [chats, setChats] = useState([]);
   const [chatsLoaded, setChatsLoaded] = useState(false);
   const [activeChatId, setActiveChatId] = useState(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [chatLoading, setChatLoading] = useState(false);
   const [editing, setEditing] = useState(null);
   const [restoreEditingId, setRestoreEditingId] = useState(null);
-  const [hydrated, setHydrated] = useState(false);
-  const [freeQuota, setFreeQuota] = useState(null);
-  const [quotaOpen, setQuotaOpen] = useState(false);
+  const [editingIndicator, setEditingIndicator] = useState(null);
+  const [restoreEditingIndicatorId, setRestoreEditingIndicatorId] = useState(null);
   const [strategyAction, setStrategyAction] = useState(null);
   const [actionName, setActionName] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [notice, setNotice] = useState(null);
+  // Remaining free Copilot chats today (server-managed pool) — shown to every
+  // role in the chat header instead of the old model pill / refresh / plus.
+  const [copilot, setCopilot] = useState(null);
+  // Per-chat 3-dot menu (rename / pin / delete) in Recent chats.
+  const [chatMenuId, setChatMenuId] = useState(null);
+  const [renamingId, setRenamingId] = useState(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [chatBusyId, setChatBusyId] = useState('');
 
   const messagesRef = useRef(null);
   const promptRef = useRef(null);
   const newChatRef = useRef(null);
-  const quotaRef = useRef(null);
   const noticeTimerRef = useRef(null);
   const sendingRef = useRef(false);
   const buildingRef = useRef(false);
@@ -946,6 +1228,7 @@ export default function StrategyAI() {
       if (!j?.ok) return;
       const list = j.providers || [];
       setProviders(list);
+      if (j.copilot) setCopilot(j.copilot);
       setProviderId((current) => {
         if (current && list.some((p) => p._id === current)) return current;
         return (list.find((p) => p.isDefault) || list[0])?._id || '';
@@ -955,36 +1238,6 @@ export default function StrategyAI() {
   }, []);
 
   useEffect(() => { loadProviders(); }, [loadProviders]);
-
-  const loadQuota = useCallback(async () => {
-    try {
-      const j = await api.get('/api/ai/quota');
-      if (j?.ok) setFreeQuota(j);
-    } catch { /* the quota row simply stays hidden */ }
-  }, []);
-
-  useEffect(() => { loadQuota(); }, [loadQuota]);
-  useEffect(() => {
-    const onFocus = () => loadQuota();
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [loadQuota]);
-
-  useEffect(() => {
-    if (!quotaOpen) return undefined;
-    const onDoc = (event) => {
-      if (quotaRef.current && !quotaRef.current.contains(event.target)) setQuotaOpen(false);
-    };
-    const onKey = (event) => {
-      if (event.key === 'Escape') setQuotaOpen(false);
-    };
-    document.addEventListener('mousedown', onDoc);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDoc);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [quotaOpen]);
 
   // Grow the single-line input into a small multi-line composer as the user types.
   useEffect(() => {
@@ -1024,15 +1277,15 @@ export default function StrategyAI() {
     clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(async () => {
       try {
-        const payload = { messages, editingStrategyId: editing?._id || '' };
+        const payload = { messages, editingStrategyId: editing?._id || '', editingIndicatorId: editingIndicator?._id || '' };
         if (activeChatId) {
           const j = await api.put(`/api/copilot/chats/${activeChatId}`, payload);
           if (j?.ok && j.chat) {
             setChats((prev) => {
               const existing = prev.find((c) => c._id === activeChatId) || {};
               const last = [...messages].reverse().find((m) => m?.text);
-              const updated = { ...existing, ...j.chat, preview: last ? String(last.text).replace(/\s+/g, ' ').slice(0, 120) : existing.preview || '' };
-              return [updated, ...prev.filter((c) => c._id !== activeChatId)];
+              const updated = { ...existing, ...j.chat, pinned: existing.pinned, pinnedAt: existing.pinnedAt, preview: last ? String(last.text).replace(/\s+/g, ' ').slice(0, 120) : existing.preview || '' };
+              return sortChatList([updated, ...prev.filter((c) => c._id !== activeChatId)]);
             });
           }
         } else if (!creatingChatRef.current) {
@@ -1042,26 +1295,29 @@ export default function StrategyAI() {
             if (j?.ok && j.chat?._id) {
               const last = [...messages].reverse().find((m) => m?.text);
               setActiveChatId(j.chat._id);
-              setChats((prev) => [{ _id: j.chat._id, title: j.chat.title, updatedAt: j.chat.updatedAt, preview: last ? String(last.text).replace(/\s+/g, ' ').slice(0, 120) : '' }, ...prev]);
+              setChats((prev) => sortChatList([{ _id: j.chat._id, title: j.chat.title, updatedAt: j.chat.updatedAt, pinned: false, preview: last ? String(last.text).replace(/\s+/g, ' ').slice(0, 120) : '' }, ...prev]));
             }
           } finally { creatingChatRef.current = false; }
         }
       } catch { /* keep the conversation in memory if saving fails */ }
     }, 260);
     return () => clearTimeout(saveTimerRef.current);
-  }, [chatsLoaded, messages, editing, activeChatId]);
+  }, [chatsLoaded, messages, editing, editingIndicator, activeChatId]);
 
   async function openChat(chatId) {
     if (!chatId || chatId === activeChatId || chatLoading) return;
+    setHistoryOpen(false);
     setChatLoading(true);
     try {
       const j = await api.get(`/api/copilot/chats/${chatId}`);
       if (!j?.ok || !j.chat) throw new Error(j?.error || 'Could not load that conversation.');
       const chat = j.chat;
       setActiveChatId(chat._id);
-      setMessages(Array.isArray(chat.messages) && chat.messages.length ? chat.messages : [greeting()]);
+      setMessages(Array.isArray(chat.messages) && chat.messages.length ? chat.messages : [greeting(isForex)]);
       setEditing(null);
       setRestoreEditingId(chat.editingStrategyId || null);
+      setEditingIndicator(null);
+      setRestoreEditingIndicatorId(chat.editingIndicatorId || null);
       setPrompt('');
     } catch (e) {
       showNotice(e.message || 'Could not load that conversation.');
@@ -1072,6 +1328,8 @@ export default function StrategyAI() {
 
   async function deleteChat(chatId, event) {
     event?.stopPropagation?.();
+    setChatMenuId(null);
+    setRenamingId(null);
     const ok = await confirm({
       title: 'Delete this conversation?',
       message: 'The saved chat messages will be removed. Strategies or indicators you already created from it stay saved.',
@@ -1085,24 +1343,90 @@ export default function StrategyAI() {
       setChats((prev) => prev.filter((c) => c._id !== chatId));
       if (activeChatId === chatId) {
         setActiveChatId(null);
-        setMessages([greeting()]);
+        setMessages([greeting(isForex)]);
         setEditing(null);
         setRestoreEditingId(null);
+        setEditingIndicator(null);
+        setRestoreEditingIndicatorId(null);
       }
     } catch (e) {
       showNotice(e.message || 'Could not delete that conversation.');
     }
   }
 
+  // 3-dot chat menu: close on outside click / Escape.
+  useEffect(() => {
+    if (!chatMenuId) return undefined;
+    const onDocClick = (event) => {
+      if (event.target?.closest?.('.ai-chat-menu, .ai-history-more')) return;
+      setChatMenuId(null);
+    };
+    const onKey = (event) => { if (event.key === 'Escape') setChatMenuId(null); };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [chatMenuId]);
+
+  function startRename(chat) {
+    setChatMenuId(null);
+    setRenamingId(chat._id);
+    setRenameValue(chat.title || 'New conversation');
+  }
+
+  async function commitRename(chatId) {
+    const title = renameValue.replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (!title) { setRenamingId(null); return; }
+    setChatBusyId(chatId);
+    try {
+      const j = await api.put(`/api/copilot/chats/${chatId}`, { title });
+      if (!j?.ok) throw new Error(j?.error || 'Could not rename that conversation.');
+      setChats((prev) => prev.map((c) => (c._id === chatId ? { ...c, title: j.chat?.title || title } : c)));
+      setRenamingId(null);
+    } catch (e) {
+      showNotice(e.message || 'Could not rename that conversation.');
+    } finally {
+      setChatBusyId('');
+    }
+  }
+
+  async function togglePin(chat) {
+    setChatMenuId(null);
+    setChatBusyId(chat._id);
+    try {
+      const nextPinned = !chat.pinned;
+      const j = await api.put(`/api/copilot/chats/${chat._id}`, { pinned: nextPinned });
+      if (!j?.ok) throw new Error(j?.error || 'Could not update that conversation.');
+      setChats((prev) => sortChatList(prev.map((c) => (c._id === chat._id
+        ? { ...c, pinned: nextPinned, pinnedAt: nextPinned ? new Date().toISOString() : null }
+        : c))));
+    } catch (e) {
+      showNotice(e.message || 'Could not update that conversation.');
+    } finally {
+      setChatBusyId('');
+    }
+  }
+
   const loadStrategies = useCallback(async () => {
     try {
       const j = await api.get('/api/strategy');
-      if (j?.ok) setStrategies(j.strategies || []);
+      if (j?.ok) setStrategies((j.strategies || []).filter((s) => (s.assetClass === 'forex') === isForex));
     } catch { /* the copilot still works without the library */ }
     finally { setStrategiesLoaded(true); }
-  }, []);
+  }, [isForex]);
 
   useEffect(() => { loadStrategies(); }, [loadStrategies]);
+
+  const loadIndicators = useCallback(async () => {
+    try {
+      const j = await api.get('/api/indicators');
+      if (j?.ok) setIndicators(j.indicators || []);
+    } catch { /* the copilot still works without the indicator library */ }
+    finally { setIndicatorsLoaded(true); }
+  }, []);
+  useEffect(() => { loadIndicators(); }, [loadIndicators]);
 
   // Reconnect a restored editing context once the strategy list is available.
   useEffect(() => {
@@ -1115,6 +1439,17 @@ export default function StrategyAI() {
       setRestoreEditingId(null);
     }
   }, [restoreEditingId, strategies, strategiesLoaded, editing]);
+
+  useEffect(() => {
+    if (!restoreEditingIndicatorId || editingIndicator) return;
+    const found = indicators.find((item) => item._id === restoreEditingIndicatorId);
+    if (found) {
+      setEditingIndicator(found);
+      setRestoreEditingIndicatorId(null);
+    } else if (indicatorsLoaded) {
+      setRestoreEditingIndicatorId(null);
+    }
+  }, [restoreEditingIndicatorId, indicators, indicatorsLoaded, editingIndicator]);
 
   useEffect(() => {
     const el = messagesRef.current;
@@ -1134,17 +1469,29 @@ export default function StrategyAI() {
 
   useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
 
+  useEffect(() => {
+    if (!historyOpen) return undefined;
+    const onKey = (event) => { if (event.key === 'Escape') setHistoryOpen(false); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [historyOpen]);
+
   function newConversation() {
+    setHistoryOpen(false);
     setActiveChatId(null);
-    setMessages([greeting()]);
+    setMessages([greeting(isForex)]);
     setEditing(null);
     setRestoreEditingId(null);
+    setEditingIndicator(null);
+    setRestoreEditingIndicatorId(null);
     setPrompt('');
     promptRef.current?.focus();
   }
 
   function startEditing(strategy) {
     setRestoreEditingId(null);
+    setEditingIndicator(null);
+    setRestoreEditingIndicatorId(null);
     setEditing(strategy);
     setMessages((prev) => [...prev, {
       id: `m_${uid()}`,
@@ -1159,6 +1506,8 @@ export default function StrategyAI() {
   function clearEditing() {
     setEditing(null);
     setRestoreEditingId(null);
+    setEditingIndicator(null);
+    setRestoreEditingIndicatorId(null);
   }
 
   function openStrategyAction(strategy, type) {
@@ -1228,7 +1577,7 @@ export default function StrategyAI() {
         id: `m_${uid()}`,
         role: 'assistant',
         text: 'You have no saved strategies yet. Describe a new idea below and I will draft the first one.',
-        suggestions: DEFAULT_SUGGESTIONS,
+        suggestions: suggestionsFor(isForex),
         proposal: null,
       }]);
       return;
@@ -1266,14 +1615,48 @@ export default function StrategyAI() {
       })
       .filter((m) => m.content.trim());
 
+    // Resolve up front whether this message edits a saved strategy/indicator
+    // (by name, current editing context, or a follow-up after a build) or
+    // asks for a brand-new one.
+    const target = resolveCopilotTarget(text, {
+      editing, editingIndicator, strategies, indicators, messages,
+    });
+    if (target?.kind === 'strategy') {
+      setEditing(target.item);
+      setRestoreEditingId(null);
+      setEditingIndicator(null);
+      setRestoreEditingIndicatorId(null);
+    } else if (target?.kind === 'indicator') {
+      setEditingIndicator(target.item);
+      setRestoreEditingIndicatorId(null);
+      setEditing(null);
+      setRestoreEditingId(null);
+    } else if (editing || editingIndicator) {
+      // The user explicitly asked for a new strategy/indicator.
+      setEditing(null);
+      setRestoreEditingId(null);
+      setEditingIndicator(null);
+      setRestoreEditingIndicatorId(null);
+    }
+
     let system = SYSTEM_PROMPT;
-    if (editing) {
-      system += `\n\nCURRENT STRATEGY BEING EDITED\n${JSON.stringify({
-        name: editing.name,
-        pairs: editing.coins || [],
-        timeframe: editing.timeframe,
-        blocks: editing.blocks,
-      })}\nReturn a complete replacement proposal that keeps everything the user did not ask to change: the same name, the same pairs and the same timeframe unless the user explicitly asks to change them.`;
+    if (isForex) {
+      system += `\n\nFOREX MODE OVERRIDES (these rules take precedence over any conflicting crypto instructions above):\n- The user is in FOREX mode (OANDA v20). Never propose crypto pairs (no BTCUSDT, ETHUSDT, USDT, etc.).\n- pairs MUST be OANDA canonical symbols in BASE_QUOTE form: ["EUR_USD"], ["GBP_USD","EUR_USD"], metals like ["XAU_USD"]. If the user names none, use ["EUR_USD"] and mention it.\n- timeframe MUST be one of: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d. Default 15m. Never use 3m.\n- ENTER_POSITION uses OANDA units under the hood: risk_pct sizes units from account equity, stop distance and pip value; pct_capital / fixed_usdt (fixed account-currency margin) commit margin, with OANDA's margin rate determining leverage. pnl-mode slPnl/tpPnl are amounts in the OANDA account currency (usually USD), not USDT. Keep sizeType pct_capital / sizeValue 2 / leverage 1 as the default unless the user asks otherwise.\n- Do not describe Binance accounts, USDT fees, 24/7 crypto sessions, or funding. Forex trades Sunday 21:00 UTC to Friday 21:00 UTC and has spreads and financing.`;
+    }
+    if (target?.kind === 'strategy') {
+      system += `\n\nCURRENT STRATEGY BEING EDITED (id ${target.item._id})\n${JSON.stringify({
+        name: target.item.name,
+        pairs: target.item.coins || [],
+        timeframe: target.item.timeframe,
+        blocks: target.item.blocks,
+      })}\nReturn a complete replacement strategy proposal in blocks.ifBlocks form that keeps everything the user did not ask to change: the same name, the same pairs, the same timeframe, every filter, every exitCondition and EVERY branch (if / elseif / else) with its conditions, actions and children in the same order. Change only what the user asked to change. This is an EDIT of the saved strategy above, not a new strategy.`;
+    } else if (target?.kind === 'indicator') {
+      system += `\n\nCURRENT INDICATOR BEING EDITED (id ${target.item._id})\n${JSON.stringify({
+        kind: 'indicator',
+        name: target.item.name,
+        description: target.item.description || '',
+        steps: target.item.steps,
+      })}\nReturn a complete replacement indicator proposal (kind:"indicator") that keeps the same name and every step the user did not ask to change (same ids for unchanged steps, inputs only point to earlier ids, ends with exactly one OUTPUT). Change only what the user asked to change. This is an EDIT of the saved indicator above, not a new indicator.`;
     }
 
     try {
@@ -1283,9 +1666,9 @@ export default function StrategyAI() {
         system,
         temperature: 0.4,
       });
-      if (j.free) setFreeQuota(j.free);
+      if (j.copilot) setCopilot(j.copilot);
       const parsed = parseAssistantJson(j.reply);
-      const proposal = normalizeProposal(parsed?.proposal);
+      const proposal = normalizeProposal(parsed?.proposal, { isForex });
       const replyText = parsed
         ? (String(parsed.reply || '').trim() || 'Here is the draft. Review the rules before saving it.')
         : (String(j.reply || '').trim() || 'I could not phrase that. Ask me again another way.');
@@ -1303,12 +1686,13 @@ export default function StrategyAI() {
         text: replyText,
         suggestions,
         proposal,
-        // Remember which strategy this proposal was drafted for. Building it
-        // later must not overwrite whatever the user happens to be editing now.
-        editTargetId: editing?._id || null,
+        // Remember which saved strategy/indicator this proposal was drafted
+        // for. Building it later must update that record, not create a new one.
+        editTargetId: target?.item?._id ? String(target.item._id) : null,
+        editTargetKind: target?.kind || null,
       }]);
     } catch (e) {
-      if (e.data?.usage) setFreeQuota(e.data.usage);
+      if (e?.data?.copilot) setCopilot(e.data.copilot);
       setMessages((prev) => [...prev, {
         id: `m_${uid()}`,
         role: 'assistant',
@@ -1330,28 +1714,52 @@ export default function StrategyAI() {
     setBuildingId(messageId);
     try {
       if (proposal.kind === 'indicator') {
-        const j = await api.post('/api/indicators', {
-          name: proposal.name,
+        const targetIndicator = editTargetId
+          ? (indicators.find((item) => String(item._id) === String(editTargetId))
+            || (String(editingIndicator?._id) === String(editTargetId) ? editingIndicator : null))
+          : null;
+        const indicatorName = targetIndicator?.name || proposal.name;
+        const body = {
+          name: indicatorName,
           description: proposal.description || proposal.summary || '',
           steps: proposal.steps,
+        };
+        const j = targetIndicator
+          ? await api.put(`/api/indicators/${targetIndicator._id}`, body)
+          : await api.post('/api/indicators', body);
+        if (!j?.ok || !j.indicator?._id) throw new Error(j?.error || 'Could not save the indicator');
+        const savedIndicator = { ...(targetIndicator || {}), ...j.indicator };
+        setIndicators((prev) => {
+          const exists = prev.some((item) => String(item._id) === String(savedIndicator._id));
+          return exists
+            ? prev.map((item) => (String(item._id) === String(savedIndicator._id) ? { ...item, ...savedIndicator } : item))
+            : [savedIndicator, ...prev];
         });
-        if (!j?.ok || !j.indicator?._id) throw new Error(j?.error || 'Could not create the indicator');
         setMessages((prev) => prev.map((m) => (m.id === messageId
-          ? { ...m, built: { indicatorId: String(j.indicator._id), name: proposal.name, kind: 'indicator' } }
+          ? { ...m, built: { indicatorId: String(savedIndicator._id), name: indicatorName, kind: 'indicator', edited: Boolean(targetIndicator) } }
           : m)));
-        showNotice('Indicator saved to Indicator Builder');
+        // Keep editing this indicator so conversational follow-ups update it.
+        setEditingIndicator(savedIndicator);
+        setRestoreEditingIndicatorId(null);
+        setEditing(null);
+        setRestoreEditingId(null);
+        showNotice(targetIndicator ? 'Indicator updated in Indicator Builder' : 'Indicator saved to Indicator Builder');
+        loadIndicators();
         return;
       }
+      const normalizeBranch = (branch) => ({
+        ...branch,
+        timeframe: normalizeTimeframe(branch.timeframe, proposal.timeframe, isForex),
+        children: (branch.children || []).map(normalizeBranch),
+      });
       const canvas = proposal.canvas || {};
       const blocks = {
         ...canvas,
-        ifBlocks: (canvas.ifBlocks || []).map((branch) => ({
-          ...branch,
-          timeframe: normalizeTimeframe(branch.timeframe, proposal.timeframe),
-        })),
+        ifBlocks: (canvas.ifBlocks || []).map(normalizeBranch),
       };
       const target = editTargetId
-        ? (strategies.find((s) => s._id === editTargetId) || (editing?._id === editTargetId ? editing : null))
+        ? (strategies.find((s) => String(s._id) === String(editTargetId))
+          || (String(editing?._id) === String(editTargetId) ? editing : null))
         : null;
       const proposedPairs = (proposal.pairs?.length ? proposal.pairs : [proposal.pair]).filter(Boolean);
       // Editing must not silently drop the other coins of a multi-pair strategy
@@ -1362,13 +1770,18 @@ export default function StrategyAI() {
         && proposedPairs.length === 1
         && proposedPairs[0] === target.coins[0];
       const coins = keepTargetPairs ? [...target.coins] : [...new Set(proposedPairs)];
-      // Renaming has its own control in the sidebar; an edit keeps the name so a
-      // rule change never accidentally renames the user's strategy.
+      // An edit keeps the saved name so a rule change never accidentally
+      // renames (or duplicates) the user's strategy.
       const finalName = target?.name || proposal.name;
-      const entryAction = (canvas.ifBlocks || [])
-        .flatMap((branch) => branch.actions || [])
-        .find((block) => block.type === 'ENTER_POSITION');
-      const slPnl = Number(entryAction?.params?.slPnl) || 0;
+      const entryActions = [];
+      const collectEntries = (list) => {
+        for (const branch of list || []) {
+          for (const block of branch.actions || []) if (block.type === 'ENTER_POSITION') entryActions.push(block);
+          collectEntries(branch.children || []);
+        }
+      };
+      collectEntries(canvas.ifBlocks || []);
+      const slPnl = Number(entryActions[0]?.params?.slPnl) || 0;
       // A $50 default drawdown guardrail would stop trading after the first
       // stop on a strategy whose stop is $50+; scale it to three stops instead.
       const derivedDrawdown = slPnl > 0 ? Math.max(50, Math.ceil(slPnl * 3 + 20)) : 50;
@@ -1377,26 +1790,44 @@ export default function StrategyAI() {
         blocks,
         coins,
         timeframe: proposal.timeframe,
-        extraTimeframes: [],
+        extraTimeframes: target?.extraTimeframes || [],
         scanInterval: target?.scanInterval || 30,
         maxTradesPerDay: target?.maxTradesPerDay || 3,
         dailyDrawdownLimit: target?.dailyDrawdownLimit || derivedDrawdown,
-        exchange: 'binance',
+        exchange: target?.exchange || (isForex ? 'oanda' : 'binance'),
+        venue: isForex ? 'oanda' : 'binance',
+        assetClass: isForex ? 'forex' : 'crypto',
+        // Editing a bot must keep its connected execution account (for example
+        // Binance Demo / Live); only a brand-new strategy starts unbound.
+        exchangeAccount: target ? (target.exchangeAccount || '') : '',
       };
-      let strategyId = editTargetId;
+      let strategyId = editTargetId ? String(editTargetId) : null;
+      let savedStrategy = null;
       if (strategyId) {
         const j = await api.put(`/api/strategy/${strategyId}`, payload);
         if (!j?.ok) throw new Error(j?.error || 'Could not update the strategy');
+        savedStrategy = { ...(target || {}), ...payload, ...(j.strategy || {}), _id: strategyId };
       } else {
         const j = await api.post('/api/strategy', payload);
         if (!j?.ok || !j.strategy?._id) throw new Error(j?.error || 'Could not create the strategy');
-        strategyId = j.strategy._id;
+        strategyId = String(j.strategy._id);
+        savedStrategy = { ...payload, ...j.strategy, _id: strategyId };
       }
-      setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, built: { strategyId, name: finalName } } : m)));
-      if (!editTargetId || editing?._id === editTargetId) {
-        setEditing(null);
-        setRestoreEditingId(null);
-      }
+      setMessages((prev) => prev.map((m) => (m.id === messageId
+        ? { ...m, built: { strategyId, name: finalName, edited: Boolean(target) } }
+        : m)));
+      setStrategies((prev) => {
+        const exists = prev.some((s) => String(s._id) === String(strategyId));
+        return exists
+          ? prev.map((s) => (String(s._id) === String(strategyId) ? { ...s, ...savedStrategy } : s))
+          : [savedStrategy, ...prev];
+      });
+      // Keep this strategy as the active editing context so "now add ..." or
+      // "change the timeframe" updates it instead of creating a duplicate.
+      setEditing(savedStrategy);
+      setRestoreEditingId(null);
+      setEditingIndicator(null);
+      setRestoreEditingIndicatorId(null);
       loadStrategies();
     } catch (e) {
       setMessages((prev) => [...prev, {
@@ -1433,48 +1864,103 @@ export default function StrategyAI() {
     }
   }
 
-  const providerLabel = activeProvider ? `${activeProvider.label} · ${activeProvider.model}` : '';
-  const quotaRemaining = Math.max(0, Math.min(100, Number(freeQuota?.percentRemaining) || 0));
-  const quotaUsed = Math.round((100 - quotaRemaining) * 10) / 10;
-  const quotaLow = quotaRemaining <= 20;
-
   return (
     <div className="page-shell page-shell-wide ai-page">
+      <h1 className="visually-hidden">Scanr AI Copilot — build strategies and indicators with AI</h1>
       <div className="ai-workspace">
         {/* ── Left: recent chats ── */}
-        <aside className="ai-history">
+        {historyOpen && (
+          <button
+            type="button"
+            className="ai-history-backdrop"
+            aria-label="Close recent chats"
+            onClick={() => setHistoryOpen(false)}
+          />
+        )}
+        <aside id="ai-history-panel" className={`ai-history${historyOpen ? ' is-open' : ''}`}>
           <button className="ai-new-chat" type="button" onClick={newConversation} ref={newChatRef}>
             <i className="fa-solid fa-plus" /> New conversation
           </button>
           <div className="ai-history-label">
-            RECENT CHATS
+            <span>RECENT CHATS</span>
             {chats.length > 0 && <span className="ai-history-count">{chats.length}</span>}
+            <button
+              type="button"
+              className="ai-history-close"
+              aria-label="Close recent chats"
+              onClick={() => setHistoryOpen(false)}
+            >
+              <i className="fa-solid fa-xmark" />
+            </button>
           </div>
           <div className="ai-history-list">
             {!chatsLoaded ? (
               <p className="ai-history-empty">Loading conversations…</p>
             ) : chats.length === 0 ? (
-              <p className="ai-history-empty">No conversations yet. Ask about a coin, build a strategy or design a custom indicator below.</p>
+              <p className="ai-history-empty">{isForex
+                ? 'No conversations yet. Ask about a forex pair, build a strategy or design a custom indicator below.'
+                : 'No conversations yet. Ask about a coin, build a strategy or design a custom indicator below.'}</p>
             ) : chats.map((c) => (
-              <div key={c._id} className={`ai-history-row${activeChatId === c._id ? ' selected' : ''}`}>
-                <button type="button" className="ai-history-item" onClick={() => openChat(c._id)} disabled={chatLoading}>
-                  <i className="fa-solid fa-comments" />
-                  <span>
-                    <strong>{c.title || 'New conversation'}</strong>
-                    <small>{chatTimeAgo(c.updatedAt)}{c.preview ? ` · ${c.preview}` : ''}</small>
-                  </span>
-                </button>
-                <div className="ai-history-actions">
-                  <button
-                    type="button"
-                    className="ai-history-action danger"
-                    title="Delete chat"
-                    aria-label={`Delete conversation ${c.title || ''}`}
-                    onClick={(e) => deleteChat(c._id, e)}
-                  >
-                    <i className="fa-regular fa-trash-can" />
-                  </button>
-                </div>
+              <div key={c._id} className={`ai-history-row${activeChatId === c._id ? ' selected' : ''}${c.pinned ? ' pinned' : ''}${chatMenuId === c._id ? ' menu-open' : ''}`}>
+                {renamingId === c._id ? (
+                  <div className="ai-rename-row">
+                    <input
+                      className="ai-rename-input"
+                      value={renameValue}
+                      maxLength={80}
+                      autoFocus
+                      aria-label="Conversation name"
+                      onChange={(e) => setRenameValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') { e.preventDefault(); commitRename(c._id); }
+                        if (e.key === 'Escape') { e.preventDefault(); setRenamingId(null); }
+                      }}
+                    />
+                    <button type="button" className="ai-rename-btn save" onClick={() => commitRename(c._id)} disabled={chatBusyId === c._id || !renameValue.trim()} aria-label="Save conversation name" title="Save name">
+                      <i className={`fa-solid ${chatBusyId === c._id ? 'fa-spinner fa-spin' : 'fa-check'}`} />
+                    </button>
+                    <button type="button" className="ai-rename-btn" onClick={() => setRenamingId(null)} aria-label="Cancel rename" title="Cancel">
+                      <i className="fa-solid fa-xmark" />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <button type="button" className="ai-history-item" onClick={() => openChat(c._id)} disabled={chatLoading}>
+                      <i className={`fa-solid ${c.pinned ? 'fa-thumbtack ai-pin-mark' : 'fa-comments'}`} />
+                      <span>
+                        <strong>{c.title || 'New conversation'}</strong>
+                        <small>{c.pinned ? 'Pinned · ' : ''}{chatTimeAgo(c.updatedAt)}{c.preview ? ` · ${c.preview}` : ''}</small>
+                      </span>
+                    </button>
+                    <div className="ai-history-actions">
+                      <button
+                        type="button"
+                        className={`ai-history-more${chatMenuId === c._id ? ' active' : ''}`}
+                        title="Rename, pin or delete"
+                        aria-label={`More options for ${c.title || 'conversation'}`}
+                        aria-haspopup="menu"
+                        aria-expanded={chatMenuId === c._id}
+                        onClick={(e) => { e.stopPropagation(); setChatMenuId((cur) => (cur === c._id ? null : c._id)); }}
+                      >
+                        <i className="fa-solid fa-ellipsis-vertical" />
+                      </button>
+                      {chatMenuId === c._id && (
+                        <div className="ai-chat-menu" role="menu" aria-label="Conversation options" onClick={(e) => e.stopPropagation()}>
+                          <button type="button" role="menuitem" onClick={() => startRename(c)}>
+                            <i className="fa-solid fa-pen" /> Rename
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => togglePin(c)}>
+                            <i className="fa-solid fa-thumbtack" /> {c.pinned ? 'Unpin chat' : 'Pin to top'}
+                          </button>
+                          <div className="ai-chat-menu-sep" />
+                          <button type="button" role="menuitem" className="danger" onClick={(e) => deleteChat(c._id, e)}>
+                            <i className="fa-regular fa-trash-can" /> Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             ))}
           </div>
@@ -1490,6 +1976,17 @@ export default function StrategyAI() {
         {/* ── Right: the conversation ── */}
         <section className="ai-chat-panel" aria-label="Strategy AI conversation">
           <div className="ai-chat-top">
+            <button
+              type="button"
+              className="ai-icon-btn ai-history-toggle"
+              aria-label="Open recent chats"
+              aria-expanded={historyOpen}
+              aria-controls="ai-history-panel"
+              title="Recent chats"
+              onClick={() => setHistoryOpen(true)}
+            >
+              <i className="fa-solid fa-bars" />
+            </button>
             <div className="ai-agent-avatar"><i className="fa-solid fa-wand-magic-sparkles" /></div>
             <div>
               <strong>Scanr AI Copilot</strong>
@@ -1500,27 +1997,24 @@ export default function StrategyAI() {
               </small>
             </div>
             <div className="ai-chat-top-actions">
-              {providers.length > 1 ? (
-                <select
-                  className="ai-provider-select"
-                  value={activeProvider?._id || ''}
-                  onChange={(e) => setProviderId(e.target.value)}
-                  title="AI provider used for this conversation"
-                >
-                  {providers.map((p) => <option key={p._id} value={p._id}>{p.label}</option>)}
-                </select>
-              ) : activeProvider ? (
-                <span className="ai-provider-pill" title={`${activeProvider.label} · ${activeProvider.baseUrl}`}>
-                  <i className="fa-solid fa-bolt" /> {activeProvider.model}
-                  {activeProvider.isManaged && <em className="ai-free-chip">Free</em>}
-                </span>
+              {activeProvider && copilot ? (
+                activeProvider.isManaged ? (
+                  <span
+                    className={`ai-limit-pill${copilot.remaining <= 0 ? ' is-empty' : copilot.remaining <= Math.max(2, Math.ceil(copilot.limit * 0.25)) ? ' is-low' : ''}`}
+                    title={`Free Copilot chats left today: ${copilot.remaining} of ${copilot.limit} (${copilot.used} used). Resets at midnight UTC.`}
+                  >
+                    <i className="fa-solid fa-bolt" aria-hidden="true" />
+                    <b>{copilot.remaining}</b>
+                    <span className="ai-limit-long">of {copilot.limit} free chats left today</span>
+                    <span className="ai-limit-short">/ {copilot.limit} left today</span>
+                  </span>
+                ) : (
+                  <span className="ai-limit-pill is-unlimited" title={`Using your own AI provider (${activeProvider.model || activeProvider.label}) — unlimited chats.`}>
+                    <i className="fa-solid fa-bolt" aria-hidden="true" />
+                    <span>Unlimited chats</span>
+                  </span>
+                )
               ) : null}
-              <button className="ai-icon-btn" type="button" aria-label="Refresh AI connections" title="Refresh AI connections" onClick={loadProviders}>
-                <i className="fa-solid fa-rotate" />
-              </button>
-              <button className="ai-icon-btn" type="button" aria-label="Start a new conversation" title="New conversation" onClick={newConversation}>
-                <i className="fa-solid fa-plus" />
-              </button>
             </div>
           </div>
 
@@ -1536,7 +2030,7 @@ export default function StrategyAI() {
           )}
 
           <div className="ai-messages" id="aiMessages" aria-live="polite" ref={messagesRef}>
-            <div className="chat-day-label">{editing ? `EDITING · ${editing.name.toUpperCase()}` : activeChatId ? 'SAVED CONVERSATION' : 'NEW CONVERSATION'}</div>
+            <div className="chat-day-label">{(editing || editingIndicator) ? `EDITING · ${(editing || editingIndicator).name.toUpperCase()}` : activeChatId ? 'SAVED CONVERSATION' : 'NEW CONVERSATION'}</div>
 
             {messages.map((message) => (
               message.role === 'user' ? (
@@ -1589,7 +2083,7 @@ export default function StrategyAI() {
 
                     {message.built && message.built.kind === 'indicator' && (
                       <div className="ai-build-ok">
-                        <i className="fa-solid fa-circle-check" /> Saved <strong>{message.built.name}</strong> to Indicator Builder.
+                        <i className="fa-solid fa-circle-check" /> {message.built.edited ? 'Updated' : 'Saved'} <strong>{message.built.name}</strong> in Indicator Builder.
                         Preview it on a chart and test it before using it in a strategy.
                         <div className="chat-confirmation">
                           <Link className="btn btn-primary btn-sm" to={`/indicators?load=${message.built.indicatorId}`}>
@@ -1604,7 +2098,7 @@ export default function StrategyAI() {
 
                     {message.built && message.built.kind !== 'indicator' && (
                       <div className="ai-build-ok">
-                        <i className="fa-solid fa-circle-check" /> Saved <strong>{message.built.name}</strong> to Strategies.
+                        <i className="fa-solid fa-circle-check" /> {message.built.edited ? 'Updated' : 'Saved'} <strong>{message.built.name}</strong> in Strategies.
                         Review the entry, exits and sizing in the builder before running it.
                         <div className="chat-confirmation">
                           <Link className="btn btn-primary btn-sm" to={`/strategy?load=${message.built.strategyId}`}>
@@ -1648,11 +2142,11 @@ export default function StrategyAI() {
             id="aiComposer"
             onSubmit={(e) => { e.preventDefault(); send(); }}
           >
-            {editing && (
+            {(editing || editingIndicator) && (
               <div className="composer-context" id="composerContext">
                 <i className="fa-solid fa-pen-to-square" />
-                <span>Editing: <strong id="editingStrategyName">{editing.name}</strong></span>
-                <button type="button" id="clearEdit" aria-label="Clear strategy context" onClick={clearEditing}>×</button>
+                <span>Editing: <strong id="editingStrategyName">{(editing || editingIndicator).name}</strong>{editingIndicator ? ' (indicator)' : ''}</span>
+                <button type="button" id="clearEdit" aria-label="Clear editing context" onClick={clearEditing}>×</button>
               </div>
             )}
             <div className="ai-composer-bar">
@@ -1669,7 +2163,9 @@ export default function StrategyAI() {
                 rows={1}
                 placeholder={
                   activeProvider
-                    ? 'Ask about a coin, build a strategy, or design a custom indicator…'
+                    ? (isForex
+                      ? 'Ask about a forex pair, gold, a strategy, or a custom indicator…'
+                      : 'Ask about a coin, build a strategy, or design a custom indicator…')
                     : 'Connect an AI provider to start…'
                 }
                 aria-label="Describe a strategy"
@@ -1678,49 +2174,6 @@ export default function StrategyAI() {
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={onComposerKeyDown}
               />
-              {activeProvider?.isManaged && freeQuota && (
-                <div className="ai-quota-widget" ref={quotaRef}>
-                  <button
-                    type="button"
-                    className={`ai-quota-trigger${quotaLow ? ' low' : ''}`}
-                    onClick={() => setQuotaOpen((open) => !open)}
-                    aria-label={`AI usage limit: ${quotaRemaining}% left today`}
-                    aria-haspopup="dialog"
-                    aria-expanded={quotaOpen}
-                    title={`${quotaRemaining}% left today`}
-                  >
-                    <svg viewBox="0 0 36 36" aria-hidden="true">
-                      <circle className="ai-quota-track" cx="18" cy="18" r="15" pathLength="100" />
-                      <circle
-                        className="ai-quota-value"
-                        cx="18"
-                        cy="18"
-                        r="15"
-                        pathLength="100"
-                        strokeDasharray={`${quotaRemaining} ${Math.max(0, 100 - quotaRemaining)}`}
-                        transform="rotate(-90 18 18)"
-                      />
-                    </svg>
-                  </button>
-                  {quotaOpen && (
-                    <div className="ai-quota-popover" role="dialog" aria-label="AI usage limit">
-                      <div className="ai-quota-pop-head">
-                        <strong>{quotaUsed}% used</strong>
-                        <span>{quotaRemaining}% left</span>
-                      </div>
-                      <div className={`ai-quota-pop-bar${quotaLow ? ' low' : ''}`}>
-                        <span style={{ width: `${quotaUsed}%` }} />
-                      </div>
-                      <div className="ai-quota-pop-meta">
-                        <span>{freeQuota.used} of {freeQuota.limit} actions today</span>
-                        <span>Shared across Copilot &amp; chart analysis</span>
-                        {providerLabel && <span>{providerLabel}</span>}
-                        <span>Resets daily (UTC)</span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
               <button
                 className="ai-send-btn"
                 type="submit"

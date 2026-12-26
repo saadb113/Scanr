@@ -177,3 +177,37 @@ test('an exit-only branch does nothing while flat and sends no alert', async () 
         __test.bots.delete('scan-user-3');
     }
 });
+
+test('pollCandle scans on every interval tick even when no new candle has closed', async () => {
+    const strategy = strategyWith([{
+        type: 'if',
+        conditions: [{ type: 'RSI', params: { period: 14, condition: '>', value: 0 } }],
+        actions: [{ type: 'ENTER_LONG', params: {} }],
+    }]);
+    strategy.scanInterval = 60;
+    const { captured, restore } = installMocks({ strategy });
+    const originalFetch = global.fetch;
+    global.fetch = async () => ({
+        ok: true,
+        json: async () => candles.map((c) => [c.time, String(c.open), String(c.high), String(c.low), String(c.close), String(c.volume)]),
+    });
+    const latestTs = candles[candles.length - 1].time;
+    const bot = {
+        strategyId: 'strategy1', status: 'idle', paused: false, pollBusy: false,
+        lastScan: null, lastCandleTs: { '5m': latestTs }, lastSignalScan: 0,
+    };
+    __test.bots.set('poll-user-1', bot);
+
+    try {
+        await __test.pollCandle('poll-user-1');
+        assert.ok(bot.lastScan, 'a poll without a new candle must still run a scan and stamp lastScan');
+        assert.ok(captured.logs.some((line) => line.includes('check every 60s')), 'scan must run with the configured interval');
+        assert.equal(captured.logs.some((line) => line.includes('New 5m candle detected')), false, 'no candle close should not be reported');
+        assert.equal(bot.status, 'idle');
+        assert.equal(bot.pollBusy, false);
+    } finally {
+        global.fetch = originalFetch;
+        restore();
+        __test.bots.delete('poll-user-1');
+    }
+});

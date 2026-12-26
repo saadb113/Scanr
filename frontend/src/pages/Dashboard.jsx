@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import OnboardingModal from '../components/onboarding/OnboardingModal';
+import GuidedTour from '../components/onboarding/GuidedTour';
 import { api } from '../api/client';
 import './DashboardV2.css';
 
@@ -10,6 +12,41 @@ const GarageScene = lazy(() => import('../components/dashboard/GarageScene'));
 // out of view — the first screen needs neither their code nor their requests.
 const DashboardDetails = lazy(() => import('./DashboardDetails'));
 
+// On phones/tablets the 3D car is a 680px sticky layer behind the scrolling
+// cards. Its visual bottom is the bottom of the circular stage the car sits on,
+// which depends on the camera's vertical FOV (the worker widens FOV on narrow
+// canvases). Project the stage rim to find that line in CSS pixels so the car
+// only starts moving up once the last card row reaches it.
+const CAR_SCENE_HEIGHT = 680;
+function computeCarBottom(width) {
+  const H = CAR_SCENE_HEIGHT;
+  const W = Math.max(1, Number(width) || 390);
+  const aspect = W / H;
+  const fov = (aspect < 1.4 ? Math.min(60, 30 * (1.4 / aspect)) : 30) * Math.PI / 180;
+  const cx = 7.75, cy = 3.45, cz = 9.6;
+  const tx = 0, ty = 0.62, tz = 0;
+  let fx = tx - cx, fy = ty - cy, fz = tz - cz;
+  const fl = Math.hypot(fx, fy, fz) || 1;
+  fx /= fl; fy /= fl; fz /= fl;
+  let rx = -fz, rz = fx;
+  const rl = Math.hypot(rx, rz) || 1;
+  rx /= rl; rz /= rl;
+  const ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;
+  const tanHalf = Math.tan(fov / 2);
+  let maxY = 0;
+  for (let i = 0; i < 240; i++) {
+    const a = (i / 240) * Math.PI * 2;
+    const dx = Math.cos(a) * 3.2 - cx;
+    const dy = 0.008 - cy;
+    const dz = Math.sin(a) * 3.2 - cz;
+    const zc = dx * fx + dy * fy + dz * fz;
+    const yc = dx * ux + dy * uy + dz * uz;
+    const sy = (1 - yc / (zc * tanHalf)) * 0.5 * H;
+    if (sy > maxY) maxY = sy;
+  }
+  return Math.ceil(maxY) + 6;
+}
+
 // Mounts its children when the placeholder is scrolled near — or after a short
 // idle delay — so the hero paints and its data requests go out first, while the
 // sections below the fold are still ready by the time the user scrolls to them.
@@ -19,22 +56,22 @@ function BelowFold({ children, minHeight = 640 }) {
   useEffect(() => {
     if (show) return undefined;
     const node = ref.current;
-    // Load the below-the-fold dashboard only when the user actually scrolls
-    // toward it (with a 300px head start). No idle auto-mount: previously the
-    // heavy details/charts chunk fetched and rendered while the 3D hero was
-    // still animating, making the first screen feel sluggish.
+    // Load the below-the-fold dashboard only when it actually enters the
+    // viewport (the hero is one full screen tall, so this is the first scroll).
+    // A positive rootMargin here would preload the heavy details chunk and its
+    // API calls during the hero's first paint.
     if (!node || typeof IntersectionObserver === 'undefined') {
       setShow(true);
       return undefined;
     }
     const io = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) { setShow(true); io.disconnect(); }
-    }, { rootMargin: '300px 0px', threshold: 0 });
+    }, { rootMargin: '0px', threshold: 0 });
     io.observe(node);
     return () => io.disconnect();
   }, [show]);
   return (
-    <div ref={ref} style={show ? undefined : { minHeight }}>
+    <div ref={ref} className="dashv2-below" style={show ? undefined : { minHeight }}>
       {show ? children : null}
     </div>
   );
@@ -47,7 +84,7 @@ function BelowFold({ children, minHeight = 640 }) {
 const CAR_PRICE = 164500; // 2026 Porsche 911 Carrera 4S Coupe — US MSRP (excl. delivery)
 const PAINTS = [
   { name: 'GT Silver', hex: '#b7bcc4' },
-  { name: 'Gentian Blue', hex: '#1e4385' },
+  { name: 'Gentian Blue', hex: '#1657c4' },
   { name: 'Carmine Red', hex: '#b0172a' },
   { name: 'Racing Yellow', hex: '#f2c232' },
   { name: 'Jet Black', hex: '#171a21' },
@@ -88,9 +125,11 @@ const dayKey = (d) => {
   return `${d.getFullYear()}-${m}-${day}`;
 };
 
-function fmtMoney(n, dec = 2) {
+function fmtMoney(n, dec = 2, cur = 'USD') {
   if (n == null || Number.isNaN(Number(n))) return '—';
-  return `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })}`;
+  const code = String(cur || 'USD').toUpperCase();
+  const sym = code === 'USD' ? '$' : `${code} `;
+  return `${sym}${Number(n).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })}`;
 }
 function money(n) {
   return `$${Math.round(Math.abs(Number(n) || 0)).toLocaleString('en-US')}`;
@@ -104,9 +143,11 @@ function fmtPct(n, dec = 2) {
   const v = Number(n);
   return `${v >= 0 ? '+' : ''}${v.toFixed(dec)}%`;
 }
-function fmtPnl(n) {
+function fmtPnl(n, cur = 'USD') {
   const v = num(n);
-  return (v >= 0 ? '+$' : '-$') + Math.abs(v).toFixed(2);
+  const code = String(cur || 'USD').toUpperCase();
+  const sym = code === 'USD' ? '$' : `${code} `;
+  return `${v >= 0 ? '+' : '-'}${sym}${Math.abs(v).toFixed(2)}`;
 }
 
 function Clock() {
@@ -144,8 +185,12 @@ function buildEquityWindow(calendar, total, daysCount, openPnl = 0) {
 }
 
 export default function Dashboard() {
-  const { user } = useAuth();
-  const cacheKey = `${DASH_CACHE_PREFIX}:${user?.id || user?._id || user?.email || 'me'}`;
+  const { user, activeMode, refreshUser } = useAuth();
+  const isForex = activeMode === 'forex';
+  const showOnboarding = Boolean(user?.onboarding?.required && !user?.onboarding?.completed);
+  const [tourDismissed, setTourDismissed] = useState(false);
+  const showTour = Boolean(!tourDismissed && !showOnboarding && user?.onboarding?.tourRequired && !user?.onboarding?.tourCompleted);
+  const cacheKey = `${DASH_CACHE_PREFIX}:${user?.id || user?._id || user?.email || 'me'}:${activeMode || 'crypto'}`;
   const cachedRef = useRef(undefined);
   if (cachedRef.current === undefined) cachedRef.current = readDashCache(cacheKey);
   const cached = cachedRef.current || {};
@@ -154,6 +199,9 @@ export default function Dashboard() {
   const [binance, setBinance] = useState(() => cached.binance ?? null);
   const [binanceAssets, setBinanceAssets] = useState(() => cached.binanceAssets ?? null);
   const [binancePositions, setBinancePositions] = useState(() => cached.binancePositions ?? null);
+  const [oanda, setOanda] = useState(() => cached.oanda ?? null);
+  const [oandaAccount, setOandaAccount] = useState(() => cached.oandaAccount ?? null);
+  const [oandaPositions, setOandaPositions] = useState(() => cached.oandaPositions ?? null);
   const [calendar, setCalendar] = useState(() => cached.calendar ?? {});
   const [calendarReady, setCalendarReady] = useState(() => Boolean(cached.calendarReady));
   const [exchangeDaily, setExchangeDaily] = useState(() => cached.exchangeDaily ?? {});
@@ -161,6 +209,19 @@ export default function Dashboard() {
   const [tradesReady, setTradesReady] = useState(() => Boolean(cached.tradesReady));
   const [paint, setPaint] = useState('#b0172a');
   const [sceneReady, setSceneReady] = useState(() => Boolean(cached.cachedAt));
+  const [carBottom, setCarBottom] = useState(() => (
+    typeof window === 'undefined' ? 426 : computeCarBottom(document.documentElement.clientWidth || window.innerWidth)
+  ));
+  useEffect(() => {
+    const update = () => setCarBottom(computeCarBottom(document.documentElement.clientWidth || window.innerWidth));
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('orientationchange', update);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', update);
+    };
+  }, []);
 
   // Don't let WebGL / model loading block first paint + data fetches: warm up
   // the 3D scene only after the first account snapshot has arrived (or 1.5s at
@@ -208,15 +269,33 @@ export default function Dashboard() {
   const loadBotTrades = useCallback(async () => {
     try {
       const d = await api.get('/api/strategy/bot/trades');
-      setBotTrades(d?.trades || []);
+      const list = (d?.trades || []).filter((t) => {
+        const fx = t?.assetClass === 'forex' || t?.exchange === 'oanda' || String(t?.symbol || '').includes('_');
+        return fx === isForex;
+      });
+      setBotTrades(list);
     } catch { setBotTrades((prev) => prev || []); }
     finally { setTradesReady(true); }
-  }, []);
+  }, [isForex]);
   const loadBinance = useCallback(async (attempt = 0) => {
     try {
+      const ctx = await api.get('/api/trading-accounts?mode=crypto');
+      const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
+      if (!ctx?.accounts?.length) { setBinance({ connected: false }); return; }
+      if (active?.kind === 'demo') {
+        setBinance({ connected: true, demo: true });
+        const [assets, pos] = await Promise.all([
+          api.get('/api/demo/terminal/assets?market=futures').catch(() => null),
+          api.get('/api/demo/terminal/positions?assetClass=crypto').catch(() => null),
+        ]);
+        if (assets) setBinanceAssets(assets);
+        if (pos) setBinancePositions(pos.positions || []);
+        if (!assets && attempt < 2) setTimeout(() => loadBinance(attempt + 1), 1400);
+        return;
+      }
       const store = await api.get('/api/binance-store');
       if (!store?.connected) { setBinance({ connected: false }); return; }
-      setBinance({ connected: true, testnet: Boolean(store.testnet) });
+      setBinance({ connected: true });
       const [assets, pos] = await Promise.all([
         api.get('/api/binance/terminal/assets').catch(() => null),
         api.get('/api/binance/terminal/positions').catch(() => null),
@@ -229,19 +308,54 @@ export default function Dashboard() {
       else setBinance((prev) => (prev?.connected ? prev : { connected: false }));
     }
   }, []);
+  // Forex mode reads the user's OANDA account (or the active Scanr demo
+  // account) instead of Binance. Same pattern: resolve the active account
+  // first, then load its balances + positions in parallel.
+  const loadOanda = useCallback(async (attempt = 0) => {
+    try {
+      const ctx = await api.get('/api/trading-accounts?mode=forex');
+      const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
+      if (!ctx?.accounts?.length) { setOanda({ connected: false }); return; }
+      if (active?.kind === 'demo') {
+        setOanda({ connected: true, demo: true });
+        const [acct, pos] = await Promise.all([
+          api.get('/api/demo/terminal/account').catch(() => null),
+          api.get('/api/demo/terminal/positions?assetClass=forex').catch(() => null),
+        ]);
+        if (acct?.account) setOandaAccount(acct.account);
+        if (pos) setOandaPositions(pos.positions || []);
+        if (!acct && attempt < 2) setTimeout(() => loadOanda(attempt + 1), 1400);
+        return;
+      }
+      const store = await api.get('/api/oanda-store');
+      if (!store?.connected) { setOanda({ connected: false }); return; }
+      setOanda({ connected: true });
+      const [acct, pos] = await Promise.all([
+        api.get('/api/oanda/terminal/account').catch(() => null),
+        api.get('/api/oanda/terminal/positions').catch(() => null),
+      ]);
+      if (acct?.account) setOandaAccount(acct.account);
+      if (pos) setOandaPositions(pos.positions || []);
+      if (!acct && attempt < 2) setTimeout(() => loadOanda(attempt + 1), 1400);
+    } catch {
+      if (attempt < 2) setTimeout(() => loadOanda(attempt + 1), 1400);
+      else setOanda((prev) => (prev?.connected ? prev : { connected: false }));
+    }
+  }, []);
 
   useEffect(() => {
     const visible = () => document.visibilityState !== 'hidden';
+    const loadVenue = isForex ? loadOanda : loadBinance;
     // All feeds start together on mount; polling pauses while the tab is hidden
     // (no wasted requests/CPU in the background) and refreshes on return.
-    loadSummary(); loadFutures(); loadCalendar(); loadBotTrades(); loadBinance();
+    loadSummary(); loadFutures(); loadCalendar(); loadBotTrades(); loadVenue();
     const every = (fn, ms) => setInterval(() => { if (visible()) fn(); }, ms);
+    // Legacy Bybit summary/futures are only needed for the initial boot state;
+    // polling them every 15s wasted work now that the app is Binance/OANDA.
     const timers = [
-      every(loadSummary, 15000),
-      every(loadFutures, 15000),
       every(loadCalendar, 60000),
       every(loadBotTrades, 60000),
-      every(loadBinance, 20000),
+      every(loadVenue, 30000),
     ];
     const onVisible = () => { if (visible()) { loadSummary(); loadFutures(); } };
     document.addEventListener('visibilitychange', onVisible);
@@ -249,27 +363,35 @@ export default function Dashboard() {
       timers.forEach(clearInterval);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [loadSummary, loadFutures, loadCalendar, loadBotTrades, loadBinance]);
+  }, [isForex, loadSummary, loadFutures, loadCalendar, loadBotTrades, loadBinance, loadOanda]);
 
   // Persist the latest snapshot so the next visit paints real numbers at once.
   useEffect(() => {
-    if (summary === null && futures === null && binance === null) return undefined;
+    if (summary === null && futures === null && binance === null && oanda === null) return undefined;
     const id = window.setTimeout(() => {
       saveDashCache(cacheKey, {
         summary, futures, binance, binanceAssets, binancePositions,
+        oanda, oandaAccount, oandaPositions,
         calendar, calendarReady, exchangeDaily, botTrades, tradesReady, cachedAt: Date.now(),
       });
     }, 150);
     return () => window.clearTimeout(id);
-  }, [cacheKey, summary, futures, binance, binanceAssets, binancePositions, calendar, calendarReady, exchangeDaily, botTrades, tradesReady]);
+  }, [cacheKey, summary, futures, binance, binanceAssets, binancePositions, oanda, oandaAccount, oandaPositions, calendar, calendarReady, exchangeDaily, botTrades, tradesReady]);
 
-  // Manual Binance terminal trades feed the daily P&L calendar too.
+  // Manual terminal trades feed the daily P&L calendar too.
   useEffect(() => {
-    if (!binance?.connected) return undefined;
+    const fxConnected = isForex && Boolean(oanda?.connected);
+    const cxConnected = !isForex && Boolean(binance?.connected);
+    if (!fxConnected && !cxConnected) return undefined;
     let cancelled = false;
     let timer = null;
+    const demoActive = isForex ? Boolean(oanda?.demo) : Boolean(binance?.demo);
+    const endpoint = demoActive
+      ? `/api/demo/terminal/history?days=90&assetClass=${isForex ? 'forex' : 'crypto'}`
+      : (fxConnected ? '/api/oanda/terminal/history?days=90' : '/api/binance/terminal/history?days=90');
+    setExchangeDaily({});
     const load = () => {
-      api.get('/api/binance/terminal/history?days=90')
+      api.get(endpoint)
         .then((data) => {
           if (cancelled || !data?.ok) return;
           setExchangeDaily(data.daily || {});
@@ -277,23 +399,29 @@ export default function Dashboard() {
         .catch(() => { /* keep previous snapshot */ });
     };
     load();
-    timer = setInterval(() => { if (document.visibilityState !== 'hidden') load(); }, 60000);
+    // Trade history is slow (exchange income + fills); refresh every 5 minutes.
+    timer = setInterval(() => { if (document.visibilityState !== 'hidden') load(); }, 300000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [binance?.connected]);
+  }, [binance?.connected, binance?.demo, oanda?.connected, oanda?.demo, isForex]);
 
-  const name = user?.firstName || user?.name || 'Trader';
+  const name = user?.displayName || user?.firstName || user?.name || 'Trader';
   const binanceConnected = Boolean(binance?.connected);
+  const oandaConnected = Boolean(oanda?.connected);
+  const isDemo = isForex ? Boolean(oanda?.demo) : Boolean(binance?.demo);
   const balance = summary?.balance;
   const bybitConnected = Boolean(balance?.connected);
-  const connected = binanceConnected || bybitConnected;
-  const booting = summary === null && futures === null && binance === null;
-  const exchangeName = binanceConnected ? 'Binance' : bybitConnected ? 'Bybit' : '';
-  const positions = binanceConnected ? (binancePositions || []) : (futures?.positions || []);
-  const positionsReady = binanceConnected ? binancePositions !== null : futures !== null;
+  const connected = isForex ? oandaConnected : (binanceConnected || bybitConnected);
+  const booting = summary === null && futures === null && binance === null && oanda === null;
+  const exchangeName = isDemo
+    ? 'Scanr Demo'
+    : isForex ? (oandaConnected ? 'OANDA Live' : '') : (binanceConnected ? 'Binance Live' : bybitConnected ? 'Bybit' : '');
+  const positions = isForex ? (oandaPositions || []) : (binanceConnected ? (binancePositions || []) : (futures?.positions || []));
+  const positionsReady = isForex ? oandaPositions !== null : (binanceConnected ? binancePositions !== null : futures !== null);
 
-  const total = binanceConnected ? num(binanceAssets?.equity) : num(balance?.total);
-  const totalReady = binanceConnected ? Boolean(binanceAssets) : Boolean(summary);
+  const total = isForex ? num(oandaAccount?.equity) : (binanceConnected ? num(binanceAssets?.equity) : num(balance?.total));
+  const totalReady = isForex ? Boolean(oandaAccount) : (binanceConnected ? Boolean(binanceAssets) : Boolean(summary));
   const showTotal = connected && totalReady;
+  const ccy = isForex ? String(oandaAccount?.currency || 'USD').toUpperCase() : 'USD';
 
   const openPnl = useMemo(
     () => positions.reduce((sum, p) => sum + num(p.unrealisedPnl), 0),
@@ -384,20 +512,30 @@ export default function Dashboard() {
     return 'Good evening';
   })();
   const todayLabel = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
-  const modeLabel = binanceConnected
-    ? (binance?.testnet ? 'Testnet' : 'Live')
-    : (balance?.mode === 'testnet' ? 'Testnet' : 'Live');
+  const modeLabel = isDemo
+    ? 'Demo'
+    : isForex
+      ? 'Live'
+      : binanceConnected
+        ? 'Live'
+        : 'Live';
 
   return (
-    <div className="dashv2-page dashv2">
+    <div className="dashv2-page dashv2" style={{ '--dashv2-car-bottom': `${carBottom}px` }}>
       <section className="dashv2-hero-section" aria-label="Account overview">
-        {sceneReady ? (
-          <Suspense fallback={<div className="dashv2-scene" aria-hidden="true" />}>
-            <GarageScene paint={paint} />
-          </Suspense>
-        ) : (
-          <div className="dashv2-scene" aria-hidden="true" />
-        )}
+        {/* The scene wrapper is inert on desktop (display: contents). On
+            phones/tablets it is the sticky layer: the car stays parked at the
+            top of the viewport while the hero cards scroll up over it, and it
+            rides up with the section once the section's bottom is reached. */}
+        <div className="dashv2-scene-wrap">
+          {sceneReady ? (
+            <Suspense fallback={<div className="dashv2-scene" aria-hidden="true" />}>
+              <GarageScene paint={paint} />
+            </Suspense>
+          ) : (
+            <div className="dashv2-scene" aria-hidden="true" />
+          )}
+        </div>
 
         <div className="dashv2-overlay">
           <div className="dashv2-hero">
@@ -410,16 +548,16 @@ export default function Dashboard() {
                     <span className="stat-icon"><i className="fa-solid fa-wallet" /></span>
                     <span className="stat-label">Total Equity</span>
                   </div>
-                  <span className="stat-tag">{connected ? (modeLabel === 'Testnet' ? 'TESTNET' : 'LIVE') : booting ? 'SYNCING' : 'OFFLINE'}</span>
+                  <span className="stat-tag">{connected ? (isDemo ? 'DEMO' : 'LIVE') : booting ? 'SYNCING' : 'OFFLINE'}</span>
                 </div>
-                <div className="stat-value">{showTotal ? fmtMoney(total) : (connected || booting) ? <DashSkel width={112} height={24} className="stat-skel-value" /> : '—'}</div>
+                <div className="stat-value">{showTotal ? fmtMoney(total, 2, ccy) : (connected || booting) ? <DashSkel width={112} height={24} className="stat-skel-value" /> : '—'}</div>
                 <div className="stat-meta">
                   {showTotal ? (
                     <>
                       <span className={`delta${changeValue < 0 ? ' down' : ''}`}>
                         <i className={`fa-solid fa-arrow-${changeValue >= 0 ? 'up-right' : 'down-right'}`} />{fmtPct(changePct)}
                       </span>
-                      <span>this month</span>
+                      <span>last 30 days</span>
                     </>
                   ) : (connected || booting) ? (
                     <DashSkel width={136} height={12} />
@@ -438,7 +576,7 @@ export default function Dashboard() {
                   <span className="stat-tag">{positions.length} POS</span>
                 </div>
                 <div className={`stat-value${openPnl > 0 ? ' up' : openPnl < 0 ? ' down' : ''}`}>
-                  {positionsReady ? fmtPnl(openPnl) : booting ? <DashSkel width={96} height={24} className="stat-skel-value" /> : '—'}
+                  {positionsReady ? fmtPnl(openPnl, ccy) : booting ? <DashSkel width={96} height={24} className="stat-skel-value" /> : '—'}
                 </div>
                 <div className="stat-viz">
                   <div className="mini-bars" aria-hidden="true">
@@ -484,7 +622,7 @@ export default function Dashboard() {
                   <div className="eyebrow"><i className="fa-solid fa-circle" />Overview <span>·</span> <span>{todayLabel}</span></div>
                   <h1 className="page-title">{greeting}, <em>{name}.</em></h1>
                   <div className="page-sub">
-                    <span>{exchangeName ? `${exchangeName} account` : booting ? 'Checking account…' : 'No exchange connected'}</span><span className="dot" />
+                    <span>{exchangeName ? `${exchangeName} account` : booting ? 'Checking account…' : (isForex ? 'No OANDA account connected' : 'No exchange connected')}</span><span className="dot" />
                     <span>{connected ? modeLabel : booting ? 'Syncing…' : 'Connect in Settings'}</span><span className="dot" />
                     <Clock />
                   </div>
@@ -498,6 +636,7 @@ export default function Dashboard() {
                       className={`dashv2-swatch${paint === p.hex ? ' active' : ''}`}
                       style={{ background: p.hex }}
                       aria-label={p.name}
+                      aria-pressed={paint === p.hex}
                       title={p.name}
                       onClick={() => setPaint(p.hex)}
                     />
@@ -601,9 +740,28 @@ export default function Dashboard() {
 
       <BelowFold minHeight={640}>
         <Suspense fallback={<div style={{ minHeight: 420 }} />}>
-          <DashboardDetails />
+          <DashboardDetails key={activeMode} />
         </Suspense>
       </BelowFold>
+
+      {showOnboarding && (
+        <OnboardingModal
+          onDone={async () => {
+            try { await refreshUser(); } catch { /* reload will refetch */ }
+            window.location.reload();
+          }}
+        />
+      )}
+
+      {showTour && (
+        <GuidedTour
+          user={user}
+          onDone={() => {
+            setTourDismissed(true);
+            refreshUser().catch(() => {});
+          }}
+        />
+      )}
     </div>
   );
 }

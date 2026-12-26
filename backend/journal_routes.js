@@ -14,7 +14,7 @@ const router = express.Router();
 const UPLOAD_DIR = path.join(__dirname, 'uploads', 'journal');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-const SYMBOL_RE = /^[A-Z0-9]{2,20}$/;
+const SYMBOL_RE = /^[A-Z0-9_]{2,24}$/;
 const SIDES = new Set(['LONG', 'SHORT']);
 const SOURCES = new Set(['manual', 'terminal', 'bot']);
 const EMOTIONS = new Set(['', 'calm', 'confident', 'fomo', 'fear', 'revenge', 'bored', 'greedy']);
@@ -93,9 +93,15 @@ function buildPayload(body = {}, { partial = false } = {}) {
     };
 
     set('source', (v) => (SOURCES.has(v) ? v : 'manual'));
+    set('assetClass', (v) => (v === 'forex' ? 'forex' : 'crypto'));
+    set('accountCurrency', (v) => cleanString(v, 8).toUpperCase().replace(/[^A-Z0-9]/g, ''));
+    set('tradeId', (v) => cleanString(v, 80));
     set('symbol', (v) => {
-        const s = cleanString(v, 24).toUpperCase().replace(/[^A-Z0-9]/g, '');
-        if (!SYMBOL_RE.test(s)) throw new Error('Symbol is required, for example BTCUSDT.');
+        let s = cleanString(v, 24).toUpperCase().replace(/[^A-Z0-9_]/g, '');
+        if (/^[A-Z]{6}$/.test(s) && /^(EUR|GBP|AUD|NZD|USD|CAD|CHF|JPY|XAU|XAG|XPT|XPD)/.test(s)) {
+            s = `${s.slice(0, 3)}_${s.slice(3)}`;
+        }
+        if (!SYMBOL_RE.test(s)) throw new Error('Symbol is required, for example BTCUSDT or EUR_USD.');
         return s;
     });
     set('side', (v) => {
@@ -103,11 +109,11 @@ function buildPayload(body = {}, { partial = false } = {}) {
         if (!SIDES.has(s)) throw new Error('Side must be LONG or SHORT.');
         return s;
     });
-    set('market', (v) => (v === 'spot' ? 'spot' : 'futures'));
+    set('market', (v) => (v === 'spot' ? 'spot' : v === 'forex' ? 'forex' : 'futures'));
     set('orderType', (v) => cleanString(v, 20));
     set('status', (v) => (v === 'closed' ? 'closed' : v === 'cancelled' ? 'cancelled' : v === 'pending' ? 'pending' : 'open'));
-    set('exchange', (v) => (['binance', 'bybit'].includes(v) ? v : ''));
-    set('venue', (v) => (['demo', 'live'].includes(v) ? v : ''));
+    set('exchange', (v) => (['binance', 'bybit', 'oanda'].includes(v) ? v : ''));
+    set('venue', (v) => (['demo', 'live', 'practice'].includes(v) ? v : ''));
     set('timeframe', (v) => charts.normalizeTimeframe(v));
     set('entryPrice', (v) => Math.max(0, cleanNumber(v)));
     set('exitPrice', (v) => Math.max(0, cleanNumber(v)));
@@ -188,9 +194,13 @@ function summarize(trades) {
 router.get('/', async (req, res) => {
     try {
         const userId = req.session.userId;
-        const { status, symbol, source, q, tag, from, to, basis } = req.query;
+        const { status, symbol, source, q, tag, from, to, basis, assetClass } = req.query;
         const dateField = basis === 'closed' ? 'closedAt' : 'openedAt';
         const filter = { userId };
+        if (assetClass === 'forex') filter.assetClass = 'forex';
+        // Legacy journal entries were saved before assetClass was stored; they
+        // are all crypto trades, so include missing/null assetClass in crypto mode.
+        else if (assetClass === 'crypto') filter.assetClass = { $in: ['crypto', null] };
         // "Open" includes limit orders still waiting for their fill.
         if (status === 'open') filter.status = { $in: ['open', 'pending'] };
         else if (status === 'pending' || status === 'closed') filter.status = status;

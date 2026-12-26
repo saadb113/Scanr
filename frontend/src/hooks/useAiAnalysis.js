@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { api } from '../api/client';
 import { fetchBinanceKlines, TF_TO_BINANCE, TF_LABELS } from '../utils/bybit';
 
@@ -34,57 +34,39 @@ function calcMACD(c, f = 12, s = 26, sig = 9) {
 // Shared AI-analysis logic for Terminal's sidebar panel and Coin-Detail's
 // drawer. Ported from bytRunAI()/bytFetchAIUsage() (terminal.html) — nearly
 // byte-identical to coin-detail.html's cdRunAI(), so unified here.
-//
-// Known backend gap: GET /api/analysis/usage (daily free-tier AI usage
-// counter) does not exist in server.js — confirmed by grep, only
-// /api/ai/settings, /api/ai/test and /api/ai/analyze exist. POST
-// /api/ai/analyze itself also has no usage-limiting logic (always succeeds
-// for any authenticated user, premium or not). This means the "3/day free"
-// messaging in the legacy UI was already silently inert in production: the
-// usage fetch failed, _bytAIUsage stayed null, and the limit check
-// (`if (_bytAIUsage && ...)`) never tripped. We reproduce that exact
-// behavior rather than inventing a usage-limiting backend: fetchUsage()
-// swallows the 404 and leaves `usage` null, so the UI simply never shows a
-// counter or blocks a request, same as before.
+// All accounts have the same unrestricted AI access.
 export function useAiAnalysis() {
-  const [usage, setUsage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
 
-  const fetchUsage = useCallback(async () => {
-    try {
-      const d = await api.get('/api/analysis/usage');
-      setUsage(d);
-      return d;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  useEffect(() => { fetchUsage(); }, [fetchUsage]);
-  useEffect(() => {
-    const onFocus = () => fetchUsage();
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [fetchUsage]);
-
-  const run = useCallback(async (symbol, tf) => {
+  const run = useCallback(async (symbol, tf, opts = {}) => {
     setLoading(true);
     setError(null);
     setResult(null);
     try {
-      const interval = TF_TO_BINANCE[tf] || tf;
-      const klData = await fetchBinanceKlines(symbol, interval, 100);
-      if (!Array.isArray(klData) || !klData.length) throw new Error(`Failed to fetch klines for ${symbol}`);
-
-      const ohlcv = klData.map((c) => [+c[1], +c[2], +c[3], +c[4], +c[5]]);
+      const isForex = opts.assetClass === 'forex' || String(symbol || '').includes('_');
+      let ohlcv;
+      if (isForex) {
+        const fxTf = String(tf || '15m').toLowerCase() === '1d' ? '1d' : (String(tf || '15m').toLowerCase().endsWith('m') ? String(tf).toLowerCase() : String(tf || '15m').toLowerCase());
+        const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(fxTf)}&limit=100`);
+        const rows = Array.isArray(res?.candles) ? res.candles : [];
+        if (!rows.length) throw new Error(`Failed to fetch candles for ${symbol}`);
+        ohlcv = rows.map((c) => [Number(c.open), Number(c.high), Number(c.low), Number(c.close), Number(c.volume) || 0]);
+      } else {
+        const interval = TF_TO_BINANCE[tf] || tf;
+        const klData = await fetchBinanceKlines(symbol, interval, 100);
+        if (!Array.isArray(klData) || !klData.length) throw new Error(`Failed to fetch klines for ${symbol}`);
+        ohlcv = klData.map((c) => [+c[1], +c[2], +c[3], +c[4], +c[5]]);
+      }
       const closes = ohlcv.map((c) => c[3]);
       const price = closes[closes.length - 1];
       const rsiAll = calcRSI(closes);
       const { macd: macdAll, signal: signalAll } = calcMACD(closes);
       const n = 50;
-      const dp = price >= 1000 ? 2 : price >= 1 ? 4 : 6;
+      const dp = isForex
+        ? (price >= 1000 ? 2 : price >= 10 ? 3 : 5)
+        : (price >= 1000 ? 2 : price >= 1 ? 4 : 6);
       const candleTable = ohlcv.slice(-n).map((c, i) => {
         const ri = rsiAll.length - n + i, mi = macdAll.length - n + i;
         return `${i + 1}\t${c[0].toFixed(dp)}\t${c[1].toFixed(dp)}\t${c[2].toFixed(dp)}\t${c[3].toFixed(dp)}\t${rsiAll[ri] != null ? rsiAll[ri].toFixed(2) : '-'}\t${macdAll[mi] != null ? macdAll[mi].toFixed(6) : '-'}\t${signalAll[mi] != null ? signalAll[mi].toFixed(6) : '-'}`;
@@ -94,8 +76,8 @@ export function useAiAnalysis() {
       const lastSig = signalAll.filter((v) => v != null).at(-1) || 0;
       const tfLabel = TF_LABELS[tf] || tf;
 
-      const prompt = `You are an expert crypto futures technical analyst. Analyze ${symbol} on the ${tfLabel} timeframe.
-Symbol: ${symbol} | TF: ${tfLabel} | Price: ${price} | RSI(14): ${lastRSI.toFixed(2)} | MACD: ${lastMACD.toFixed(6)} | Signal: ${lastSig.toFixed(6)}
+      const prompt = `You are an expert ${isForex ? 'forex spot and metals' : 'crypto futures'} technical analyst. Analyze ${symbol} on the ${tfLabel} timeframe.
+Symbol: ${symbol} | TF: ${tfLabel} | Price: ${price} | RSI(14): ${lastRSI.toFixed(2)} | MACD: ${lastMACD.toFixed(6)} | Signal: ${lastSig.toFixed(6)}${isForex ? ` | Quote currency prices; give entry, take-profit and stop-loss as prices in the same quote currency.` : ''}
 
 Last ${n} candles (# Open High Low Close RSI MACD Signal):
 ${candleTable}
@@ -104,12 +86,6 @@ Respond ONLY in this exact JSON (no markdown):
 {"direction":"LONG or SHORT or NEUTRAL","entry":<number>,"tp":<number>,"sl":<number>,"rr":"<e.g. 1:2.3>","confidence":"LOW or MEDIUM or HIGH","reasoning":"<3-5 sentences>"}`;
 
       const aiData = await api.post('/api/ai/analyze', { prompt });
-      if (aiData?.error === 'limit_reached') {
-        if (aiData.usage) setUsage(aiData.usage);
-        const limitErr = new Error(aiData.message || 'Daily AI limit reached');
-        limitErr.limitReached = true;
-        throw limitErr;
-      }
       if (aiData?.ok === false) throw new Error(aiData.error || 'AI request failed');
 
       const raw = aiData.result || '';
@@ -117,31 +93,8 @@ Respond ONLY in this exact JSON (no markdown):
       try { parsed = JSON.parse(raw.replace(/```json|```/gi, '').trim()); } catch { throw new Error('Could not parse AI response'); }
 
       setResult(parsed);
-      if (aiData.usage) {
-        setUsage(aiData.usage);
-      } else {
-        setUsage((u) => {
-          if (!u) return u;
-          const used = Number(u.used || 0) + 1;
-          const limit = Number(u.limit || 20);
-          const remaining = Math.max(0, limit - used);
-          return {
-            ...u,
-            used,
-            remaining,
-            percentRemaining: limit > 0 ? Math.round((remaining / limit) * 1000) / 10 : 0,
-          };
-        });
-      }
       return parsed;
     } catch (e) {
-      if (e.data?.usage) setUsage(e.data.usage);
-      if (e.status === 429 || e.data?.error === 'limit_reached') {
-        e.limitReached = true;
-        if (!e.message || e.message === 'Request failed (429)') {
-          e.message = e.data?.message || e.data?.error || 'Daily AI limit reached';
-        }
-      }
       setError(e);
       throw e;
     } finally {
@@ -149,5 +102,5 @@ Respond ONLY in this exact JSON (no markdown):
     }
   }, []);
 
-  return { usage, fetchUsage, loading, result, error, run, setResult };
+  return { loading, result, error, run, setResult };
 }

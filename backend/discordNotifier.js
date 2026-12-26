@@ -73,7 +73,7 @@ function autopilotMilestoneEmbed(data) {
 function priceAlertEmbed(data) {
     return {
         title:  '💰 PRICE ALERT TRIGGERED',
-        color:  0x63b3ed,
+        color:  0x2b7fff,
         fields: [
             { name: 'Symbol',        value: data.symbol,                inline: true },
             { name: 'Target Price',  value: data.targetPrice?.toString(), inline: true },
@@ -96,7 +96,6 @@ function newRegistrationEmbed(data) {
         fields: [
             { name: 'Name', value: `${data.firstName || ''} ${data.lastName || ''}`.trim() || '—', inline: true },
             { name: 'Email', value: data.email || '—', inline: true },
-            { name: 'Tier', value: (data.accountTier || 'free').toUpperCase(), inline: true },
             { name: 'User ID', value: data.userId || '—', inline: false },
         ],
         footer: { text: 'Scanr Admin Alerts' },

@@ -554,12 +554,22 @@ test('Built-in Supertrend follows TradingView ta.supertrend (ATR bands + trend f
   }
 });
 
-test('Built-in Ichimoku returns the Tenkan-sen (9-bar midpoint) and only exposes Tenkan', () => {
+test('Built-in Ichimoku supports Tenkan, Kijun, Senkou A and Senkou B lines', () => {
   const ours = builtin('Ichimoku', { tenkan: 9 });
   const expected = CLOSES.map((_, i) => (i < 8 ? null : (Math.max(...HIGHS.slice(i - 8, i + 1)) + Math.min(...LOWS.slice(i - 8, i + 1))) / 2));
   assertSeries(ours, expected, 1e-10, 'Ichimoku Tenkan');
+
+  const mid = (p) => CLOSES.map((_, i) => (i < p - 1 ? null : (Math.max(...HIGHS.slice(i - p + 1, i + 1)) + Math.min(...LOWS.slice(i - p + 1, i + 1))) / 2));
+  const t = mid(9);
+  const k = mid(26);
+  const sb = mid(52);
+  assertSeries(builtin('Ichimoku', { ichimokuLine: 'kijun' }), k, 1e-10, 'Ichimoku Kijun');
+  assertSeries(builtin('Ichimoku', { ichimokuLine: 'senkouB' }), sb, 1e-10, 'Ichimoku Senkou B');
+  const sa = t.map((v, i) => (v != null && k[i] != null ? (v + k[i]) / 2 : null));
+  assertSeries(builtin('Ichimoku', { ichimokuLine: 'senkouA' }), sa, 1e-10, 'Ichimoku Senkou A');
+
   const paramKeys = engine.BLOCK_DEFS.BUILTIN.params.filter((p) => !p.showFor || p.showFor.includes('Ichimoku')).map((p) => p.key);
-  assert.deepEqual(paramKeys, ['indicator', 'tenkan'], 'Ichimoku must not show dead Kijun / Senkou B inputs');
+  assert.deepEqual(paramKeys, ['indicator', 'tenkan', 'kijun', 'senkouB', 'ichimokuLine']);
 });
 
 test('Built-in VWAP is the rolling VWAP over the period (starts after a full window)', () => {
@@ -636,9 +646,21 @@ test('validateSteps accepts the starter pipeline and every block default', () =>
     const params = { ...(def.defaults || {}) };
     if (type === 'SLOPE') params.period = 5;
     const inputs = {};
-    for (const key of def.inputs || []) inputs[key] = 'i';
-    if (type === 'SMA' || type === 'EMA' || type === 'WMA' || type === 'HMA' || type === 'SMOOTH' || type === 'HIGHEST' || type === 'LOWEST' || type === 'SUM' || type === 'STDDEV' || type === 'VARIANCE' || type === 'AVG' || type === 'ABS' || type === 'SHIFT' || type === 'NORMALIZE' || type === 'ZSCORE' || type === 'CLAMP' || type === 'ROC' || type === 'MOMENTUM' || type === 'SLOPE') inputs.input = 'i';
-    const steps = [{ id: 'i', type: 'INPUT', params: { source: 'close' } }, { id: 'x', type, params, inputs }, { id: 'out', type: 'OUTPUT', params: { style: 'line' }, inputs: { input: 'x' } }];
+    const steps = [{ id: 'i', type: 'INPUT', params: { source: 'close' } }];
+    for (const key of def.inputs || []) {
+      // Smart Money Concepts steps take typed state (zone / structure) from their own blocks.
+      if (def.inputRoles?.[key] === 'structure') {
+        steps.push({ id: 'src', type: 'SMC_SWING', params: {}, inputs: {} });
+        inputs[key] = 'src';
+      } else if (def.inputRoles?.[key] === 'zone') {
+        steps.push({ id: 'src', type: 'SMC_FVG', params: {}, inputs: {} });
+        inputs[key] = 'src';
+      } else {
+        inputs[key] = 'i';
+      }
+    }
+    steps.push({ id: 'x', type, params, inputs });
+    steps.push({ id: 'out', type: 'OUTPUT', params: { style: def.produces === 'zone' ? 'zone' : 'line' }, inputs: { input: 'x' } });
     const v = engine.validateSteps(steps);
     assert.equal(v.ok, true, `${type}: ${v.errors.join('; ')}`);
   }
@@ -703,7 +725,7 @@ test('validateSteps rejects malformed pipelines with clear messages', () => {
 });
 
 test('block palette stays consistent: ids, categories, unique labels', () => {
-  assert.equal(Object.keys(engine.BLOCK_DEFS).length, 36);
+  assert.equal(Object.keys(engine.BLOCK_DEFS).length, 51);
   const categories = new Set(Object.values(engine.BLOCK_DEFS).map((d) => d.category));
   for (const cat of categories) assert.ok(engine.BLOCK_CATEGORIES.includes(cat), `unknown category ${cat}`);
   for (const [type, def] of Object.entries(engine.BLOCK_DEFS)) {
@@ -931,4 +953,134 @@ test('Pine export: output variable helper and custom block helpers', () => {
   assert.equal(engine.isCustomBlockType('CUSTOM:abc'), true);
   assert.equal(engine.isCustomBlockType('SMA'), false);
   assert.equal(engine.customIdFromBlock({ type: 'CUSTOM:abc' }), 'abc');
+});
+
+// ── Advanced built-ins and blocks (PSAR, Williams %R, Stoch RSI, DMI, Session VWAP, LINREG, CORRELATION, AND/OR/NOT) ──
+
+test('Built-in PSAR, Williams %R and Stoch RSI match technicalindicators', () => {
+  const psarRef = ti.PSAR.calculate({ high: HIGHS, low: LOWS, step: 0.02, max: 0.2 });
+  assertSeries(builtin('PSAR', { step: 0.02, max: 0.2 }), psarRef, 1e-8, 'PSAR(0.02,0.2)');
+  assertSeries(builtin('PSAR', { step: 0.04, max: 0.3 }), ti.PSAR.calculate({ high: HIGHS, low: LOWS, step: 0.04, max: 0.3 }), 1e-8, 'PSAR(0.04,0.3)');
+
+  const wrRef = ti.WilliamsR.calculate({ high: HIGHS, low: LOWS, close: CLOSES, period: 14 });
+  const wr = builtin('Williams %R', { period: 14 });
+  assert.ok(wr.slice(0, 13).every((v) => v == null), 'Williams %R warm-up is null');
+  assertSeries(wr.slice(13), wrRef, 1e-8, 'Williams %R(14)');
+  assert.ok(wr.every((v) => v == null || (v >= -100 && v <= 0)), 'Williams %R stays within -100..0');
+
+  const srsiRef = ti.StochasticRSI.calculate({ values: CLOSES, rsiPeriod: 14, stochasticPeriod: 14, kPeriod: 14, dPeriod: 3 });
+  const srsi = builtin('Stoch RSI', {});
+  const srsiTail = srsi.slice(N - srsiRef.length);
+  for (let i = 0; i < srsiRef.length; i += 1) close(srsiTail[i], srsiRef[i].d, 0.05, `StochRSI d[${i}]`);
+});
+
+test('Built-in DMI +/-DI and Session VWAP', () => {
+  const adxRef = ti.ADX.calculate({ high: HIGHS, low: LOWS, close: CLOSES, period: 14 });
+  const plus = builtin('DMI', { period: 14, dmiLine: 'plus' });
+  const minus = builtin('DMI', { period: 14, dmiLine: 'minus' });
+  close(plus.at(-1), adxRef.at(-1).pdi, 1e-6, 'DMI +DI last');
+  close(minus.at(-1), adxRef.at(-1).mdi, 1e-6, 'DMI -DI last');
+  assert.notEqual(plus.at(-1), minus.at(-1));
+  for (const v of [...plus.slice(14), ...minus.slice(14)]) assert.ok(v >= 0 && v <= 100, 'DI bounded 0..100');
+
+  // Session VWAP anchors at each UTC midnight and resets pv/volume there.
+  const days = new Set(CANDLES.map((c) => new Date(c.time).toISOString().slice(0, 10)));
+  assert.ok(days.size >= 2, 'fixture spans multiple UTC days');
+  let day = ''; let pv = 0; let vol = 0;
+  const ref = CANDLES.map((c) => {
+    const key = new Date(c.time).toISOString().slice(0, 10);
+    if (key !== day) { day = key; pv = 0; vol = 0; }
+    const tp = (c.high + c.low + c.close) / 3;
+    pv += tp * c.volume; vol += c.volume;
+    return pv / vol;
+  });
+  assertSeries(builtin('Session VWAP', {}), ref, 1e-8, 'Session VWAP');
+});
+
+test('LINREG fitted value and CORRELATION match reference math', () => {
+  const linOut = evalOutput(pipeline([
+    { id: 'i', type: 'INPUT', params: { source: 'close' } },
+    { id: 'lr', type: 'LINREG', params: { period: 14 }, inputs: { input: 'i' } },
+  ]));
+  assert.ok(linOut.slice(0, 13).every((v) => v == null), 'LINREG warm-up is null');
+  for (let i = 13; i < N; i += 1) {
+    let ybar = 0; let num = 0; let den = 0; const xbar = 6.5;
+    for (let k = 0; k < 14; k += 1) { ybar += CLOSES[i - 13 + k]; den += (k - xbar) ** 2; }
+    ybar /= 14;
+    for (let k = 0; k < 14; k += 1) num += (k - xbar) * (CLOSES[i - 13 + k] - ybar);
+    close(linOut[i], ybar + (num / den) * xbar, 1e-9, `LINREG[${i}]`);
+  }
+
+  const corr = evalOutput(pipeline([
+    { id: 'i', type: 'INPUT', params: { source: 'close' } },
+    { id: 's', type: 'SMA', params: { period: 5 }, inputs: { input: 'i' } },
+    { id: 'c', type: 'CORRELATION', params: { period: 20 }, inputs: { a: 'i', b: 's' } },
+  ]));
+  const sma5 = refSma(CLOSES, 5);
+  assert.ok(corr.slice(0, 23).every((v) => v == null), 'CORRELATION waits for both inputs to warm up');
+  for (let i = 23; i < N; i += 1) {
+    const a = CLOSES.slice(i - 19, i + 1); const b = sma5.slice(i - 19, i + 1);
+    const ma = a.reduce((s, v) => s + v, 0) / 20; const mb = b.reduce((s, v) => s + v, 0) / 20;
+    let cov = 0; let va = 0; let vb = 0;
+    for (let k = 0; k < 20; k += 1) { cov += (a[k] - ma) * (b[k] - mb); va += (a[k] - ma) ** 2; vb += (b[k] - mb) ** 2; }
+    close(corr[i], cov / Math.sqrt(va * vb), 1e-9, `CORRELATION[${i}]`);
+  }
+  const self = evalOutput(pipeline([
+    { id: 'i', type: 'INPUT', params: { source: 'close' } },
+    { id: 'c', type: 'CORRELATION', params: { period: 20 }, inputs: { a: 'i', b: 'i' } },
+  ]));
+  for (const v of self.slice(19)) close(v, 1, 1e-12, 'self correlation');
+});
+
+test('AND / OR / NOT logic blocks combine boolean series', () => {
+  const base = [
+    { id: 'i', type: 'INPUT', params: { source: 'close' } },
+    { id: 's', type: 'SMA', params: { period: 10 }, inputs: { input: 'i' } },
+    { id: 'gt', type: 'GREATER_THAN', params: {}, inputs: { a: 'i', b: 's' } },
+    { id: 'lt', type: 'LESS_THAN', params: {}, inputs: { a: 'i', b: 's' } },
+  ];
+  const gt = evalOutput(pipeline(base.slice(0, 3), { style: 'oscillator' })).map((v) => (v ? 1 : 0));
+  const lt = evalOutput(pipeline(base, { style: 'oscillator' })).map((v) => (v ? 1 : 0));
+  const runLogic = (type, inputs) => {
+    const def = pipeline([...base, { id: 'x', type, params: {}, inputs }], { style: 'oscillator' });
+    const res = run(def);
+    assert.equal(res.isBoolean, true, `${type} output is boolean`);
+    assert.deepEqual(engine.validateSteps(def.steps).errors, [], `${type} validates`);
+    return res.values;
+  };
+  assert.deepEqual(runLogic('AND', { a: 'gt', b: 'lt' }), gt.map((v, i) => (v && lt[i] ? 1 : 0)), 'A AND B');
+  assert.deepEqual(runLogic('OR', { a: 'gt', b: 'lt' }), gt.map((v, i) => (v || lt[i] ? 1 : 0)), 'A OR B');
+  assert.deepEqual(runLogic('AND', { a: 'gt', b: 'gt' }), gt, 'A AND A = A');
+  assert.deepEqual(runLogic('OR', { a: 'gt', b: 'gt' }), gt, 'A OR A = A');
+  assert.deepEqual(runLogic('NOT', { input: 'gt' }), gt.map((v) => (v === 1 ? 0 : 1)), 'NOT flips 0/1');
+});
+
+test('Pine export covers the new built-ins and logic / regression blocks', () => {
+  const one = (params) => engine.generatePine({ ...pipeline([{ id: 'b', type: 'BUILTIN', params, inputs: {} }], { style: 'oscillator' }), name: 'Pine' });
+  assert.ok(one({ indicator: 'PSAR', step: 0.02, max: 0.2 }).includes('ta.sar(0.02, 0.02, 0.2)'));
+  assert.ok(one({ indicator: 'Williams %R', period: 14 }).includes('ta.wpr(14)'));
+  const srsi = one({ indicator: 'Stoch RSI' });
+  assert.match(srsi, /ta\.rsi\(close, 14\)/);
+  assert.match(srsi, /ta\.lowest\(srsi_\d+, 14\)/);
+  assert.match(srsi, /ta\.sma\(sk_\d+, 3\)/);
+  assert.ok(one({ indicator: 'Session VWAP' }).includes('ta.vwap(hlc3)'));
+  assert.match(one({ indicator: 'DMI', dmiLine: 'minus' }), /\[pdi_\d+, mdi_\d+, _\] = ta\.dmi\(14, 14\)/);
+  assert.ok(one({ indicator: 'Ichimoku', ichimokuLine: 'kijun', kijun: 30 }).includes('ta.highest(high, 30)'));
+  assert.ok(one({ indicator: 'Ichimoku', ichimokuLine: 'senkouA' }).includes('ta.highest(high, 26)'));
+  assert.ok(one({ indicator: 'Ichimoku', ichimokuLine: 'senkouB', senkouB: 60 }).includes('ta.highest(high, 60)'));
+
+  const steps = [
+    { id: 'i', type: 'INPUT', params: { source: 'close' } },
+    { id: 's', type: 'SMA', params: { period: 5 }, inputs: { input: 'i' } },
+    { id: 'gt', type: 'GREATER_THAN', params: {}, inputs: { a: 'i', b: 's' } },
+    { id: 'lt', type: 'LESS_THAN', params: {}, inputs: { a: 'i', b: 's' } },
+  ];
+  const withBlock = (type, inputs, params = { period: 14 }) => engine.generatePine({ ...pipeline([...steps, { id: 'x', type, params, inputs }], { style: 'oscillator' }), name: 'Pine' });
+  assert.match(withBlock('LINREG', { input: 's' }), /s5_x = ta\.linreg\(s2_s, 14, 0\)/);
+  assert.match(withBlock('CORRELATION', { a: 'i', b: 's' }, { period: 20 }), /s5_x = ta\.correlation\(s1_i, s2_s, 20\)/);
+  const andPine = withBlock('AND', { a: 'gt', b: 'lt' }, {});
+  assert.match(andPine, /s5_x = \(\(s3_gt != 0 and s4_lt != 0\) \? 1\.0 : 0\.0\)/);
+  assert.match(andPine, /hline\(1, "Max"/);
+  assert.match(withBlock('OR', { a: 'gt', b: 'lt' }, {}), /s5_x = \(\(s3_gt != 0 or s4_lt != 0\) \? 1\.0 : 0\.0\)/);
+  assert.match(withBlock('NOT', { input: 'gt' }, {}), /s5_x = \(\(s3_gt == 0\) \? 1\.0 : 0\.0\)/);
 });

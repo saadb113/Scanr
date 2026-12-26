@@ -303,45 +303,64 @@ export default function NewsFeed() {
               const votes = item.sentiment_votes || {};
               const sourceUrl = item.source_url || '#';
               return (
-                <article className="card ec-news-card" key={item.id}>
-                  <div className="ec-news-card-head">
-                    <span className="ec-news-source">
-                      <i className="fa-regular fa-newspaper" aria-hidden="true" />
-                      {item.source_title || item.source_domain || 'Crypto News'}
-                      {item.source_domain && item.source_title !== item.source_domain && (
-                        <em>{item.source_domain}</em>
-                      )}
-                    </span>
-                    <span className="ec-news-time">{relativeTime(item.published_at)}</span>
-                  </div>
-                  <h3 className="ec-news-headline">
-                    <a href={sourceUrl} target="_blank" rel="noreferrer">{item.headline}</a>
-                  </h3>
-                  <div className="ec-news-meta">
-                    <span
-                      className={`ec-sentiment-dot ${sentiment}`}
-                      title={`Bullish ${votes.bullish ?? 0} · Bearish ${votes.bearish ?? 0} · Important ${votes.important ?? 0}`}
-                    />
-                    <span className={`ec-sentiment-label ${sentiment}`}>{SENTIMENT_LABELS[sentiment] || 'Neutral / mixed'}</span>
-                    {(votes.bullish || votes.bearish || votes.important) ? (
-                      <span className="ec-sentiment-votes">
-                        {votes.bullish ? `▲${votes.bullish}` : ''}{votes.bearish ? ` ▼${votes.bearish}` : ''}{votes.important ? ` ★${votes.important}` : ''}
-                      </span>
-                    ) : null}
-                    <span className="ec-news-meta-sep" />
-                    {(item.coins || []).map((c) => (
-                      <Link
-                        key={c}
-                        to={`/terminal?symbol=${encodeURIComponent(`${c}USDT`)}`}
-                        className="ec-coin-chip"
-                        title={`Open ${c} in Terminal`}
-                      >
-                        {c}
-                      </Link>
-                    ))}
-                    <a className="ec-news-view" href={sourceUrl} target="_blank" rel="noreferrer">
-                      View Source <i className="fa-solid fa-arrow-up-right-from-square" />
+                <article className={`card ec-news-card${item.image_url ? ' has-thumb' : ''}`} key={item.id}>
+                  {item.image_url && (
+                    <a className="ec-news-thumb" href={sourceUrl} target="_blank" rel="noreferrer" tabIndex={-1} aria-hidden="true">
+                      <img
+                        src={item.image_url}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const card = e.currentTarget.closest('.ec-news-card');
+                          const thumb = e.currentTarget.closest('.ec-news-thumb');
+                          if (card) card.classList.remove('has-thumb');
+                          if (thumb) thumb.remove();
+                        }}
+                      />
                     </a>
+                  )}
+                  <div className="ec-news-body">
+                    <div className="ec-news-card-head">
+                      <span className="ec-news-source">
+                        <i className="fa-regular fa-newspaper" aria-hidden="true" />
+                        {item.source_title || item.source_domain || 'Crypto News'}
+                        {item.source_domain && item.source_title !== item.source_domain && (
+                          <em>{item.source_domain}</em>
+                        )}
+                      </span>
+                      <span className="ec-news-time">{relativeTime(item.published_at)}</span>
+                    </div>
+                    <h3 className="ec-news-headline">
+                      <a href={sourceUrl} target="_blank" rel="noreferrer">{item.headline}</a>
+                    </h3>
+                    <div className="ec-news-meta">
+                      <span
+                        className={`ec-sentiment-dot ${sentiment}`}
+                        title={`Bullish ${votes.bullish ?? 0} · Bearish ${votes.bearish ?? 0} · Important ${votes.important ?? 0}`}
+                      />
+                      <span className={`ec-sentiment-label ${sentiment}`}>{SENTIMENT_LABELS[sentiment] || 'Neutral / mixed'}</span>
+                      {(votes.bullish || votes.bearish || votes.important) ? (
+                        <span className="ec-sentiment-votes">
+                          {votes.bullish ? `▲${votes.bullish}` : ''}{votes.bearish ? ` ▼${votes.bearish}` : ''}{votes.important ? ` ⚡${votes.important}` : ''}
+                        </span>
+                      ) : null}
+                      <span className="ec-news-meta-sep" />
+                      {(item.coins || []).map((c) => (
+                        <Link
+                          key={c}
+                          to={`/terminal?symbol=${encodeURIComponent(`${c}USDT`)}`}
+                          className="ec-coin-chip"
+                          title={`Open ${c} in Terminal`}
+                        >
+                          {c}
+                        </Link>
+                      ))}
+                      <a className="ec-news-view" href={sourceUrl} target="_blank" rel="noreferrer">
+                        View Source <i className="fa-solid fa-arrow-up-right-from-square" />
+                      </a>
+                    </div>
                   </div>
                 </article>
               );
@@ -373,23 +392,6 @@ export default function NewsFeed() {
           </div>
         )}
       </div>
-
-      <aside className="ec-side">
-        <section className="card ec-side-card">
-          <div className="ec-side-title"><span><i className="fa-solid fa-newspaper" /> News Feed</span></div>
-          <p className="ec-side-copy">
-            Crypto and macro headlines are pulled server-side from free public RSS feeds every ~10 minutes and served from Scanr&apos;s own cache.
-          </p>
-          <div className="ec-news-about-list">
-            <div><i className="fa-solid fa-filter" /><span><b>Filters</b> let you pick Latest or a single source: Cointelegraph, Decrypt, CryptoSlate, Bitcoin Magazine, The Block or BeInCrypto.</span></div>
-            <div><i className="fa-solid fa-circle" /><span><b>Sentiment</b> dot is derived from headline tone (rally / surge vs hack / drop and other market-moving words).</span></div>
-            <div><i className="fa-solid fa-circle-info" /><span><b>Sources</b> — every story links straight to the original article on the publisher&apos;s site.</span></div>
-          </div>
-          <span className="ec-side-link" style={{ cursor: 'default' }}>
-            Free RSS feeds · no API key needed <i className="fa-solid fa-rss" />
-          </span>
-        </section>
-      </aside>
     </div>
   );
 }

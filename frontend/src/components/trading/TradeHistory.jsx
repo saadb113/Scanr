@@ -2,20 +2,21 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import { bybitRequest } from '../../utils/bybit';
 import CoinIcon from '../CoinIcon';
+import { buildHistoryTrade } from '../../utils/tradeShare';
 
 const PER_PAGE = 8;
 
 // Closed trades from the connected exchange, paged. Binance reads the same
 // server-side income/userTrades merge the dashboard uses; Bybit reads
 // /v5/position/closed-pnl directly with the account's API credentials.
-export default function TradeHistory({ exchange, creds, clockOffset, category = 'linear' }) {
+export default function TradeHistory({ exchange, creds, demo = false, demoClass = '', clockOffset, category = 'linear', onShareTrade }) {
   const [state, setState] = useState({ loading: true, error: null, trades: [] });
   const [page, setPage] = useState(1);
 
   const load = useCallback(async () => {
-    if (exchange === 'binance') {
+    if (exchange === 'binance' || demo) {
       try {
-        const data = await api.get('/api/binance/terminal/history?days=90');
+        const data = await api.get(demo ? `/api/demo/terminal/history?days=90${demoClass ? `&assetClass=${demoClass}` : ''}` : '/api/binance/terminal/history?days=90');
         if (data?.ok === false) throw new Error(data.error || 'Could not load history');
         const trades = (data?.trades || []).map((t) => ({
           id: `b-${t.symbol}-${t.id}-${t.time}`,
@@ -25,6 +26,15 @@ export default function TradeHistory({ exchange, creds, clockOffset, category = 
           price: Number(t.price) || 0,
           pnl: Number(t.pnl) || 0,
           time: Number(t.time) || 0,
+          entryPrice: Number(t.entryPrice) || 0,
+          exitPrice: Number(t.exitPrice ?? t.price) || 0,
+          pnlPct: t.pnlPct == null ? null : Number(t.pnlPct),
+          leverage: Number(t.leverage) || 1,
+          openedAt: t.openedAt || null,
+          closedAt: t.closedAt || null,
+          fees: Number(t.fees ?? t.fee) || 0,
+          currency: t.currency || (demoClass === 'forex' ? 'USD' : 'USDT'),
+          closeReason: t.closeReason || '',
         }));
         setState({ loading: false, error: null, trades });
       } catch (e) {
@@ -54,7 +64,7 @@ export default function TradeHistory({ exchange, creds, clockOffset, category = 
       setState({ loading: false, error: e.message || 'Could not load history', trades: [] });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [exchange, creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset]);
+  }, [exchange, creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset, demo, demoClass]);
 
   useEffect(() => {
     setPage(1);
@@ -75,7 +85,7 @@ export default function TradeHistory({ exchange, creds, clockOffset, category = 
   const fmtPrice = (n) => n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 2 : 4 });
   const fmtQty = (n) => n.toLocaleString('en-US', { maximumFractionDigits: n >= 1 ? 4 : 6 });
 
-  if (exchange !== 'binance' && !creds?.apiKey) {
+  if (exchange !== 'binance' && !demo && !creds?.apiKey) {
     return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
   }
   if (state.loading) return <div className="trd-empty">Loading trade history…</div>;
@@ -94,6 +104,7 @@ export default function TradeHistory({ exchange, creds, clockOffset, category = 
               <th className="num">Size</th>
               <th className="num">Price</th>
               <th className="num">P&amp;L</th>
+              {onShareTrade && <th className="trd-history-share-col">Share</th>}
             </tr>
           </thead>
           <tbody>
@@ -112,6 +123,25 @@ export default function TradeHistory({ exchange, creds, clockOffset, category = 
                 <td className={`num mono ${t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : 'flat'}`}>
                   {t.pnl > 0 ? '+' : ''}{t.pnl.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </td>
+                {onShareTrade && (
+                  <td className="trd-history-share-cell">
+                    <button
+                      type="button"
+                      className="trd-share-btn"
+                      title="Share this trade as a P&L card"
+                      onClick={() => {
+                        const card = buildHistoryTrade(t, {
+                          market: demo ? (demoClass === 'forex' ? 'Scanr Demo Forex' : 'Scanr Demo Futures') : 'Binance Futures',
+                          currency: t.currency || (demoClass === 'forex' ? 'USD' : 'USDT'),
+                          assetClass: demoClass || 'crypto',
+                        });
+                        if (card) onShareTrade(card);
+                      }}
+                    >
+                      <i className="fa-solid fa-share-nodes" aria-hidden="true" /> Share P&amp;L
+                    </button>
+                  </td>
+                )}
               </tr>
             ))}
           </tbody>

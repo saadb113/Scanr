@@ -19,19 +19,34 @@ const ALLOC_COLORS = ['var(--iris)', 'var(--info)', 'var(--mint)', 'var(--warn)'
 
 const num = (v) => Number(v) || 0;
 
-function fmtMoney(n, dec = 2) {
-  if (n == null || Number.isNaN(Number(n))) return '—';
-  return `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })}`;
+// Shimmer placeholder used while the below-fold account data is still loading.
+// It reuses the same .stat-skel shimmer as the hero stat cards.
+function Skel({ w, h, r, className = '' }) {
+  const style = {};
+  if (w != null) style.width = w;
+  if (h != null) style.height = h;
+  if (r != null) style.borderRadius = r;
+  return <span className={`stat-skel${className ? ` ${className}` : ''}`} style={style} aria-hidden="true" />;
 }
-function fmtCompact(n) {
+
+function ccyPrefix(cur) {
+  const code = String(cur || 'USD').toUpperCase();
+  return code === 'USD' ? '$' : `${code} `;
+}
+function fmtMoney(n, dec = 2, cur = 'USD') {
+  if (n == null || Number.isNaN(Number(n))) return '—';
+  return `${ccyPrefix(cur)}${Number(n).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })}`;
+}
+function fmtCompact(n, cur = 'USD') {
   if (n == null || Number.isNaN(Number(n))) return '—';
   const v = Number(n);
   const abs = Math.abs(v);
-  if (abs >= 1e12) return `$${(v / 1e12).toFixed(2)}T`;
-  if (abs >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
-  if (abs >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
-  if (abs >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
-  return fmtMoney(v);
+  const pfx = ccyPrefix(cur);
+  if (abs >= 1e12) return `${pfx}${(v / 1e12).toFixed(2)}T`;
+  if (abs >= 1e9) return `${pfx}${(v / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${pfx}${(v / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${pfx}${(v / 1e3).toFixed(1)}K`;
+  return fmtMoney(v, 2, cur);
 }
 function fmtPct(n, dec = 2) {
   if (n == null || Number.isNaN(Number(n))) return '—';
@@ -46,9 +61,25 @@ function fmtPrice(p) {
   if (v >= 0.01) return v.toFixed(4);
   return v.toPrecision(4);
 }
-function fmtPnl(n) {
+// OANDA-style precision for FX pairs / metals: 3 decimals on JPY quotes, 5 on
+// the rest (1.06855, not 1.07) so bid/ask, entry and mark stay meaningful.
+function fxPriceDigits(symbol) {
+  const s = String(symbol || '').toUpperCase();
+  if (/_JPY$/.test(s)) return 3;
+  if (/^XAU_/.test(s)) return 2;
+  if (/^XAG_/.test(s)) return 3;
+  return 5;
+}
+function isFxSymbol(symbol) {
+  return /^(?:[A-Z]{3}_[A-Z]{3}|XAU_[A-Z]{3}|XAG_[A-Z]{3})$/.test(String(symbol || '').toUpperCase());
+}
+function fmtFxPrice(p, symbol) {
+  if (p == null || Number.isNaN(Number(p))) return '—';
+  return Number(p).toFixed(fxPriceDigits(symbol));
+}
+function fmtPnl(n, cur = 'USD') {
   const v = num(n);
-  return (v >= 0 ? '+$' : '-$') + Math.abs(v).toFixed(2);
+  return `${v >= 0 ? '+' : '-'}${ccyPrefix(cur)}${Math.abs(v).toFixed(2)}`;
 }
 
 function Clock() {
@@ -135,7 +166,7 @@ function smoothPath(pts) {
   return d;
 }
 
-function EquityCurve({ values, dates = [], range = '30D', benchmark = null, benchmarkLoading = false }) {
+function EquityCurve({ values, dates = [], range = '30D', benchmark = null, benchmarkLoading = false, currency = 'USD' }) {
   const [hoverIndex, setHoverIndex] = useState(null);
   const width = 820;
   const height = 236;
@@ -218,10 +249,10 @@ function EquityCurve({ values, dates = [], range = '30D', benchmark = null, benc
                 top: `${(activePoint[1] / height) * 100}%`,
               }}
             >
-              <strong>Equity {fmtMoney(activeValue)}</strong>
+              <strong>Equity {fmtMoney(activeValue, 2, currency)}</strong>
               <span>{activeDate ? activeDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: range === '1Y' ? 'numeric' : undefined }) : ''}{dayChange != null ? ` · ${fmtPnl(dayChange)}${dayChangePct != null ? ` (${fmtPct(dayChangePct)})` : ''}` : ''}</span>
               {hasBench && (
-                <span className="equity-tip-bench">BTC buy &amp; hold {fmtMoney(activeBench)}{benchReturnPct != null ? ` · ${fmtPct(benchReturnPct)}` : ''}</span>
+                <span className="equity-tip-bench">BTC buy &amp; hold {fmtMoney(activeBench, 2, currency)}{benchReturnPct != null ? ` · ${fmtPct(benchReturnPct)}` : ''}</span>
               )}
             </div>
           )}
@@ -235,9 +266,9 @@ function EquityCurve({ values, dates = [], range = '30D', benchmark = null, benc
         </div>
       </div>
       <div className="axis-y-v5" aria-hidden="true">
-        <span>{fmtCompact(hi)}</span>
-        <span>{fmtCompact((hi + lo) / 2)}</span>
-        <span>{fmtCompact(lo)}</span>
+        <span>{fmtCompact(hi, currency)}</span>
+        <span>{fmtCompact((hi + lo) / 2, currency)}</span>
+        <span>{fmtCompact(lo, currency)}</span>
       </div>
     </div>
   );
@@ -245,7 +276,7 @@ function EquityCurve({ values, dates = [], range = '30D', benchmark = null, benc
 
 // Decorative previews used when an account has nothing to show yet. They are
 // clearly marked "Preview" and never present invented figures as real data.
-function PreviewBalance() {
+function PreviewBalance({ fx = false }) {
   return (
     <div className="preview-card" aria-hidden="true">
       <div className="preview-head">
@@ -278,14 +309,23 @@ function PreviewBalance() {
         <div className="preview-axis" aria-hidden="true"><span>5</span><span>4</span><span>3</span></div>
       </div>
       <div className="preview-rows">
-        <div><span className="pr-ico">₮</span><span>USDT</span><span>10,348.28</span><span>$10,348.28</span><span className="up">+2.54%</span></div>
-        <div><span className="pr-ico btc">₿</span><span>BTC</span><span>0.0762</span><span>$7,969.82</span><span className="up">+1.57%</span></div>
+        {fx ? (
+          <>
+            <div><span className="pr-ico">€</span><span>EUR/USD</span><span>1.0669</span><span>1.07</span><span className="up">+0.42%</span></div>
+            <div><span className="pr-ico btc">Au</span><span>XAU/USD</span><span>3,677.90</span><span>$3,677.90</span><span className="up">+0.87%</span></div>
+          </>
+        ) : (
+          <>
+            <div><span className="pr-ico">₮</span><span>USDT</span><span>10,348.28</span><span>$10,348.28</span><span className="up">+2.54%</span></div>
+            <div><span className="pr-ico btc">₿</span><span>BTC</span><span>0.0762</span><span>$7,969.82</span><span className="up">+1.57%</span></div>
+          </>
+        )}
       </div>
     </div>
   );
 }
 
-function PreviewPositions() {
+function PreviewPositions({ fx = false }) {
   return (
     <div className="preview-card preview-pos" aria-hidden="true">
       <div className="preview-head">
@@ -293,13 +333,17 @@ function PreviewPositions() {
         <span className="preview-badge">Preview</span>
       </div>
       <div className="preview-pos-head"><span>Market</span><span>Side</span><span>Size</span><span>Unrealised</span></div>
-      {[
-        { sym: 'BTC', side: 'LONG', size: '0.042', pnl: '+$124.80', up: true },
-        { sym: 'ETH', side: 'SHORT', size: '1.25', pnl: '-$42.15', up: false },
-        { sym: 'SOL', side: 'LONG', size: '18.4', pnl: '+$88.40', up: true },
-      ].map((row) => (
+      {(fx ? [
+        { sym: 'EUR_USD', label: 'EUR/USD', side: 'LONG', size: '10,000', pnl: '+$124.80', up: true },
+        { sym: 'GBP_USD', label: 'GBP/USD', side: 'SHORT', size: '5,000', pnl: '-$42.15', up: false },
+        { sym: 'XAU_USD', label: 'XAU/USD', side: 'LONG', size: '25', pnl: '+$88.40', up: true },
+      ] : [
+        { sym: 'BTCUSDT', label: 'BTC', side: 'LONG', size: '0.042', pnl: '+$124.80', up: true },
+        { sym: 'ETHUSDT', label: 'ETH', side: 'SHORT', size: '1.25', pnl: '-$42.15', up: false },
+        { sym: 'SOLUSDT', label: 'SOL', side: 'LONG', size: '18.4', pnl: '+$88.40', up: true },
+      ]).map((row) => (
         <div className="preview-pos-row" key={row.sym}>
-          <span className="pr-sym"><CoinIcon symbol={`${row.sym}USDT`} size={22} />{row.sym}</span>
+          <span className="pr-sym"><CoinIcon symbol={row.sym} size={22} />{row.label}</span>
           <span className={`pr-side ${row.up ? 'long' : 'short'}`}>{row.side}</span>
           <span className="num">{row.size}</span>
           <span className={`num ${row.up ? 'up' : 'down'}`}>{row.pnl}</span>
@@ -323,7 +367,7 @@ function EmptySplit({ icon, title, text, cta, to, preview, compact }) {
   );
 }
 
-function AllocationDonut({ rows, total }) {
+function AllocationDonut({ rows, total, currency = 'USD' }) {
   const palette = ALLOC_COLORS;
   const r = 62;
   const c = 2 * Math.PI * r;
@@ -352,30 +396,40 @@ function AllocationDonut({ rows, total }) {
       </svg>
       <div className="donut-center">
         <div className="k">Total</div>
-        <div className="v num">{fmtCompact(total)}</div>
-        <div className="s">USD</div>
+        <div className="v num">{fmtCompact(total, currency)}</div>
+        <div className="s">{String(currency || 'USD').toUpperCase()}</div>
       </div>
     </div>
   );
 }
 
 export default function DashboardDetails() {
-  const { user } = useAuth();
+  const { user, activeMode } = useAuth();
   const navigate = useNavigate();
   const { confirm } = useConfirm();
+  const isForex = activeMode === 'forex';
   const [summary, setSummary] = useState(null);
   const [summaryError, setSummaryError] = useState('');
+  const [summaryReady, setSummaryReady] = useState(false);
   const [futures, setFutures] = useState(null);
   const [orders, setOrders] = useState(null);
   const [binance, setBinance] = useState(null);
   const [binanceAssets, setBinanceAssets] = useState(null);
   const [binancePositions, setBinancePositions] = useState(null);
   const [binanceOrders, setBinanceOrders] = useState(null);
+  const [oanda, setOanda] = useState(null);
+  const [oandaAccount, setOandaAccount] = useState(null);
+  const [oandaPositions, setOandaPositions] = useState(null);
+  const [oandaOrders, setOandaOrders] = useState(null);
+  const [fxTickers, setFxTickers] = useState([]);
   const [strategies, setStrategies] = useState([]);
+  const [strategiesReady, setStrategiesReady] = useState(false);
   const [performance, setPerformance] = useState({ bot: {}, backtest: {} });
+  const [performanceReady, setPerformanceReady] = useState(false);
   const [perfMode, setPerfMode] = useState('bot');
   const [allocMarket, setAllocMarket] = useState('all');
   const [calendar, setCalendar] = useState({});
+  const [calendarReady, setCalendarReady] = useState(false);
   const [range, setRange] = useState('30D');
   const [compareBtc, setCompareBtc] = useState(false);
   const [btcBench, setBtcBench] = useState(null); // null = loading, { ok, values? }
@@ -392,6 +446,14 @@ export default function DashboardDetails() {
   const [editingPosition, setEditingPosition] = useState(null);
   const [closingPositions, setClosingPositions] = useState(false);
   const [positionMsg, setPositionMsg] = useState(null);
+  // Account boot state: false until the active mode's account/store lookup has
+  // finished, so nothing-looking-like "No account connected" flashes first.
+  const [binanceReady, setBinanceReady] = useState(false);
+  const [oandaReady, setOandaReady] = useState(false);
+  // Key of the exchange-history snapshot currently loaded. Compared with the
+  // active venue key so a stale snapshot is never treated as ready after a
+  // mode/account switch (no empty-curve flash before the first history load).
+  const [exchangeReadyKey, setExchangeReadyKey] = useState('');
 
   const loadSummary = useCallback(async () => {
     try {
@@ -400,6 +462,8 @@ export default function DashboardDetails() {
       setSummaryError('');
     } catch (e) {
       setSummaryError(e.message);
+    } finally {
+      setSummaryReady(true);
     }
   }, []);
   const loadFutures = useCallback(async () => {
@@ -412,32 +476,43 @@ export default function DashboardDetails() {
     try {
       const d = await api.get('/api/strategy');
       const list = Array.isArray(d) ? d : (d?.strategies || []);
-      setStrategies(list);
+      setStrategies(list.filter((s) => (s.assetClass === 'forex') === isForex));
     } catch { /* empty */ }
-  }, []);
+    finally { setStrategiesReady(true); }
+  }, [isForex]);
   const loadPerformance = useCallback(async () => {
     try {
       const d = await api.get('/api/strategy/performance');
       setPerformance({ bot: d?.bot || {}, backtest: d?.backtest || {} });
     } catch { /* keep the last snapshot */ }
+    finally { setPerformanceReady(true); }
   }, []);
   const loadCalendar = useCallback(async () => {
     try {
       const d = await api.get('/api/pnl-calendar');
       setCalendar(d?.data || {});
     } catch { setCalendar({}); }
+    finally { setCalendarReady(true); }
   }, []);
   // Binance is a first-class connection: when it is linked, the dashboard
   // reads its real equity, assets, positions and orders directly.
   const loadBinance = useCallback(async (attempt = 0) => {
     try {
-      const store = await api.get('/api/binance-store');
-      if (!store?.connected) { setBinance({ connected: false }); return; }
-      setBinance({ connected: true, testnet: Boolean(store.testnet) });
+      const ctx = await api.get('/api/trading-accounts?mode=crypto');
+      const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
+      if (!ctx?.accounts?.length) { setBinance({ connected: false }); setBinanceReady(true); return; }
+      const isDemoAcct = active?.kind === 'demo';
+      if (isDemoAcct) setBinance({ connected: true, demo: true });
+      else {
+        const store = await api.get('/api/binance-store');
+        if (!store?.connected) { setBinance({ connected: false }); setBinanceReady(true); return; }
+        setBinance({ connected: true });
+      }
+      const base = isDemoAcct ? '/api/demo/terminal' : '/api/binance/terminal';
       const [assets, pos, ord] = await Promise.all([
-        api.get('/api/binance/terminal/assets').catch(() => null),
-        api.get('/api/binance/terminal/positions').catch(() => null),
-        api.get('/api/binance/terminal/orders').catch(() => null),
+        api.get(`${base}/assets${isDemoAcct ? '?market=futures' : ''}`).catch(() => null),
+        api.get(`${base}/positions${isDemoAcct ? '?assetClass=crypto' : ''}`).catch(() => null),
+        api.get(`${base}/orders${isDemoAcct ? '?assetClass=crypto' : ''}`).catch(() => null),
       ]);
       // Keep the last good account snapshot if one endpoint blips; a first
       // load retries briefly instead of showing a zeroed account.
@@ -445,48 +520,112 @@ export default function DashboardDetails() {
       if (pos) setBinancePositions(pos.positions || []);
       if (ord) setBinanceOrders(ord.orders || []);
       if (!assets && attempt < 2) setTimeout(() => loadBinance(attempt + 1), 1400);
+      else setBinanceReady(true);
     } catch {
       if (attempt < 2) setTimeout(() => loadBinance(attempt + 1), 1400);
-      else setBinance((prev) => (prev?.connected ? prev : { connected: false }));
+      else {
+        setBinance((prev) => (prev?.connected ? prev : { connected: false }));
+        setBinanceReady(true);
+      }
+    }
+  }, []);
+
+  // Forex mode reads the user's OANDA account (or the active Scanr demo
+  // account): account currency summary, units-based positions and orders.
+  const loadOanda = useCallback(async (attempt = 0) => {
+    try {
+      const ctx = await api.get('/api/trading-accounts?mode=forex');
+      const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
+      if (!ctx?.accounts?.length) { setOanda({ connected: false }); setOandaReady(true); return; }
+      const isDemoAcct = active?.kind === 'demo';
+      if (isDemoAcct) setOanda({ connected: true, demo: true });
+      else {
+        const store = await api.get('/api/oanda-store');
+        if (!store?.connected) { setOanda({ connected: false }); setOandaReady(true); return; }
+        setOanda({ connected: true });
+      }
+      const base = isDemoAcct ? '/api/demo/terminal' : '/api/oanda/terminal';
+      const [acct, pos, ord] = await Promise.all([
+        api.get(`${base}/account`).catch(() => null),
+        api.get(`${base}/positions${isDemoAcct ? '?assetClass=forex' : ''}`).catch(() => null),
+        api.get(`${base}/orders${isDemoAcct ? '?assetClass=forex' : ''}`).catch(() => null),
+      ]);
+      if (acct?.account) setOandaAccount(acct.account);
+      if (pos) setOandaPositions(pos.positions || []);
+      if (ord) setOandaOrders(ord.orders || []);
+      if (!acct && attempt < 2) setTimeout(() => loadOanda(attempt + 1), 1400);
+      else setOandaReady(true);
+    } catch {
+      if (attempt < 2) setTimeout(() => loadOanda(attempt + 1), 1400);
+      else {
+        setOanda((prev) => (prev?.connected ? prev : { connected: false }));
+        setOandaReady(true);
+      }
     }
   }, []);
 
   const refreshPositions = useCallback(async () => {
-    await Promise.allSettled([loadSummary(), loadFutures(), loadOrders(), loadBinance()]);
-  }, [loadSummary, loadFutures, loadOrders, loadBinance]);
+    await Promise.allSettled([loadSummary(), loadFutures(), loadOrders(), loadBinance(), loadOanda()]);
+  }, [loadSummary, loadFutures, loadOrders, loadBinance, loadOanda]);
 
   useEffect(() => {
-    loadSummary(); loadFutures(); loadOrders(); loadStrategies(); loadPerformance(); loadCalendar(); loadBinance();
-    const a = setInterval(loadSummary, 15000);
+    // Reset venue-scoped state when the mode changes.
+    setExchangeTrades([]);
+    setExchangeDaily({});
+    setOandaPositions(null);
+    setOandaAccount(null);
+    setOandaOrders(null);
+    setBinancePositions(null);
+    setBinanceAssets(null);
+    setBinanceOrders(null);
+    loadSummary(); loadFutures(); loadOrders(); loadStrategies(); loadPerformance(); loadCalendar();
+    if (isForex) loadOanda(); else loadBinance();
+    // Summary/futures/orders are legacy Bybit-only data; load once for shape.
+    // Below-fold venue data refreshes slower than the hero cards to avoid
+    // hitting the exchange twice from two mounted dashboard sections.
     const b = setInterval(loadCalendar, 60000);
-    const c = setInterval(loadBinance, 20000);
+    const c = setInterval(isForex ? loadOanda : loadBinance, 60000);
     const d = setInterval(loadPerformance, 60000);
-    return () => { clearInterval(a); clearInterval(b); clearInterval(c); clearInterval(d); };
-  }, [loadSummary, loadFutures, loadOrders, loadStrategies, loadPerformance, loadCalendar, loadBinance]);
+    return () => { clearInterval(b); clearInterval(c); clearInterval(d); };
+  }, [isForex, loadSummary, loadFutures, loadOrders, loadStrategies, loadPerformance, loadCalendar, loadOanda, loadBinance]);
 
-  // Manual Binance terminal trades + daily P&L, used by the history tab and
-  // the equity curve. Loaded once, then refreshed every minute.
+  // Manual venue terminal trades + daily P&L, used by the history tab and
+  // the equity curve. Loaded once, then refreshed every five minutes.
   useEffect(() => {
-    if (!binance?.connected) return undefined;
+    const oandaConnected = isForex && Boolean(oanda?.connected);
+    const binanceConnected = !isForex && Boolean(binance?.connected);
+    const key = oandaConnected
+      ? `forex:${oanda?.demo ? 'demo' : 'live'}`
+      : (binanceConnected ? `crypto:${binance?.demo ? 'demo' : 'live'}` : '');
+    if (!key) { setExchangeReadyKey(''); return undefined; }
+    setExchangeReadyKey('');
     let cancelled = false;
     let timer = null;
+    const demoActive = isForex ? Boolean(oanda?.demo) : Boolean(binance?.demo);
+    const endpoint = demoActive
+      ? `/api/demo/terminal/history?days=90&assetClass=${isForex ? 'forex' : 'crypto'}`
+      : (oandaConnected ? '/api/oanda/terminal/history?days=90' : '/api/binance/terminal/history?days=90');
     const load = () => {
-      api.get('/api/binance/terminal/history?days=90')
+      api.get(endpoint)
         .then((data) => {
           if (cancelled || !data?.ok) return;
           setExchangeTrades(data.trades || []);
           setExchangeDaily(data.daily || {});
         })
-        .catch(() => { /* keep the previous snapshot */ });
+        .catch(() => { /* keep the previous snapshot */ })
+        .finally(() => { if (!cancelled) setExchangeReadyKey(key); });
     };
     load();
-    timer = setInterval(load, 60000);
+    // Trade history is slow (exchange income + fills); refresh every 5 minutes.
+    timer = setInterval(load, 300000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [binance?.connected]);
+  }, [binance?.connected, binance?.demo, oanda?.connected, oanda?.demo, isForex]);
 
   // Top movers for the Coins panel. Public Binance futures ticker, filtered to
-  // liquid USDT perpetuals so tiny symbols do not dominate the list.
+  // liquid USDT perpetuals so tiny symbols do not dominate the list. In forex
+  // mode this panel shows live OANDA pair prices instead.
   useEffect(() => {
+    if (isForex) return undefined;
     let cancelled = false;
     let timer = null;
     const loadCoins = async () => {
@@ -511,12 +650,29 @@ export default function DashboardDetails() {
     loadCoins();
     timer = setInterval(loadCoins, 60000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, []);
+  }, [isForex]);
+
+  useEffect(() => {
+    // Free forex feed: live FX prices show in forex mode whether or not an
+    // OANDA trading account is connected.
+    if (!isForex) { setFxTickers([]); return undefined; }
+    let cancelled = false;
+    const loadFx = () => {
+      const symbols = ['EUR_USD', 'GBP_USD', 'USD_JPY', 'AUD_USD', 'USD_CAD', 'USD_CHF', 'NZD_USD', 'EUR_GBP', 'EUR_JPY', 'GBP_JPY', 'EUR_CHF', 'XAU_USD', 'XAG_USD'];
+      api.get(`/api/market/tickers?symbols=${symbols.join(',')}`)
+        .then((d) => { if (!cancelled && Array.isArray(d?.tickers)) setFxTickers(d.tickers); })
+        .catch(() => { /* keep previous prices */ });
+    };
+    loadFx();
+    const timer = setInterval(() => { if (document.visibilityState !== 'hidden') loadFx(); }, 15000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [isForex]);
 
   const coinsShown = useMemo(() => {
+    if (isForex) return fxTickers.slice(0, 12);
     const sorted = [...topCoins].sort((a, b) => (coinMode === 'gainers' ? b.change - a.change : a.change - b.change));
     return sorted.slice(0, 10);
-  }, [topCoins, coinMode]);
+  }, [topCoins, coinMode, isForex, fxTickers]);
 
   // Trade history for the positions card. BotTrade holds the strategy/agent
   // executions (open and closed) and is already exposed by the strategy API.
@@ -531,13 +687,29 @@ export default function DashboardDetails() {
     return () => { cancelled = true; };
   }, [posView]);
 
-  const name = user?.firstName || user?.name || 'Trader';
-  const binanceConnected = Boolean(binance?.connected);
+  const name = user?.displayName || user?.firstName || user?.name || 'Trader';
+  const binanceConnected = !isForex && Boolean(binance?.connected);
+  const oandaConnected = isForex && Boolean(oanda?.connected);
+  const isDemo = isForex ? Boolean(oanda?.demo) : Boolean(binance?.demo);
   const balance = summary?.balance;
-  const bybitConnected = Boolean(balance?.connected);
-  const connected = binanceConnected || bybitConnected;
-  const exchangeName = binanceConnected ? 'Binance' : bybitConnected ? 'Bybit' : '';
-  const positions = binanceConnected ? (binancePositions || []) : (futures?.positions || []);
+  const bybitConnected = !isForex && Boolean(balance?.connected);
+  const connected = oandaConnected || binanceConnected || bybitConnected;
+  const exchangeName = isDemo ? 'Scanr Demo' : oandaConnected ? 'OANDA Live' : binanceConnected ? 'Binance Live' : bybitConnected ? 'Bybit' : '';
+  // Don't paint any "no account / no equity history" state until the account
+  // lookup, calendar and venue history for this mode have all settled.
+  const accountBooting = isForex ? !oandaReady : (!binanceReady || !summaryReady);
+  const exchangeKey = oandaConnected
+    ? `forex:${oanda?.demo ? 'demo' : 'live'}`
+    : (binanceConnected ? `crypto:${binance?.demo ? 'demo' : 'live'}` : '');
+  const exchangeReady = !exchangeKey || exchangeReadyKey === exchangeKey;
+  const portfolioBooting = accountBooting || !calendarReady || (Boolean(exchangeKey) && !exchangeReady);
+  const historyWaiting = accountBooting || historyLoading || (Boolean(exchangeKey) && !exchangeReady);
+  const strategiesLoading = !strategiesReady || !performanceReady;
+  const positions = oandaConnected ? (oandaPositions || []) : (binanceConnected ? (binancePositions || []) : (futures?.positions || []));
+  const ccy = oandaConnected ? String(oandaAccount?.currency || 'USD').toUpperCase() : 'USD';
+  const fmtAcctMoney = (n, dec = 2) => fmtMoney(n, dec, ccy);
+  const fmtAcctCompact = (n) => fmtCompact(n, ccy);
+  const fmtAcctPnl = (n) => fmtPnl(n, ccy);
 
   function openPositionMenu(event, position) {
     event.preventDefault();
@@ -569,7 +741,9 @@ export default function DashboardDetails() {
     try {
       const result = await api.post('/api/dashboard/close-position', {
         symbol: position.symbol,
-        exchange: binanceConnected ? 'binance' : 'bybit',
+        exchange: isDemo ? 'demo' : oandaConnected ? 'oanda' : binanceConnected ? 'binance' : 'bybit',
+        venue: isDemo ? 'demo' : oandaConnected ? 'oanda' : undefined,
+        assetClass: isDemo ? (oandaConnected ? 'forex' : 'crypto') : oandaConnected ? 'forex' : undefined,
       });
       if (result?.ok === false) throw new Error(result?.error || 'Close failed');
       setPositionMsg({ tone: 'ok', text: `${position.symbol} close order sent` });
@@ -598,7 +772,9 @@ export default function DashboardDetails() {
       try {
         const result = await api.post('/api/dashboard/close-position', {
           symbol: position.symbol,
-          exchange: binanceConnected ? 'binance' : 'bybit',
+          exchange: isDemo ? 'demo' : oandaConnected ? 'oanda' : binanceConnected ? 'binance' : 'bybit',
+          venue: isDemo ? 'demo' : oandaConnected ? 'oanda' : undefined,
+          assetClass: isDemo ? (oandaConnected ? 'forex' : 'crypto') : oandaConnected ? 'forex' : undefined,
         });
         if (result?.ok === false) throw new Error(result?.error || 'Close failed');
         closed += 1;
@@ -630,8 +806,10 @@ export default function DashboardDetails() {
     () => positions.reduce((sum, p) => sum + num(p.unrealisedPnl), 0),
     [positions],
   );
-  const orderCount = binanceConnected ? (binanceOrders?.length || 0) : (orders?.orders?.length || 0);
-  const coins = binanceConnected ? (binanceAssets?.coins || []) : (balance?.coins || []);
+  const orderCount = oandaConnected ? (oandaOrders?.length || 0) : binanceConnected ? (binanceOrders?.length || 0) : (orders?.orders?.length || 0);
+  const coins = oandaConnected
+    ? (oandaAccount ? [{ coin: ccy, usdValue: num(oandaAccount.equity ?? oandaAccount.balance), walletBalance: num(oandaAccount.balance), markets: [] }] : [])
+    : (binanceConnected ? (binanceAssets?.coins || []) : (balance?.coins || []));
   const totalPosPages = Math.max(1, Math.ceil(positions.length / 10));
   const posPageSafe = Math.min(posPage, totalPosPages);
   const pagePositions = positions.slice((posPageSafe - 1) * 10, posPageSafe * 10);
@@ -654,16 +832,18 @@ export default function DashboardDetails() {
       pnl: t.pnl,
       stamp: t.time,
     }));
-    const botRows = botTrades.map((t) => ({
-      ...t,
-      size: t.quantity,
-      price: t.exitPrice || t.entryPrice,
-      pnl: t.pnl,
-      stamp: t.closedAt || t.openedAt,
-    }));
+    const botRows = botTrades
+      .filter((t) => !isForex || t.assetClass === 'forex' || t.exchange === 'oanda' || String(t.symbol || '').includes('_'))
+      .map((t) => ({
+        ...t,
+        size: t.quantity,
+        price: t.exitPrice || t.entryPrice,
+        pnl: t.pnl,
+        stamp: t.closedAt || t.openedAt,
+      }));
     return [...openRows, ...exchangeRows, ...botRows]
       .sort((a, b) => (Number(b.stamp) || 0) - (Number(a.stamp) || 0));
-  }, [positions, exchangeTrades, botTrades]);
+  }, [positions, exchangeTrades, botTrades, isForex]);
 
   const totalHistoryPages = Math.max(1, Math.ceil(historyTrades.length / 10));
   const historyPageSafe = Math.min(historyPage, totalHistoryPages);
@@ -679,8 +859,8 @@ export default function DashboardDetails() {
   // Futures USDC/BTC can be shown by the wallet but are not part of Binance's
   // futures margin total, so fall back to the counted collateral (USDT) when
   // the asset values exceed the official equity.
-  const total = binanceConnected ? num(binanceAssets?.equity) : num(balance?.total);
-  const available = binanceConnected ? num(binanceAssets?.available) : num(balance?.available);
+  const total = oandaConnected ? num(oandaAccount?.equity) : binanceConnected ? num(binanceAssets?.equity) : num(balance?.total);
+  const available = oandaConnected ? num(oandaAccount?.marginAvailable) : binanceConnected ? num(binanceAssets?.available) : num(balance?.available);
 
   const futuresRawCoins = binanceAssets?.futures?.coins || [];
   const futuresRawSum = futuresRawCoins.reduce((sum, coin) => sum + num(coin.usdValue), 0);
@@ -694,6 +874,9 @@ export default function DashboardDetails() {
 
   const mergedAllocCoins = (() => {
     if (!binanceConnected) return coins || [];
+    // Scanr Demo reports the same single USD wallet in both its spot and
+    // futures buckets; merging them would double the allocation total.
+    if (isDemo) return coins || [];
     const merged = new Map();
     for (const [market, list] of [
       ['spot', binanceAssets?.spot?.coins || []],
@@ -816,12 +999,17 @@ export default function DashboardDetails() {
     return (stable / (displayCoins.reduce((s, c) => s + num(c.usdValue), 0) || 1)) * 100;
   })();
 
-  const marginEquity = binanceConnected ? num(binanceAssets?.futures?.equity) : num(balance?.total);
-  const marginAvailable = binanceConnected ? num(binanceAssets?.futures?.available) : num(balance?.available);
-  const margins = {
-    used: Math.max(0, marginEquity - marginAvailable),
-    usedPct: marginEquity > 0 ? (Math.max(0, marginEquity - marginAvailable) / marginEquity) * 100 : 0,
-  };
+  const marginEquity = oandaConnected ? num(oandaAccount?.equity) : binanceConnected ? num(binanceAssets?.futures?.equity) : num(balance?.total);
+  const marginAvailable = oandaConnected ? num(oandaAccount?.marginAvailable) : binanceConnected ? num(binanceAssets?.futures?.available) : num(balance?.available);
+  const margins = oandaConnected
+    ? {
+      used: Math.max(0, num(oandaAccount?.marginUsed)),
+      usedPct: num(oandaAccount?.equity) > 0 ? Math.min(100, (Math.max(0, num(oandaAccount?.marginUsed)) / num(oandaAccount.equity)) * 100) : 0,
+    }
+    : {
+      used: Math.max(0, marginEquity - marginAvailable),
+      usedPct: marginEquity > 0 ? (Math.max(0, marginEquity - marginAvailable) / marginEquity) * 100 : 0,
+    };
 
   const daily = useMemo(() => {
     const out = [];
@@ -850,7 +1038,7 @@ export default function DashboardDetails() {
     const rows = [['section', 'market', 'side', 'size', 'entry', 'mark', 'unrealised']];
     positions.forEach((p) => rows.push(['position', p.symbol, p.side, p.size, p.avgPrice, p.markPrice, p.unrealisedPnl]));
     if (!positions.length) {
-      rows.push(['balance', connected ? 'Live account' : 'No account', '', '', '', '', total]);
+      rows.push(['balance', connected ? (isDemo ? 'Demo account' : 'Live account') : 'No account', '', '', '', '', total]);
     }
     const csv = rows.map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
@@ -878,42 +1066,45 @@ export default function DashboardDetails() {
         </div>
       )}
 
-      {!connected && (
-        <section className="card balance-empty-card">
-          <EmptySplit
-            icon="fa-wallet"
-            title="No balance yet"
-            text="Connect your exchange account to see your balance, allocation and live equity in one place."
-            cta="Connect exchange account"
-            to="/settings"
-            preview={<PreviewBalance />}
-          />
-        </section>
-      )}
-
       <div className="grid g-12">
-        <section className={`card ${connected ? 'col-8' : 'col-12'}`}>
+        <section className={`card ${connected || accountBooting ? 'col-8' : 'col-12'}`}>
           <div className="card-head">
             <div>
               <div className="card-title">Portfolio performance</div>
-              <div className="card-sub">Equity curve · {hasDaily ? 'closed P&L' : positions.length ? 'open P&L' : 'no P&L history yet'}</div>
+              <div className="card-sub">
+                {portfolioBooting
+                  ? 'Loading account data…'
+                  : `Equity curve · ${hasDaily ? 'closed P&L' : positions.length ? 'open P&L' : 'no P&L history yet'}`}
+              </div>
             </div>
             <div className="seg" role="group" aria-label="Range">
               {['1D', '7D', '30D', '1Y'].map((r) => (
-                <button key={r} type="button" className={range === r ? 'active' : ''} onClick={() => setRange(r)}>{r}</button>
+                <button key={r} type="button" className={range === r ? 'active' : ''} aria-pressed={range === r} onClick={() => setRange(r)}>{r}</button>
               ))}
             </div>
           </div>
           <div className="card-body">
             <div className="perf-head">
               <div>
-                <div className="perf-value num">{connected ? fmtMoney(total) : '—'}</div>
+                <div className="perf-value num">
+                  {portfolioBooting ? <Skel w={136} h={28} /> : connected ? fmtAcctMoney(total) : '—'}
+                </div>
                 <div className="perf-meta">
-                  <span className={`delta ${changeValue >= 0 ? 'up' : 'down'}`}>
-                    <i className={`fa-solid fa-arrow-${changeValue >= 0 ? 'up-right' : 'down-right'}`} />{fmtPnl(changeValue)}
-                  </span>
-                  <span className="pill accent">{fmtPct(changePct)}</span>
-                  <span>{range === '1D' ? 'today' : range === '7D' ? '7 days' : range === '1Y' ? '1 year' : '30 days'}</span>
+                  {portfolioBooting ? (
+                    <>
+                      <Skel w={68} h={19} r={99} />
+                      <Skel w={46} h={19} r={99} />
+                      <Skel w={52} h={11} />
+                    </>
+                  ) : (
+                    <>
+                      <span className={`delta ${changeValue >= 0 ? 'up' : 'down'}`}>
+                        <i className={`fa-solid fa-arrow-${changeValue >= 0 ? 'up-right' : 'down-right'}`} />{fmtAcctPnl(changeValue)}
+                      </span>
+                      <span className="pill accent">{fmtPct(changePct)}</span>
+                      <span>{range === '1D' ? 'today' : range === '7D' ? '7 days' : range === '1Y' ? '1 year' : '30 days'}</span>
+                    </>
+                  )}
                 </div>
               </div>
               <div className="legend">
@@ -921,24 +1112,31 @@ export default function DashboardDetails() {
                 {compareBtc && btcBench?.ok && (
                   <span className="legend-bench"><i />BTC buy &amp; hold</span>
                 )}
+                {!isForex && (
                 <button
                   type="button"
                   className={`legend-toggle${compareBtc ? ' active' : ''}`}
                   onClick={() => setCompareBtc((v) => !v)}
-                  disabled={!showEquityCurve}
+                  disabled={portfolioBooting || !showEquityCurve}
                   aria-pressed={compareBtc}
                   title="Compare this equity curve with simply buying and holding BTC over the same window"
                 >
                   <i className="fa-brands fa-bitcoin" />
                   {compareBtc ? (btcBench === null ? 'Loading BTC…' : btcBench.ok ? 'Hide BTC' : 'BTC unavailable') : 'Compare BTC'}
                 </button>
+                )}
               </div>
             </div>
-            {showEquityCurve ? (
+            {portfolioBooting ? (
+              <div className="perf-loading" role="status" aria-label="Loading portfolio performance">
+                <span className="stat-skel perf-loading-chart" aria-hidden="true" />
+              </div>
+            ) : showEquityCurve ? (
               <EquityCurve
                 values={equityWindow.values}
                 dates={equityWindow.dates}
                 range={range}
+                currency={ccy}
                 benchmark={compareBtc && btcBench?.ok ? btcBench.values : null}
               />
             ) : (
@@ -951,33 +1149,68 @@ export default function DashboardDetails() {
                   : 'Connect an exchange account to see your real balance and closed-trade curve.'}
                 cta={connected ? 'Open terminal' : 'Connect exchange account'}
                 to={connected ? '/terminal' : '/settings'}
-                preview={<PreviewBalance />}
+                preview={<PreviewBalance fx={isForex} />}
               />
             )}
             <div className="perf-foot">
-              <div><div className="k">Available</div><div className="v">{connected ? fmtMoney(available) : '—'}</div></div>
-              <div><div className="k">Margin used</div><div className="v">{connected ? fmtMoney(margins.used) : '—'}</div></div>
+              <div>
+                <div className="k">Available</div>
+                <div className="v">{portfolioBooting ? <Skel w={86} h={13} /> : connected ? fmtAcctMoney(available) : '—'}</div>
+              </div>
+              <div>
+                <div className="k">Margin used</div>
+                <div className="v">{portfolioBooting ? <Skel w={76} h={13} /> : connected ? fmtAcctMoney(margins.used) : '—'}</div>
+              </div>
               <div>
                 <div className="k">Margin usage</div>
-                <div className="row gap-8" style={{ marginTop: 7 }}>
-                  <div className="progress grow" style={{ width: 100 }}><i style={{ width: `${Math.min(100, margins.usedPct)}%` }} /></div>
-                  <span className="v" style={{ fontSize: 11 }}>{margins.usedPct.toFixed(1)}%</span>
-                </div>
+                {portfolioBooting ? (
+                  <div style={{ marginTop: 9 }}><Skel w={132} h={8} r={99} /></div>
+                ) : (
+                  <div className="row gap-8" style={{ marginTop: 7 }}>
+                    <div className="progress grow" style={{ width: 100 }}><i style={{ width: `${Math.min(100, margins.usedPct)}%` }} /></div>
+                    <span className="v" style={{ fontSize: 11 }}>{margins.usedPct.toFixed(1)}%</span>
+                  </div>
+                )}
               </div>
             </div>
           </div>
         </section>
 
-        {connected && (
+        {accountBooting ? (
+        <section className="card col-4 alloc-loading-card" aria-hidden="true">
+          <div className="card-head">
+            <div>
+              <div className="card-title">Allocation</div>
+              <div className="card-sub">Loading account…</div>
+            </div>
+          </div>
+          <div className="card-body">
+            <div className="alloc-body">
+              <Skel w={138} h={138} r={999} />
+              <div className="alloc-loading-lines">
+                <Skel w="100%" h={12} />
+                <Skel w="82%" h={12} />
+                <Skel w="64%" h={12} />
+                <Skel w="90%" h={12} />
+              </div>
+            </div>
+            <div className="alloc-loading-foot"><Skel w={118} h={20} r={99} /></div>
+          </div>
+        </section>
+        ) : connected && (
         <section className="card col-4">
           <div className="card-head">
             <div>
               <div className="card-title">Allocation</div>
               <div className="card-sub">
                 {allocation.length
-                  ? (binanceConnected
-                      ? (allocMarket === 'spot' ? 'Spot assets' : allocMarket === 'futures' ? 'Futures collateral' : 'Spot + futures')
-                      : `Across ${allocation.length} asset${allocation.length === 1 ? '' : 's'}`)
+                  ? (isDemo
+                      ? `Scanr Demo · ${ccy}`
+                      : oandaConnected
+                      ? `Account currency · ${ccy}`
+                      : binanceConnected
+                        ? (allocMarket === 'spot' ? 'Spot assets' : allocMarket === 'futures' ? 'Futures collateral' : 'Spot + futures')
+                        : `Across ${allocation.length} asset${allocation.length === 1 ? '' : 's'}`)
                   : 'No balance yet'}
               </div>
             </div>
@@ -986,13 +1219,13 @@ export default function DashboardDetails() {
           <div className="card-body">
             {binanceConnected && (
               <div className="seg alloc-market" role="group" aria-label="Allocation market">
-                <button type="button" className={allocMarket === 'all' ? 'active' : ''} onClick={() => setAllocMarket('all')}>All</button>
-                <button type="button" className={allocMarket === 'spot' ? 'active' : ''} onClick={() => setAllocMarket('spot')} disabled={!binanceAssets?.spot} title="Spot wallet assets">Spot</button>
-                <button type="button" className={allocMarket === 'futures' ? 'active' : ''} onClick={() => setAllocMarket('futures')} disabled={!binanceAssets?.futures} title="Futures margin assets">Futures</button>
+                <button type="button" className={allocMarket === 'all' ? 'active' : ''} aria-pressed={allocMarket === 'all'} onClick={() => setAllocMarket('all')}>All</button>
+                <button type="button" className={allocMarket === 'spot' ? 'active' : ''} aria-pressed={allocMarket === 'spot'} onClick={() => setAllocMarket('spot')} disabled={!binanceAssets?.spot} title="Spot wallet assets">Spot</button>
+                <button type="button" className={allocMarket === 'futures' ? 'active' : ''} aria-pressed={allocMarket === 'futures'} onClick={() => setAllocMarket('futures')} disabled={!binanceAssets?.futures} title="Futures margin assets">Futures</button>
               </div>
             )}
             <div className="alloc-body">
-              <AllocationDonut rows={allocation} total={allocationTotal} />
+              <AllocationDonut rows={allocation} total={allocationTotal} currency={ccy} />
               <div className="alloc-legend">
                 {allocation.map((row, i) => (
                   <div className="alloc-row" key={row.name}>
@@ -1004,7 +1237,7 @@ export default function DashboardDetails() {
                       )}
                     </span>
                     <span className="p">{row.pct.toFixed(1)}%</span>
-                    <span className="a">{fmtCompact(row.usd)}</span>
+                    <span className="a">{fmtAcctCompact(row.usd)}</span>
                   </div>
                 ))}
                 {!allocation.length && <div className="tiny dim">No assets yet.</div>}
@@ -1012,21 +1245,23 @@ export default function DashboardDetails() {
             </div>
             {binanceConnected && allocMarket === 'futures' && futuresExtraCoins.length > 0 && (
               <div className="alloc-note">
-                Futures wallet also holds {futuresExtraCoins.map((coin) => `${coin.coin} ${fmtCompact(coin.usdValue)}`).join(' · ')} — not counted toward futures equity.
+                Futures wallet also holds {futuresExtraCoins.map((coin) => `${coin.coin} ${fmtAcctCompact(coin.usdValue)}`).join(' · ')} — not counted toward futures equity.
               </div>
             )}
             <div className="row-between" style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
-              <span className="tiny dim">Stablecoin buffer</span>
-              {displayCoins.length
+              <span className="tiny dim">{oandaConnected ? 'Account balance' : 'Stablecoin buffer'}</span>
+              {oandaConnected ? (
+                <span className="pill dot up">{ccy} · {fmtAcctMoney(num(oandaAccount?.balance))}</span>
+              ) : displayCoins.length
                 ? <span className={`pill dot ${stablePct >= 15 ? 'up' : 'warn'}`}>{stablePct >= 15 ? 'Healthy' : 'Low'} · {stablePct.toFixed(1)}%</span>
                 : <span className="tiny dim">No balance</span>}
             </div>
             <div className="row-between" style={{ marginTop: 12 }}>
-              <div><div className="tiny dim">Unrealised P&amp;L</div><div className={`num ${openPnl >= 0 ? 'up' : 'down'}`} style={{ fontSize: 13, marginTop: 4 }}>{fmtPnl(openPnl)}</div></div>
-              <div className="ta-right"><div className="tiny dim">Today</div><div className="num" style={{ fontSize: 13, marginTop: 4 }}>{fmtPnl(todayPnl)}</div></div>
+              <div><div className="tiny dim">Unrealised P&amp;L</div><div className={`num ${openPnl >= 0 ? 'up' : 'down'}`} style={{ fontSize: 13, marginTop: 4 }}>{fmtAcctPnl(openPnl)}</div></div>
+              <div className="ta-right"><div className="tiny dim">Today</div><div className="num" style={{ fontSize: 13, marginTop: 4 }}>{fmtAcctPnl(todayPnl)}</div></div>
             </div>
             <div style={{ marginTop: 12 }}>
-              <div className="mini-stat" style={{ padding: '7px 0' }}><span className="k">Buying power</span><span className="v">{connected ? fmtMoney(available) : '—'}</span></div>
+              <div className="mini-stat" style={{ padding: '7px 0' }}><span className="k">Buying power</span><span className="v">{connected ? fmtAcctMoney(available) : '—'}</span></div>
               <div className="mini-stat" style={{ padding: '7px 0' }}><span className="k">Open orders</span><span className="v">{orderCount}</span></div>
             </div>
           </div>
@@ -1040,15 +1275,17 @@ export default function DashboardDetails() {
             <div>
               <div className="card-title">{posView === 'open' ? 'Open positions' : 'Trade history'}</div>
               <div className="card-sub">
-                {posView === 'open'
-                  ? `${positions.length} open · ${fmtPnl(openPnl)} unrealised`
-                  : `${historyTrades.length} recorded trades`}
+                {accountBooting
+                  ? (posView === 'open' ? 'Loading positions…' : 'Loading trade history…')
+                  : posView === 'open'
+                    ? `${positions.length} open · ${fmtAcctPnl(openPnl)} unrealised`
+                    : `${historyTrades.length} recorded trades`}
               </div>
             </div>
             <div className="row gap-6">
               <div className="seg positions-view" role="group" aria-label="Trades view">
-                <button type="button" className={posView === 'open' ? 'active' : ''} onClick={() => setPosView('open')}>Open</button>
-                <button type="button" className={posView === 'history' ? 'active' : ''} onClick={() => setPosView('history')}>History</button>
+                <button type="button" className={posView === 'open' ? 'active' : ''} aria-pressed={posView === 'open'} onClick={() => setPosView('open')}>Open</button>
+                <button type="button" className={posView === 'history' ? 'active' : ''} aria-pressed={posView === 'history'} onClick={() => setPosView('history')}>History</button>
               </div>
               <button
                 type="button"
@@ -1063,8 +1300,8 @@ export default function DashboardDetails() {
           </div>
           {positionMsg && <div className={`positions-msg ${positionMsg.tone}`}>{positionMsg.text}</div>}
           {posView === 'history' ? (
-          <div className="table-wrap" style={{ paddingBottom: 8 }}>
-            {historyLoading ? (
+          <div className="table-wrap">
+            {historyWaiting ? (
               <div className="dash-empty">Loading trade history…</div>
             ) : historyTrades.length ? (
               <table className="tbl history-table">
@@ -1097,12 +1334,12 @@ export default function DashboardDetails() {
                         </td>
                         <td>
                           <span className={`pos-side ${isLong ? 'long' : 'short'}`}>
-                            {t.source === 'binance' ? side : (isLong ? 'LONG' : 'SHORT')}
+                            {t.source === 'binance' || t.source === 'oanda' || t.exchange === 'oanda' ? side : (isLong ? 'LONG' : 'SHORT')}
                           </span>
                         </td>
-                        <td className="r mono">{t.size != null ? Number(t.size).toFixed(4) : '—'}</td>
-                        <td className="r mono">{fmtPrice(t.price)}</td>
-                        <td className={`r mono ${pnl >= 0 ? 'up' : 'down'}`}>{fmtPnl(pnl)}</td>
+                        <td className="r mono">{t.size != null ? Number(t.size).toLocaleString('en-US', { maximumFractionDigits: 3 }) : '—'}</td>
+                        <td className="r mono">{(isFxSymbol(t.symbol) || t.source === 'oanda' || t.exchange === 'oanda') ? fmtFxPrice(t.price, t.symbol) : fmtPrice(t.price)}</td>
+                        <td className={`r mono ${pnl >= 0 ? 'up' : 'down'}`}>{fmtAcctPnl(pnl)}</td>
                         <td><span className={`pill dot ${closed ? 'info' : 'up'}`}>{closed ? 'Closed' : 'Open'}</span></td>
                         <td className="mono dim">{stampText}</td>
                       </tr>
@@ -1114,22 +1351,44 @@ export default function DashboardDetails() {
               <div className="dash-empty">No trade history yet. Strategy trades appear here once they run.</div>
             )}
           </div>
+          ) : accountBooting ? (
+          <div className="positions-loading" role="status" aria-label="Loading open positions">
+            {[0, 1, 2].map((row) => (
+              <div className="positions-loading-row" key={row}>
+                <span className="pl-market"><Skel w={30} h={30} r={999} /><span><Skel w={72} h={11} /><Skel w={96} h={9} /></span></span>
+                <Skel w={54} h={20} r={99} />
+                <Skel w={62} h={11} />
+                <Skel w={68} h={11} />
+                <Skel w={72} h={11} />
+                <Skel w={76} h={20} r={8} />
+              </div>
+            ))}
+          </div>
           ) : positions.length ? (
-          <div className="table-wrap" style={{ paddingBottom: 8 }}>
+          <div className="table-wrap">
             <table className="tbl">
               <thead>
                 <tr>
-                  <th>Market</th><th>Side</th><th className="r">Size</th><th className="r">Entry</th>
-                  <th className="r">Mark</th><th className="r">Unrealised</th><th className="r">Liq.</th><th />
+                  <th>Market</th><th>Side</th><th className="r">{oandaConnected ? 'Units' : 'Size'}</th><th className="r">Entry</th>
+                  <th className="r">Mark</th><th className="r">Unrealised</th><th className="r">{oandaConnected ? 'SL / TP' : 'Liq.'}</th><th />
                 </tr>
               </thead>
               <tbody>
                 {pagePositions.map((p) => {
                   const pnl = num(p.unrealisedPnl);
                   const isLong = p.side === 'Buy' || p.side === 'LONG';
-                  const pnlPct = p.pnlPercent != null
-                    ? num(p.pnlPercent)
-                    : (p.avgPrice && p.size ? (pnl / (num(p.avgPrice) * num(p.size))) * 100 : null);
+                  const isFxPos = oandaConnected || p.assetClass === 'forex';
+                  const fxEntry = num(p.avgPrice);
+                  const fxMark = num(p.markPrice);
+                  // FX positions: OANDA reports P&L in account currency, so blending it with a
+                  // quote-currency notional (avgPrice × units) is wrong on JPY/cross pairs.
+                  // Show the return on the position's own price instead (e.g. USD/JPY short
+                  // 161.50 → 161.20 = +0.19%), which is currency-consistent for every pair.
+                  const pnlPct = isFxPos
+                    ? (fxEntry > 0 && fxMark > 0 ? (isLong ? 1 : -1) * ((fxMark - fxEntry) / fxEntry) * 100 : null)
+                    : (p.pnlPercent != null
+                      ? num(p.pnlPercent)
+                      : (p.avgPrice && p.size ? (pnl / (num(p.avgPrice) * num(p.size))) * 100 : null));
                   return (
                     <tr key={`${p.symbol}-${p.side}`}>
                       <td>
@@ -1137,21 +1396,29 @@ export default function DashboardDetails() {
                           <CoinIcon symbol={p.symbol} />
                           <div>
                             <div className="coin-name">{coinBase(p.symbol)}</div>
-                            <div className="coin-ticker">{p.symbol} · {p.leverage || 1}x</div>
+                            <div className="coin-ticker">{p.symbol} · {isFxPos
+                              ? `${Number(p.size).toLocaleString('en-US', { maximumFractionDigits: 2 })} units`
+                              : `${p.leverage || 1}x`}</div>
                           </div>
                         </div>
                       </td>
                       <td><span className={`pos-side ${isLong ? 'long' : 'short'}`}>{isLong ? 'LONG' : 'SHORT'}</span></td>
-                      <td className="r mono">{parseFloat(p.size).toFixed(3)}</td>
-                      <td className="r mono muted">{fmtPrice(p.avgPrice)}</td>
-                      <td className="r mono">{fmtPrice(p.markPrice)}</td>
+                      <td className="r mono">{isFxPos
+                        ? Number(p.size).toLocaleString('en-US', { maximumFractionDigits: 2 })
+                        : parseFloat(p.size).toFixed(3)}</td>
+                      <td className="r mono muted">{isFxPos ? fmtFxPrice(p.avgPrice, p.symbol) : fmtPrice(p.avgPrice)}</td>
+                      <td className="r mono">{isFxPos ? fmtFxPrice(p.markPrice, p.symbol) : fmtPrice(p.markPrice)}</td>
                       <td className={`r mono ${pnl >= 0 ? 'up' : 'down'}`}>
-                        {fmtPnl(pnl)}
+                        {fmtAcctPnl(pnl)}
                         <span className={`delta ${pnl >= 0 ? 'up' : 'down'}`} style={{ display: 'block', fontSize: 10 }}>
                           {pnlPct == null ? '—' : fmtPct(pnlPct)}
                         </span>
                       </td>
-                      <td className="r mono dim">{p.liqPrice ? fmtPrice(p.liqPrice) : '—'}</td>
+                      <td className="r mono dim">{isFxPos
+                        ? ((p.stopLoss || p.takeProfit)
+                          ? `${p.stopLoss ? fmtFxPrice(p.stopLoss, p.symbol) : '—'} / ${p.takeProfit ? fmtFxPrice(p.takeProfit, p.symbol) : '—'}`
+                          : '—')
+                        : (p.liqPrice ? fmtPrice(p.liqPrice) : '—')}</td>
                       <td className="r">
                         <button
                           type="button"
@@ -1175,7 +1442,7 @@ export default function DashboardDetails() {
               text="Trades you open in the terminal appear here with live size, entry, mark and unrealised P&L."
               cta="Open terminal"
               to="/terminal"
-              preview={<PreviewPositions />}
+              preview={<PreviewPositions fx={isForex} />}
             />
           )}
           {posView === 'history' && historyTrades.length > 10 && (
@@ -1207,13 +1474,15 @@ export default function DashboardDetails() {
         <section className={`card col-4 coins-card${positions.length ? ' has-positions' : ' no-positions'}`}>
           <div className="card-head">
             <div>
-              <div className="card-title">Coins</div>
-              <div className="card-sub">Top 10 · 24h change</div>
+              <div className="card-title">{isForex ? 'FX pairs' : 'Coins'}</div>
+              <div className="card-sub">{isForex ? 'Live OANDA pricing · bid / ask' : 'Top 10 · 24h change'}</div>
             </div>
+            {!isForex && (
             <div className="seg coins-seg" role="group" aria-label="Coin movers">
-              <button type="button" className={coinMode === 'gainers' ? 'active' : ''} onClick={() => setCoinMode('gainers')}>Gainers</button>
-              <button type="button" className={coinMode === 'losers' ? 'active' : ''} onClick={() => setCoinMode('losers')}>Losers</button>
+              <button type="button" className={coinMode === 'gainers' ? 'active' : ''} aria-pressed={coinMode === 'gainers'} onClick={() => setCoinMode('gainers')}>Gainers</button>
+              <button type="button" className={coinMode === 'losers' ? 'active' : ''} aria-pressed={coinMode === 'losers'} onClick={() => setCoinMode('losers')}>Losers</button>
             </div>
+            )}
           </div>
           <div className="card-body coins-body">
             {coinsShown.length ? coinsShown.map((row) => (
@@ -1221,13 +1490,19 @@ export default function DashboardDetails() {
                 <CoinIcon symbol={row.symbol} size={24} />
                 <span className="coin-main">
                   <strong>{coinBase(row.symbol)}</strong>
-                  <small>USDT · Vol {fmtCompact(row.volume)}</small>
+                  <small>{isForex
+                    ? `OANDA · ${fmtFxPrice(row.bid, row.symbol)} / ${fmtFxPrice(row.ask, row.symbol)}`
+                    : `USDT · Vol ${fmtAcctCompact(row.volume)}`}</small>
                 </span>
-                <span className="coin-price">{fmtPrice(row.price)}</span>
-                <span className={`coin-chg ${row.change >= 0 ? 'up' : 'down'}`}>{fmtPct(row.change)}</span>
+                <span className="coin-price">{isForex ? fmtFxPrice(row.price, row.symbol) : fmtPrice(row.price)}</span>
+                {isForex
+                  ? <span className="coin-chg">{row.spreadPips != null ? `${Number(row.spreadPips).toFixed(1)}p` : '—'}</span>
+                  : <span className={`coin-chg ${row.change >= 0 ? 'up' : 'down'}`}>{fmtPct(row.change)}</span>}
               </Link>
             )) : (
-              <div className="coin-loading">Loading market movers…</div>
+              <div className="coin-loading">{isForex
+                ? (fxTickers.length ? 'Loading…' : 'Forex pricing is unavailable right now.')
+                : 'Loading market movers…'}</div>
             )}
           </div>
         </section>
@@ -1238,17 +1513,29 @@ export default function DashboardDetails() {
           <div className="card-head">
             <div>
               <div className="card-title">Strategy performance</div>
-              <div className="card-sub">Saved strategies · {perfMode === 'bot' ? 'bot results' : 'latest backtest'}</div>
+              <div className="card-sub">Saved strategies · {strategiesLoading ? 'loading…' : perfMode === 'bot' ? 'bot results' : 'latest backtest'}</div>
             </div>
             <Link className="card-link" to="/strategies">All strategies<i className="fa-solid fa-chevron-right" /></Link>
           </div>
-          <div className="card-body" style={{ paddingTop: 10 }}>
+          <div className="card-body" style={{ paddingTop: 0 }}>
             <div className="strategy-perf-tabs">
               <div className="seg" role="group" aria-label="Strategy performance source">
-                <button type="button" className={perfMode === 'bot' ? 'active' : ''} onClick={() => setPerfMode('bot')}>Bot</button>
-                <button type="button" className={perfMode === 'backtest' ? 'active' : ''} onClick={() => setPerfMode('backtest')}>Backtest</button>
+                <button type="button" className={perfMode === 'bot' ? 'active' : ''} aria-pressed={perfMode === 'bot'} onClick={() => setPerfMode('bot')}>Bot</button>
+                <button type="button" className={perfMode === 'backtest' ? 'active' : ''} aria-pressed={perfMode === 'backtest'} onClick={() => setPerfMode('backtest')}>Backtest</button>
               </div>
             </div>
+            {strategiesLoading ? (
+              [0, 1, 2].map((row) => (
+                <div className="row-between strategy-perf-row" key={row} aria-hidden="true">
+                  <div className="row gap-10">
+                    <Skel w={54} h={20} r={99} />
+                    <div><Skel w={118} h={12} /><div style={{ marginTop: 6 }}><Skel w={164} h={9} /></div></div>
+                  </div>
+                  <div className="ta-right"><Skel w={62} h={13} /><div style={{ marginTop: 5 }}><Skel w={84} h={9} /></div></div>
+                </div>
+              ))
+            ) : (
+            <>
             {strategies.slice(0, 4).map((s) => {
               const coins = Array.isArray(s.coins) ? s.coins : [];
               const tf = String(s.timeframe || '1d').toUpperCase();
@@ -1289,7 +1576,7 @@ export default function DashboardDetails() {
                 <div className="row-between strategy-perf-row" key={s._id || s.name}>
                   {left}
                   <div className="ta-right" title={hint}>
-                    <div className={`num ${state}`} style={{ fontSize: 13 }}>{fmtPnl(net)}</div>
+                    <div className={`num ${state}`} style={{ fontSize: 13 }}>{fmtAcctPnl(net)}</div>
                     <div className="tiny dim">
                       {`${trades} trade${trades === 1 ? '' : 's'}${Number.isFinite(winRate) ? ` · ${winRate.toFixed(0)}% win` : ''}`}
                     </div>
@@ -1298,9 +1585,11 @@ export default function DashboardDetails() {
               );
             })}
             {!strategies.length && (
-              <div className="dash-empty" style={{ padding: '30px 6px' }}>
+              <div className="dash-empty">
                 No strategies saved yet. <Link to="/strategy">Build one →</Link>
               </div>
+            )}
+            </>
             )}
           </div>
         </section>
@@ -1309,15 +1598,23 @@ export default function DashboardDetails() {
           <div className="card-head">
             <div>
               <div className="card-title">Daily P&amp;L</div>
-              <div className="card-sub">This week · {positions.length ? 'closed + open' : 'closed trades'}</div>
+              <div className="card-sub">This week · {portfolioBooting ? 'loading…' : positions.length ? 'closed + open' : 'closed trades'}</div>
             </div>
             <div className="row gap-8" style={{ alignItems: 'center' }}>
               <Link className="card-link" to="/journal">Journal<i className="fa-solid fa-chevron-right" /></Link>
-              <span className={`pill ${dailyTotal >= 0 ? 'up' : 'down'}`}>{fmtPnl(dailyTotal)}</span>
+              {portfolioBooting
+                ? <Skel w={68} h={20} r={99} />
+                : <span className={`pill ${dailyTotal >= 0 ? 'up' : 'down'}`}>{fmtAcctPnl(dailyTotal)}</span>}
             </div>
           </div>
-          <div className="card-body" style={{ paddingTop: 22 }}>
-            {hasPnlActivity ? (
+          <div className="card-body" style={{ paddingTop: 0 }}>
+            {portfolioBooting ? (
+            <div className="pnl-loading" role="status" aria-label="Loading daily P&amp;L">
+              {[42, 68, 50, 82, 56, 90, 46].map((h, i) => (
+                <span key={i} className="stat-skel" style={{ height: `${h}%`, width: '100%', maxWidth: 26, borderRadius: '8px 8px 3px 3px' }} aria-hidden="true" />
+              ))}
+            </div>
+            ) : hasPnlActivity ? (
             <div className="pnl-bars" aria-label="Daily profit and loss bar chart">
               {daily.map((d) => {
                 const from = `${d.key}T00:00`;
@@ -1327,8 +1624,8 @@ export default function DashboardDetails() {
                     className="pnl-col"
                     key={d.d}
                     to={`/journal?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&basis=closed`}
-                    title={`${d.key}: ${fmtPnl(d.v)} — open this day in Journal`}
-                    aria-label={`${d.d} ${d.key}, ${fmtPnl(d.v)} — open in Journal`}
+                    title={`${d.key}: ${fmtAcctPnl(d.v)} — open this day in Journal`}
+                    aria-label={`${d.d} ${d.key}, ${fmtAcctPnl(d.v)} — open in Journal`}
                   >
                     <i className={d.v >= 0 ? 'up' : 'down'} style={{ height: `${(Math.abs(d.v) / maxAbs) * 42}%` }} />
                     <span>{d.d}</span>
@@ -1340,9 +1637,9 @@ export default function DashboardDetails() {
             <div className="pnl-empty">No closed trades or open P&L this week.</div>
             )}
             <div className="row-between" style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
-              <div><div className="tiny dim">Best day</div><div className="num up" style={{ fontSize: 12, marginTop: 3 }}>{fmtPnl(bestDay)}</div></div>
-              <div><div className="tiny dim">Worst day</div><div className="num down" style={{ fontSize: 12, marginTop: 3 }}>{fmtPnl(worstDay)}</div></div>
-              <div><div className="tiny dim">Green days</div><div className="num" style={{ fontSize: 12, marginTop: 3 }}>{greenDays} / 7</div></div>
+              <div><div className="tiny dim">Best day</div><div className="num up" style={{ fontSize: 12, marginTop: 3 }}>{portfolioBooting ? <Skel w={62} h={11} /> : fmtAcctPnl(bestDay)}</div></div>
+              <div><div className="tiny dim">Worst day</div><div className="num down" style={{ fontSize: 12, marginTop: 3 }}>{portfolioBooting ? <Skel w={62} h={11} /> : fmtAcctPnl(worstDay)}</div></div>
+              <div><div className="tiny dim">Green days</div><div className="num" style={{ fontSize: 12, marginTop: 3 }}>{portfolioBooting ? <Skel w={34} h={11} /> : `${greenDays} / 7`}</div></div>
             </div>
           </div>
         </section>
@@ -1389,7 +1686,8 @@ export default function DashboardDetails() {
         open={Boolean(editingPosition)}
         position={editingPosition}
         category="linear"
-        exchange={binanceConnected ? 'binance' : 'bybit'}
+        exchange={oandaConnected ? 'oanda' : binanceConnected ? 'binance' : 'bybit'}
+        demo={isDemo}
         creds={null}
         clockOffset={0}
         serverSide

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
 import { useConfirm } from '../ConfirmDialog';
 import { FUTURES_UNIVERSE } from '../../utils/futuresUniverse';
 import './StrategyBacktest.css';
@@ -53,6 +54,7 @@ const reasonLabel = (reason) => ({
     tp: 'Take profit',
     'exit-conditions': 'Exit rule',
     'exit-action': 'Exit action',
+    'time-exit': 'Time exit',
     end: 'End of data',
 }[reason] || reason || 'Closed');
 const plural = (n, one, many = `${one}s`) => `${n} ${Number(n) === 1 ? one : many}`;
@@ -80,7 +82,7 @@ function RulesSummary({ strategy }) {
             case 'MACD_HIST': return `MACD histogram ${p.condition || 'above'} 0`;
             case 'PRICE_EMA': return `Price ${p.direction || 'above'} ${p.maType || 'EMA'}(${p.period ?? 200})`;
             case 'EMA_CROSS':
-            case 'MA_CROSS': return `${p.fastPeriod ?? 12}/${p.slowPeriod ?? 26} ${p.maType || 'EMA'} ${p.direction || 'cross'}`;
+            case 'MA_CROSS': return `${p.fastPeriod ?? 12}/${p.slowPeriod ?? 26} ${p.maType || 'EMA'} ${String(p.direction || 'cross').replace(/_/g, ' ')}`;
             case 'TREND_4H': return `4H trend ${p.direction || 'bullish'}`;
             case 'TRADING_HOURS': return `Hours ${p.startHour ?? 0}:00–${p.endHour ?? 23}:00`;
             case 'BB': return `Bollinger ${p.condition || 'touch'}`;
@@ -91,7 +93,7 @@ function RulesSummary({ strategy }) {
     const actionText = (block) => {
         const p = block.params || {};
         if (block.type === 'ENTER_POSITION') {
-            const size = `${p.sizeValue ?? 0}${p.sizeType === 'fixed_usdt' ? ' USDT' : '%'}`;
+            const size = `${p.sizeValue ?? 0}${p.sizeType === 'fixed_usdt' ? (strategy.assetClass === 'forex' || strategy.venue === 'oanda' || strategy.exchange === 'oanda' ? ' acct ccy' : ' USDT') : '%'}`;
             const lev = Number(p.leverage) > 1 ? ` ×${p.leverage}` : '';
             const stopPct = p.sizeType === 'fixed_usdt' && Number(p.sizeValue) > 0 && Number(p.leverage) > 0 && Number(p.slPnl) > 0
                 ? ` · ${((Number(p.slPnl) / (Number(p.sizeValue) * Number(p.leverage))) * 100).toFixed(2)}% stop`
@@ -202,10 +204,13 @@ function DrawdownChart({ points }) {
     const pad = 8;
     const values = (points || []).map((p) => Math.max(0, Number(p.d) || 0));
     if (!values.length) return null;
-    const max = Math.max(...values) || 1;
+    // Keep 0 as the reported peak (a run with no drawdown used to fall back
+    // to `|| 1` and display "Max 1.00%"); the scale only borrows 1 to divide.
+    const peak = Math.max(0, ...values);
+    const scale = peak || 1;
     const coords = values.map((value, index) => {
         const x = pad + (index / Math.max(1, values.length - 1)) * (width - pad * 2);
-        const y = pad + (value / max) * (height - pad * 2);
+        const y = pad + (value / scale) * (height - pad * 2);
         return [x, y];
     });
     const line = coords.map((c, i) => `${i ? 'L' : 'M'}${c[0].toFixed(2)},${c[1].toFixed(2)}`).join(' ');
@@ -214,7 +219,7 @@ function DrawdownChart({ points }) {
         <div className="sbt-chart sbt-dd-chart">
             <div className="sbt-chart-head">
                 <span>Drawdown</span>
-                <small>Max {max.toFixed(2)}%</small>
+                <small>Max {peak.toFixed(2)}%</small>
             </div>
             <svg className="sbt-dd-svg" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label="Drawdown curve">
                 <path d={area} fill="rgba(244,73,95,0.14)" />
@@ -405,7 +410,7 @@ function RunResults({ run, onDelete, onOpenChart }) {
                                         <td>{fmtDateTime(trade.exitTime)}</td>
                                         <td className="num mono">{fmtPrice(trade.entryPrice)}</td>
                                         <td className="num mono">{fmtPrice(trade.exitPrice)}</td>
-                                        <td className="num mono">{fmtNum(trade.size, 6)}</td>
+                                        <td className="num mono">{fmtNum(trade.size, Math.abs(Number(trade.size)) >= 100 ? 0 : 6)}</td>
                                         <td className={`num mono ${trade.pnl >= 0 ? 'up' : 'down'}`}>{fmtMoney(trade.pnl)}</td>
                                         <td className={`num mono ${trade.rMultiple >= 0 ? 'up' : 'down'}`}>{trade.rMultiple == null ? '—' : fmtNum(trade.rMultiple)}</td>
                                         <td className="sbt-muted">{reasonLabel(trade.closeReason)}</td>
@@ -438,7 +443,7 @@ function RunResults({ run, onDelete, onOpenChart }) {
 }
 
 function RunHistory({
-    runs, loading, onOpen, onDelete, activeId,
+    runs, loading, error, onRetry, onOpen, onDelete, activeId,
     selected, onToggleSelect, onSelectAll, onClearSelection, onDeleteSelected, bulkDeleting,
     selectMode, onToggleSelectMode, notice,
 }) {
@@ -449,9 +454,13 @@ function RunHistory({
             <div className={`sbt-history-head${selectMode ? ' is-selecting' : ''}`}>
                 <div>
                     <h2>Run history</h2>
-                    <p>{selectMode
-                        ? 'Tick the runs you want to remove, then delete them together.'
-                        : `${runs.length} saved ${runs.length === 1 ? 'run' : 'runs'} — open one to compare its results.`}</p>
+                    <p>{loading
+                        ? 'Checking for earlier runs…'
+                        : error
+                            ? 'Could not load your saved runs.'
+                            : selectMode
+                                ? 'Tick the runs you want to remove, then delete them together.'
+                                : `${runs.length} saved ${runs.length === 1 ? 'run' : 'runs'} — open one to compare its results.`}</p>
                 </div>
                 {!!runs.length && (
                     <div className="sbt-history-bulk">
@@ -475,6 +484,14 @@ function RunHistory({
             </div>
             {loading ? (
                 <div className="sbt-history-empty">Loading runs…</div>
+            ) : error ? (
+                <div className="sbt-history-empty sbt-history-error" role="alert">
+                    <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
+                    <span><strong>Couldn’t load run history</strong>{error}</span>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={onRetry}>
+                        <i className="fa-solid fa-rotate-right" aria-hidden="true" /> Try again
+                    </button>
+                </div>
             ) : !runs.length ? (
                 <div className="sbt-history-empty">No strategy backtests yet. Run your first one above.</div>
             ) : (
@@ -487,11 +504,8 @@ function RunHistory({
                         return (
                             <div
                                 key={run._id}
-                                role="button"
-                                tabIndex={0}
                                 className={`sbt-history-item${isActive ? ' active' : ''}${isSelected ? ' selected' : ''}${selectMode ? ' selecting' : ''}`}
                                 onClick={() => onOpen(run._id)}
-                                onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(run._id); } }}
                             >
                                 {selectMode && (
                                     <label className="sbt-history-check" onClick={(event) => event.stopPropagation()}>
@@ -504,7 +518,18 @@ function RunHistory({
                                     </label>
                                 )}
                                 <span className={`sbt-history-status ${run.status}`} />
-                                <span className="sbt-history-main">
+                                {/* The keyboard/focus target is the text block, not the whole row, so the
+                                    delete button below is not nested inside a role="button" element. */}
+                                <span
+                                    className="sbt-history-main"
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-current={isActive ? 'true' : undefined}
+                                    onKeyDown={(event) => {
+                                        if (event.target !== event.currentTarget) return;
+                                        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(run._id); }
+                                    }}
+                                >
                                     <strong>{run.strategyName || 'Strategy backtest'}</strong>
                                     <small>{run.symbol} · {String(run.timeframe || '').toUpperCase()} · {fmtDate(run.dateFrom)} → {fmtDate(run.dateTo)}</small>
                                 </span>
@@ -538,14 +563,31 @@ function RunHistory({
     );
 }
 
+const FOREX_BACKTEST_SYMBOLS = [
+    'EUR_USD', 'GBP_USD', 'USD_JPY', 'AUD_USD', 'USD_CAD', 'USD_CHF', 'NZD_USD',
+    'EUR_GBP', 'EUR_JPY', 'GBP_JPY', 'AUD_JPY', 'EUR_CHF', 'EUR_AUD', 'EUR_CAD', 'GBP_CHF', 'XAU_USD', 'XAG_USD',
+];
+const normalizeFxSymbol = (value) => {
+    let s = String(value || '').toUpperCase().trim().replace(/^OANDA:/, '').replace(/[^A-Z0-9]/g, '');
+    if (/^[A-Z]{6}$/.test(s)) s = `${s.slice(0, 3)}_${s.slice(3)}`;
+    return s || 'EUR_USD';
+};
+
 export default function StrategyBacktest({ initialStrategyId = '', onManualReplay }) {
     const navigate = useNavigate();
     const { confirm } = useConfirm();
+    const { activeMode } = useAuth();
+    const isForex = activeMode === 'forex';
+    const fxSymbol = (v) => (isForex ? normalizeFxSymbol(v) : normalizeSymbol(v));
     const [strategies, setStrategies] = useState([]);
     const [strategiesLoading, setStrategiesLoading] = useState(true);
+    const [strategiesError, setStrategiesError] = useState('');
+    const [strategiesTick, setStrategiesTick] = useState(0);
     const [strategyId, setStrategyId] = useState(initialStrategyId || '');
+    const [timeframe, setTimeframe] = useState('');
     const [runs, setRuns] = useState([]);
     const [runsLoading, setRunsLoading] = useState(true);
+    const [runsError, setRunsError] = useState('');
     const [activeRun, setActiveRun] = useState(null);
     const [error, setError] = useState('');
     const [submitting, setSubmitting] = useState(false);
@@ -559,12 +601,13 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
     const skipStrategyDefaults = useRef(false);
 
     const [form, setForm] = useState({
-        symbol: 'BTCUSDT',
+        symbol: isForex ? 'EUR_USD' : 'BTCUSDT',
         from: daysAgo(90),
         to: TODAY_ISO,
         startBalance: 10000,
-        feePct: 0.05,
-        slippagePct: 0.02,
+        feePct: isForex ? 0 : 0.05,
+        slippagePct: isForex ? 0 : 0.02,
+        spreadPips: 1.0,
         maxTradesPerDay: 3,
         dailyDrawdownLimit: 50,
     });
@@ -578,31 +621,44 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
     // behind a 60-row window), so a deleted run cannot be replaced by an older
     // one on reload.
     const loadRuns = useCallback(async () => {
+        setRunsLoading(true);
         try {
             const data = await api.get('/api/backtest/strategy');
-            setRuns(data.runs || []);
-        } catch {
+            setRunsError('');
+            setRuns((data.runs || []).filter((r) => {
+                const fxRun = r.settings?.assetClass === 'forex' || r.venue === 'oanda';
+                return fxRun === isForex;
+            }));
+        } catch (err) {
+            // Surface this as its own error state — an unreachable server must
+            // not look like "you have never run a backtest".
             setRuns([]);
+            setRunsError(err?.message || 'Could not load your run history.');
         } finally {
             setRunsLoading(false);
         }
-    }, []);
+    }, [isForex]);
 
     useEffect(() => {
         let cancelled = false;
+        setStrategiesLoading(true);
+        setStrategiesError('');
         (async () => {
             try {
                 const data = await api.get('/api/strategy');
                 if (cancelled) return;
-                const list = data.strategies || [];
+                const list = (data.strategies || []).filter((s) => (s.assetClass === 'forex') === isForex);
                 setStrategies(list);
                 setStrategyId((current) => {
                     if (current && list.some((s) => s._id === current)) return current;
                     if (initialStrategyId && list.some((s) => s._id === initialStrategyId)) return initialStrategyId;
                     return list[0]?._id || '';
                 });
-            } catch {
-                if (!cancelled) setStrategies([]);
+            } catch (err) {
+                if (!cancelled) {
+                    setStrategies([]);
+                    setStrategiesError(err?.message || 'Could not load your saved strategies.');
+                }
             } finally {
                 if (!cancelled) {
                     setStrategiesLoading(false);
@@ -611,7 +667,7 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
             }
         })();
         return () => { cancelled = true; };
-    }, [initialStrategyId, loadRuns]);
+    }, [initialStrategyId, loadRuns, isForex, strategiesTick]);
 
     useEffect(() => {
         if (!selectedStrategy) return;
@@ -621,9 +677,14 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
         }
         setActiveRun(null);
         setError('');
+        // Each strategy starts from its own default timeframe; the picker below
+        // lets the user test the same rules on another timeframe before running.
+        setTimeframe(normalizeTf(selectedStrategy.timeframe || '5m'));
         setForm((current) => ({
             ...current,
-            symbol: normalizeSymbol((selectedStrategy.coins || [])[0] || current.symbol),
+            symbol: isForex
+                ? normalizeFxSymbol((selectedStrategy.coins || [])[0] || current.symbol)
+                : normalizeSymbol((selectedStrategy.coins || [])[0] || current.symbol),
             maxTradesPerDay: selectedStrategy.maxTradesPerDay || 3,
             dailyDrawdownLimit: selectedStrategy.dailyDrawdownLimit ?? 50,
         }));
@@ -636,17 +697,23 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
             setStrategyId(run.strategyId);
         }
         const settings = run.settings || {};
-        setForm((current) => ({
-            ...current,
-            symbol: normalizeSymbol(run.symbol || current.symbol),
-            from: run.dateFrom ? toDateInput(run.dateFrom) : current.from,
-            to: run.dateTo ? toDateInput(run.dateTo) : current.to,
-            startBalance: settings.startBalance ?? current.startBalance,
-            feePct: settings.feeRate != null ? Number((Number(settings.feeRate) * 100).toFixed(4)) : current.feePct,
-            slippagePct: settings.slippageRate != null ? Number((Number(settings.slippageRate) * 100).toFixed(4)) : current.slippagePct,
-            maxTradesPerDay: settings.maxTradesPerDay ?? current.maxTradesPerDay,
-            dailyDrawdownLimit: settings.dailyDrawdownLimit ?? current.dailyDrawdownLimit,
-        }));
+        const runTf = normalizeTf(run.timeframe || settings.timeframe || '5m');
+        setTimeframe(runTf);
+        setForm((current) => {
+            const fxRun = settings.assetClass === 'forex' || run.venue === 'oanda';
+            return {
+                ...current,
+                symbol: fxRun ? normalizeFxSymbol(run.symbol || current.symbol) : normalizeSymbol(run.symbol || current.symbol),
+                from: run.dateFrom ? toDateInput(run.dateFrom) : current.from,
+                to: run.dateTo ? toDateInput(run.dateTo) : current.to,
+                startBalance: settings.startBalance ?? current.startBalance,
+                feePct: settings.feeRate != null ? Number((Number(settings.feeRate) * 100).toFixed(4)) : current.feePct,
+                slippagePct: settings.slippageRate != null ? Number((Number(settings.slippageRate) * 100).toFixed(4)) : current.slippagePct,
+                spreadPips: settings.spreadPips != null ? settings.spreadPips : current.spreadPips,
+                maxTradesPerDay: settings.maxTradesPerDay ?? current.maxTradesPerDay,
+                dailyDrawdownLimit: settings.dailyDrawdownLimit ?? current.dailyDrawdownLimit,
+            };
+        });
     }, [strategyId]);
 
     useEffect(() => {
@@ -706,13 +773,40 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
         };
     }, [activeRun?._id, activeRun?.status, loadRuns]);
 
+    const tfOptions = useMemo(
+        () => (isForex ? TIMEFRAMES.filter((tf) => tf !== '3m') : TIMEFRAMES),
+        [isForex],
+    );
     const symbolOptions = useMemo(() => {
-        const fromStrategy = (selectedStrategy?.coins || []).map(normalizeSymbol);
-        return [...new Set([...fromStrategy, ...FUTURES_UNIVERSE])].sort();
-    }, [selectedStrategy]);
+        let list;
+        if (isForex) {
+            const fromStrategy = (selectedStrategy?.coins || []).map(normalizeFxSymbol);
+            list = [...new Set([...fromStrategy, ...FOREX_BACKTEST_SYMBOLS])];
+        } else {
+            const fromStrategy = (selectedStrategy?.coins || []).map(normalizeSymbol);
+            list = [...new Set([...fromStrategy, ...FUTURES_UNIVERSE])].sort();
+        }
+        // A run opened from history can carry a symbol outside the default list
+        // (custom tickers). Keep it selectable instead of letting the <select>
+        // silently fall back to the first option.
+        const current = form.symbol;
+        return current && !list.includes(current) ? [current, ...list] : list;
+    }, [selectedStrategy, isForex, form.symbol]);
 
-    const runTimeframe = normalizeTf(selectedStrategy?.timeframe || '5m');
+    // The timeframe starts at the strategy's default but is a normal field of
+    // the run: the same rules can be tested on another timeframe.
+    const runTimeframe = tfOptions.includes(timeframe) ? timeframe : normalizeTf(selectedStrategy?.timeframe || '5m');
     const capDays = Math.max(1, Math.floor((20000 * TF_MINUTES[runTimeframe]) / 1440));
+    const strategyCoins = useMemo(() => {
+        const seen = new Set();
+        const out = [];
+        (selectedStrategy?.coins || []).forEach((coin) => {
+            const sym = isForex ? normalizeFxSymbol(coin) : normalizeSymbol(coin);
+            if (sym && !seen.has(sym)) { seen.add(sym); out.push(sym); }
+        });
+        return out;
+    }, [selectedStrategy, isForex]);
+    const runSymbol = isForex ? normalizeFxSymbol(form.symbol) : normalizeSymbol(form.symbol);
 
     function update(field, value) {
         setForm((current) => ({ ...current, [field]: value }));
@@ -721,25 +815,60 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
     async function handleRun(event) {
         event.preventDefault();
         setError('');
-        if (!strategyId) {
+        if (!strategyId || !selectedStrategy) {
             setError('Choose a saved strategy first.');
             return;
         }
+        // The form is noValidate so these checks (and their styled message)
+        // always run — including "start date is after end date", which the
+        // browser used to block with a native tooltip before React saw it.
         if (!form.from || !form.to || form.to <= form.from) {
-            setError('Choose a valid date range.');
+            setError('Choose a valid date range — the start date must be on or before the end date.');
             return;
+        }
+        if (form.to > TODAY_ISO) {
+            setError('The end date cannot be in the future.');
+            return;
+        }
+        const balance = Number(form.startBalance);
+        if (form.startBalance === '' || !Number.isFinite(balance) || balance < 100) {
+            setError('Starting balance must be at least 100.');
+            return;
+        }
+        if (balance > 10000000) {
+            setError('Starting balance cannot be more than 10,000,000.');
+            return;
+        }
+        if (!isForex) {
+            const fee = Number(form.feePct);
+            const slip = Number(form.slippagePct);
+            if (form.feePct === '' || !Number.isFinite(fee) || fee < 0 || fee > 2) {
+                setError('Fee must be between 0 and 2% per side.');
+                return;
+            }
+            if (form.slippagePct === '' || !Number.isFinite(slip) || slip < 0 || slip > 2) {
+                setError('Slippage must be between 0 and 2% per side.');
+                return;
+            }
+        } else if (form.spreadPips !== '') {
+            const spread = Number(form.spreadPips);
+            if (!Number.isFinite(spread) || spread < 0 || spread > 1000) {
+                setError('Spread must be between 0 and 1000 pips.');
+                return;
+            }
         }
         setSubmitting(true);
         try {
             const payload = {
                 strategyId,
-                symbol: normalizeSymbol(form.symbol),
+                symbol: runSymbol,
                 timeframe: runTimeframe,
                 from: `${form.from}T00:00:00.000Z`,
                 to: `${form.to}T23:59:59.999Z`,
-                startBalance: Number(form.startBalance),
-                feeRate: Number((Number(form.feePct) / 100).toFixed(6)),
-                slippageRate: Number((Number(form.slippagePct) / 100).toFixed(6)),
+                startBalance: balance,
+                feeRate: isForex ? 0 : Number((Number(form.feePct) / 100).toFixed(6)),
+                slippageRate: isForex ? 0 : Number((Number(form.slippagePct) / 100).toFixed(6)),
+                spreadPips: isForex ? Math.max(0, Number(form.spreadPips) || 0) : undefined,
                 maxTradesPerDay: Number(form.maxTradesPerDay),
                 dailyDrawdownLimit: Number(form.dailyDrawdownLimit),
             };
@@ -879,6 +1008,15 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
 
             {strategiesLoading ? (
                 <div className="sbt-empty"><i className="fa-solid fa-circle-notch fa-spin" /><strong>Loading strategies…</strong></div>
+            ) : strategiesError ? (
+                <div className="sbt-empty sbt-empty-large sbt-error-state" role="alert">
+                    <i className="fa-solid fa-triangle-exclamation" />
+                    <strong>Couldn’t load your strategies</strong>
+                    <p>{strategiesError} Your saved strategies are untouched — this is only a loading problem.</p>
+                    <button type="button" className="btn btn-secondary" onClick={() => setStrategiesTick((n) => n + 1)}>
+                        <i className="fa-solid fa-rotate-right" /> Try again
+                    </button>
+                </div>
             ) : !strategies.length ? (
                 <div className="sbt-empty sbt-empty-large">
                     <i className="fa-solid fa-diagram-project" />
@@ -889,7 +1027,7 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
             ) : (
                 <>
                     <div className="sbt-layout">
-                        <form className="sbt-config" onSubmit={handleRun}>
+                        <form className="sbt-config" onSubmit={handleRun} noValidate>
                             <div className="sbt-config-head">
                                 <h2>Configuration</h2>
                                 <span>Saved strategy</span>
@@ -906,6 +1044,25 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
 
                             <RulesSummary strategy={selectedStrategy} />
 
+                            {strategyCoins.length > 1 && (
+                                <div className="sbt-coin-picks">
+                                    <span className="sbt-coin-picks-label" id="sbtCoinPicksLabel">Coins in this strategy — pick one to test</span>
+                                    <div className="sbt-coin-picks-row" role="group" aria-labelledby="sbtCoinPicksLabel">
+                                        {strategyCoins.map((sym) => (
+                                            <button
+                                                key={sym}
+                                                type="button"
+                                                className={`sbt-coin-chip${runSymbol === sym ? ' active' : ''}`}
+                                                aria-pressed={runSymbol === sym}
+                                                onClick={() => update('symbol', sym)}
+                                            >
+                                                {isForex ? sym.replace('_', '/') : sym.replace('USDT', '')}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
                             <div className="sbt-grid">
                                 <label className="field">
                                     <span className="field-label">Symbol</span>
@@ -914,8 +1071,15 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
                                     </select>
                                 </label>
                                 <label className="field">
-                                    <span className="field-label">Starting balance</span>
-                                    <input className="input input-mono" type="number" min="100" step="any" value={form.startBalance} onChange={(event) => update('startBalance', event.target.value)} />
+                                    <span className="field-label">Timeframe</span>
+                                    <select
+                                        className="select"
+                                        value={runTimeframe}
+                                        onChange={(event) => setTimeframe(event.target.value)}
+                                        aria-label="Backtest timeframe"
+                                    >
+                                        {tfOptions.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
+                                    </select>
                                 </label>
                                 <label className="field">
                                     <span className="field-label">From</span>
@@ -926,13 +1090,26 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
                                     <input className="input" type="date" value={form.to} max={TODAY_ISO} onChange={(event) => update('to', event.target.value)} />
                                 </label>
                                 <label className="field">
-                                    <span className="field-label">Fee (% per side)</span>
-                                    <input className="input input-mono" type="number" min="0" max="2" step="any" value={form.feePct} onChange={(event) => update('feePct', event.target.value)} />
+                                    <span className="field-label">Starting balance</span>
+                                    <input className="input input-mono" type="number" min="100" max="10000000" step="any" value={form.startBalance} onChange={(event) => update('startBalance', event.target.value)} />
                                 </label>
-                                <label className="field">
-                                    <span className="field-label">Slippage (% per side)</span>
-                                    <input className="input input-mono" type="number" min="0" max="2" step="any" value={form.slippagePct} onChange={(event) => update('slippagePct', event.target.value)} />
-                                </label>
+                                {isForex ? (
+                                    <label className="field">
+                                        <span className="field-label">Spread (pips)</span>
+                                        <input className="input input-mono" type="number" min="0" max="1000" step="0.1" value={form.spreadPips} onChange={(event) => update('spreadPips', event.target.value)} />
+                                    </label>
+                                ) : (
+                                    <>
+                                        <label className="field">
+                                            <span className="field-label">Fee (% per side)</span>
+                                            <input className="input input-mono" type="number" min="0" max="2" step="any" value={form.feePct} onChange={(event) => update('feePct', event.target.value)} />
+                                        </label>
+                                        <label className="field">
+                                            <span className="field-label">Slippage (% per side)</span>
+                                            <input className="input input-mono" type="number" min="0" max="2" step="any" value={form.slippagePct} onChange={(event) => update('slippagePct', event.target.value)} />
+                                        </label>
+                                    </>
+                                )}
                             </div>
 
                             <details className="sbt-advanced">
@@ -960,7 +1137,11 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
                             <button className="btn btn-primary sbt-run-btn" type="submit" disabled={submitting || !selectedStrategy}>
                                 {submitting ? <><i className="fa-solid fa-circle-notch fa-spin" /> Starting…</> : <><i className="fa-solid fa-play" /> Run backtest</>}
                             </button>
-                            <p className="sbt-hint">Simulated results only. Historical data comes from Binance USDT-M futures.</p>
+                            <p className="sbt-hint">
+                                {isForex
+                                    ? 'Simulated results only. Historical forex candles from Yahoo Finance with spread-based fills (buy at ask, sell at bid) and session gaps preserved. Intraday data covers roughly the last 60 days.'
+                                    : 'Simulated results only. Historical data comes from Binance USDT-M futures.'}
+                            </p>
                         </form>
 
                         <section className="sbt-results">
@@ -971,6 +1152,8 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
                     <RunHistory
                         runs={runs}
                         loading={runsLoading}
+                        error={runsError}
+                        onRetry={loadRuns}
                         onOpen={openRun}
                         onDelete={deleteRun}
                         activeId={activeRun?._id}

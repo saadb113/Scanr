@@ -12,6 +12,7 @@ const RED = 'var(--accent-red)';
 const AMBER = 'var(--accent-amber)';
 
 function baseOf(sym) { return (sym || '').replace('USDT', ''); }
+const fmtAmount = (n) => Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 function toFullSymbol(text) {
   const up = (text || '').trim().toUpperCase();
   if (!up) return '';
@@ -38,7 +39,8 @@ export default function OrderForm({
   creds,
   exchange = 'bybit',
   binanceConnected = false,
-  binanceTestnet = true,
+  binanceTestnet = false,
+  demo = false,
   clockOffset,
   qtyModes = ['cost'],
   showAutopilotToggle = true,
@@ -177,11 +179,11 @@ export default function OrderForm({
   // ── Wallet balance (for display + risk-mode sizing) ─────────────────────
   useEffect(() => {
     if (isBinance) {
-      if (!binanceConnected) return undefined;
+      if (!binanceConnected && !demo) return undefined;
       let cancelled = false;
       async function loadBinanceBalance() {
         try {
-          const data = await api.get(`/api/binance/terminal/assets?market=${category === 'spot' ? 'spot' : 'futures'}`);
+          const data = await api.get(`${demo ? '/api/demo/terminal/assets' : '/api/binance/terminal/assets'}?market=${category === 'spot' ? 'spot' : 'futures'}`);
           if (cancelled) return;
           const bucket = category === 'spot' ? (data?.spot || data) : (data?.futures || data);
           setBalance({
@@ -212,7 +214,7 @@ export default function OrderForm({
     const id = setInterval(loadBalance, 15000);
     return () => { cancelled = true; clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, isBinance, binanceConnected, category]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, isBinance, binanceConnected, demo, category]);
 
   function getEffectiveEntry() {
     const typed = parseFloat(entry);
@@ -321,7 +323,7 @@ export default function OrderForm({
     const rawSymbol = enableSymbolSearch ? (toFullSymbol(symbolText)) : symbol;
     if (!rawSymbol) return showMsg('✗ Enter a symbol', RED);
     if (isBinance) {
-      if (!binanceConnected) return showMsg('✗ Connect Binance in Settings → Integrations', RED);
+      if (!binanceConnected && !demo) return showMsg('✗ Connect Binance in Settings → Integrations', RED);
     } else if (!creds?.apiKey || !creds?.apiSecret) {
       return showMsg('✗ Add Bybit API credentials in Settings → Bybit', RED);
     }
@@ -369,7 +371,7 @@ export default function OrderForm({
             setPlacing(false);
             return;
           }
-          const result = await api.post('/api/binance/terminal/order', {
+          const result = await api.post(demo ? '/api/demo/terminal/order' : '/api/binance/terminal/order', {
             symbol: rawSymbol,
             side: dir,
             orderType,
@@ -377,8 +379,8 @@ export default function OrderForm({
             price: orderType === 'Limit' ? limitEntry : undefined,
             market: 'spot',
           });
-          if (!result?.ok) throw new Error(result?.error || 'Binance spot order failed');
-          showMsg(`✓ Spot order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
+          if (!result?.ok) throw new Error(result?.error || `${demo ? 'Demo' : 'Binance'} spot order failed`);
+          showMsg(`✓ ${demo ? 'Demo' : ''} Spot order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
           if (notifyDiscordOnOrder) {
             api.post('/api/discord/notify/order', {
               symbol: rawSymbol, side: dir, orderType,
@@ -401,7 +403,7 @@ export default function OrderForm({
           setPlacing(false);
           return;
         }
-        const result = await api.post('/api/binance/terminal/order', {
+        const result = await api.post(demo ? '/api/demo/terminal/order' : '/api/binance/terminal/order', {
           symbol: rawSymbol,
           side: dir,
           orderType,
@@ -412,8 +414,8 @@ export default function OrderForm({
           leverage: lev,
           marginMode,
         });
-        if (!result?.ok) throw new Error(result?.error || 'Binance order failed');
-        showMsg(`✓ Order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
+        if (!result?.ok) throw new Error(result?.error || `${demo ? 'Demo' : 'Binance'} order failed`);
+        showMsg(`✓ ${demo ? 'Demo' : ''} Order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
         if (notifyDiscordOnOrder) {
           api.post('/api/discord/notify/order', {
             symbol: rawSymbol, side: dir, orderType,
@@ -579,8 +581,8 @@ export default function OrderForm({
       </div>
 
       <div className="trd-avail-row">
-        <span>Available {(isBinance ? binanceConnected : creds?.apiKey) && <span className="trd-live-badge">● {isBinance ? (binanceTestnet ? 'DEMO' : 'LIVE') : (creds.env === 'testnet' ? 'DEMO' : 'LIVE')}</span>}</span>
-        <span>{balance.available != null ? `$${balance.available.toFixed(2)}` : '—'} USDT</span>
+        <span>Available {(isBinance ? (binanceConnected || demo) : creds?.apiKey) && <span className="trd-live-badge">● {demo ? 'DEMO' : (isBinance ? (binanceTestnet ? 'DEMO' : 'LIVE') : (creds.env === 'testnet' ? 'DEMO' : 'LIVE'))}</span>}</span>
+        <span>{balance.available != null ? `$${fmtAmount(balance.available)}` : '—'} USDT</span>
       </div>
 
       <div className="trd-ot-row">
@@ -624,7 +626,7 @@ export default function OrderForm({
         {qtyMode === 'qty' && <input className="trd-input" type="number" step="any" placeholder="Enter contracts" value={qtyRaw} onChange={(e) => setQtyRaw(e.target.value)} />}
         {qtyMode === 'risk' && (
           <div className="trd-lev-row">
-            <input type="range" className="trd-slider" min="0.25" max="10" step="0.25" value={riskPct} onChange={(e) => setRiskPct(+e.target.value)} />
+            <input type="range" className="trd-slider" min="0.25" max="10" step="0.25" value={riskPct} aria-label="Risk percent of equity" onChange={(e) => setRiskPct(+e.target.value)} />
             <span className="trd-lev-badge">{riskPct}%</span>
           </div>
         )}
@@ -641,8 +643,8 @@ export default function OrderForm({
             <span className="trd-maxlev-label">Max: {symInfo.maxLev}x</span>
           </div>
           <div className="trd-lev-row">
-            <input type="range" className="trd-slider" min="1" max={symInfo.maxLev} value={lev} onChange={(e) => setLev(+e.target.value)} />
-            <input type="number" className="trd-lev-badge" min="1" max={symInfo.maxLev} value={lev} onChange={(e) => setLev(Math.max(1, Math.min(+e.target.value || 1, symInfo.maxLev)))} />
+            <input type="range" className="trd-slider" min="1" max={symInfo.maxLev} value={lev} aria-label="Leverage" onChange={(e) => setLev(+e.target.value)} />
+            <input type="number" className="trd-lev-badge" min="1" max={symInfo.maxLev} value={lev} aria-label="Leverage multiplier" onChange={(e) => setLev(Math.max(1, Math.min(+e.target.value || 1, symInfo.maxLev)))} />
             <span style={{ color: 'var(--accent-amber)', fontWeight: 700 }}>×</span>
           </div>
         </div>
@@ -719,12 +721,12 @@ export default function OrderForm({
       )}
 
       <div className="trd-summary">
-        <div className="trd-sum-row"><span>Cost</span><span>{summary.posVal != null ? `$${summary.posVal.toFixed(2)}` : '—'}</span></div>
+        <div className="trd-sum-row"><span>Cost</span><span>{summary.posVal != null ? `$${fmtAmount(summary.posVal)}` : '—'}</span></div>
         {!isSpot && (
-          <div className="trd-sum-row"><span>Margin Required</span><span>{summary.marginReq != null ? `$${summary.marginReq.toFixed(2)}` : '—'}</span></div>
+          <div className="trd-sum-row"><span>Margin Required</span><span>{summary.marginReq != null ? `$${fmtAmount(summary.marginReq)}` : '—'}</span></div>
         )}
-        <div className="trd-sum-row"><span>Est. Max Loss</span><span style={{ color: RED }}>{summary.maxLoss != null ? `-$${summary.maxLoss.toFixed(2)}` : '—'}</span></div>
-        <div className="trd-sum-row"><span>Est. Profit</span><span style={{ color: GREEN }}>{summary.profit != null ? `+$${summary.profit.toFixed(2)}` : '—'}</span></div>
+        <div className="trd-sum-row"><span>Est. Max Loss</span><span style={{ color: RED }}>{summary.maxLoss != null ? `-$${fmtAmount(summary.maxLoss)}` : '—'}</span></div>
+        <div className="trd-sum-row"><span>Est. Profit</span><span style={{ color: GREEN }}>{summary.profit != null ? `+$${fmtAmount(summary.profit)}` : '—'}</span></div>
         <div className="trd-sum-row"><span>R : R</span><span>{summary.rr}</span></div>
       </div>
 

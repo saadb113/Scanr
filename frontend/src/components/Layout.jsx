@@ -2,25 +2,33 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api/client';
+import NotificationBell from './NotificationBell';
+import Brand from './Brand';
 import './AppShell.css';
 
-// v5 floating navigation. Primary tabs mirror the design; every existing
-// destination (Bots, Challenges, Settings, Admin) lives in the More panel or
-// the profile menu, so no feature loses its door.
+// Header navigation ordered by daily value for a Scanr trader:
+//   Overview  -> where am I (account, P&L, garage)
+//   Scanner   -> what is moving (the core Scanr workflow)
+//   Terminal  -> act on it (chart, ticket, positions)
+//   Strategies-> plan / build / validate the edge
+//   Bots      -> put the edge to work automatically
+// Everything supporting sits in More, then Settings last.
 const PRIMARY_LINKS = [
-  { to: '/dashboard', label: 'Overview' },
-  { to: '/scanner', label: 'Scanner' },
-  { to: '/strategies', label: 'Strategies' },
-  { to: '/backtest', label: 'Backtest' },
-  { to: '/terminal', label: 'Terminal' },
+  { to: '/dashboard', label: 'Overview', icon: 'fa-gauge' },
+  { to: '/scanner', label: 'Scanner', icon: 'fa-magnifying-glass-chart' },
+  { to: '/terminal', label: 'Terminal', icon: 'fa-bolt' },
+  { to: '/strategies', label: 'Strategies', icon: 'fa-diagram-project' },
+  { to: '/bots', label: 'Bots', icon: 'fa-robot' },
 ];
 
 const MORE_LINKS = [
   { to: '/copilot', label: 'Scanr Copilot', icon: 'fa-wand-magic-sparkles' },
-  { to: '/indicators', label: 'Indicator Builder', icon: 'fa-chart-line' },
-  { to: '/economic-calendar', label: 'Economic Calendar', icon: 'fa-calendar-days' },
-  { to: '/bots', label: 'Bots', icon: 'fa-robot' },
+  { to: '/chat', label: 'Community', icon: 'fa-comments' },
+  { to: '/backtest', label: 'Backtest', icon: 'fa-clock-rotate-left' },
   { to: '/journal', label: 'Journal', icon: 'fa-book-open' },
+  { to: '/economic-calendar', label: 'Economic Calendar', icon: 'fa-calendar-days' },
+  { to: '/indicators', label: 'Indicator Builder', icon: 'fa-chart-line' },
+  { to: '/referrals', label: 'Refer & Earn', icon: 'fa-user-plus' },
   { to: '/challenge', label: 'Challenges', icon: 'fa-trophy' },
   { to: '/settings', label: 'Settings', icon: 'fa-gear' },
 ];
@@ -31,29 +39,38 @@ const PALETTE_ACTIONS = [
   { label: 'Ask Scanr Copilot', icon: 'fa-wand-magic-sparkles', to: '/copilot' },
   { label: 'Build a strategy', icon: 'fa-diagram-project', to: '/strategy' },
   { label: 'Build an indicator', icon: 'fa-chart-line', to: '/indicators' },
-  { label: 'Economic Calendar', icon: 'fa-calendar-days', to: '/economic-calendar' },
   { label: 'Backtest a strategy', icon: 'fa-clock-rotate-left', to: '/backtest' },
 ];
 
-const ALL_LINKS = [
-  ...PRIMARY_LINKS.map((l, i) => ({ ...l, icon: ['fa-gauge', 'fa-magnifying-glass-chart', 'fa-diagram-project', 'fa-clock-rotate-left', 'fa-bolt'][i] })),
-  ...MORE_LINKS,
-];
+// When a query matches several markets, the ones traders look for most come
+// first (matching the Scanner's default board / the usual FX majors).
+const MARKET_STARTERS = {
+  crypto: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'LTCUSDT', 'SUIUSDT', 'PEPEUSDT'],
+  forex: ['EUR_USD', 'GBP_USD', 'USD_JPY', 'AUD_USD', 'USD_CAD', 'USD_CHF', 'NZD_USD', 'EUR_JPY', 'GBP_JPY', 'XAU_USD'],
+};
+
+const ALL_LINKS = [...PRIMARY_LINKS, ...MORE_LINKS];
+
+// Each nav item is active only on its own page (plus known aliases that render
+// the very same page). The Copilot is its own destination — it must never light
+// up Strategies, and the builder at /strategy is not the Strategies hub.
+const ROUTE_ALIASES = {
+  '/copilot': ['/copilot', '/strategy-ai'],
+  '/indicators': ['/indicators', '/indicator-builder'],
+};
 
 function isRouteActive(pathname, to) {
-  if (to === '/strategy') return pathname === '/strategy';
-  if (to === '/strategies') {
-    return pathname === '/strategies' || pathname === '/strategy-ai' || pathname === '/copilot';
-  }
-  return pathname === to || pathname.startsWith(`${to}/`);
+  const path = String(pathname || '').replace(/\/+$/, '') || '/';
+  const accepted = ROUTE_ALIASES[to] || [to];
+  return accepted.some((base) => path === base || path.startsWith(`${base}/`));
 }
 
 export default function Layout({ children }) {
-  const { user, logout } = useAuth();
+  const { user, logout, activeMode, setActiveMode } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [appName, setAppName] = useState('scanr');
+  const [appName, setAppName] = useState('Scanr');
   const [clockText, setClockText] = useState('');
   const [theme, setTheme] = useState(() => {
     try { return localStorage.getItem('scanr-theme') === 'light' ? 'light' : 'dark'; } catch { return 'dark'; }
@@ -65,6 +82,7 @@ export default function Layout({ children }) {
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [routeLoading, setRouteLoading] = useState(false);
+  const [paletteCoins, setPaletteCoins] = useState([]);
 
   const clockTimezoneRef = useRef('America/New_York');
   const ddRef = useRef(null);
@@ -72,6 +90,8 @@ export default function Layout({ children }) {
   const paletteInputRef = useRef(null);
   const routeTimerRef = useRef(null);
   const firstRouteRef = useRef(true);
+  const coinsCacheRef = useRef({});
+  const marketMode = activeMode === 'forex' ? 'forex' : 'crypto';
 
   const updateClock = useCallback(() => {
     const parts = new Intl.DateTimeFormat('en-US', {
@@ -109,6 +129,19 @@ export default function Layout({ children }) {
   const toggleTheme = useCallback(() => {
     setTheme((t) => (t === 'light' ? 'dark' : 'light'));
   }, []);
+
+  const toggleMode = useCallback(async () => {
+    const next = activeMode === 'forex' ? 'crypto' : 'forex';
+    try {
+      await setActiveMode(next);
+    } catch (_) {
+      // If saving fails, leave the user in the current mode.
+      return;
+    }
+    // Reload into the dashboard so every page refetches against the new
+    // market (crypto/Binance or forex/OANDA) with no stale state.
+    window.location.assign('/dashboard');
+  }, [activeMode, setActiveMode]);
 
   useEffect(() => {
     function onDocClick(e) {
@@ -164,6 +197,35 @@ export default function Layout({ children }) {
     setTimeout(() => paletteInputRef.current?.focus(), 20);
   }, [paletteOpen]);
 
+  // The palette searches the same markets the app is currently in: crypto
+  // pairs (Binance) in Crypto mode, forex pairs + metals (OANDA) in Forex mode.
+  // Fetched once per mode and cached for the session.
+  useEffect(() => {
+    const cached = coinsCacheRef.current[marketMode];
+    if (cached) { setPaletteCoins(cached); return undefined; }
+    setPaletteCoins([]);
+    let cancelled = false;
+    api.get(`/api/instruments?assetClass=${marketMode}`)
+      .then((d) => {
+        const starters = MARKET_STARTERS[marketMode] || [];
+        const list = (Array.isArray(d?.instruments) ? d.instruments : [])
+          .filter((i) => i && i.symbol)
+          .map((i) => {
+            const display = i.displaySymbol || i.symbol;
+            return {
+              symbol: i.symbol,
+              label: display,
+              key: String(display).toLowerCase().replace(/[^a-z0-9]/g, ''),
+              rank: starters.indexOf(i.symbol),
+            };
+          });
+        coinsCacheRef.current[marketMode] = list;
+        if (!cancelled) setPaletteCoins(list);
+      })
+      .catch(() => { if (!cancelled) setPaletteCoins([]); });
+    return () => { cancelled = true; };
+  }, [marketMode]);
+
   async function handleSignOut() {
     setDropdownOpen(false);
     try {
@@ -179,13 +241,33 @@ export default function Layout({ children }) {
     navigate('/settings');
   }
 
-  const upgradeVisible = user && user.role !== 'admin' && user.accountTier !== 'premium';
   const paletteItems = useMemo(() => {
-    const q = paletteQuery.trim().toLowerCase();
+    const raw = paletteQuery.trim().toLowerCase();
+    const q = raw.replace(/[^a-z0-9]/g, '');
     const links = ALL_LINKS.map((l) => ({ ...l, kind: 'page' }));
     const actions = PALETTE_ACTIONS.map((a) => ({ ...a, kind: 'action' }));
-    return [...links, ...actions].filter((i) => !q || i.label.toLowerCase().includes(q) || i.to?.includes(q));
-  }, [paletteQuery]);
+    const pages = [...links, ...actions].filter((i) => !raw || i.label.toLowerCase().includes(raw) || i.to?.includes(raw));
+    const coins = raw && q
+      ? paletteCoins
+          .filter((c) => c.key.includes(q) || c.symbol.toLowerCase().includes(q))
+          .sort((a, b) => (
+            (a.key.startsWith(q) ? 0 : 1) - (b.key.startsWith(q) ? 0 : 1)
+            || (a.rank < 0 ? 999 : a.rank) - (b.rank < 0 ? 999 : b.rank)
+            || a.key.length - b.key.length
+            || a.key.localeCompare(b.key)
+          ))
+          .slice(0, 8)
+          .map((c) => ({
+            kind: 'coin',
+            label: c.label,
+            symbol: c.symbol,
+            icon: marketMode === 'forex' ? 'fa-money-bill-transfer' : 'fa-coins',
+            tag: marketMode === 'forex' ? 'Forex' : 'Crypto',
+            to: `/terminal?symbol=${encodeURIComponent(c.symbol)}`,
+          }))
+      : [];
+    return [...coins, ...pages];
+  }, [paletteQuery, paletteCoins, marketMode]);
 
   function runPalette(item) {
     if (!item) return;
@@ -207,16 +289,18 @@ export default function Layout({ children }) {
     }
   }
 
-  const initials = (user?.firstName || user?.name || user?.email || 'SA').slice(0, 2).toUpperCase();
+  // The More button reflects the current page when that page lives in the More menu.
+  const moreActive = MORE_LINKS.some((link) => isRouteActive(location.pathname, link.to));
+  const shownName = user?.displayName || user?.firstName || user?.name || 'Trader';
+  const initials = (user?.displayName || user?.firstName || user?.name || user?.email || 'SA').slice(0, 2).toUpperCase();
   const routeLabel = ALL_LINKS.find((link) => isRouteActive(location.pathname, link.to))?.label || 'workspace';
 
   return (
-    <div className="v5-app">
+    <div className={`v5-app${location.pathname === '/chat' ? ' v5-app-fill' : ''}`}>
       <header className="v5-nav-wrap">
         <div className="v5-nav">
-          <NavLink to="/dashboard" className="v5-brand" aria-label="Dashboard">
-            <span className="v5-mark">S</span>
-            <span className="v5-word">{appName}</span>
+          <NavLink to="/dashboard" className="v5-brand" aria-label={`${appName} dashboard`}>
+            <Brand name={appName} />
           </NavLink>
 
           <nav className="v5-tabs" aria-label="Primary">
@@ -232,7 +316,7 @@ export default function Layout({ children }) {
             <div className="v5-more" ref={moreRef}>
               <button
                 type="button"
-                className={`v5-tab v5-more-btn${moreOpen ? ' active' : ''}`}
+                className={`v5-tab v5-more-btn${moreOpen || moreActive ? ' active' : ''}`}
                 onClick={(e) => { e.stopPropagation(); setMoreOpen((v) => !v); }}
                 aria-haspopup="menu"
                 aria-expanded={moreOpen}
@@ -257,29 +341,38 @@ export default function Layout({ children }) {
             </div>
           </nav>
 
-          <button type="button" className="v5-search" onClick={() => setPaletteOpen(true)} aria-label="Search pages and actions">
+          <button type="button" className="v5-search" onClick={() => setPaletteOpen(true)} aria-label="Search coins, pages and actions">
             <i className="fa-solid fa-magnifying-glass" />
-            <span>Search markets, pages…</span>
+            <span>{marketMode === 'forex' ? 'Search forex pairs, pages…' : 'Search coins, pages…'}</span>
             <kbd>⌘K</kbd>
           </button>
 
           <div className="v5-actions">
-            <span className="v5-status"><i />LIVE</span>
+            <span className="v5-status"><i />{activeMode === 'forex' ? 'FX · OANDA' : 'LIVE'}</span>
+            <button
+              type="button"
+              className="v5-mode-switch"
+              role="switch"
+              aria-checked={activeMode === 'forex'}
+              aria-label="Market mode: Crypto or Forex"
+              title={`${activeMode === 'forex' ? 'Forex (OANDA)' : 'Crypto (Binance)'} — click to switch to ${activeMode === 'forex' ? 'Crypto' : 'Forex'}`}
+              onClick={toggleMode}
+            >
+              <span className="v5-mode-thumb" aria-hidden="true" />
+              <span className={`v5-mode-opt${activeMode === 'crypto' ? ' active' : ''}`}>Crypto</span>
+              <span className={`v5-mode-opt${activeMode === 'forex' ? ' active' : ''}`}>Forex</span>
+            </button>
+            <NotificationBell />
             <button type="button" className="v5-icon-btn" data-theme-toggle onClick={toggleTheme} aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'} title={theme === 'light' ? 'Dark theme' : 'Light theme'}>
               <i className={`fa-solid ${theme === 'light' ? 'fa-moon' : 'fa-sun'}`} />
             </button>
-            {upgradeVisible && (
-              <button className="v5-upgrade" type="button" onClick={() => window.showUpgradeModal?.({ forceAllBenefits: true })}>
-                <i className="fa-solid fa-rocket" /> Upgrade
-              </button>
-            )}
             <div className="v5-account" ref={ddRef}>
-              <button className="v5-avatar" type="button" aria-label="Account menu" onClick={(e) => { e.stopPropagation(); setDropdownOpen((v) => !v); }}>
+              <button className="v5-avatar" type="button" aria-label="Account menu" aria-haspopup="menu" aria-expanded={dropdownOpen} onClick={(e) => { e.stopPropagation(); setDropdownOpen((v) => !v); }}>
                 {user?.profilePicture ? <img src={user.profilePicture} alt="" /> : initials}
               </button>
               <div className={`v5-account-menu${dropdownOpen ? ' open' : ''}`}>
                 <div className="v5-account-head">
-                  <b>{user?.firstName || user?.name || 'Trader'}</b>
+                  <b>{shownName}</b>
                   <span>{user?.email || 'Signed in'}</span>
                   <em>{clockText}</em>
                 </div>
@@ -295,7 +388,7 @@ export default function Layout({ children }) {
                 </button>
               </div>
             </div>
-            <button type="button" className="v5-icon-btn v5-menu-btn" onClick={() => setMobileOpen((v) => !v)} aria-label="Open navigation">
+            <button type="button" className="v5-icon-btn v5-menu-btn" onClick={() => setMobileOpen((v) => !v)} aria-label={mobileOpen ? 'Close navigation' : 'Open navigation'} aria-expanded={mobileOpen}>
               <i className={`fa-solid ${mobileOpen ? 'fa-xmark' : 'fa-bars'}`} />
             </button>
           </div>
@@ -315,12 +408,12 @@ export default function Layout({ children }) {
         )}
       </header>
 
-      <main className="v5-main">{children}</main>
+      <main className={`v5-main${location.pathname === '/chat' ? ' v5-main-fill' : ''}`}>{children}</main>
 
       <div className={`v5-route-loader${routeLoading ? ' show' : ''}`} role="status" aria-live="polite" aria-hidden={!routeLoading}>
         <div className="v5-route-bar"><span /></div>
         <div className="v5-route-pill">
-          <span className="v5-route-mark">S</span>
+          <Brand name="Scanr" className="v5-route-mark" />
           <span>Loading {routeLabel}…</span>
           <span className="v5-route-dots" aria-hidden="true"><b /><b /><b /></span>
         </div>
@@ -334,7 +427,8 @@ export default function Layout({ children }) {
               <input
                 ref={paletteInputRef}
                 type="text"
-                placeholder="Search pages and actions…"
+                placeholder={marketMode === 'forex' ? 'Search forex pairs, pages and actions…' : 'Search coins, pages and actions…'}
+                aria-label="Search coins, pages and actions"
                 value={paletteQuery}
                 onChange={(e) => { setPaletteQuery(e.target.value); setPaletteIndex(0); }}
                 onKeyDown={onPaletteKey}
@@ -344,7 +438,7 @@ export default function Layout({ children }) {
             <div className="v5-palette-list">
               {paletteItems.length ? paletteItems.map((item, i) => (
                 <button
-                  key={`${item.label}-${item.to || item.action || i}`}
+                  key={`${item.kind}-${item.label}-${i}`}
                   type="button"
                   className={`v5-palette-item${i === paletteIndex ? ' active' : ''}`}
                   onMouseEnter={() => setPaletteIndex(i)}
@@ -352,7 +446,7 @@ export default function Layout({ children }) {
                 >
                   <i className={`fa-solid ${item.icon || 'fa-circle-half-stroke'}`} />
                   <span>{item.label}</span>
-                  <em>{item.kind === 'action' ? 'Action' : 'Page'}</em>
+                  <em>{item.tag || (item.kind === 'action' ? 'Action' : 'Page')}</em>
                 </button>
               )) : (
                 <div className="v5-palette-empty">No results</div>

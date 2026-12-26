@@ -117,7 +117,7 @@ export default function CoinDetail() {
               Trade {symBase}/USDT on Binance
             </div>
             <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55, color: 'var(--text-secondary)' }}>
-              Scanr now uses Binance only. Open the Terminal to place market or limit orders, set TP/SL and manage your Binance Demo or Live positions.
+              Open the Terminal to place market or limit orders, set TP/SL and manage your Binance Live or Scanr Demo positions.
             </p>
             <Link
               to={`/terminal?symbol=${symbol}`}
@@ -146,11 +146,6 @@ export default function CoinDetail() {
         <button type="button" className="cdet-ai-run-btn" disabled={ai.loading} onClick={runAI}>
           {ai.loading ? 'Analyzing…' : 'Analyze with AI'}
         </button>
-        {ai.usage && !ai.usage.isPremium && (
-          <div style={{ textAlign: 'center', fontSize: 11, marginTop: 6, color: Number(ai.usage.percentRemaining) <= 20 ? 'var(--accent-red)' : 'var(--text-muted)' }}>
-            {Math.max(0, Math.min(100, Number(ai.usage.percentRemaining) || 0))}% of daily AI left
-          </div>
-        )}
         <div className="cdet-ai-body">
           {!ai.result && !ai.loading && !ai.error && <div className="cdet-ai-placeholder">Select a timeframe and click Analyze</div>}
           {ai.loading && <div className="cdet-ai-placeholder">Fetching candle data…</div>}

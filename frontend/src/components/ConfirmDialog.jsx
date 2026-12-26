@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import useFocusTrap from '../utils/useFocusTrap';
 import './ConfirmDialog.css';
 
 // One styled confirm/notice dialog for the whole app. Native window.confirm
@@ -16,6 +17,10 @@ export function ConfirmProvider({ children }) {
   const [dialog, setDialog] = useState(null);
   const resolver = useRef(null);
   const confirmButtonRef = useRef(null);
+  const cardRef = useRef(null);
+  // Tab / Shift+Tab stay inside the confirm card; focus returns to the control
+  // that opened it when the dialog closes (unless that control is gone).
+  useFocusTrap(cardRef, Boolean(dialog));
 
   useEffect(() => {
     if (!dialog) return undefined;
@@ -72,7 +77,7 @@ export function ConfirmProvider({ children }) {
       {children}
       {dialog && (
         <div className={`cfd-overlay${dialog.alertOnly ? ' alert-only' : ''}`} onMouseDown={(event) => { if (event.target === event.currentTarget) close(false); }}>
-          <div className="cfd-card" role="dialog" aria-modal="true" aria-labelledby="cfd-title">
+          <div className="cfd-card" ref={cardRef} role="dialog" aria-modal="true" aria-labelledby="cfd-title">
             <div className={`cfd-icon ${dialog.tone}`}>
               <i className={`fa-solid ${dialog.tone === 'danger' ? 'fa-triangle-exclamation' : dialog.alertOnly ? 'fa-circle-info' : 'fa-circle-question'}`} aria-hidden="true" />
             </div>

@@ -42,10 +42,7 @@
   overflow: hidden;
   border-right: 1px solid var(--border-subtle);
   background:
-    radial-gradient(ellipse 62% 52% at 50% 68%, rgba(139, 124, 255, .22), transparent 70%),
-    radial-gradient(ellipse 42% 34% at 22% 28%, rgba(99, 230, 255, .12), transparent 70%),
-    radial-gradient(ellipse 44% 36% at 80% 22%, rgba(255, 110, 190, .08), transparent 70%),
-    #08070f;
+    #08090d;
   isolation: isolate;
 }
 .dash-garage-stage::before {
@@ -54,11 +51,10 @@
   inset: 0;
   pointer-events: none;
   background-image:
-    linear-gradient(rgba(255, 255, 255, .035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, .035) 1px, transparent 1px);
+    none;
   background-size: 52px 52px;
-  mask-image: radial-gradient(ellipse 68% 66% at 50% 54%, #000 8%, transparent 78%);
-  -webkit-mask-image: radial-gradient(ellipse 68% 66% at 50% 54%, #000 8%, transparent 78%);
+  mask-image: none;
+  -webkit-mask-image: none;
 }
 .dash-garage-canvas {
   position: relative;
@@ -82,7 +78,7 @@
   padding: 6px 9px;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(8, 7, 15, .62);
+  background: rgba(15, 23, 42, .62);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
@@ -106,7 +102,7 @@
 .dash-garage-swatch:hover { transform: scale(1.14); }
 .dash-garage-swatch.active {
   border-color: #fff;
-  box-shadow: 0 0 0 3px rgba(139, 124, 255, .4), 0 0 14px rgba(139, 124, 255, .55);
+  box-shadow: 0 0 0 3px rgba(43, 127, 255, .4), 0 0 14px rgba(43, 127, 255, .55);
 }
 .dash-garage-reset {
   position: absolute;
@@ -119,7 +115,7 @@
   padding: 7px 11px;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(8, 7, 15, .62);
+  background: rgba(15, 23, 42, .62);
   color: var(--text-secondary);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
@@ -141,7 +137,7 @@
   padding: 5px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(8, 7, 15, .62);
+  background: rgba(15, 23, 42, .62);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   color: var(--text-tertiary);
@@ -162,7 +158,7 @@
   align-items: center;
   justify-content: center;
   gap: 10px;
-  background: radial-gradient(ellipse 70% 70% at 50% 45%, rgba(12, 11, 22, .94), rgba(8, 7, 15, .99));
+  background: none;
   color: var(--text-secondary);
   transition: opacity .45s ease, visibility .45s ease;
 }
@@ -173,15 +169,15 @@
   display: grid;
   place-items: center;
   border-radius: 14px;
-  border: 1px solid rgba(139, 124, 255, .3);
-  background: linear-gradient(140deg, rgba(139, 124, 255, .22), rgba(99, 230, 255, .12));
-  color: var(--accent-200, #E4DEFF);
+  border: 1px solid rgba(43, 127, 255, .3);
+  background: rgba(43, 127, 255, .22);
+  color: var(--accent-200, #d6e7ff);
   font-size: 17px;
   animation: dashGaragePulse 1.8s ease-in-out infinite;
 }
 @keyframes dashGaragePulse {
-  0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(139, 124, 255, .25); }
-  50% { transform: scale(1.05); box-shadow: 0 0 0 12px rgba(139, 124, 255, 0); }
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(43, 127, 255, .25); }
+  50% { transform: scale(1.05); box-shadow: 0 0 0 12px rgba(43, 127, 255, 0); }
 }
 .dash-garage-loader strong { color: var(--text-primary); font: 600 13px var(--font-ui); }
 .dash-garage-loader small { color: var(--text-tertiary); font-size: 10.5px; }
@@ -197,7 +193,7 @@
   width: 0%;
   height: 100%;
   border-radius: 99px;
-  background: var(--grad, linear-gradient(115deg, #7A5CFF 0%, #4D8DFF 52%, #3FD9F0 100%));
+  background: var(--grad, #2b7fff);
   transition: width .2s ease;
 }
 .dash-garage-loader-bar > i.indeterminate {
@@ -238,7 +234,7 @@
   letter-spacing: -.02em;
 }
 .dash-garage-headline em {
-  color: var(--accent-200, #E4DEFF);
+  color: var(--accent-200, #d6e7ff);
   font-family: var(--font-serif);
   font-style: italic;
   font-weight: 400;
@@ -260,23 +256,9 @@
   height: 100%;
   width: 0%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #7A5CFF 0%, #4D8DFF 55%, #3FD9F0 100%);
-  box-shadow: 0 0 22px rgba(109, 141, 255, .55), inset 0 1px 0 rgba(255, 255, 255, .35);
+  background: #5598ff;
+  box-shadow: 0 0 22px rgba(43, 127, 255, .55), inset 0 1px 0 rgba(255, 255, 255, .35);
   transition: width 1.3s cubic-bezier(.22, .8, .28, 1);
-}
-.dash-garage-bar > i::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: linear-gradient(110deg, transparent 20%, rgba(255, 255, 255, .35) 45%, transparent 70%);
-  background-size: 220% 100%;
-  animation: dashGarageShine 2.8s linear infinite;
-  opacity: .65;
-}
-@keyframes dashGarageShine {
-  from { background-position: 180% 0; }
-  to { background-position: -80% 0; }
 }
 .dash-garage-meta {
   display: flex;

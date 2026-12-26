@@ -1,8 +1,10 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
-import PremiumGate from '../components/PremiumGate';
+import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
+import useFocusTrap from '../utils/useFocusTrap';
 import './Strategy.css';
 
 // Ported from public/js/strategy.js BLOCK_DEFS — the drag-and-drop block
@@ -84,12 +86,13 @@ const BLOCK_DEFS = {
   },
   BB: {
     label: 'Bollinger Band', icon: '🎯', category: 'INDICATORS', zones: ['conditions'],
-    defaults: { period: 20, condition: 'below_lower' },
+    defaults: { period: 20, mult: 2, condition: 'below_lower' },
     params: [
       { key: 'period', label: 'Period', type: 'number', min: 2, max: 200 },
+      { key: 'mult', label: 'Std-dev multiplier (σ)', type: 'number', min: 0.1, max: 20, step: 0.1 },
       { key: 'condition', label: 'Price', type: 'select', options: ['above_upper', 'below_lower'] },
     ],
-    summary: (p) => `Price ${p.condition.replace('_', ' ')} BB(${p.period})`,
+    summary: (p) => `Price ${p.condition.replace('_', ' ')} BB(${p.period}${Number(p.mult) && Number(p.mult) !== 2 ? `, ${p.mult}σ` : ''})`,
   },
   DONCHIAN: {
     label: 'Donchian Breakout', icon: '📐', category: 'INDICATORS', zones: ['filters', 'conditions'],
@@ -343,9 +346,14 @@ const BLOCK_DEFS = {
       leverage: 1,
       stopMode: 'pnl',
       slPnl: 50,
+      slPct: 1,
       atrPeriod: 20,
       atrMult: 2,
+      tpMode: 'pnl',
       tpPnl: 100,
+      tpRr: 2,
+      tpAtrMult: 2,
+      timeExitBars: 0,
     },
     params: [
       {
@@ -361,16 +369,17 @@ const BLOCK_DEFS = {
         options: [
           { value: 'pct_capital', label: '% of equity (margin)' },
           { value: 'fixed_usdt', label: 'Fixed USDT (margin)' },
+          { value: 'risk_pct', label: 'Risk % of equity (via stop distance)' },
         ],
       },
       {
         key: 'sizeValue',
-        label: 'Position size',
+        label: 'Position size / Risk %',
         type: 'number',
         min: 0.01,
         max: 10000000,
         step: 0.01,
-        help: 'Margin committed to the trade. Notional = margin × leverage.',
+        help: 'Margin committed to the trade, or equity % risked when Risk % mode is selected (capped by leverage × equity). Notional = margin × leverage.',
       },
       {
         key: 'leverage',
@@ -388,8 +397,9 @@ const BLOCK_DEFS = {
         options: [
           { value: 'pnl', label: 'Fixed USDT loss (PnL)' },
           { value: 'atr', label: 'ATR multiple (volatility)' },
+          { value: 'percent', label: '% from entry price' },
         ],
-        help: 'ATR mode widens the stop when volatility rises — the classic trend-following stop.',
+        help: 'ATR mode widens the stop when volatility rises; % mode sets a fixed price distance; Risk % sizing uses % or ATR stop distance.',
       },
       {
         key: 'slPnl',
@@ -398,7 +408,16 @@ const BLOCK_DEFS = {
         min: 0,
         max: 10000000,
         step: 0.01,
-        help: 'Used with the fixed USDT mode. USDT loss at the stop (before fees). Price distance = SL ÷ position size; e.g. $50 on a $50,000 position is 0.10%.',
+        help: 'Used with the fixed USDT loss mode. USDT loss at the stop (before fees).',
+      },
+      {
+        key: 'slPct',
+        label: 'Stop distance % from entry',
+        type: 'number',
+        min: 0.01,
+        max: 50,
+        step: 0.01,
+        help: 'Used by the % stop mode, and by Risk % sizing when stop mode is fixed PnL or %.',
       },
       {
         key: 'atrPeriod',
@@ -418,29 +437,191 @@ const BLOCK_DEFS = {
         help: 'Stop distance = ATR × this multiple. 2×ATR is standard for daily breakouts.',
       },
       {
+        key: 'tpMode',
+        label: 'Take profit mode',
+        type: 'select',
+        options: [
+          { value: 'pnl', label: 'Fixed USDT profit (PnL)' },
+          { value: 'rr', label: 'Risk : Reward multiple of SL' },
+          { value: 'atr', label: 'ATR multiple' },
+        ],
+        help: 'RR mode places TP at SL distance × multiple; ATR mode uses ATR × multiple.',
+      },
+      {
         key: 'tpPnl',
         label: 'Take profit (PnL, USDT)',
         type: 'number',
         min: 0,
         max: 10000000,
         step: 0.01,
-        help: 'USDT profit at the target (before fees). Price distance = TP ÷ position size. 0 disables the target.',
+        help: 'Used with fixed USDT profit mode. USDT profit at the target (before fees). 0 disables the target.',
+      },
+      {
+        key: 'tpRr',
+        label: 'Risk : Reward multiple',
+        type: 'number',
+        min: 0.1,
+        max: 100,
+        step: 0.1,
+        help: 'Used with RR mode. Example: 2 = take profit is twice the stop-loss distance.',
+      },
+      {
+        key: 'tpAtrMult',
+        label: 'Take profit ATR multiple',
+        type: 'number',
+        min: 0.1,
+        max: 20,
+        step: 0.1,
+        help: 'Used with ATR take-profit mode. Target distance = ATR × multiple.',
+      },
+      {
+        key: 'timeExitBars',
+        label: 'Exit after N bars (0 = off)',
+        type: 'number',
+        min: 0,
+        max: 10000,
+        step: 1,
+        help: 'Closes the position after holding this many candles on the strategy primary timeframe.',
       },
     ],
     summary: (p) => {
       const dir = p.direction === 'short' ? 'SHORT' : 'LONG';
-      const size = `${p.sizeValue ?? 0}${p.sizeType === 'fixed_usdt' ? ' USDT' : '%'}`;
+      const size = p.sizeType === 'fixed_usdt'
+        ? `${p.sizeValue ?? 0} USDT`
+        : p.sizeType === 'risk_pct' ? `Risk ${p.sizeValue ?? 0}%` : `${p.sizeValue ?? 0}%`;
       const lev = Number(p.leverage) > 1 ? ` · ${p.leverage}x` : '';
       const atrStop = p.stopMode === 'atr';
+      const pctStop = p.stopMode === 'percent' || (p.sizeType === 'risk_pct' && !atrStop);
       const sl = atrStop
         ? `SL ${Number(p.atrMult) || 2}×ATR(${Number(p.atrPeriod) || 20})`
+        : pctStop ? `SL ${Number(p.slPct) || 1}%`
         : (Number(p.slPnl) > 0 ? `SL $${p.slPnl}` : 'SL —');
-      const tp = Number(p.tpPnl) > 0 ? `TP $${p.tpPnl}` : 'TP —';
+      const tpMode = p.tpMode || 'pnl';
+      const tp = tpMode === 'rr'
+        ? `TP ${Number(p.tpRr) || 2}R`
+        : tpMode === 'atr'
+          ? `TP ${Number(p.tpAtrMult) || 2}×ATR`
+          : (Number(p.tpPnl) > 0 ? `TP $${p.tpPnl}` : 'TP —');
+      const timeExit = Number(p.timeExitBars) > 0 ? ` · exit after ${p.timeExitBars} bars` : '';
       const stopPct = !atrStop && p.sizeType === 'fixed_usdt' && Number(p.sizeValue) > 0 && Number(p.leverage) > 0 && Number(p.slPnl) > 0
         ? (Number(p.slPnl) / (Number(p.sizeValue) * Number(p.leverage))) * 100
         : null;
-      return `${dir} · ${size}${lev} · ${sl} / ${tp}${stopPct != null ? ` · ${stopPct.toFixed(2)}% stop` : ''}`;
+      return `${dir} · ${size}${lev} · ${sl} / ${tp}${stopPct != null ? ` · ${stopPct.toFixed(2)}% stop` : ''}${timeExit}`;
     },
+  },
+  // ── SMC: Smart Money Concepts (stateful FVG / Order Block / structure) ──
+  SMC_FVG_PRICE: {
+    label: 'Price in FVG Zone', icon: '🟦', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', minGapMode: 'atr', minGap: 0.1, fillPct: 100 },
+    params: [
+      { key: 'direction', label: 'Zone direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish FVG (demand)' }, { value: 'bearish', label: 'Bearish FVG (supply)' }] },
+      { key: 'minGapMode', label: 'Measure min gap as', type: 'select', options: [{ value: 'atr', label: 'ATR multiple' }, { value: 'percent', label: '% of price' }] },
+      { key: 'minGap', label: 'Min gap size (0 = any)', type: 'number', min: 0, max: 50 },
+      { key: 'fillPct', label: 'Fill threshold %', type: 'number', min: 1, max: 100 },
+    ],
+    summary: (p) => `Price in ${p.direction === 'bearish' ? 'bearish' : 'bullish'} FVG zone`,
+  },
+  SMC_FVG_MITIGATED: {
+    label: 'FVG Zone Mitigated', icon: '🟦', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', minGapMode: 'atr', minGap: 0.1, fillPct: 100 },
+    params: [
+      { key: 'direction', label: 'Zone direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish FVG (demand)' }, { value: 'bearish', label: 'Bearish FVG (supply)' }] },
+      { key: 'minGapMode', label: 'Measure min gap as', type: 'select', options: [{ value: 'atr', label: 'ATR multiple' }, { value: 'percent', label: '% of price' }] },
+      { key: 'minGap', label: 'Min gap size (0 = any)', type: 'number', min: 0, max: 50 },
+      { key: 'fillPct', label: 'Fill threshold %', type: 'number', min: 1, max: 100 },
+    ],
+    summary: (p) => `${p.direction === 'bearish' ? 'Bearish' : 'Bullish'} FVG mitigated`,
+  },
+  SMC_FVG_COUNT: {
+    label: 'Active FVG Zones', icon: '🟦', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'both', condition: '>=', count: 1, minGapMode: 'atr', minGap: 0.1, fillPct: 100 },
+    params: [
+      { key: 'direction', label: 'Zone direction', type: 'select', options: [{ value: 'both', label: 'Both directions' }, { value: 'bullish', label: 'Bullish FVG only' }, { value: 'bearish', label: 'Bearish FVG only' }] },
+      { key: 'condition', label: 'Condition', type: 'select', options: ['>=', '>', '<=', '<', '='] },
+      { key: 'count', label: 'Count', type: 'number', min: 0, max: 100 },
+      { key: 'minGapMode', label: 'Measure min gap as', type: 'select', options: [{ value: 'atr', label: 'ATR multiple' }, { value: 'percent', label: '% of price' }] },
+      { key: 'minGap', label: 'Min gap size (0 = any)', type: 'number', min: 0, max: 50 },
+      { key: 'fillPct', label: 'Fill threshold %', type: 'number', min: 1, max: 100 },
+    ],
+    summary: (p) => `${p.condition || '>='} ${p.count ?? 1} active ${p.direction === 'both' ? '' : `${p.direction} `}FVG zones`,
+  },
+  SMC_PRICE_IN_OB: {
+    label: 'Price in Order Block', icon: '🧱', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', impulseMult: 1.5, confirmBars: 2, mitigationMode: 'wick' },
+    params: [
+      { key: 'direction', label: 'Zone direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish OB (demand)' }, { value: 'bearish', label: 'Bearish OB (supply)' }] },
+      { key: 'impulseMult', label: 'Impulse multiplier (ATR ×)', type: 'number', min: 0.1, max: 20 },
+      { key: 'confirmBars', label: 'Confirmation bars (delay)', type: 'number', min: 1, max: 10 },
+      { key: 'mitigationMode', label: 'Mitigation mode', type: 'select', options: [{ value: 'wick', label: 'Wick touch' }, { value: 'close', label: 'Close through zone' }] },
+    ],
+    summary: (p) => `Price in ${p.direction === 'bearish' ? 'bearish' : 'bullish'} Order Block`,
+  },
+  SMC_OB_MITIGATED: {
+    label: 'Order Block Mitigated', icon: '🧱', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', impulseMult: 1.5, confirmBars: 2, mitigationMode: 'wick' },
+    params: [
+      { key: 'direction', label: 'Zone direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish OB (demand)' }, { value: 'bearish', label: 'Bearish OB (supply)' }] },
+      { key: 'impulseMult', label: 'Impulse multiplier (ATR ×)', type: 'number', min: 0.1, max: 20 },
+      { key: 'confirmBars', label: 'Confirmation bars (delay)', type: 'number', min: 1, max: 10 },
+      { key: 'mitigationMode', label: 'Mitigation mode', type: 'select', options: [{ value: 'wick', label: 'Wick touch' }, { value: 'close', label: 'Close through zone' }] },
+    ],
+    summary: (p) => `${p.direction === 'bearish' ? 'Bearish' : 'Bullish'} Order Block mitigated`,
+  },
+  SMC_OB_CONFIRMED: {
+    label: 'Order Block Confirmed', icon: '🧱', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', impulseMult: 1.5, confirmBars: 2 },
+    params: [
+      { key: 'direction', label: 'Zone direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish OB (demand)' }, { value: 'bearish', label: 'Bearish OB (supply)' }] },
+      { key: 'impulseMult', label: 'Impulse multiplier (ATR ×)', type: 'number', min: 0.1, max: 20 },
+      { key: 'confirmBars', label: 'Confirmation bars (delay)', type: 'number', min: 1, max: 10 },
+    ],
+    summary: (p) => `${p.direction === 'bearish' ? 'Bearish' : 'Bullish'} Order Block confirmed`,
+  },
+  SMC_BOS: {
+    label: 'Break of Structure (BOS)', icon: '📈', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', strength: 2 },
+    params: [
+      { key: 'direction', label: 'Direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish BOS' }, { value: 'bearish', label: 'Bearish BOS' }] },
+      { key: 'strength', label: 'Swing strength (bars each side)', type: 'number', min: 1, max: 10 },
+    ],
+    summary: (p) => `BOS ${p.direction === 'bearish' ? 'bearish' : 'bullish'}`,
+  },
+  SMC_CHOCH: {
+    label: 'Change of Character (CHoCH)', icon: '🔄', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', strength: 2 },
+    params: [
+      { key: 'direction', label: 'Direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish CHoCH (bias flips up)' }, { value: 'bearish', label: 'Bearish CHoCH (bias flips down)' }] },
+      { key: 'strength', label: 'Swing strength (bars each side)', type: 'number', min: 1, max: 10 },
+    ],
+    summary: (p) => `CHoCH ${p.direction === 'bearish' ? 'bearish' : 'bullish'}`,
+  },
+  SMC_STRUCTURE_BIAS: {
+    label: 'Structure Bias', icon: '🧭', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { bias: 'bullish', strength: 2 },
+    params: [
+      { key: 'bias', label: 'Bias is', type: 'select', options: [{ value: 'bullish', label: 'Bullish' }, { value: 'bearish', label: 'Bearish' }, { value: 'neutral', label: 'Neutral' }] },
+      { key: 'strength', label: 'Swing strength (bars each side)', type: 'number', min: 1, max: 10 },
+    ],
+    summary: (p) => `Structure bias ${p.bias || 'bullish'}`,
+  },
+  SMC_LIQUIDITY_SWEEP: {
+    label: 'Liquidity Sweep', icon: '🌊', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { direction: 'bullish', strength: 2 },
+    params: [
+      { key: 'direction', label: 'Sweep direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish sweep (takes lows, closes back above)' }, { value: 'bearish', label: 'Bearish sweep (takes highs, closes back below)' }] },
+      { key: 'strength', label: 'Swing strength (bars each side)', type: 'number', min: 1, max: 10 },
+    ],
+    summary: (p) => `Liquidity sweep ${p.direction === 'bearish' ? 'bearish' : 'bullish'}`,
+  },
+  SMC_PREMIUM_DISCOUNT: {
+    label: 'Premium / Discount Zone', icon: '⚖️', category: 'SMC', zones: ['filters', 'conditions'],
+    defaults: { zone: 'premium', strength: 2, equilibriumBand: 5 },
+    params: [
+      { key: 'zone', label: 'Price in zone', type: 'select', options: [{ value: 'premium', label: 'Premium (upper half)' }, { value: 'discount', label: 'Discount (lower half)' }, { value: 'equilibrium', label: 'Equilibrium (midpoint band)' }] },
+      { key: 'strength', label: 'Swing strength (bars each side)', type: 'number', min: 1, max: 10 },
+      { key: 'equilibriumBand', label: 'Equilibrium band (% of range)', type: 'number', min: 0, max: 50 },
+    ],
+    summary: (p) => `Price in ${p.zone || 'premium'} zone`,
   },
   EXIT_POSITION: {
     label: 'Exit Position', icon: '⬛', category: 'ACTIONS', zones: ['actions'],
@@ -522,7 +703,9 @@ function registerCustomIndicatorBlocks(indicators) {
   });
 }
 
-const LIB_CATEGORIES = ['CUSTOM', 'INDICATORS', 'SIGNALS', 'PRICE ACTION', 'TREND', 'TIME', 'ACTIONS', 'LOGIC'];
+const LIB_CATEGORIES = ['CUSTOM', 'INDICATORS', 'SIGNALS', 'PRICE ACTION', 'SMC', 'TREND', 'TIME', 'ACTIONS', 'LOGIC'];
+const CATEGORY_LABELS = { SMC: 'SMART MONEY' };
+const categoryLabel = (cat) => CATEGORY_LABELS[cat] || cat;
 const CATEGORY_ICONS = {
   CUSTOM: 'fa-wand-magic-sparkles',
   INDICATORS: 'fa-chart-line',
@@ -576,12 +759,20 @@ function normalizeIfBlock(ib) {
 
 // "btc, ethusdt" -> ['BTCUSDT', 'ETHUSDT']: uppercase, no separators, and a
 // missing quote currency is filled in so the bot and backtester get a pair
-// Binance actually lists.
-function parseCoins(text) {
+// Binance actually lists. Forex keeps OANDA's canonical BASE_QUOTE shape.
+function parseCoins(text, isForex = false) {
+  const parts = String(text || '').split(/[\s,;]+/).map((s) => s.trim().toUpperCase()).filter(Boolean);
+  if (isForex) {
+    const list = parts.map((part) => {
+      let s = part.replace(/^OANDA:/, '').replace(/[^A-Z0-9_/-]/g, '').replace(/[/-]/g, '_');
+      if (/^[A-Z]{6}$/.test(s)) s = `${s.slice(0, 3)}_${s.slice(3)}`;
+      return s;
+    }).filter((s) => /^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(s) || /^X(AU|AG|PT|PD)_[A-Z]{3}$/.test(s));
+    return [...new Set(list)].slice(0, 20);
+  }
   return [...new Set(
-    String(text || '')
-      .split(/[\s,;]+/)
-      .map((part) => part.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+    parts
+      .map((part) => part.replace(/[^A-Z0-9]/g, ''))
       .filter(Boolean)
       .map((sym) => (!sym.endsWith('USDT') && sym.length <= 10 ? `${sym}USDT` : sym)),
   )].slice(0, 20);
@@ -1326,11 +1517,7 @@ function generatePineScript(name, canvas) {
 }
 
 export default function Strategy() {
-  return (
-    <PremiumGate>
-      <StrategyContent />
-    </PremiumGate>
-  );
+  return <StrategyContent />;
 }
 
 function BlockCard({ block, idx, zoneKey, onRemove, onToggleOp, onEdit }) {
@@ -1360,7 +1547,7 @@ function BlockCard({ block, idx, zoneKey, onRemove, onToggleOp, onEdit }) {
 }
 
 function IfBlockCard({
-  ifb, idx, parentId, depth, canDelete,
+  ifb, idx, parentId, depth, canDelete, timeframes = STRAT_TIMEFRAMES,
   dragOverZone,
   onDragOverZone, onDragLeaveZone, onDropZone,
   onRemoveBlock, onToggleOperator, onEditBlock,
@@ -1385,7 +1572,7 @@ function IfBlockCard({
             onClick={(e) => e.stopPropagation()}
             onChange={(e) => onIfTimeframeChange(ifb.id, e.target.value)}
           >
-            {STRAT_TIMEFRAMES.map((tf) => (
+            {timeframes.map((tf) => (
               <option key={tf} value={tf}>{tf === '1d' ? '1D' : tf}</option>
             ))}
           </select>
@@ -1401,6 +1588,7 @@ function IfBlockCard({
           <>
             <div className="strat-if-sublabel">Conditions — drag here</div>
             <div
+              data-zone-key={condZoneKey}
               className={`strat-zone-drop${dragOverZone === condZoneKey ? ' drag-over' : ''}`}
               onDragOver={(e) => onDragOverZone(e, condZoneKey)}
               onDragLeave={() => onDragLeaveZone(condZoneKey)}
@@ -1425,6 +1613,7 @@ function IfBlockCard({
 
         <div className="strat-then-label">THEN</div>
         <div
+          data-zone-key={actZoneKey}
           className={`strat-zone-drop${dragOverZone === actZoneKey ? ' drag-over' : ''}`}
           onDragOver={(e) => onDragOverZone(e, actZoneKey)}
           onDragLeave={() => onDragLeaveZone(actZoneKey)}
@@ -1455,6 +1644,7 @@ function IfBlockCard({
               blocks={ifb.children}
               parentId={ifb.id}
               depth={depth + 1}
+              timeframes={timeframes}
               dragOverZone={dragOverZone}
               onDragOverZone={onDragOverZone}
               onDragLeaveZone={onDragLeaveZone}
@@ -1476,7 +1666,7 @@ function IfBlockCard({
 
 function IfChain(props) {
   const {
-    blocks, parentId, depth,
+    blocks, parentId, depth, timeframes = STRAT_TIMEFRAMES,
   } = props;
   const list = blocks || [];
   const nonElse = list.filter((block) => block.type !== 'else');
@@ -1490,6 +1680,7 @@ function IfChain(props) {
         parentId={parentId}
         depth={depth}
         canDelete={!(depth === 1 && idx === 0)}
+        timeframes={timeframes}
         dragOverZone={props.dragOverZone}
         onDragOverZone={props.onDragOverZone}
         onDragLeaveZone={props.onDragLeaveZone}
@@ -1517,16 +1708,26 @@ function IfChain(props) {
 function StrategyContent() {
   const navigate = useNavigate();
   const { confirm, alert: notify } = useConfirm();
+  const { activeMode } = useAuth();
+  const isForex = activeMode === 'forex';
+  const defaultTf = isForex ? '15m' : '5m';
+  const fxTimeframes = STRAT_TIMEFRAMES.filter((tf) => tf !== '3m');
+  const freshCanvas = () => ({
+    filters: [],
+    ifBlocks: [{ ...emptyIfBlocks()[0], timeframe: defaultTf }],
+    exitConditions: [],
+  });
   // ── Strategy meta + canvas state ──
   const [stratName, setStratName] = useState('Untitled Strategy');
-  const [coinsText, setCoinsText] = useState('');
-  const [timeframe, setTimeframe] = useState('5m');
+  const [coinsText, setCoinsText] = useState(() => (activeMode === 'forex' ? 'EUR_USD' : 'BTCUSDT'));
+  const [timeframe, setTimeframe] = useState(defaultTf);
   const [scanInterval, setScanInterval] = useState('30');
-  const [exchange, setExchange] = useState('binance');
-  const [defaultExchange, setDefaultExchange] = useState('binance');
+  const [exchange, setExchange] = useState(isForex ? 'oanda' : 'binance');
+  const [exchangeAccount, setExchangeAccount] = useState('');
+  const [defaultExchange, setDefaultExchange] = useState(isForex ? 'oanda' : 'binance');
   const [maxTrades, setMaxTrades] = useState('3');
   const [drawdownLimit, setDrawdownLimit] = useState('50');
-  const [canvas, setCanvas] = useState(() => ({ filters: [], ifBlocks: emptyIfBlocks(), exitConditions: [] }));
+  const [canvas, setCanvas] = useState(freshCanvas);
   const [legacyNotice, setLegacyNotice] = useState(false);
   const [currentStrategyId, setCurrentStrategyId] = useState(null);
   const [strategies, setStrategies] = useState([]);
@@ -1535,6 +1736,7 @@ function StrategyContent() {
   // ── Block edit modal ──
   const [editingBlock, setEditingBlock] = useState(null); // { zoneKey, blockId, type }
   const [editValues, setEditValues] = useState({});
+  const [previewExpanded, setPreviewExpanded] = useState(false);
 
   // ── Overwrite modal ──
   const [overwrite, setOverwrite] = useState(null); // { name, existing, body }
@@ -1545,11 +1747,23 @@ function StrategyContent() {
   // ── Misc UI ──
   const [dragOverZone, setDragOverZone] = useState(null);
   const [mobilePicker, setMobilePicker] = useState(null);
+  const [touchDragType, setTouchDragType] = useState(null);
+  const touchDragRef = useRef(null);
+  const touchGhostRef = useRef(null);
+  const suppressChipClickRef = useRef(false);
   const [collapsedCats, setCollapsedCats] = useState(() => new Set());
   const [mobileCat, setMobileCat] = useState('ALL');
   const [toast, setToast] = useState(null);
   const [blockSearch, setBlockSearch] = useState('');
   const [libCategory, setLibCategory] = useState('ALL');
+  // Desktop block library stays open; the "All blocks" button in its heading
+  // opens a quick-pick popup with search + category pills (same pattern as the
+  // Indicator Builder's Add Step picker).
+  const [libPopOpen, setLibPopOpen] = useState(false);
+  const [libPopSearch, setLibPopSearch] = useState('');
+  const [libPopCat, setLibPopCat] = useState('ALL');
+  const libPopRef = useRef(null);
+  useFocusTrap(libPopRef, libPopOpen);
 
   const toastTimerRef = useRef(null);
   const blockSearchRef = useRef(null);
@@ -1565,9 +1779,9 @@ function StrategyContent() {
     try {
       const d = await api.get('/api/strategy');
       if (!d.ok) return;
-      setStrategies(d.strategies);
+      setStrategies((d.strategies || []).filter((s) => (s.assetClass === 'forex') === isForex));
     } catch (e) { console.error('loadStrategies', e); }
-  }, []);
+  }, [isForex]);
 
   useEffect(() => {
     loadStrategies();
@@ -1626,10 +1840,10 @@ function StrategyContent() {
     setCurrentStrategyId(s._id);
     setStratName(s.name || 'My Strategy');
     setCoinsText(savedCoins.join(', '));
-    setTimeframe(s.timeframe || '5m');
+    setTimeframe(s.timeframe || defaultTf);
     setScanInterval(String(s.scanInterval || 30));
-    // Scanr trades only on Binance now.
-  setExchange('binance');
+    setExchange(isForex ? 'oanda' : 'binance');
+    setExchangeAccount(isForex ? (s.exchangeAccount || '') : '');
     setMaxTrades(String(s.maxTradesPerDay || 3));
     setDrawdownLimit(String(s.dailyDrawdownLimit || 50));
 
@@ -1653,7 +1867,7 @@ function StrategyContent() {
     const migrated = migrateLegacyCanvas(nextCanvas);
     setCanvas(migrated.canvas);
     setLegacyNotice(migrated.migrated);
-  }, []);
+  }, [defaultTf, isForex]);
 
   const stratLoad = useCallback((id) => {
     if (!id) return;
@@ -1677,16 +1891,17 @@ function StrategyContent() {
 
   const stratNew = useCallback(() => {
     setCurrentStrategyId(null);
-    setCanvas({ filters: [], ifBlocks: emptyIfBlocks(), exitConditions: [] });
+    setCanvas({ filters: [], ifBlocks: [{ ...emptyIfBlocks()[0], timeframe: defaultTf }], exitConditions: [] });
     setLegacyNotice(false);
     setStratName('Untitled Strategy');
-    setCoinsText('');
-    setTimeframe('5m');
+    setCoinsText(isForex ? 'EUR_USD' : '');
+    setTimeframe(defaultTf);
     setScanInterval('30');
-    setExchange(defaultExchange);
+    setExchange(isForex ? 'oanda' : defaultExchange);
+    setExchangeAccount('');
     setMaxTrades('3');
     setDrawdownLimit('50');
-  }, [defaultExchange]);
+  }, [defaultExchange, defaultTf, isForex]);
 
   const clearCanvas = useCallback(async () => {
     const ok = await confirm({
@@ -1717,17 +1932,20 @@ function StrategyContent() {
     const name = stratName.trim() || 'Untitled Strategy';
     const pineScript = generatePineScript(name, canvas);
     const ifTimeframes = [...collectIfTimeframes(canvas.ifBlocks)];
-    const parsedCoins = parseCoins(coinsText);
+    const parsedCoins = parseCoins(coinsText, isForex);
     const body = {
       name,
       blocks: canvas,
       pineScript,
       coins: parsedCoins,
       // The hidden primary is only a fallback for filters/exit conditions.
-      timeframe: ifTimeframes[0] || timeframe || '5m',
+      timeframe: ifTimeframes[0] || timeframe || defaultTf,
       extraTimeframes: [],
       scanInterval: parseInt(scanInterval, 10) || 30,
-      exchange,
+      exchange: isForex ? 'oanda' : exchange,
+      venue: isForex ? 'oanda' : 'binance',
+      assetClass: isForex ? 'forex' : 'crypto',
+      exchangeAccount: isForex ? exchangeAccount : '',
       maxTradesPerDay: parseInt(maxTrades, 10) || 3,
       dailyDrawdownLimit: parseFloat(drawdownLimit) || 50,
     };
@@ -1740,12 +1958,12 @@ function StrategyContent() {
         loadStrategies();
         return currentStrategyId;
       } else {
-        const existing = strategies.find((s) => s.name.trim().toLowerCase() === name.toLowerCase());
+        const existing = strategies.find((s) => (s.assetClass === 'forex') === isForex && s.name.trim().toLowerCase() === name.toLowerCase());
         if (existing) { setOverwrite({ name, existing, body }); return null; }
         return await doPostStrategy(body);
       }
     } catch (e) { notify({ title: 'Save failed', message: e.message }); return null; }
-  }, [stratName, canvas, coinsText, timeframe, scanInterval, exchange, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, notify, showToast]);
+  }, [stratName, canvas, coinsText, timeframe, scanInterval, exchange, exchangeAccount, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, notify, showToast, isForex, defaultTf]);
 
   const openBacktest = useCallback(async () => {
     const id = await stratSave();
@@ -1940,6 +2158,7 @@ function StrategyContent() {
     const def = BLOCK_DEFS[found.block.type];
     if (!def || def.params.length === 0) return;
     setEditValues({ ...found.block.params });
+    setPreviewExpanded(false);
     setEditingBlock({ zoneKey, blockId, type: found.block.type });
   }, [canvas]);
 
@@ -2006,6 +2225,79 @@ function StrategyContent() {
 
   const onDragLeaveZone = useCallback((zoneKey) => {
     setDragOverZone((z) => (z === zoneKey ? null : z));
+  }, []);
+
+  // Touch / pen drag of the mobile block chips onto a canvas zone (filters,
+  // IF / ELSE IF conditions and actions, exit conditions). HTML5 drag events
+  // don't fire on touch screens, so this tracks the pointer directly.
+  const startTouchBlockDrag = useCallback((event, type) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const el = event.currentTarget;
+    touchDragRef.current = {
+      type, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+      x: event.clientX, y: event.clientY, active: false, zoneKey: null, el,
+    };
+    try { el.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+  }, []);
+
+  const moveTouchBlockDrag = useCallback((event) => {
+    const s = touchDragRef.current;
+    if (!s || s.pointerId !== event.pointerId) return;
+    if (!s.active) {
+      const dx = event.clientX - s.startX;
+      const dy = event.clientY - s.startY;
+      if (Math.hypot(dx, dy) < 9) return;
+      // A clearly horizontal swipe scrolls the chip row; don't hijack it.
+      if (Math.abs(dx) > Math.abs(dy) * 1.15) return;
+      s.active = true;
+      suppressChipClickRef.current = true;
+      setTouchDragType(s.type);
+    }
+    if (event.cancelable) event.preventDefault();
+    s.x = event.clientX;
+    s.y = event.clientY;
+    if (touchGhostRef.current) {
+      touchGhostRef.current.style.transform = `translate3d(${event.clientX}px, ${event.clientY}px, 0) translate(-50%, -50%)`;
+    }
+    const under = document.elementFromPoint(event.clientX, event.clientY);
+    const zoneEl = under && under.closest ? under.closest('[data-zone-key]') : null;
+    const zoneKey = zoneEl ? zoneEl.getAttribute('data-zone-key') : null;
+    if (zoneKey !== s.zoneKey) {
+      s.zoneKey = zoneKey;
+      setDragOverZone(zoneKey);
+    }
+    // Auto-scroll the page near the top / bottom edges while dragging.
+    if (event.clientY < 90) window.scrollBy(0, -14);
+    else if (event.clientY > window.innerHeight - 90) window.scrollBy(0, 14);
+  }, []);
+
+  const endTouchBlockDrag = useCallback((event) => {
+    const s = touchDragRef.current;
+    if (!s || s.pointerId !== event.pointerId) return;
+    const wasActive = s.active;
+    const zoneKey = s.zoneKey;
+    const type = s.type;
+    touchDragRef.current = null;
+    try { s.el.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    if (!wasActive) return;
+    if (event.cancelable) event.preventDefault();
+    setTouchDragType(null);
+    setDragOverZone(null);
+    if (zoneKey) {
+      const placed = handleBlockDrop(zoneKey, type);
+      if (!placed) showToast(`"${BLOCK_DEFS[type].label}" can't go there`);
+    }
+    window.setTimeout(() => { suppressChipClickRef.current = false; }, 80);
+  }, [handleBlockDrop, showToast]);
+
+  const cancelTouchBlockDrag = useCallback((event) => {
+    const s = touchDragRef.current;
+    if (!s || s.pointerId !== event.pointerId) return;
+    touchDragRef.current = null;
+    try { s.el.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    suppressChipClickRef.current = false;
+    setTouchDragType(null);
+    setDragOverZone(null);
   }, []);
 
   // Keep dragging usable over long distances: while a block is being dragged,
@@ -2137,11 +2429,25 @@ function StrategyContent() {
         items: (blocksByCategory[cat] || []).filter(([, def]) => {
           if (libCategory !== 'ALL' && cat !== libCategory) return false;
           if (!q) return true;
-          return def.label.toLowerCase().includes(q) || cat.toLowerCase().includes(q);
+          return def.label.toLowerCase().includes(q) || cat.toLowerCase().includes(q) || categoryLabel(cat).toLowerCase().includes(q);
         }),
       }))
       .filter((group) => group.items.length > 0);
   }, [blocksByCategory, blockSearch, libCategory]);
+
+  // Flat list for the "All blocks" popup: search matches block label or category.
+  const libPopBlocks = useMemo(() => {
+    const q = libPopSearch.trim().toLowerCase();
+    const list = [];
+    for (const cat of LIB_CATEGORIES) {
+      for (const [type, def] of (blocksByCategory[cat] || [])) {
+        if (libPopCat !== 'ALL' && cat !== libPopCat) continue;
+        if (q && !def.label.toLowerCase().includes(q) && !cat.toLowerCase().includes(q) && !categoryLabel(cat).toLowerCase().includes(q)) continue;
+        list.push([type, def]);
+      }
+    }
+    return list;
+  }, [blocksByCategory, libPopSearch, libPopCat]);
 
   // Derived inspector data — read-only summaries of the canvas.
   const summary = useMemo(() => flattenCanvas(canvas), [canvas]);
@@ -2159,20 +2465,33 @@ function StrategyContent() {
     const atrStop = p.stopMode === 'atr';
     return {
       direction: p.direction === 'short' ? 'Short' : 'Long',
-      margin: p.sizeType === 'fixed_usdt' ? `${p.sizeValue ?? 0} USDT` : `${p.sizeValue ?? 0}%`,
+      margin: p.sizeType === 'fixed_usdt' ? `${p.sizeValue ?? 0} ${isForex ? 'acct ccy' : 'USDT'}` : `${p.sizeValue ?? 0}%`,
       leverage: `${Math.max(1, Number(p.leverage) || 1)}x`,
       sl: atrStop
         ? `${Number(p.atrMult) || 2}×ATR`
-        : (sl > 0 ? `-${sl} USDT` : '—'),
-      tp: tp > 0 ? `+${tp} USDT` : '—',
+        : (sl > 0 ? `-${sl} ${isForex ? 'acct ccy' : 'USDT'}` : '—'),
+      tp: tp > 0 ? `+${tp} ${isForex ? 'acct ccy' : 'USDT'}` : '—',
       rr: sl > 0 && tp > 0 ? `1 : ${(tp / sl).toFixed(1)}` : '—',
     };
-  }, [entryBlock]);
+  }, [entryBlock, isForex]);
+
+  // Markets / pairs the strategy scans and backtests on (edited in the inspector).
+  const marketList = useMemo(() => parseCoins(coinsText, isForex), [coinsText, isForex]);
+  const marketPresets = isForex ? ['EUR_USD', 'GBP_USD', 'USD_JPY', 'XAU_USD'] : ['BTC', 'ETH', 'SOL', 'XRP'];
+  const toggleMarket = useCallback((token) => {
+    setCoinsText((prev) => {
+      const cur = parseCoins(prev, isForex);
+      const canonical = parseCoins(token, isForex)[0];
+      if (!canonical) return prev;
+      const next = cur.includes(canonical) ? cur.filter((c) => c !== canonical) : [...cur, canonical];
+      return next.join(', ');
+    });
+  }, [isForex]);
 
   const health = useMemo(() => {
     const p = entryBlock?.params || {};
     const hasStop = Number(p.slPnl) > 0 || p.stopMode === 'atr';
-    const marketCount = parseCoins(coinsText).length;
+    const marketCount = parseCoins(coinsText, isForex).length;
     const items = [
       {
         key: 'entry',
@@ -2201,8 +2520,8 @@ function StrategyContent() {
         label: 'Markets',
         ok: marketCount > 0,
         hint: marketCount > 0
-          ? `${marketCount} pair${marketCount === 1 ? '' : 's'} configured.`
-          : 'No pairs configured for this strategy.',
+          ? `${marketCount} ${isForex ? 'pair' : 'coin'}${marketCount === 1 ? '' : 's'} configured.`
+          : `No ${isForex ? 'pairs' : 'coins'} configured for this strategy.`,
       },
     ];
     const passed = items.filter((item) => item.ok).length;
@@ -2217,9 +2536,9 @@ function StrategyContent() {
       text = 'Finish the remaining checks before running this strategy.';
     }
     return { items, passed, total: items.length, pct, title, text };
-  }, [entryBlock, summary, coinsText]);
+  }, [entryBlock, summary, coinsText, isForex]);
 
-  // "/" focuses the block search, like the prototype.
+  // "/" focuses the block search, like the prototype (opening the library first).
   useEffect(() => {
     function onKey(e) {
       if (e.key !== '/') return;
@@ -2234,6 +2553,15 @@ function StrategyContent() {
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
+  // Move focus into the block picker's search field once it has rendered.
+  useEffect(() => {
+    if (!libPopOpen) return undefined;
+    const id = window.setTimeout(() => {
+      libPopRef.current?.querySelector('.slp-body input[type="search"]')?.focus();
+    }, 30);
+    return () => window.clearTimeout(id);
+  }, [libPopOpen]);
+
   // Escape closes the block editor, like the design-v3 modal.
   useEffect(() => {
     if (!editingBlock) return undefined;
@@ -2244,6 +2572,26 @@ function StrategyContent() {
     return () => document.removeEventListener('keydown', onKey);
   }, [editingBlock]);
 
+  // Escape also dismisses the block picker, the zone picker and the Pine export window.
+  useEffect(() => {
+    if (!libPopOpen && !mobilePicker && !pineOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (libPopOpen) setLibPopOpen(false);
+      else if (mobilePicker) setMobilePicker(null);
+      else if (pineOpen) setPineOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [libPopOpen, mobilePicker, pineOpen]);
+
+  useEffect(() => {
+    if (!overwrite) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setOverwrite(null); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [overwrite]);
+
   function handleLibraryBlockClick(type) {
     // Tap/click is a fallback to dragging: pick the destination zone from a
     // list, so a block can be added even when the target is off-screen.
@@ -2252,6 +2600,7 @@ function StrategyContent() {
 
   return (
     <div className="strat-page">
+      <h1 className="visually-hidden">Strategy Builder — build rules visually</h1>
       {/* ── Toolbar ── */}
       <div className="strat-toolbar">
         <div className="strat-name-wrap">
@@ -2262,6 +2611,7 @@ function StrategyContent() {
               type="text"
               placeholder="Untitled Strategy"
               maxLength={60}
+              aria-label="Strategy name"
               value={stratName}
               onChange={(e) => setStratName(e.target.value)}
             />
@@ -2273,6 +2623,7 @@ function StrategyContent() {
         <div className="strat-actions">
           <select
             className="strat-load-sel"
+            aria-label="Switch strategy"
             value={currentStrategyId || ''}
             onChange={(e) => { if (e.target.value) stratLoad(e.target.value); }}
           >
@@ -2286,9 +2637,6 @@ function StrategyContent() {
           </button>
           <button type="button" className="strat-btn ghost" onClick={openBacktest}>
             <i className="fa-solid fa-flask" /> Backtest
-          </button>
-          <button type="button" className="strat-btn ghost" onClick={() => navigate('/indicators')}>
-            <i className="fa-solid fa-chart-line" /> Indicator Builder
           </button>
           <button type="button" className="strat-btn ghost" onClick={() => setPineOpen(true)}>
             <i className="fa-solid fa-code" /> Pine
@@ -2308,7 +2656,7 @@ function StrategyContent() {
         <div className="strat-legacy-notice" role="status">
           <span>
             <strong>Block model updated.</strong> Legacy entry / SL / TP / size blocks were merged into
-            {' '}<b>Enter Position</b>. Set your stop and target in PnL (USDT), then save.
+            {' '}<b>Enter Position</b>. Set your stop and target in PnL ({isForex ? 'account currency' : 'USDT'}), then save.
           </span>
           <button type="button" onClick={() => setLegacyNotice(false)} aria-label="Dismiss">✕</button>
         </div>
@@ -2319,12 +2667,25 @@ function StrategyContent() {
         {/* LEFT: Block library */}
         <aside className="strat-lib-outer">
           <div className="strat-lib-heading">
-            <div>
-              <span className="strat-eyebrow">BLOCK LIBRARY</span>
-              <h2>Building blocks</h2>
-            </div>
-            <span className="strat-lib-count">{Object.keys(BLOCK_DEFS).length}</span>
+            <span className="strat-lib-title">
+              Block library
+              <span className="strat-lib-count">{Object.keys(BLOCK_DEFS).length}</span>
+            </span>
+            <button
+              type="button"
+              className="strat-lib-toggle"
+              onClick={() => { setLibPopSearch(''); setLibPopCat('ALL'); setLibPopOpen(true); }}
+              aria-haspopup="dialog"
+              aria-expanded={libPopOpen}
+              title="Browse all blocks"
+              aria-label="Browse all blocks"
+            >
+              <i className="fa-solid fa-table-cells-large" aria-hidden="true" />
+              All blocks
+            </button>
           </div>
+
+          <div className="strat-lib-body" id="strat-block-library">
 
           <div className="strat-search">
             <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
@@ -2347,7 +2708,7 @@ function StrategyContent() {
                 className={`strat-cat-pill${libCategory === cat ? ' active' : ''}`}
                 onClick={() => setLibCategory(cat)}
               >
-                {cat === 'ALL' ? 'All' : cat}
+                {cat === 'ALL' ? 'All' : categoryLabel(cat)}
               </button>
             ))}
           </div>
@@ -2361,7 +2722,7 @@ function StrategyContent() {
               return (
                 <Fragment key={cat}>
                   <div className={`strat-lib-cat${collapsed ? ' collapsed' : ''}`} onClick={() => toggleCat(cat)}>
-                    {cat}<span className="cat-arrow">▾</span>
+                    {categoryLabel(cat)}<span className="cat-arrow">▾</span>
                   </div>
                   {!collapsed && items.map(([type, def]) => (
                     <div
@@ -2388,6 +2749,7 @@ function StrategyContent() {
           <div className="strat-lib-foot">
             <i className="fa-regular fa-lightbulb" aria-hidden="true" />
             <span>Drag onto the canvas, or click a block to choose a zone.</span>
+          </div>
           </div>
         </aside>
 
@@ -2419,6 +2781,7 @@ function StrategyContent() {
                 <span className="strat-zone-hint">All must pass before IF blocks run</span>
               </div>
               <div
+                data-zone-key="filters"
                 className={`strat-zone-drop${dragOverZone === 'filters' ? ' drag-over' : ''}`}
                 onDragOver={(e) => onDragOverZone(e, 'filters')}
                 onDragLeave={() => onDragLeaveZone('filters')}
@@ -2438,6 +2801,7 @@ function StrategyContent() {
               blocks={canvas.ifBlocks}
               parentId={null}
               depth={1}
+              timeframes={isForex ? fxTimeframes : STRAT_TIMEFRAMES}
               dragOverZone={dragOverZone}
               onDragOverZone={onDragOverZone}
               onDragLeaveZone={onDragLeaveZone}
@@ -2457,6 +2821,7 @@ function StrategyContent() {
                 <span className="strat-zone-hint">Optional — closes the position when met</span>
               </div>
               <div
+                data-zone-key="exit"
                 className={`strat-zone-drop${dragOverZone === 'exit' ? ' drag-over' : ''}`}
                 onDragOver={(e) => onDragOverZone(e, 'exit')}
                 onDragLeave={() => onDragLeaveZone('exit')}
@@ -2495,6 +2860,56 @@ function StrategyContent() {
               <strong>{health.title}</strong>
               <p>{health.text}</p>
             </div>
+          </div>
+
+          <div className="strat-inspector-card strat-markets-card">
+            <div className="strat-card-title">
+              <span><i className={`fa-solid ${isForex ? 'fa-money-bill-transfer' : 'fa-coins'}`} /> {isForex ? 'Currency pairs' : 'Markets'}</span>
+              <span className="strat-mini-pill">
+                {marketList.length
+                  ? `${marketList.length} ${isForex ? (marketList.length === 1 ? 'pair' : 'pairs') : (marketList.length === 1 ? 'coin' : 'coins')}`
+                  : 'None'}
+              </span>
+            </div>
+            <label className="strat-market-input">
+              <span className="visually-hidden">{isForex ? 'Traded forex pairs' : 'Traded coins'}</span>
+              <input
+                type="text"
+                value={coinsText}
+                onChange={(e) => setCoinsText(e.target.value)}
+                placeholder={isForex ? 'EUR_USD, GBP_USD, XAU_USD' : 'BTC, ETH, SOL'}
+                aria-label={isForex ? 'Traded forex pairs' : 'Traded coins'}
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </label>
+            <div className="strat-market-chips" role="group" aria-label={isForex ? 'Quick add forex pair' : 'Quick add coin'}>
+              {marketPresets.map((preset) => {
+                const canonical = parseCoins(preset, isForex)[0];
+                const on = marketList.includes(canonical);
+                return (
+                  <button
+                    key={canonical}
+                    type="button"
+                    className={`strat-market-chip${on ? ' on' : ''}`}
+                    aria-pressed={on}
+                    onClick={() => toggleMarket(preset)}
+                  >
+                    {isForex ? preset.replace('_', '/') : preset}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="strat-market-help">
+              {isForex
+                ? 'OANDA format (EUR_USD) or EUR/USD, separated by commas. Used for scanning and backtests.'
+                : 'Separate coins with commas — USDT is added automatically (BTC → BTCUSDT).'}
+            </p>
+            {marketList.length > 0 && (
+              <div className="strat-market-canon" aria-label="Saved symbols">
+                {marketList.map((sym) => <code key={sym}>{sym}</code>)}
+              </div>
+            )}
           </div>
 
           <div className="strat-inspector-card">
@@ -2536,13 +2951,26 @@ function StrategyContent() {
           <div className="mobile-lib-cats">
             {['ALL', ...LIB_CATEGORIES].map((cat) => (
               <button key={cat} type="button" className={`mobile-cat-pill${mobileCat === cat ? ' active' : ''}`} onClick={() => setMobileCat(cat)}>
-                {cat === 'ALL' ? 'All Blocks' : cat}
+                {cat === 'ALL' ? 'All Blocks' : categoryLabel(cat)}
               </button>
             ))}
           </div>
           <div className="mobile-lib-blocks">
             {Object.entries(BLOCK_DEFS).filter(([, def]) => mobileCat === 'ALL' || def.category === mobileCat).map(([type, def]) => (
-              <button key={type} type="button" className="mobile-lib-chip" onClick={() => openMobilePicker(type)}>
+              <button
+                key={type}
+                type="button"
+                className="mobile-lib-chip"
+                onPointerDown={(event) => startTouchBlockDrag(event, type)}
+                onPointerMove={moveTouchBlockDrag}
+                onPointerUp={endTouchBlockDrag}
+                onPointerCancel={cancelTouchBlockDrag}
+                onClick={() => {
+                  if (suppressChipClickRef.current) { suppressChipClickRef.current = false; return; }
+                  openMobilePicker(type);
+                }}
+                title="Drag onto a zone, or tap to choose one"
+              >
                 <span>{def.icon}</span>{def.label}
               </button>
             ))}
@@ -2603,9 +3031,14 @@ function StrategyContent() {
 
               <div className="strat-modal-body">
                 <div className="strat-form-grid">
+                  {isForex && editingBlock?.type === 'ENTER_POSITION' && (
+                    <div className="strat-field-help" style={{ gridColumn: '1 / -1', marginBottom: 2, padding: '9px 11px', borderRadius: 9, background: 'rgba(43,182,115,.09)', border: '1px solid rgba(43,182,115,.22)', lineHeight: 1.55 }}>
+                      <strong>Forex sizing (OANDA units):</strong> Risk % sizes units from account equity, stop distance and pip value; fixed-margin modes commit account-currency margin and OANDA&apos;s margin rate sets leverage. PnL-mode SL/TP amounts are in your account currency.
+                    </div>
+                  )}
                   {def.params.map((p, index) => (
                     <div className="strat-field" style={{ '--i': index }} key={p.key}>
-                      <label>{p.label}</label>
+                      <label>{isForex && editingBlock?.type === 'ENTER_POSITION' ? p.label.replace(/USDT/g, 'account ccy') : p.label}</label>
                       {p.type === 'select' ? (
                         <div className="strat-select-wrap">
                           <select
@@ -2616,7 +3049,8 @@ function StrategyContent() {
                           >
                             {p.options.map((opt) => {
                               const value = typeof opt === 'object' ? opt.value : opt;
-                              const label = typeof opt === 'object' ? opt.label : opt;
+                              let label = typeof opt === 'object' ? opt.label : opt;
+                              if (isForex && editingBlock?.type === 'ENTER_POSITION') label = label.replace(/USDT/g, 'account ccy');
                               return <option key={value} value={value}>{label}</option>;
                             })}
                           </select>
@@ -2635,7 +3069,7 @@ function StrategyContent() {
                           onChange={(e) => setEditValues((v) => ({ ...v, [p.key]: e.target.value }))}
                         />
                       )}
-                      {p.help && <div className="strat-field-help">{p.help}</div>}
+                      {p.help && <div className="strat-field-help">{isForex && editingBlock?.type === 'ENTER_POSITION' ? p.help.replace(/USDT/g, 'account currency') : p.help}</div>}
                     </div>
                   ))}
                 </div>
@@ -2658,21 +3092,33 @@ function StrategyContent() {
                 )}
               </div>
 
-              <div className="strat-modal-preview">
-                <div className="strat-preview-label">
-                  <i className="fa-solid fa-wand-magic-sparkles" /> Live preview
+              <div className={`strat-modal-preview${previewExpanded ? ' is-expanded' : ''}`}>
+                <div className="strat-preview-head">
+                  <div className="strat-preview-label">
+                    <i className="fa-solid fa-wand-magic-sparkles" /> Live preview
+                  </div>
+                  <button
+                    type="button"
+                    className="strat-preview-toggle"
+                    aria-expanded={previewExpanded}
+                    aria-controls="stratPreviewStats"
+                    onClick={() => setPreviewExpanded((v) => !v)}
+                  >
+                    {previewExpanded ? 'Hide details' : 'Details'}
+                    <i className={`fa-solid fa-chevron-${previewExpanded ? 'up' : 'down'}`} aria-hidden="true" />
+                  </button>
                 </div>
                 <div className="strat-preview-rule">
                   <span className="strat-preview-chip">{def.label}</span>
                   <strong>{previewSummary}</strong>
                 </div>
-                <div className="strat-preview-stats">
+                <div className="strat-preview-stats" id="stratPreviewStats">
                   {isEntry ? (
                     <>
-                      <div><span>Margin</span><strong>{isPct ? `${sizeVal}% of equity` : `${sizeVal} USDT`}</strong></div>
-                      <div><span>Notional</span><strong>{isPct ? `${sizeVal}% × equity × ${leverage}x` : `${(sizeVal * leverage).toFixed(2)} USDT`}</strong></div>
-                      <div><span>Stop loss</span><strong>{atrStop ? `${atrMult}×ATR` : (slVal > 0 ? `-${slVal} USDT` : 'None')}</strong></div>
-                      <div><span>Take profit</span><strong>{tpVal > 0 ? `+${tpVal} USDT` : 'None'}</strong></div>
+                      <div><span>Margin</span><strong>{isPct ? `${sizeVal}% of equity` : `${sizeVal} ${isForex ? 'acct ccy' : 'USDT'}`}</strong></div>
+                      <div><span>Notional</span><strong>{isPct ? `${sizeVal}% × equity × ${leverage}x` : `${(sizeVal * leverage).toFixed(2)} ${isForex ? 'acct ccy' : 'USDT'}`}</strong></div>
+                      <div><span>Stop loss</span><strong>{atrStop ? `${atrMult}×ATR` : (slVal > 0 ? `-${slVal} ${isForex ? 'acct ccy' : 'USDT'}` : 'None')}</strong></div>
+                      <div><span>Take profit</span><strong>{tpVal > 0 ? `+${tpVal} ${isForex ? 'acct ccy' : 'USDT'}` : 'None'}</strong></div>
                     </>
                   ) : previewStats.map((stat) => (
                     <div key={stat.label}>
@@ -2702,8 +3148,8 @@ function StrategyContent() {
       {/* ── Overwrite Conflict Modal ── */}
       {overwrite && (
         <div className="strat-modal-bg open">
-          <div className="strat-modal">
-            <h3>Strategy Already Exists</h3>
+          <div className="strat-modal" role="dialog" aria-modal="true" aria-labelledby="overwriteTitle">
+            <h3 id="overwriteTitle">Strategy Already Exists</h3>
             <p style={{ color: '#9aa5b4', fontSize: '0.88rem', margin: '0 0 1rem' }}>
               Strategy &quot;{overwrite.name}&quot; already exists. Overwrite it or save as a new strategy?
             </p>
@@ -2719,10 +3165,10 @@ function StrategyContent() {
       {/* ── Pine Script Modal ── */}
       {pineOpen && (
         <div className="strat-modal-bg open" id="pineModal">
-          <div className="strat-modal">
+          <div className="strat-modal" role="dialog" aria-modal="true" aria-labelledby="pineModalTitle">
             <div className="pine-modal-hdr">
-              <span>📜 Pine Script Export</span>
-              <button type="button" onClick={() => setPineOpen(false)} title="Close">✕</button>
+              <span id="pineModalTitle">📜 Pine Script Export</span>
+              <button type="button" onClick={() => setPineOpen(false)} aria-label="Close Pine Script export" autoFocus>✕</button>
             </div>
             <pre className="strat-pine-out">{pineScript}</pre>
             <div className="pine-modal-ftr">
@@ -2735,6 +3181,72 @@ function StrategyContent() {
       )}
 
       {/* ── Destination picker (block click) ── */}
+      {/* All blocks popup: search + category pills + grid (same pattern as the Indicator Builder picker) */}
+      {libPopOpen && (
+        <div className="strat-modal-bg open" onClick={(e) => { if (e.target === e.currentTarget) setLibPopOpen(false); }}>
+          <div className="strat-modal slp-modal" ref={libPopRef} role="dialog" aria-modal="true" aria-labelledby="slpTitle">
+            <header className="strat-modal-head">
+              <div className="strat-modal-title">
+                <span className="strat-modal-icon tone-blue"><i className="fa-solid fa-table-cells-large" /></span>
+                <div>
+                  <span className="strat-eyebrow">BLOCK LIBRARY</span>
+                  <h2 id="slpTitle">Choose a block</h2>
+                </div>
+              </div>
+              <button type="button" className="strat-modal-x" onClick={() => setLibPopOpen(false)} aria-label="Close">
+                <i className="fa-solid fa-xmark" />
+              </button>
+            </header>
+            <div className="strat-modal-body slp-body">
+              <div className="strat-search">
+                <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
+                <input
+                  type="search"
+                  placeholder="Search blocks..."
+                  aria-label="Search blocks"
+                  value={libPopSearch}
+                  onChange={(e) => setLibPopSearch(e.target.value)}
+                />
+              </div>
+              <div className="slp-cats" role="group" aria-label="Block category">
+                {['ALL', ...LIB_CATEGORIES].map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={`strat-cat-pill${libPopCat === cat ? ' active' : ''}`}
+                    aria-pressed={libPopCat === cat}
+                    onClick={() => setLibPopCat(cat)}
+                  >
+                    {cat === 'ALL' ? 'All' : categoryLabel(cat)}
+                  </button>
+                ))}
+              </div>
+              <div className="slp-grid">
+                {libPopBlocks.length === 0 && (
+                  <div className="slp-empty">
+                    No blocks{libPopSearch.trim() ? ' match' : ' found'}{libPopSearch.trim() ? ` matching "${libPopSearch.trim()}"` : ''}{libPopCat !== 'ALL' ? ` in ${libPopCat}` : ''}.
+                  </div>
+                )}
+                {libPopBlocks.map(([type, def]) => (
+                  <button
+                    key={type}
+                    type="button"
+                    className="slp-item"
+                    onClick={() => { setLibPopOpen(false); handleLibraryBlockClick(type); }}
+                  >
+                    <span className="slp-ic" aria-hidden="true">{def.icon}</span>
+                    <span>
+                      <strong>{def.label}</strong>
+                      <small>{def.category}</small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {mobilePicker && (
         <div className="mobile-zone-bg open" onClick={(e) => { if (e.target === e.currentTarget) setMobilePicker(null); }}>
           <div className="mobile-zone-sheet strat-picker-sheet" role="dialog" aria-modal="true" aria-labelledby="stratPickerTitle">
@@ -2764,8 +3276,8 @@ function StrategyContent() {
                 </div>
               </div>
               <div className="strat-zone-options">
-                {computeMobileZones(mobilePicker, canvas).map((z) => (
-                  <button key={z.key} type="button" className="strat-zone-option" onClick={() => pickMobileZone(z.key)}>
+                {computeMobileZones(mobilePicker, canvas).map((z, index) => (
+                  <button key={z.key} type="button" className="strat-zone-option" autoFocus={index === 0} onClick={() => pickMobileZone(z.key)}>
                     <span className={`strat-zone-option-icon tone-${z.tone}`}>
                       <i className={`fa-solid ${z.icon}`} />
                     </span>
@@ -2790,6 +3302,13 @@ function StrategyContent() {
       )}
 
       {toast && <div className="strat-toast">{toast}</div>}
+      {touchDragType && createPortal(
+        <div ref={touchGhostRef} className="strat-touch-ghost" aria-hidden="true">
+          <span className="blk-icon">{BLOCK_DEFS[touchDragType]?.icon}</span>
+          <span className="blk-label">{BLOCK_DEFS[touchDragType]?.label}</span>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

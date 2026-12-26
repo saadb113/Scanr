@@ -19,6 +19,12 @@
  *   clearCache / cacheStats
  */
 
+// Smart Money Concepts (stateful zone / structure detectors) — see utils/smc.js.
+const smc = require('./smc');
+// Shared Supertrend series — single source of truth used by the Strategy
+// Builder's native SUPERTREND block as well (TradingView ta.supertrend rules).
+const { calcSupertrendSeries } = require('./indicators');
+
 const LIMITS = {
   MAX_STEPS: 20,
   WARN_STEPS: 15,
@@ -31,6 +37,7 @@ const LIMITS = {
 const BUILTIN_INDICATORS = [
   'RSI', 'MACD', 'EMA', 'SMA', 'ATR', 'BB', 'Stochastic', 'ADX',
   'Supertrend', 'Ichimoku', 'VWAP', 'CCI', 'MFI', 'OBV',
+  'PSAR', 'Williams %R', 'Stoch RSI', 'DMI', 'Session VWAP',
 ];
 
 const PRICE_SOURCES = [
@@ -45,7 +52,7 @@ const PRICE_SOURCES = [
 ];
 
 const BLOCK_CATEGORIES = [
-  'INPUT', 'SMOOTHING', 'ROLLING', 'MATH', 'SHIFT', 'SCALING', 'MOMENTUM', 'LOGIC', 'OUTPUT',
+  'INPUT', 'SMOOTHING', 'ROLLING', 'MATH', 'SHIFT', 'SCALING', 'MOMENTUM', 'SMC', 'LOGIC', 'OUTPUT',
 ];
 
 const numParam = (key, label, opts = {}) => ({
@@ -76,17 +83,27 @@ const BLOCK_DEFS = {
     defaults: {
       indicator: 'RSI', period: 14, fast: 12, slow: 26, signal: 9,
       mult: 2, k: 14, d: 3, tenkan: 9, kijun: 26, senkouB: 52,
+      step: 0.02, max: 0.2, rsiPeriod: 14, stochPeriod: 14,
+      ichimokuLine: 'tenkan', dmiLine: 'plus',
     },
     params: [
       { key: 'indicator', label: 'Indicator', type: 'select', default: 'RSI', options: BUILTIN_INDICATORS },
-      numParam('period', 'Period', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['RSI', 'EMA', 'SMA', 'ATR', 'BB', 'ADX', 'VWAP', 'CCI', 'MFI', 'OBV'] }),
+      numParam('period', 'Period', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['RSI', 'EMA', 'SMA', 'ATR', 'BB', 'ADX', 'VWAP', 'CCI', 'MFI', 'OBV', 'Williams %R', 'DMI'] }),
       numParam('fast', 'Fast Period', { default: 12, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['MACD'] }),
       numParam('slow', 'Slow Period', { default: 26, min: 2, max: LIMITS.MAX_PERIOD, int: true, showFor: ['MACD'] }),
       numParam('signal', 'Signal Period', { default: 9, min: 1, max: 100, int: true, showFor: ['MACD'] }),
       numParam('mult', 'Multiplier / StdDev', { default: 2, min: 0.1, max: 20, step: 0.1, showFor: ['BB', 'Supertrend'] }),
-      numParam('k', '%K Period', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['Stochastic'] }),
-      numParam('d', '%D Period', { default: 3, min: 1, max: 100, int: true, showFor: ['Stochastic'] }),
+      numParam('k', '%K Smoothing', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['Stochastic', 'Stoch RSI'] }),
+      numParam('d', '%D Smoothing', { default: 3, min: 1, max: 100, int: true, showFor: ['Stochastic', 'Stoch RSI'] }),
       numParam('tenkan', 'Tenkan Period', { default: 9, min: 1, max: 200, int: true, showFor: ['Ichimoku'] }),
+      numParam('kijun', 'Kijun Period', { default: 26, min: 1, max: 200, int: true, showFor: ['Ichimoku'] }),
+      numParam('senkouB', 'Senkou B Period', { default: 52, min: 1, max: 300, int: true, showFor: ['Ichimoku'] }),
+      numParam('step', 'PSAR Step', { default: 0.02, min: 0.001, max: 1, step: 0.001, showFor: ['PSAR'] }),
+      numParam('max', 'PSAR Max', { default: 0.2, min: 0.01, max: 2, step: 0.01, showFor: ['PSAR'] }),
+      numParam('rsiPeriod', 'Stoch RSI RSI Period', { default: 14, min: 2, max: 200, int: true, showFor: ['Stoch RSI'] }),
+      numParam('stochPeriod', 'Stoch RSI Stochastic Period', { default: 14, min: 2, max: 200, int: true, showFor: ['Stoch RSI'] }),
+      { key: 'ichimokuLine', label: 'Ichimoku Line', type: 'select', default: 'tenkan', options: [{ value: 'tenkan', label: 'Tenkan-sen' }, { value: 'kijun', label: 'Kijun-sen' }, { value: 'senkouA', label: 'Senkou Span A' }, { value: 'senkouB', label: 'Senkou Span B' }], showFor: ['Ichimoku'] },
+      { key: 'dmiLine', label: 'DMI Line', type: 'select', default: 'plus', options: [{ value: 'plus', label: '+DI (bullish)' }, { value: 'minus', label: '−DI (bearish)' }], showFor: ['DMI'] },
     ],
     summary: (p) => {
       const ind = p?.indicator || 'RSI';
@@ -94,7 +111,14 @@ const BLOCK_DEFS = {
       if (ind === 'BB') return `BB(${p?.period ?? 20},${p?.mult ?? 2})`;
       if (ind === 'Stochastic') return `Stochastic(${p?.k ?? 14},${p?.d ?? 3})`;
       if (ind === 'Supertrend') return `Supertrend(${p?.period ?? 10},${p?.mult ?? 3})`;
-      if (ind === 'Ichimoku') return `Ichimoku Tenkan(${p?.tenkan ?? 9})`;
+      if (ind === 'Ichimoku') {
+        const line = p?.ichimokuLine || 'tenkan';
+        const label = { tenkan: `Tenkan ${p?.tenkan ?? 9}`, kijun: `Kijun ${p?.kijun ?? 26}`, senkouA: 'Senkou A', senkouB: `Senkou B ${p?.senkouB ?? 52}` }[line] || line;
+        return `Ichimoku ${label}`;
+      }
+      if (ind === 'PSAR') return `PSAR(${p?.step ?? 0.02}, ${p?.max ?? 0.2})`;
+      if (ind === 'Stoch RSI') return `StochRSI(${p?.rsiPeriod ?? 14}, ${p?.stochPeriod ?? 14}, ${p?.k ?? 14}, ${p?.d ?? 3})`;
+      if (ind === 'DMI') return `DMI ${p?.dmiLine === 'minus' ? '−DI' : '+DI'}(${p?.period ?? 14})`;
       if (ind === 'OBV') return 'OBV';
       return `${ind}(${p?.period ?? 14})`;
     },
@@ -276,7 +300,145 @@ const BLOCK_DEFS = {
     summary: (p) => `Slope(${p?.period ?? 5})`,
   },
 
+  // ── G2. Regression / correlation ─────────────────────────────────────
+  LINREG: {
+    label: 'Linear Regression (fitted value)', icon: 'fa-solid fa-chart-line', category: 'ROLLING',
+    inputs: ['input'], defaults: { period: 14 },
+    params: [numParam('period', 'Period', { default: 14, int: true })],
+    summary: (p) => `LinReg(${p?.period ?? 14})`,
+  },
+  CORRELATION: {
+    label: 'Correlation (A vs B)', icon: 'fa-solid fa-link', category: 'ROLLING',
+    inputs: ['a', 'b'], defaults: { period: 20 },
+    params: [numParam('period', 'Period', { default: 20, int: true })],
+    summary: (p) => `Correlation(${p?.period ?? 20})`,
+  },
+
   // ── H. Logic / comparison ────────────────────────────────────────────
+  // SMC — Smart Money Concepts: stateful zone + market-structure detectors.
+  // These scan the candle stream bar by bar and keep state (active zones, last
+  // swings, structure bias), always using only bars up to the current one.
+  SMC_FVG: {
+    label: 'Fair Value Gap (FVG)', icon: 'fa-solid fa-layer-group', category: 'SMC',
+    inputs: [], produces: 'zone', zoneKind: 'fvg',
+    defaults: { minGapMode: 'atr', minGap: 0.1, atrPeriod: 14, fillPct: 100, maxZones: 20 },
+    params: [
+      {
+        key: 'minGapMode', label: 'Measure min gap as', type: 'select', default: 'atr',
+        options: [{ value: 'atr', label: 'ATR multiple' }, { value: 'percent', label: '% of price' }],
+      },
+      numParam('minGap', 'Min gap size', { default: 0.1, min: 0, max: 50, step: 0.05, help: 'Gaps smaller than this are ignored. Uses the setting above: ATR multiple, or % of the detection candle close. 0 = keep every gap.' }),
+      numParam('atrPeriod', 'ATR Period', { default: 14, min: 2, max: 100, int: true }),
+      numParam('fillPct', 'Fill threshold %', { default: 100, min: 1, max: 100, step: 5, help: 'How far price must retrace into the gap to count as mitigated. 100% = full fill (default); 50% = the common midpoint-fill interpretation.' }),
+      numParam('maxZones', 'Max active zones', { default: 20, min: 1, max: 200, int: true, help: 'The oldest active zone expires when this cap is reached, which bounds memory on long-running bots.' }),
+    ],
+    summary: (p) => `FVG(${p?.minGapMode === 'percent' ? `${p?.minGap ?? 0.1}% of price` : `${p?.minGap ?? 0.1}× ATR`}, fill ${p?.fillPct ?? 100}%)`,
+  },
+  SMC_OB: {
+    label: 'Order Block (OB)', icon: 'fa-solid fa-cubes-stacked', category: 'SMC',
+    inputs: [], produces: 'zone', zoneKind: 'ob',
+    defaults: { impulseMult: 1.5, lookaheadBars: 2, atrPeriod: 14, mitigationMode: 'wick', maxZones: 20 },
+    params: [
+      numParam('impulseMult', 'Impulse multiplier (ATR ×)', { default: 1.5, min: 0.1, max: 20, step: 0.1, help: 'A candle becomes an order block only if the move over the confirmation window is at least ATR × this multiplier.' }),
+      numParam('lookaheadBars', 'Confirmation bars', { default: 2, min: 1, max: 10, int: true, help: 'The candle is validated this many closed bars later, once the impulse is visible. The zone only becomes usable at that confirmation bar — never earlier (no look-ahead).' }),
+      numParam('atrPeriod', 'ATR Period', { default: 14, min: 2, max: 100, int: true }),
+      {
+        key: 'mitigationMode', label: 'Mitigation mode', type: 'select', default: 'wick',
+        options: [{ value: 'wick', label: 'Wick touch' }, { value: 'close', label: 'Close through zone' }],
+        help: 'Wick touch: any wick entering the zone mitigates it. Close through zone: a candle must close past the far side of the zone.',
+      },
+      numParam('maxZones', 'Max active zones', { default: 20, min: 1, max: 200, int: true }),
+    ],
+    summary: (p) => `OB(${p?.impulseMult ?? 1.5}× ATR, confirm ${p?.lookaheadBars ?? 2} bars, ${p?.mitigationMode === 'close' ? 'close-through' : 'wick'})`,
+  },
+  SMC_SWING: {
+    label: 'Swing Structure (BOS / CHoCH)', icon: 'fa-solid fa-mountain-sun', category: 'SMC',
+    inputs: [], produces: 'structure',
+    defaults: { strength: 2, structureLookback: 5 },
+    params: [
+      numParam('strength', 'Swing strength (bars each side)', { default: 2, min: 1, max: 10, int: true, help: 'A swing high/low needs this many higher-highs/lower-lows on each side and is confirmed that many bars later. Scanr interpretation: BOS = close breaks the last confirmed swing in the trend direction; CHoCH = close breaks it against the current bias and flips the bias.' }),
+      numParam('structureLookback', 'Swing points to remember', { default: 5, min: 1, max: 50, int: true }),
+    ],
+    summary: (p) => `Swing structure(strength ${p?.strength ?? 2})`,
+  },
+  SMC_SWEEP: {
+    label: 'Liquidity Sweep', icon: 'fa-solid fa-water', category: 'SMC',
+    inputs: ['structure'], inputRoles: { structure: 'structure' }, outputKind: 'bool',
+    defaults: { direction: 'both' },
+    params: [{
+      key: 'direction', label: 'Sweep direction', type: 'select', default: 'both',
+      options: [{ value: 'both', label: 'Both directions' }, { value: 'bullish', label: 'Bullish sweep (below swing low)' }, { value: 'bearish', label: 'Bearish sweep (above swing high)' }],
+    }],
+    summary: (p) => `Liquidity sweep (${p?.direction ?? 'both'})`,
+  },
+  SMC_BOS: {
+    label: 'BOS / CHoCH Event', icon: 'fa-solid fa-arrows-turn-to-dots', category: 'SMC',
+    inputs: ['structure'], inputRoles: { structure: 'structure' }, outputKind: 'bool',
+    defaults: { event: 'bos', direction: 'bullish' },
+    params: [
+      {
+        key: 'event', label: 'Event', type: 'select', default: 'bos',
+        options: [{ value: 'bos', label: 'BOS — break of structure' }, { value: 'choch', label: 'CHoCH — change of character' }, { value: 'any', label: 'BOS or CHoCH' }],
+      },
+      { key: 'direction', label: 'Direction', type: 'select', default: 'bullish', options: ['bullish', 'bearish'] },
+    ],
+    summary: (p) => `${(p?.event || 'bos').toUpperCase()} ${p?.direction || 'bullish'}`,
+  },
+  SMC_BIAS: {
+    label: 'Structure Bias', icon: 'fa-solid fa-compass', category: 'SMC',
+    inputs: ['structure'], inputRoles: { structure: 'structure' }, outputKind: 'bool',
+    defaults: { bias: 'bullish' },
+    params: [{ key: 'bias', label: 'Bias is', type: 'select', default: 'bullish', options: ['bullish', 'bearish', 'neutral'] }],
+    summary: (p) => `Structure bias ${p?.bias || 'bullish'}`,
+  },
+  SMC_PREMIUM_DISCOUNT: {
+    label: 'Premium / Discount Zone', icon: 'fa-solid fa-scale-balanced', category: 'SMC',
+    inputs: ['structure'], inputRoles: { structure: 'structure' }, outputKind: 'bool',
+    defaults: { zone: 'premium', equilibriumBand: 5 },
+    params: [
+      {
+        key: 'zone', label: 'Price in zone', type: 'select', default: 'premium',
+        options: [{ value: 'premium', label: 'Premium (upper half of range)' }, { value: 'discount', label: 'Discount (lower half of range)' }, { value: 'equilibrium', label: 'Equilibrium (midpoint band)' }],
+      },
+      numParam('equilibriumBand', 'Equilibrium band (% of range)', { default: 5, min: 0, max: 50, step: 0.5, help: 'For the Equilibrium choice: total width of the zone centred on the 50% midpoint, as % of the last swing range (5% = 47.5%–52.5%).' }),
+    ],
+    summary: (p) => `Price in ${p?.zone || 'premium'} zone`,
+  },
+  SMC_ZONE_ENTER: {
+    label: 'Price in Active Zone', icon: 'fa-solid fa-crosshairs', category: 'SMC',
+    inputs: ['zone'], inputRoles: { zone: 'zone' }, outputKind: 'bool',
+    defaults: { direction: 'both' },
+    params: [{
+      key: 'direction', label: 'Zone direction', type: 'select', default: 'both',
+      options: [{ value: 'both', label: 'Both' }, { value: 'bullish', label: 'Bullish zone only' }, { value: 'bearish', label: 'Bearish zone only' }],
+    }],
+    summary: (p) => `Price enters ${p?.direction === 'bullish' ? 'bullish' : p?.direction === 'bearish' ? 'bearish' : 'an'} active zone`,
+  },
+  SMC_ZONE_MITIGATED: {
+    label: 'Zone Mitigated (event)', icon: 'fa-solid fa-flag-checkered', category: 'SMC',
+    inputs: ['zone'], inputRoles: { zone: 'zone' }, outputKind: 'bool',
+    defaults: { direction: 'both' },
+    params: [{
+      key: 'direction', label: 'Zone direction', type: 'select', default: 'both',
+      options: [{ value: 'both', label: 'Both' }, { value: 'bullish', label: 'Bullish zone only' }, { value: 'bearish', label: 'Bearish zone only' }],
+    }],
+    summary: (p) => `Zone mitigated fires (${p?.direction || 'both'})`,
+  },
+  SMC_ZONE_COUNT: {
+    label: 'Active Zone Count', icon: 'fa-solid fa-calculator', category: 'SMC',
+    inputs: ['zone'], inputRoles: { zone: 'zone' }, outputKind: 'bool',
+    defaults: { direction: 'both', condition: '>=', count: 1 },
+    params: [
+      {
+        key: 'direction', label: 'Zone direction', type: 'select', default: 'both',
+        options: [{ value: 'both', label: 'Both directions' }, { value: 'bullish', label: 'Bullish zones only' }, { value: 'bearish', label: 'Bearish zones only' }],
+      },
+      { key: 'condition', label: 'Condition', type: 'select', default: '>=', options: ['>=', '>', '<=', '<', '='] },
+      numParam('count', 'Count', { default: 1, min: 0, max: 100, int: true }),
+    ],
+    summary: (p) => `Active zones (${p?.direction || 'both'}) ${p?.condition || '>='} ${p?.count ?? 1}`,
+  },
+
   CROSS_ABOVE: {
     label: 'Crosses Above', icon: 'fa-solid fa-arrow-trend-up', category: 'LOGIC',
     inputs: ['a', 'b'], defaults: {}, outputKind: 'bool',
@@ -303,6 +465,21 @@ const BLOCK_DEFS = {
     params: [{ key: 'tolerance', label: 'Tolerance (fraction)', type: 'number', default: 0.0001, min: 0, max: 1, step: 0.0001, help: 'Example: 0.001 = within 0.1% of B.' }],
     summary: (p) => `A ≈ B (±${p?.tolerance ?? 0.0001})`,
   },
+  AND: {
+    label: 'AND (both true)', icon: 'fa-solid fa-square-check', category: 'LOGIC',
+    inputs: ['a', 'b'], defaults: {}, outputKind: 'bool',
+    params: [], summary: () => 'A AND B',
+  },
+  OR: {
+    label: 'OR (either true)', icon: 'fa-solid fa-code-branch', category: 'LOGIC',
+    inputs: ['a', 'b'], defaults: {}, outputKind: 'bool',
+    params: [], summary: () => 'A OR B',
+  },
+  NOT: {
+    label: 'NOT (invert)', icon: 'fa-solid fa-ban', category: 'LOGIC',
+    inputs: ['input'], defaults: {}, outputKind: 'bool',
+    params: [], summary: () => 'NOT A',
+  },
 
   // ── I. Output ────────────────────────────────────────────────────────
   OUTPUT: {
@@ -321,6 +498,7 @@ const BLOCK_DEFS = {
           { value: 'oscillator', label: 'Oscillator — separate pane (bounded)' },
           { value: 'histogram', label: 'Histogram — bar plot' },
           { value: 'band', label: 'Band / Channel — upper + lower' },
+          { value: 'zone', label: 'Zone — FVG / Order Block rectangles (Smart Money Concepts)' },
         ],
       },
       { key: 'color', label: 'Color', type: 'color', default: '#8b7cff' },
@@ -335,7 +513,7 @@ const BLOCK_DEFS = {
       },
       { key: 'min', label: 'Oscillator min', type: 'number', default: 0, min: -1000000, max: 1000000, step: 'any' },
       { key: 'max', label: 'Oscillator max', type: 'number', default: 100, min: -1000000, max: 1000000, step: 'any' },
-      { key: 'fillOpacity', label: 'Band fill opacity', type: 'number', default: 0.15, min: 0, max: 1, step: 0.05 },
+      { key: 'fillOpacity', label: 'Band fill opacity', type: 'number', default: 0.15, min: 0, max: 1, step: 0.05, help: 'Used by Band and Zone outputs: how opaque the filled rectangle is.' },
     ],
     summary: (p) => `Output · ${p?.style || 'line'}${p?.label ? ` · ${p.label}` : ''}`,
   },
@@ -478,6 +656,20 @@ function validateSteps(steps) {
         addIssue(step.id, key, `${stepLabel(index, step)} cannot reference a later step (circular reference).`);
       } else if (list[refIndex]?.type === 'OUTPUT') {
         addIssue(step.id, key, `${stepLabel(index, step)} cannot reference the Output block.`);
+      } else {
+        // Role check: zone producers feed zone-aware steps / Zone output only;
+        // structure steps feed SMC structure blocks (and the bias line can be Output).
+        const wantRole = step.type === 'OUTPUT'
+          ? ((params.style || 'line') === 'zone' ? 'zone' : 'series')
+          : (def.inputRoles?.[key] || 'series');
+        const refRole = blockDef(list[refIndex]?.type)?.produces || 'series';
+        if (wantRole === 'zone' && refRole !== 'zone') {
+          addIssue(step.id, key, `${stepLabel(index, step)}: "${key}" needs a zone-producing step (Fair Value Gap or Order Block).`);
+        } else if (wantRole === 'structure' && refRole !== 'structure') {
+          addIssue(step.id, key, `${stepLabel(index, step)}: "${key}" needs a Swing Structure step first.`);
+        } else if (wantRole === 'series' && (refRole === 'zone' || (refRole === 'structure' && step.type !== 'OUTPUT'))) {
+          addIssue(step.id, key, `${stepLabel(index, step)}: "${key}" needs a numeric step — zone and structure steps feed their matching SMC blocks or the Output.`);
+        }
       }
     }
     if (step.type === 'OUTPUT' && params.style !== 'band') {
@@ -670,6 +862,164 @@ function trueRangeSeries(candles) {
   return out;
 }
 
+function psarSeries(candles, step = 0.02, max = 0.2) {
+  const n = candles.length;
+  const out = new Array(n).fill(null);
+  if (n < 2) return out;
+  const stepV = Math.max(0.001, Number(step) || 0.02);
+  const maxV = Math.max(stepV, Number(max) || 0.2);
+  let trendUp = true;
+  let accel = stepV;
+  let extreme = candles[0].high;
+  let sar = candles[0].low;
+  out[0] = sar;
+  for (let i = 1; i < n; i += 1) {
+    const curr = candles[i];
+    const prev = candles[i - 1];
+    const furthest = i >= 2 ? candles[i - 2] : prev;
+    sar = sar + accel * (extreme - sar);
+    if (trendUp) {
+      sar = Math.min(sar, furthest.low, prev.low);
+      if (curr.high > extreme) { extreme = curr.high; accel = Math.min(accel + stepV, maxV); }
+    } else {
+      sar = Math.max(sar, furthest.high, prev.high);
+      if (curr.low < extreme) { extreme = curr.low; accel = Math.min(accel + stepV, maxV); }
+    }
+    if ((trendUp && curr.low < sar) || (!trendUp && curr.high > sar)) {
+      sar = extreme;
+      accel = stepV;
+      trendUp = !trendUp;
+      extreme = trendUp ? curr.high : curr.low;
+    }
+    out[i] = sar;
+  }
+  return out;
+}
+
+function williamsRSeries(candles, period = 14) {
+  const n = candles.length;
+  const out = new Array(n).fill(null);
+  const p = Math.max(1, Math.round(Number(period) || 14));
+  for (let i = p - 1; i < n; i += 1) {
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let j = i - p + 1; j <= i; j += 1) { hi = Math.max(hi, candles[j].high); lo = Math.min(lo, candles[j].low); }
+    out[i] = hi === lo ? -50 : ((hi - candles[i].close) / (hi - lo)) * -100;
+  }
+  return out;
+}
+
+function stochRsiSeries(closes, rsiP = 14, stochP = 14, kP = 14, dP = 3) {
+  const n = closes.length;
+  const rsi = rsiSeries(closes, rsiP);
+  const raw = new Array(n).fill(null);
+  for (let i = 0; i < n; i += 1) {
+    if (rsi[i] == null) continue;
+    let lo = Infinity;
+    let hi = -Infinity;
+    let ok = true;
+    for (let j = i - stochP + 1; j <= i; j += 1) {
+      if (j < 0 || rsi[j] == null) { ok = false; break; }
+      lo = Math.min(lo, rsi[j]);
+      hi = Math.max(hi, rsi[j]);
+    }
+    if (!ok) continue;
+    raw[i] = hi === lo ? 50 : ((rsi[i] - lo) / (hi - lo)) * 100;
+  }
+  const kSeries = smaSeries(raw, kP);
+  return smaSeries(kSeries, dP);
+}
+
+function sessionVwapSeries(candles) {
+  const out = new Array(candles.length).fill(null);
+  let dayKey = '';
+  let pv = 0;
+  let vol = 0;
+  for (let i = 0; i < candles.length; i += 1) {
+    const c = candles[i];
+    const ms = Number(c.time);
+    const dt = Number.isFinite(ms) ? new Date(ms) : null;
+    const key = dt && !Number.isNaN(dt.getTime())
+      ? `${dt.getUTCFullYear()}-${dt.getUTCMonth()}-${dt.getUTCDate()}`
+      : dayKey;
+    if (key !== dayKey) { dayKey = key; pv = 0; vol = 0; }
+    const tp = (Number(c.high) + Number(c.low) + Number(c.close)) / 3;
+    const v = Number(c.volume) || 0;
+    pv += tp * v;
+    vol += v;
+    out[i] = vol > 0 ? pv / vol : null;
+  }
+  return out;
+}
+
+function dmiSeries(candles, period = 14, line = 'plus') {
+  const n = candles.length;
+  const highs = candles.map((c) => c.high);
+  const lows = candles.map((c) => c.low);
+  const atr = rmaSeries(trueRangeSeries(candles), period);
+  const plusDM = new Array(n).fill(null);
+  const minusDM = new Array(n).fill(null);
+  for (let i = 1; i < n; i += 1) {
+    const up = highs[i] - highs[i - 1];
+    const down = lows[i - 1] - lows[i];
+    plusDM[i] = up > down && up > 0 ? up : 0;
+    minusDM[i] = down > up && down > 0 ? down : 0;
+  }
+  const sp = rmaSeries(plusDM, period);
+  const sm = rmaSeries(minusDM, period);
+  return atr.map((a, i) => {
+    if (a == null || !(a > 0) || sp[i] == null || sm[i] == null) return null;
+    return line === 'minus' ? (sm[i] / a) * 100 : (sp[i] / a) * 100;
+  });
+}
+
+function linregSeries(values, period) {
+  const n = values.length;
+  const out = new Array(n).fill(null);
+  const p = Math.max(2, Math.round(Number(period) || 14));
+  const xbar = (p - 1) / 2;
+  let denom = 0;
+  for (let k = 0; k < p; k += 1) denom += (k - xbar) ** 2;
+  for (let i = p - 1; i < n; i += 1) {
+    let ok = true;
+    let ybar = 0;
+    for (let j = i - p + 1; j <= i; j += 1) {
+      if (values[j] == null) { ok = false; break; }
+      ybar += values[j];
+    }
+    if (!ok) continue;
+    ybar /= p;
+    let num = 0;
+    for (let k = 0; k < p; k += 1) num += (k - xbar) * (values[i - p + 1 + k] - ybar);
+    const slope = denom ? num / denom : 0;
+    out[i] = ybar + slope * xbar;
+  }
+  return out;
+}
+
+function correlationSeries(A, B, period) {
+  const n = Math.max(A.length, B.length);
+  const out = new Array(n).fill(null);
+  const p = Math.max(2, Math.round(Number(period) || 20));
+  for (let i = p - 1; i < n; i += 1) {
+    let sa = 0; let sb = 0; let ok = true;
+    for (let j = i - p + 1; j <= i; j += 1) {
+      if (A[j] == null || B[j] == null) { ok = false; break; }
+      sa += A[j]; sb += B[j];
+    }
+    if (!ok) continue;
+    const ma = sa / p; const mb = sb / p;
+    let cov = 0; let va = 0; let vb = 0;
+    for (let j = i - p + 1; j <= i; j += 1) {
+      const da = A[j] - ma; const db = B[j] - mb;
+      cov += da * db; va += da * da; vb += db * db;
+    }
+    const den = Math.sqrt(va * vb);
+    out[i] = den < 1e-12 ? 0 : Math.max(-1, Math.min(1, cov / den));
+  }
+  return out;
+}
+
 function builtInSeries(indicator, candles, params) {
   const n = candles.length;
   const closes = candles.map((c) => c.close);
@@ -713,8 +1063,9 @@ function builtInSeries(indicator, candles, params) {
         let hi = -Infinity;
         let lo = Infinity;
         for (let j = i - kP + 1; j <= i; j += 1) { hi = Math.max(hi, highs[j]); lo = Math.min(lo, lows[j]); }
-        // Pine's ta.stoch divides by (highest - lowest); a flat window is na.
-        raw[i] = hi === lo ? null : ((closes[i] - lo) / (hi - lo)) * 100;
+        // Flat window uses 50 (neutral), matching calcStochastic in utils/indicators.js,
+        // instead of null so a custom indicator pipeline keeps a continuous value.
+        raw[i] = hi === lo ? 50 : ((closes[i] - lo) / (hi - lo)) * 100;
       }
       return smaSeries(raw, dP);
     }
@@ -744,51 +1095,28 @@ function builtInSeries(indicator, candles, params) {
       return rmaSeries(dx, period);
     }
     case 'Supertrend': {
-      // Mirrors TradingView's ta.supertrend(factor, atrPeriod): ATR is an RMA,
-      // bands ratchet unless the previous close breaks them, and the trend only
-      // flips when the close crosses the opposite band.
+      // Shared TradingView-exact implementation (utils/indicators.js →
+      // calcSupertrendSeries): RMA ATR, ratcheting bands, trend flips on the
+      // opposite band. The strategy SUPERTREND block reads the same series.
       const mult = Number(params.mult) || 3;
-      const atr = rmaSeries(trueRangeSeries(candles), period);
-      const out = new Array(n).fill(null);
-      let upperBand = null;
-      let lowerBand = null;
-      let superTrend = null;
-      let started = false;
-      for (let i = 0; i < n; i += 1) {
-        if (atr[i] == null) continue;
-        const src = (highs[i] + lows[i]) / 2;
-        const rawUpper = src + mult * atr[i];
-        const rawLower = src - mult * atr[i];
-        const prevUpper = upperBand == null ? 0 : upperBand;
-        const prevLower = lowerBand == null ? 0 : lowerBand;
-        const prevClose = i > 0 ? closes[i - 1] : null;
-        lowerBand = rawLower > prevLower || (prevClose != null && prevClose < prevLower) ? rawLower : prevLower;
-        upperBand = rawUpper < prevUpper || (prevClose != null && prevClose > prevUpper) ? rawUpper : prevUpper;
-        // TV's direction: 1 = down (plot upper band), -1 = up (plot lower band).
-        let dir;
-        if (!started) {
-          // na(atr[1]) on the first ATR-valid bar -> TV starts in the down
-          // direction (upper band).
-          dir = 1;
-        } else if (superTrend === prevUpper) {
-          dir = closes[i] > upperBand ? -1 : 1;
-        } else {
-          dir = closes[i] < lowerBand ? 1 : -1;
-        }
-        superTrend = dir === -1 ? lowerBand : upperBand;
-        out[i] = superTrend;
-        started = true;
-      }
-      return out;
+      return calcSupertrendSeries(candles, period, mult).values;
     }
     case 'Ichimoku': {
       const tenkan = Math.max(1, Math.round(Number(params.tenkan) || 9));
+      const kijunP = Math.max(1, Math.round(Number(params.kijun) || 26));
+      const senkouBP = Math.max(1, Math.round(Number(params.senkouB) || 52));
       const midRange = (p) => rollingWindow(closes.map((_, i) => i), p, (w) => {
         let hi = -Infinity; let lo = Infinity;
         for (const idx of w) { hi = Math.max(hi, highs[idx]); lo = Math.min(lo, lows[idx]); }
         return (hi + lo) / 2;
       });
-      return midRange(tenkan);
+      const tLine = midRange(tenkan);
+      const kLine = midRange(kijunP);
+      const line = params.ichimokuLine || 'tenkan';
+      if (line === 'kijun') return kLine;
+      if (line === 'senkouA') return tLine.map((v, i) => (v != null && kLine[i] != null ? (v + kLine[i]) / 2 : null));
+      if (line === 'senkouB') return midRange(senkouBP);
+      return tLine;
     }
     case 'VWAP': {
       // Rolling VWAP over the last `period` bars (0 until a full window exists).
@@ -825,7 +1153,9 @@ function builtInSeries(indicator, candles, params) {
           // Matches ta.mfi: unchanged typical price counts toward neither side.
           if (tp[j] > tp[j - 1]) pos += flow; else if (tp[j] < tp[j - 1]) neg += flow;
         }
-        if (neg === 0) out[i] = pos === 0 ? null : 100;
+        // Matches calcMFI (utils/indicators.js): flat market (no positive or negative
+        // flow) is the neutral 50, never null.
+        if (neg === 0) out[i] = pos === 0 ? 50 : 100;
         else out[i] = 100 - 100 / (1 + pos / neg);
       }
       return out;
@@ -839,6 +1169,17 @@ function builtInSeries(indicator, candles, params) {
       }
       return out;
     }
+    case 'PSAR': return psarSeries(candles, params.step ?? 0.02, params.max ?? 0.2);
+    case 'Williams %R': return williamsRSeries(candles, period);
+    case 'Stoch RSI': {
+      const rsiP = Math.max(2, Math.round(Number(params.rsiPeriod) || 14));
+      const stochP = Math.max(2, Math.round(Number(params.stochPeriod) || 14));
+      const kP = Math.max(1, Math.round(Number(params.k) || 14));
+      const dP = Math.max(1, Math.round(Number(params.d) || 3));
+      return stochRsiSeries(closes, rsiP, stochP, kP, dP);
+    }
+    case 'Session VWAP': return sessionVwapSeries(candles);
+    case 'DMI': return dmiSeries(candles, period, params.dmiLine === 'minus' ? 'minus' : 'plus');
     default:
       return new Array(n).fill(null);
   }
@@ -863,6 +1204,153 @@ function sourceSeries(candles, source) {
     }
   }
   return out;
+}
+
+// Built-in indicators whose values live on the candle price scale. Everything
+// else (RSI 0–100, MACD, ATR, OBV, ADX, Stochastic, DMI…) belongs in its own
+// pane, no matter what the instrument's price level happens to be.
+const PRICE_SCALE_BUILTINS = new Set(['SMA', 'EMA', 'BB', 'VWAP', 'Supertrend', 'PSAR', 'Ichimoku', 'Session VWAP']);
+
+// True when a step's output is known to be non-price (oscillator / momentum /
+// normalized / derived from a non-price source). Used by the preview + chart
+// pane routing so an RSI stays in its own pane even when the instrument trades
+// inside the 0–100 range. Pure price-scale lines (SMA, EMA, bands, VWAP…) stay false.
+function isNonPriceBlock(step, params, results) {
+  const refNonPrice = (key) => Boolean(results.get(step?.inputs?.[key])?.nonPrice);
+  switch (step?.type) {
+    case 'INPUT':
+    case 'CONSTANT':
+      return false;
+    case 'BUILTIN':
+      return !PRICE_SCALE_BUILTINS.has(params?.indicator);
+    case 'SMA': case 'AVG': case 'EMA': case 'WMA': case 'HMA': case 'SMOOTH':
+    case 'HIGHEST': case 'LOWEST': case 'ABS': case 'CLAMP': case 'SHIFT':
+    case 'SHIFT_AHEAD': case 'LINREG':
+      return refNonPrice('input');
+    case 'ADD': case 'SUBTRACT': case 'MULTIPLY': case 'DIVIDE': case 'MIN': case 'MAX':
+      return refNonPrice('a') || refNonPrice('b');
+    case 'SUM': case 'STDDEV': case 'VARIANCE': case 'NORMALIZE': case 'ZSCORE':
+    case 'ROC': case 'PCT_CHANGE': case 'MOMENTUM': case 'SLOPE': case 'CORRELATION':
+      return true;
+    case 'OUTPUT':
+      if (params?.style === 'zone') return false;
+      return params?.style === 'band'
+        ? (refNonPrice('upper') || refNonPrice('lower'))
+        : refNonPrice('input');
+    case 'SMC_FVG':
+    case 'SMC_OB':
+      return false; // zone producers (rendered on the price pane)
+    case 'SMC_SWING':
+    case 'SMC_SWEEP':
+    case 'SMC_BOS':
+    case 'SMC_BIAS':
+    case 'SMC_PREMIUM_DISCOUNT':
+    case 'SMC_ZONE_ENTER':
+    case 'SMC_ZONE_MITIGATED':
+    case 'SMC_ZONE_COUNT':
+      return true;
+    default:
+      return false;
+  }
+}
+
+// ── Smart Money Concepts helpers for the indicator pipeline ────────────
+
+function combineBool(a, b) {
+  const n = Math.max(a.length, b.length);
+  const out = new Array(n).fill(0);
+  for (let i = 0; i < n; i += 1) out[i] = (a[i] || b[i]) ? 1 : 0;
+  return out;
+}
+
+function pickDirSeries(series, direction, bullKey, bearKey) {
+  const bull = series?.[bullKey] || [];
+  const bear = series?.[bearKey] || [];
+  if (direction === 'bearish') return bear.slice();
+  if (direction === 'bullish') return bull.slice();
+  return combineBool(bull, bear);
+}
+
+function countCompare(value, condition, count) {
+  switch (condition) {
+    case '>=': return value >= count;
+    case '>': return value > count;
+    case '<=': return value <= count;
+    case '<': return value < count;
+    case '=': return value === count;
+    default: return value >= count;
+  }
+}
+
+// Compute one SMC step. Returns { values, isBoolean, smc } or throws.
+function computeSmcStep(step, params, candles, getResult) {
+  const n = candles.length;
+  const type = step.type;
+  if (type === 'SMC_FVG') {
+    const d = smc.detectFVG(candles, {
+      minGapMode: params.minGapMode, minGap: params.minGap, atrPeriod: params.atrPeriod,
+      fillPct: params.fillPct, maxZones: params.maxZones,
+    });
+    return { values: new Array(n).fill(null), isBoolean: false, smc: { kind: 'fvg', zones: d.zones, series: d.series } };
+  }
+  if (type === 'SMC_OB') {
+    const d = smc.detectOrderBlocks(candles, {
+      impulseMult: params.impulseMult, lookaheadBars: params.lookaheadBars, atrPeriod: params.atrPeriod,
+      mitigationMode: params.mitigationMode, maxZones: params.maxZones,
+    });
+    return { values: new Array(n).fill(null), isBoolean: false, smc: { kind: 'ob', zones: d.zones, series: d.series } };
+  }
+  if (type === 'SMC_SWING') {
+    const d = smc.detectSwingStructure(candles, { strength: params.strength, structureLookback: params.structureLookback });
+    return { values: d.series.biasValue.slice(), isBoolean: false, smc: { kind: 'structure', series: d.series } };
+  }
+  const src = getResult(step, type.startsWith('SMC_ZONE_') ? 'zone' : 'structure');
+  const sd = src?.smc;
+  if (!sd) throw new Error(`${type} references a step that has no SMC state.`);
+  if (type.startsWith('SMC_ZONE_')) {
+    if (!sd.zones || !sd.series) throw new Error(`${type} needs a zone-producing step (Fair Value Gap or Order Block).`);
+    const dir = params.direction || 'both';
+    if (type === 'SMC_ZONE_ENTER') {
+      return { values: pickDirSeries(sd.series, dir, 'enterBull', 'enterBear'), isBoolean: true, smc: null };
+    }
+    if (type === 'SMC_ZONE_MITIGATED') {
+      return { values: pickDirSeries(sd.series, dir, 'mitigatedBull', 'mitigatedBear'), isBoolean: true, smc: null };
+    }
+    const bull = sd.series.activeBull || [];
+    const bear = sd.series.activeBear || [];
+    const out = new Array(n).fill(0);
+    const want = Math.max(0, Math.round(Number(params.count ?? 1)));
+    for (let i = 0; i < n; i += 1) {
+      const count = dir === 'both' ? (bull[i] || 0) + (bear[i] || 0) : dir === 'bearish' ? (bear[i] || 0) : (bull[i] || 0);
+      out[i] = countCompare(count, params.condition || '>=', want) ? 1 : 0;
+    }
+    return { values: out, isBoolean: true, smc: null };
+  }
+  // Structure-referencing blocks.
+  if (!sd.series) throw new Error(`${type} needs a Swing Structure step first.`);
+  const ss = sd.series;
+  if (type === 'SMC_SWEEP') {
+    const sweep = smc.detectLiquiditySweep(candles, { series: ss }, { direction: params.direction }).series;
+    return { values: combineBool(sweep.sweepBull, sweep.sweepBear), isBoolean: true, smc: null };
+  }
+  if (type === 'SMC_BOS') {
+    const dir = params.direction === 'bearish' ? 'bearish' : 'bullish';
+    const ev = params.event || 'bos';
+    const bull = ev === 'choch' ? ss.chochBull : ev === 'any' ? combineBool(ss.bosBull, ss.chochBull) : ss.bosBull;
+    const bear = ev === 'choch' ? ss.chochBear : ev === 'any' ? combineBool(ss.bosBear, ss.chochBear) : ss.bosBear;
+    return { values: (dir === 'bearish' ? bear : bull).slice(), isBoolean: true, smc: null };
+  }
+  if (type === 'SMC_BIAS') {
+    const want = ['bullish', 'bearish', 'neutral'].includes(params.bias) ? params.bias : 'bullish';
+    const out = new Array(n).fill(0);
+    for (let i = 0; i < n; i += 1) out[i] = (ss.bias?.[i] || 'neutral') === want ? 1 : 0;
+    return { values: out, isBoolean: true, smc: null };
+  }
+  if (type === 'SMC_PREMIUM_DISCOUNT') {
+    const pd = smc.detectPremiumDiscount(candles, { series: ss }, { zone: params.zone, equilibriumBand: params.equilibriumBand });
+    return { values: pd.series.match, isBoolean: true, smc: null };
+  }
+  throw new Error(`Unsupported SMC block type: ${type}`);
 }
 
 function computeIndicator(def, candles, options = {}) {
@@ -904,8 +1392,10 @@ function computeIndicator(def, candles, options = {}) {
   let outputMeta = null;
   let outputValues = null;
   let outputIsBoolean = false;
+  let outputNonPrice = false;
   let outputUpper = null;
   let outputLower = null;
+  let outputZones = null;
 
   for (let si = 0; si < steps.length; si += 1) {
     checkTimeout();
@@ -913,6 +1403,7 @@ function computeIndicator(def, candles, options = {}) {
     const params = activeParams(step);
     let values = null;
     let isBoolean = false;
+    let smcOut = null;
 
     switch (step.type) {
       case 'INPUT':
@@ -1040,6 +1531,16 @@ function computeIndicator(def, candles, options = {}) {
         }
         break;
       }
+      case 'LINREG': {
+        const p = Math.max(2, Math.round(Number(params.period) || 14));
+        values = linregSeries(getResult(step, 'input').values, p);
+        break;
+      }
+      case 'CORRELATION': {
+        const p = Math.max(2, Math.round(Number(params.period) || 20));
+        values = correlationSeries(getResult(step, 'a').values, getResult(step, 'b').values, p);
+        break;
+      }
       case 'SLOPE': {
         const p = Math.max(2, Math.round(Number(params.period) || 5));
         const src = getResult(step, 'input').values;
@@ -1086,6 +1587,43 @@ function computeIndicator(def, candles, options = {}) {
         }
         break;
       }
+      case 'AND':
+      case 'OR': {
+        const A = getResult(step, 'a').values;
+        const B = getResult(step, 'b').values;
+        const len = Math.max(A.length, B.length);
+        values = new Array(len).fill(0);
+        isBoolean = true;
+        for (let i = 0; i < len; i += 1) {
+          const a = A[i] == null ? 0 : Number(A[i]);
+          const b = B[i] == null ? 0 : Number(B[i]);
+          const r = step.type === 'AND' ? (a !== 0 && b !== 0) : (a !== 0 || b !== 0);
+          values[i] = r ? 1 : 0;
+        }
+        break;
+      }
+      case 'NOT': {
+        const src = getResult(step, 'input').values;
+        values = src.map((v) => (Number(v) === 0 ? 1 : 0));
+        isBoolean = true;
+        break;
+      }
+      case 'SMC_FVG':
+      case 'SMC_OB':
+      case 'SMC_SWING':
+      case 'SMC_SWEEP':
+      case 'SMC_BOS':
+      case 'SMC_BIAS':
+      case 'SMC_PREMIUM_DISCOUNT':
+      case 'SMC_ZONE_ENTER':
+      case 'SMC_ZONE_MITIGATED':
+      case 'SMC_ZONE_COUNT': {
+        const r = computeSmcStep(step, params, list, getResult);
+        values = r.values;
+        isBoolean = r.isBoolean;
+        smcOut = r.smc;
+        break;
+      }
       case 'OUTPUT': {
         const style = params.style || 'line';
         const meta = {
@@ -1099,7 +1637,19 @@ function computeIndicator(def, candles, options = {}) {
           max: Number(params.max ?? 100),
           isBoolean: false,
         };
-        if (style === 'band') {
+        if (style === 'zone') {
+          const src = getResult(step, 'input');
+          if (!src.smc || !Array.isArray(src.smc.zones)) {
+            const err = new Error('Zone output needs a Fair Value Gap or Order Block step as its input.');
+            err.code = 'INVALID_INDICATOR';
+            throw err;
+          }
+          outputZones = src.smc.zones;
+          outputValues = new Array(n).fill(null);
+          outputIsBoolean = false;
+          meta.isBoolean = false;
+          meta.zoneKind = src.smc.kind || null;
+        } else if (style === 'band') {
           const upper = getResult(step, 'upper');
           const lower = getResult(step, 'lower');
           outputUpper = upper.values;
@@ -1122,7 +1672,9 @@ function computeIndicator(def, candles, options = {}) {
         throw new Error(`Unsupported block type: ${step.type}`);
     }
 
-    results.set(step.id, { values: values || new Array(n).fill(null), isBoolean });
+    const stepNonPrice = isNonPriceBlock(step, params, results);
+    if (step.type === 'OUTPUT') outputNonPrice = stepNonPrice;
+    results.set(step.id, { values: values || new Array(n).fill(null), isBoolean, nonPrice: stepNonPrice, smc: smcOut });
     checkTimeout();
   }
 
@@ -1147,11 +1699,13 @@ function computeIndicator(def, candles, options = {}) {
     meta: outputMeta,
     values: trimmedOutput,
     isBoolean: outputIsBoolean,
+    nonPrice: outputNonPrice,
     series: toPoints(trimmedOutput),
     band: outputMeta.style === 'band' ? {
       upper: { values: outputUpper, series: toPoints(outputUpper) },
       lower: { values: outputLower, series: toPoints(outputLower) },
     } : null,
+    zones: outputZones,
     validation,
     elapsedMs: Date.now() - startedAt,
   };
@@ -1280,6 +1834,22 @@ function generatePine(def, opts = {}) {
     ].join('\n');
   }
 
+  // Zone-based pipelines (Smart Money Concepts) need stateful scanr-side
+  // execution; Pine Script export for them is not available yet.
+  const hasSmc = steps.some((s) => typeof s?.type === 'string' && s.type.startsWith('SMC_'));
+  const zoneOut = steps.some((s) => s?.type === 'OUTPUT' && (s.params?.style || 'line') === 'zone');
+  if (hasSmc || zoneOut) {
+    return [
+      '//@version=6',
+      `indicator(${pineStr(name)}, overlay=true)`,
+      '// Scanr note: this pipeline uses Smart Money Concepts blocks (Fair Value Gap, Order Block,',
+      '// Swing Structure, Liquidity Sweep or Premium / Discount). They keep stateful zone memory',
+      '// across bars that Scanr computes itself; TradingView export is not available for them yet.',
+      '// Remove the SMC blocks and use a non-Zone output to export this pipeline.',
+      'plot(na, "Smart Money Concepts blocks are Scanr-only for now")',
+    ].join('\n');
+  }
+
   const outputStep = steps[steps.length - 1];
   const outParams = activeParams(outputStep);
   const varOf = new Map();
@@ -1342,7 +1912,15 @@ function generatePine(def, opts = {}) {
           return;
         } else if (ind === 'Ichimoku') {
           const t = Math.max(1, Math.round(Number(p.tenkan) || 9));
-          expr = `((ta.highest(high, ${t}) + ta.lowest(low, ${t})) / 2)`;
+          const k = Math.max(1, Math.round(Number(p.kijun) || 26));
+          const sb = Math.max(1, Math.round(Number(p.senkouB) || 52));
+          const tExpr = `((ta.highest(high, ${t}) + ta.lowest(low, ${t})) / 2)`;
+          const kExpr = `((ta.highest(high, ${k}) + ta.lowest(low, ${k})) / 2)`;
+          const line = p.ichimokuLine || 'tenkan';
+          if (line === 'kijun') expr = kExpr;
+          else if (line === 'senkouA') expr = `((${tExpr} + ${kExpr}) / 2)`;
+          else if (line === 'senkouB') expr = `((ta.highest(high, ${sb}) + ta.lowest(low, ${sb})) / 2)`;
+          else expr = tExpr;
         } else if (ind === 'VWAP') {
           expr = `(math.sum(hlc3 * volume, ${period}) / math.sum(volume, ${period}))`;
         } else if (ind === 'CCI') {
@@ -1351,6 +1929,29 @@ function generatePine(def, opts = {}) {
           expr = `ta.mfi(hlc3, ${period})`;
         } else if (ind === 'OBV') {
           expr = 'ta.obv';
+        } else if (ind === 'PSAR') {
+          expr = `ta.sar(${pineNumber(p.step ?? 0.02, 0.02)}, ${pineNumber(p.step ?? 0.02, 0.02)}, ${pineNumber(p.max ?? 0.2, 0.2)})`;
+        } else if (ind === 'Williams %R') {
+          expr = `ta.wpr(${period})`;
+        } else if (ind === 'Stoch RSI') {
+          const rsiP = Math.max(2, Math.round(Number(p.rsiPeriod) || 14));
+          const stochP = Math.max(2, Math.round(Number(p.stochPeriod) || 14));
+          const kP = Math.max(1, Math.round(Number(p.k) || 14));
+          const dP = Math.max(1, Math.round(Number(p.d) || 3));
+          const rVar = tmpName('srsi');
+          const rawVar = tmpName('sraw');
+          const kVar = tmpName('sk');
+          body.push(`${rVar} = ta.rsi(close, ${rsiP})`);
+          body.push(`${rawVar} = 100 * (${rVar} - ta.lowest(${rVar}, ${stochP})) / math.max(1e-12, ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP}))`);
+          body.push(`${kVar} = ta.sma(${rawVar}, ${kP})`);
+          expr = `ta.sma(${kVar}, ${dP})`;
+        } else if (ind === 'Session VWAP') {
+          expr = 'ta.vwap(hlc3)';
+        } else if (ind === 'DMI') {
+          const plusVar = tmpName('pdi');
+          const minusVar = tmpName('mdi');
+          body.push(`[${plusVar}, ${minusVar}, _] = ta.dmi(${period}, ${period})`);
+          expr = p.dmiLine === 'minus' ? minusVar : plusVar;
         }
         break;
       }
@@ -1415,11 +2016,24 @@ function generatePine(def, opts = {}) {
         expr = `(ta.linreg(${x}, ${sp}, 0) - ta.linreg(${x}, ${sp}, 1))`;
         break;
       }
+      case 'LINREG': {
+        const lp = Math.max(2, Math.round(Number(p.period) || 14));
+        expr = `ta.linreg(${x}, ${lp}, 0)`;
+        break;
+      }
+      case 'CORRELATION': {
+        const cp = Math.max(2, Math.round(Number(p.period) || 20));
+        expr = `ta.correlation(${a}, ${b}, ${cp})`;
+        break;
+      }
       case 'CROSS_ABOVE': expr = `(ta.crossover(${a}, ${b}) ? 1.0 : 0.0)`; boolResult = true; break;
       case 'CROSS_BELOW': expr = `(ta.crossunder(${a}, ${b}) ? 1.0 : 0.0)`; boolResult = true; break;
       case 'GREATER_THAN': expr = `(${a} > ${b} ? 1.0 : 0.0)`; boolResult = true; break;
       case 'LESS_THAN': expr = `(${a} < ${b} ? 1.0 : 0.0)`; boolResult = true; break;
       case 'EQUALS': expr = `(math.abs(${a} - ${b}) <= math.max(1e-12, math.abs(${b}) * ${pineNumber(p.tolerance, 0.0001)}) ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'AND': expr = `((${a} != 0 and ${b} != 0) ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'OR': expr = `((${a} != 0 or ${b} != 0) ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'NOT': expr = `((${x} == 0) ? 1.0 : 0.0)`; boolResult = true; break;
       default: break;
     }
     boolOf.set(step.id, boolResult);

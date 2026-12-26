@@ -5,8 +5,16 @@ const crypto   = require('crypto');
 const { Strategy, BotTrade, BybitStore, BinanceStore, ExternalSignal, CustomIndicator } = require('./models');
 const { Settings, BotLog }               = require('./models');
 const customEngine                       = require('./utils/customIndicators');
+const smc                                = require('./utils/smc');
+const notifications                      = require('./notifications');
 const binanceApi                        = require('./binance');
+const oanda                             = require('./oanda');
+const forexData                         = require('./forexData');
+const instruments                       = require('./instruments');
+const forexMath                         = require('./utils/forexMath');
+const { getOandaStore }                 = require('./utils/oandaStore');
 const credentials                       = require('./utils/credentials');
+const demoBroker                        = require('./demo_broker');
 const { sendStrategyBotAlert }            = require('./discordNotifier');
 const { sendStrategyBotAlert: sendTelegramStrategyBotAlert } = require('./telegramNotifier');
 const {
@@ -138,8 +146,32 @@ const BYBIT_INTERVALS = {
 
 function marketFromStore(store) {
     if (!store) return { exchange: 'binance', testnet: false };
+    // Scanr demo account: simulate fills locally but read live public candles
+    // and prices from the same venue as the strategy's market.
+    if (store.demo) {
+        return {
+            demo: true,
+            exchange: store.assetClass === 'forex' ? 'oanda' : 'binance',
+            venue: store.assetClass === 'forex' ? 'oanda' : 'binance',
+            assetClass: store.assetClass === 'forex' ? 'forex' : 'crypto',
+            practice: false,
+            testnet: false,
+            currency: 'USD',
+        };
+    }
+    if (store.venue === 'oanda' || store.exchange === 'oanda') {
+        return {
+            exchange: 'oanda',
+            venue: 'oanda',
+            practice: false,
+            testnet: false,
+            accountId: store.accountId,
+            apiToken: store.apiToken,
+            currency: store.currency || 'USD',
+        };
+    }
     if (store.exchange === 'binance') {
-        return { exchange: 'binance', testnet: store.testnet !== false };
+        return { exchange: 'binance', testnet: false };
     }
     return {
         exchange: 'bybit',
@@ -149,6 +181,9 @@ function marketFromStore(store) {
 
 function marketForStrategy(strategy, store) {
     if (store) return marketFromStore(store);
+    if (strategy?.venue === 'oanda' || strategy?.assetClass === 'forex' || strategy?.exchange === 'oanda') {
+        return { exchange: 'oanda', venue: 'oanda', practice: false, testnet: false, accountId: '', apiToken: '', currency: 'USD' };
+    }
     return {
         exchange: strategy?.exchange === 'bybit' ? 'bybit' : 'binance',
         testnet: false,
@@ -156,11 +191,19 @@ function marketForStrategy(strategy, store) {
 }
 
 function marketKey(market) {
+    if (market?.demo) return `demo:${market.assetClass || market.exchange || 'crypto'}`;
+    if (market?.exchange === 'oanda') return 'oanda:live';
     return `${market?.exchange || 'binance'}:${market?.testnet ? 'demo' : 'live'}`;
 }
 
+async function fetchOandaMarketCandles(market, symbol, interval, limit) {
+    // Market data is free (Yahoo Finance); no OANDA token is needed to scan,
+    // chart or backtest. OANDA is only contacted when an order is placed.
+    return forexData.getCandles(symbol, interval, { limit: Math.min(5000, Math.max(2, Number(limit) || 500)) });
+}
+
 async function fetchBinanceCandles(market, symbol, interval, limit) {
-    const base = market.testnet ? 'https://demo-fapi.binance.com' : 'https://fapi.binance.com';
+    const base = 'https://fapi.binance.com';
     const response = await fetch(`${base}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
     if (!response.ok) throw new Error(`Candles ${symbol}/${interval}: HTTP ${response.status}`);
     return (await response.json()).map((candle) => ({
@@ -193,10 +236,33 @@ async function fetchBybitCandles(market, symbol, interval, limit) {
     }));
 }
 
+// Short shared cache + in-flight dedupe for live bot candles. Many bots scan
+// the same coins on the same interval; a few seconds of reuse avoids fetching
+// identical klines once per user without changing closed-candle signals.
+const _candleCache = new Map();
+const _candlePending = new Map();
+const BOT_CANDLE_CACHE_MS = Math.max(0, Number(process.env.BOT_CANDLE_CACHE_MS ?? 5000) || 0);
+
 async function fetchCandlesForMarket(market, symbol, interval, limit) {
-    return market?.exchange === 'bybit'
-        ? fetchBybitCandles(market, symbol, interval, limit)
-        : fetchBinanceCandles(market, symbol, interval, limit);
+    const fetcher = market?.exchange === 'oanda' || market?.venue === 'oanda'
+        ? () => fetchOandaMarketCandles(market, symbol, interval, limit)
+        : (market?.exchange === 'bybit' ? fetchBybitCandles : fetchBinanceCandles);
+    if (!BOT_CANDLE_CACHE_MS) return fetcher(market, symbol, interval, limit);
+    const key = `${marketKey(market)}:${symbol}:${interval}:${limit}`;
+    const hit = _candleCache.get(key);
+    if (hit && Date.now() - hit.at < BOT_CANDLE_CACHE_MS) return hit.candles;
+    if (_candlePending.has(key)) return _candlePending.get(key);
+    const pending = (async () => {
+        const candles = await fetcher(market, symbol, interval, limit);
+        _candleCache.set(key, { at: Date.now(), candles });
+        if (_candleCache.size > 300) {
+            const oldest = _candleCache.keys().next().value;
+            _candleCache.delete(oldest);
+        }
+        return candles;
+    })();
+    _candlePending.set(key, pending);
+    try { return await pending; } finally { _candlePending.delete(key); }
 }
 
 // ── Multi-timeframe trend cache ───────────────────────────────
@@ -391,7 +457,10 @@ function compareValue(val, op, threshold) {
         case '>':  return val > threshold;
         case '<=': return val <= threshold;
         case '>=': return val >= threshold;
-        case '=':  return Math.abs(val - threshold) < threshold * 0.005;
+        // Tolerant equality: relative 0.5% tolerance, but never below an absolute
+        // floor so comparing against 0 (e.g. MACD histogram ≈ 0) stays meaningful.
+        // 1e-6 absolute floor also covers values like 0.0000001 being treated as zero.
+        case '=':  return Math.abs(val - threshold) < Math.max(1e-6, Math.abs(threshold) * 0.005);
         default:   return false;
     }
 }
@@ -484,11 +553,24 @@ function blockSummary(block) {
         }
         case 'ENTER_POSITION': {
             const dir = p.direction === 'short' ? 'SHORT' : 'LONG';
-            const size = `${p.sizeValue ?? 2}${p.sizeType === 'fixed_usdt' ? ' USDT' : '%'}`;
+            const size = p.sizeType === 'fixed_usdt'
+                ? `${p.sizeValue ?? 2} USDT`
+                : p.sizeType === 'risk_pct' ? `Risk ${p.sizeValue ?? 1}%` : `${p.sizeValue ?? 2}%`;
             const lev = Number(p.leverage) > 1 ? ` · ${p.leverage}×` : '';
-            const sl = Number(p.slPnl) > 0 ? `SL $${p.slPnl}` : 'SL none';
-            const tp = Number(p.tpPnl) > 0 ? `TP $${p.tpPnl}` : 'TP none';
-            return `→ ENTER ${dir} · ${size}${lev} · ${sl} / ${tp}`;
+            const atrStop = p.stopMode === 'atr';
+            const pctStop = p.stopMode === 'percent' || (p.sizeType === 'risk_pct' && !atrStop);
+            const sl = atrStop
+                ? `SL ${Number(p.atrMult) || 2}×ATR(${Number(p.atrPeriod) || 20})`
+                : pctStop ? `SL ${Number(p.slPct) || 1}%`
+                : (Number(p.slPnl) > 0 ? `SL $${p.slPnl}` : 'SL none');
+            const tpMode = p.tpMode || 'pnl';
+            const tp = tpMode === 'rr'
+                ? `TP ${Number(p.tpRr) || 2}R`
+                : tpMode === 'atr'
+                    ? `TP ${Number(p.tpAtrMult) || 2}×ATR`
+                    : (Number(p.tpPnl) > 0 ? `TP $${p.tpPnl}` : 'TP none');
+            const timeExit = Number(p.timeExitBars) > 0 ? ` · exit after ${p.timeExitBars} bars` : '';
+            return `→ ENTER ${dir} · ${size}${lev} · ${sl} / ${tp}${timeExit}`;
         }
         case 'ENTER_LONG':    return `→ ENTER LONG`;
         case 'ENTER_SHORT':   return `→ ENTER SHORT`;
@@ -499,6 +581,20 @@ function blockSummary(block) {
         case 'TAKE_PROFIT':   return p.type === 'signal' ? 'TP: from TradingView alert'
             : p.type === 'rr' ? `TP: ${p.value ?? 2}× RR` : `TP: ${p.value ?? 2} pts`;
         case 'ALERT_ONLY':    return `Alert Only`;
+        case 'SMC_FVG_PRICE': return `Price in ${p.direction === 'bearish' ? 'bearish' : 'bullish'} FVG zone`;
+        case 'SMC_FVG_MITIGATED': return `${p.direction === 'bearish' ? 'Bearish' : 'Bullish'} FVG mitigated`;
+        case 'SMC_FVG_COUNT': {
+            const dir = p.direction === 'both' ? '' : `${p.direction === 'bearish' ? 'bearish ' : 'bullish '}`;
+            return `${p.condition || '>='} ${p.count ?? 1} active ${dir}FVG zone(s)`;
+        }
+        case 'SMC_PRICE_IN_OB': return `Price in ${p.direction === 'bearish' ? 'bearish' : 'bullish'} Order Block`;
+        case 'SMC_OB_MITIGATED': return `${p.direction === 'bearish' ? 'Bearish' : 'Bullish'} Order Block mitigated`;
+        case 'SMC_OB_CONFIRMED': return `${p.direction === 'bearish' ? 'Bearish' : 'Bullish'} Order Block confirmed`;
+        case 'SMC_BOS': return `BOS ${p.direction === 'bearish' ? 'bearish' : 'bullish'} (swing strength ${p.strength ?? 2})`;
+        case 'SMC_CHOCH': return `CHoCH ${p.direction === 'bearish' ? 'bearish' : 'bullish'} (swing strength ${p.strength ?? 2})`;
+        case 'SMC_STRUCTURE_BIAS': return `Structure bias is ${p.bias || 'bullish'}`;
+        case 'SMC_LIQUIDITY_SWEEP': return `Liquidity sweep ${p.direction === 'bearish' ? 'bearish' : p.direction === 'bullish' ? 'bullish' : 'either side'}`;
+        case 'SMC_PREMIUM_DISCOUNT': return `Price in ${p.zone || 'premium'} zone`;
         default:              return block.type;
     }
 }
@@ -580,9 +676,23 @@ function evaluateCustomIndicatorBlock(block, ind) {
     return result;
 }
 
+function evaluateSmcBlock(block, ind) {
+    const candles = candlesForCalc(ind);
+    if (!candles || candles.length < 3) {
+        ind._logMsgs?.push(`${blockSummary(block)} n/a (not enough candles) ✗`);
+        return false;
+    }
+    const r = smc.evaluateStrategyBlock(block, candles);
+    ind._logMsgs?.push(`${blockSummary(block)}: ${r.detail} ${r.result ? '✓' : '✗'}`);
+    return Boolean(r.result);
+}
+
 function evaluateBlockInternal(block, ind) {
     if (customEngine.isCustomBlockType(block?.type)) {
         return evaluateCustomIndicatorBlock(block, ind);
+    }
+    if (typeof block?.type === 'string' && block.type.startsWith('SMC_')) {
+        return evaluateSmcBlock(block, ind);
     }
     switch (block.type) {
         case 'RSI': {
@@ -668,14 +778,17 @@ function evaluateBlockInternal(block, ind) {
         case 'BB': {
             const cond = block.params.condition || 'below_lower';
             const period = +(block.params.period ?? 20);
+            const multRaw = Number(block.params.mult);
+            const mult = Number.isFinite(multRaw) && multRaw > 0 ? multRaw : 2;
             const candles = candlesForCalc(ind);
-            const bb = (usesPrecomputed(ind, { bbPeriod: period }) || !candles)
+            // Snapshot stores the std-dev multiplier as `bbStdDev` (makeIndicatorParams).
+            const bb = (usesPrecomputed(ind, { bbPeriod: period, bbStdDev: mult }) || !candles)
                 ? (ind.bb || {})
-                : calcBollingerBands(candles.map((c) => c.close), period, 2);
+                : calcBollingerBands(candles.map((c) => c.close), period, mult);
             let result = false;
             if (cond === 'above_upper') result = bb.upper != null && ind.price > bb.upper;
             else if (cond === 'below_lower') result = bb.lower != null && ind.price < bb.lower;
-            ind._logMsgs?.push(`BB(${period}) ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`BB(${period}, ${mult}σ) ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'DONCHIAN': {
@@ -755,12 +868,15 @@ function evaluateBlockInternal(block, ind) {
                 : calcSupertrend(candles, period, multiplier);
             const dir  = st?.direction;
             const prev = st?.prevDirection;
+            // Flip signals require at least two real computed bars (after ATR warm-up):
+            // the first computable bar is a starting state, not a flip.
+            const canFlip = Boolean(st?.hasPriorRealBar);
             let result = false;
             if (cond === 'bullish') result = dir === 'bullish';
             else if (cond === 'bearish') result = dir === 'bearish';
-            else if (cond === 'flip_bullish') result = prev === 'bearish' && dir === 'bullish';
-            else if (cond === 'flip_bearish') result = prev === 'bullish' && dir === 'bearish';
-            ind._logMsgs?.push(`Supertrend ${dir || 'n/a'} ${result ? '✓' : '✗'}`);
+            else if (cond === 'flip_bullish') result = canFlip && prev === 'bearish' && dir === 'bullish';
+            else if (cond === 'flip_bearish') result = canFlip && prev === 'bullish' && dir === 'bearish';
+            ind._logMsgs?.push(`Supertrend ${dir || 'n/a'} ${canFlip ? '' : '(first bar: flips suppressed) '}${result ? '✓' : '✗'}`);
             return result;
         }
         case 'ICHIMOKU': {
@@ -1371,7 +1487,13 @@ function getNeededPeriods(allBlocks) {
         if (b.type === 'ENTER_POSITION' && b.params?.stopMode === 'atr') {
             indicatorParams.atrPeriod = +(b.params.atrPeriod ?? 20);
         }
-        if (b.type === 'BB') indicatorParams.bbPeriod = +(b.params.period ?? 20);
+        if (b.type === 'BB') {
+            indicatorParams.bbPeriod = +(b.params.period ?? 20);
+            // Keep the snapshot's std-dev multiplier in sync with the block so a
+            // custom mult (e.g. 2.5σ) also uses the precomputed snapshot path.
+            const bbMult = Number(b.params.mult);
+            indicatorParams.bbStdDev = Number.isFinite(bbMult) && bbMult > 0 ? bbMult : 2;
+        }
         if (b.type === 'STOCHASTIC') {
             indicatorParams.stochKPeriod = +(b.params.kPeriod ?? 14);
             indicatorParams.stochDPeriod = +(b.params.dPeriod ?? 3);
@@ -1451,16 +1573,35 @@ function resolveProtection(side, price, atr, actions, signal = null, qty = null)
     const entryBlock = getEntryBlock(actions);
     if (entryBlock?.type === 'ENTER_POSITION') {
         const size = Number(qty);
-        const stopMode = entryBlock.params?.stopMode || 'pnl';
-        const tpPnl = Math.max(0, Number(entryBlock.params?.tpPnl) || 0);
-        const tpDist = size > 0 && tpPnl > 0 ? tpPnl / size : null;
+        const p = entryBlock.params || {};
+        const stopMode = p.stopMode || 'pnl';
+        const tpMode = p.tpMode || 'pnl';
+        const slPctRaw = Number(p.slPct);
+        const slPct = Math.min(50, Math.max(0.01, Number.isFinite(slPctRaw) && slPctRaw > 0 ? slPctRaw : 1));
         let slDist = null;
         if (stopMode === 'atr') {
-            const mult = Math.max(0.1, Number(entryBlock.params?.atrMult) || 2);
+            const mult = Math.max(0.1, Number(p.atrMult) || 2);
             if (atr > 0) slDist = atr * mult;
+        } else if (stopMode === 'percent') {
+            slDist = price * slPct / 100;
+        } else if (p.sizeType === 'risk_pct') {
+            // Risk-based sizing needs a price-based stop distance; fixed-PnL
+            // stops depend on qty and would be circular, so use the stop %.
+            slDist = price * slPct / 100;
         } else {
-            const slPnl = Math.max(0, Number(entryBlock.params?.slPnl) || 0);
+            const slPnl = Math.max(0, Number(p.slPnl) || 0);
             slDist = size > 0 && slPnl > 0 ? slPnl / size : null;
+        }
+        let tpDist = null;
+        if (tpMode === 'rr') {
+            const rr = Math.max(0.1, Number(p.tpRr) || 2);
+            if (slDist != null) tpDist = slDist * rr;
+        } else if (tpMode === 'atr') {
+            const mult = Math.max(0.1, Number(p.tpAtrMult) || 2);
+            if (atr > 0) tpDist = atr * mult;
+        } else {
+            const tpPnl = Math.max(0, Number(p.tpPnl) || 0);
+            tpDist = size > 0 && tpPnl > 0 ? tpPnl / size : null;
         }
         return {
             sl: slDist != null ? (side === 'Buy' ? price - slDist : price + slDist) : null,
@@ -1533,15 +1674,33 @@ function calculateQuantity(sizeBlock, price, balance = null) {
 
 // Quantity for the new Enter Position block (margin × leverage), falling back
 // to the legacy Position Size block when a strategy still uses one.
-function calculateEntryQuantity(entryBlock, price, balance = null) {
+function calculateEntryQuantity(entryBlock, price, balance = null, atr = 0) {
     if (!(price > 0)) return 0.01;
     if (!entryBlock) return 0.01;
     if (entryBlock.type !== 'ENTER_POSITION') return calculateQuantity(entryBlock, price, balance);
 
-    const value = Math.max(0, Number(entryBlock.params?.sizeValue) || 0);
+    const p = entryBlock.params || {};
+    const value = Math.max(0, Number(p.sizeValue) || 0);
     const leverage = getEntryLeverage(entryBlock);
+    if (p.sizeType === 'risk_pct') {
+        if (!(balance > 0) || !(value > 0)) return 0;
+        const slPctRaw = Number(p.slPct);
+        const slPct = Math.min(50, Math.max(0.01, Number.isFinite(slPctRaw) && slPctRaw > 0 ? slPctRaw : 1));
+        let stopDist;
+        if (p.stopMode === 'atr') {
+            const atrMult = Math.max(0.1, Number(p.atrMult) || 2);
+            stopDist = atr > 0 ? atr * atrMult : 0;
+        } else {
+            stopDist = price * slPct / 100;
+        }
+        if (!(stopDist > 0) || !Number.isFinite(stopDist)) return 0;
+        let qty = (balance * value / 100) / stopDist;
+        const maxNotional = balance * leverage;
+        if (qty * price > maxNotional) qty = maxNotional / price;
+        return Number.isFinite(qty) && qty > 0 ? parseFloat(qty.toFixed(8)) : 0;
+    }
     let margin;
-    if (entryBlock.params?.sizeType === 'fixed_usdt') {
+    if (p.sizeType === 'fixed_usdt') {
         margin = value;
     } else if (balance != null) {
         margin = balance * value / 100;
@@ -1588,7 +1747,7 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         balance = Number(account.availableBalance) || Number(account.totalWalletBalance) || 0;
     } catch (_) { /* fall through with the default size */ }
 
-    let qty = calculateEntryQuantity(sizeSource, price, balance);
+    let qty = calculateEntryQuantity(sizeSource, price, balance, atr);
     qty = Number(binanceApi.roundDownToStep(qty, filters.stepSize));
     if (!(qty > 0) || qty < filters.minQty || qty * price < filters.minNotional) {
         throw new Error(
@@ -1680,8 +1839,167 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
     };
 }
 
+async function getOandaQuoteRate(store, instrument, price, accountCurrency) {
+    const direct = forexMath.selfQuoteToAccountRate({
+        base: instrument.base, quote: instrument.quote, accountCurrency, price,
+    });
+    if (direct != null) return direct;
+    const quote = String(instrument.quote || '').toUpperCase();
+    const acct = String(accountCurrency || 'USD').toUpperCase();
+    const candidates = [[`${quote}_${acct}`, 1], [`${acct}_${quote}`, -1]];
+    for (const [candidate, mode] of candidates) {
+        const inst = await instruments.getInstrument(candidate);
+        if (!inst || inst.assetClass !== 'forex') continue;
+        try {
+            const tk = await forexData.getTicker(inst.symbol);
+            if (tk.price > 0) return mode === 1 ? tk.price : 1 / tk.price;
+        } catch (_) { /* try inverse */ }
+    }
+    throw new Error(`Could not resolve ${quote} → ${accountCurrency} conversion for ${instrument.symbol}. Connect an account in ${accountCurrency} or trade a pair quoted in ${accountCurrency}.`);
+}
+
+// OANDA forex entry: units are sized through forexMath (risk %, margin or
+// fixed account-currency margin), with SL/TP resolved in price terms and sent
+// as attached stopLossOnFill / takeProfitOnFill orders.
+async function placeOandaOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+    const inst = await instruments.getInstrument(symbol);
+    if (!inst || inst.assetClass !== 'forex') throw new Error(`Unknown OANDA instrument ${symbol}.`);
+    const entryBlock = getEntryBlock(actions);
+    if (!entryBlock || entryBlock.type !== 'ENTER_POSITION') {
+        throw new Error('Forex strategies require an Enter Position block (legacy crypto sizing blocks are not supported for OANDA).');
+    }
+    const account = await oanda.getAccountSummary(store);
+    const currency = account.currency || store.currency || 'USD';
+    const quoteRate = await getOandaQuoteRate(store, inst, price, currency);
+    const sizing = forexMath.calculateForexPositionSize({
+        entryBlock, price, atr, balance: account.equity || account.balance,
+        instrument: inst, accountCurrency: currency, quoteToAccountRate: quoteRate,
+    });
+    if (!(sizing.units > 0)) throw new Error('Calculated OANDA order size is zero. Check position size, balance and stop settings.');
+    if (Number.isFinite(account.marginAvailable) && account.marginAvailable > 0
+        && sizing.marginRequired > account.marginAvailable + 0.01) {
+        throw new Error(`Insufficient OANDA margin: needs ${sizing.marginRequired.toFixed(2)} ${currency}, ${account.marginAvailable.toFixed(2)} ${currency} available.`);
+    }
+    const protection = forexMath.resolveForexProtection({
+        side, price, atr, entryBlock, units: sizing.units, quoteToAccountRate: quoteRate,
+    });
+    const result = await oanda.placeOrder(store, {
+        symbol, side, type: 'MARKET', units: sizing.units, price: null,
+        sl: protection.sl, tp: protection.tp, instrument: inst,
+    });
+    if (!result.filled) throw new Error('OANDA did not fill the market order.');
+    return {
+        orderId: result.orderId || '',
+        tradeId: result.tradeId || '',
+        sl: protection.sl,
+        tp: protection.tp,
+        qty: sizing.units,
+        units: sizing.units,
+        entryPrice: result.price || price,
+        leverage: 0,
+        assetClass: 'forex',
+        accountCurrency: currency,
+        quoteToAccountRate: quoteRate,
+    };
+}
+
 // ── Order placement ──────────────────────────────────────────
+// Scanr demo order placement (paper). Reuses the same sizing / SL-TP logic as
+// live orders and sends the result to the per-user demo broker.
+async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+    const entryBlock = getEntryBlock(actions);
+    const sizeSource = entryBlock || (actions || []).find((b) => b.type === 'POSITION_SIZE') || null;
+    const leverage = getEntryLeverage(entryBlock);
+    const summary = await demoBroker.accountSummary(userId);
+    if (!summary) throw new Error('Scanr demo account is not available.');
+
+    if (store.assetClass === 'forex') {
+        const inst = await instruments.getInstrument(symbol);
+        if (!inst || inst.assetClass !== 'forex') throw new Error(`Unknown OANDA instrument ${symbol}`);
+        if (!entryBlock || entryBlock.type !== 'ENTER_POSITION') {
+            throw new Error('Forex strategies require an Enter Position block (legacy crypto sizing blocks are not supported for OANDA).');
+        }
+        const currency = 'USD';
+        const livePrice = await demoBroker.getPrice('forex', symbol).catch(() => price);
+        const refPrice = livePrice > 0 ? livePrice : price;
+        const quoteRate = await getOandaQuoteRate(store, inst, refPrice, currency);
+        const sizing = forexMath.calculateForexPositionSize({
+            entryBlock, price: refPrice, atr, balance: summary.equity || summary.balance,
+            instrument: inst, accountCurrency: currency, quoteToAccountRate: quoteRate,
+        });
+        if (!(sizing.units > 0)) throw new Error('Calculated demo order size is zero. Check position size, balance and stop settings.');
+        if (Number.isFinite(summary.marginAvailable) && summary.marginAvailable > 0
+            && sizing.marginRequired > summary.marginAvailable + 0.01) {
+            throw new Error(`Insufficient demo margin: needs ${sizing.marginRequired.toFixed(2)} ${currency}, ${summary.marginAvailable.toFixed(2)} ${currency} available.`);
+        }
+        const protection = forexMath.resolveForexProtection({
+            side, price: refPrice, atr, entryBlock, units: sizing.units, quoteToAccountRate: quoteRate,
+        });
+        const opened = await demoBroker.openBotPosition(userId, {
+            symbol, assetClass: 'forex', side, qty: sizing.units, price: refPrice, leverage: 1,
+            sl: protection.sl, tp: protection.tp, strategyId: store.strategyId || '',
+        });
+        return {
+            orderId: opened.orderId,
+            tradeId: opened.tradeId || opened.orderId,
+            sl: protection.sl,
+            tp: protection.tp,
+            qty: sizing.units,
+            units: sizing.units,
+            entryPrice: opened.entryPrice || refPrice,
+            leverage: 0,
+            assetClass: 'forex',
+            accountCurrency: currency,
+            quoteToAccountRate: quoteRate,
+        };
+    }
+
+    const filters = await binanceApi.getExchangeFilters(symbol, false);
+    const balance = Number(summary.marginAvailable) || Number(summary.equity) || Number(summary.balance) || 0;
+    let qty = calculateEntryQuantity(sizeSource, price, balance, atr);
+    qty = Number(binanceApi.roundDownToStep(qty, filters.stepSize));
+    if (!(qty > 0) || qty < filters.minQty || qty * price < filters.minNotional) {
+        throw new Error(
+            `Demo order size is too small (qty ${qty}, min ${filters.minQty}, min notional ${filters.minNotional} USDT).`
+        );
+    }
+    const { sl, tp } = resolveProtection(side, price, atr, actions, signal, qty);
+    const livePrice = await demoBroker.getPrice('crypto', symbol).catch(() => price);
+    const fillRef = livePrice > 0 ? livePrice : price;
+    const slBlock = getSLBlock(actions);
+    const tpBlock = getTPBlock(actions);
+    let finalSl = null;
+    let finalTp = null;
+    if (sl != null) {
+        finalSl = slBlock?.params?.type === 'signal' ? sl : (side === 'Buy' ? fillRef - Math.abs(price - sl) : fillRef + Math.abs(price - sl));
+    }
+    if (tp != null) {
+        finalTp = tpBlock?.params?.type === 'signal' ? tp : (side === 'Buy' ? fillRef + Math.abs(price - tp) : fillRef - Math.abs(price - tp));
+    }
+    const invalidSl = finalSl != null && (side === 'Buy' ? finalSl >= fillRef : finalSl <= fillRef);
+    const invalidTp = finalTp != null && (side === 'Buy' ? finalTp <= fillRef : finalTp >= fillRef);
+    if (invalidSl || invalidTp) throw new Error('Demo SL/TP is on the wrong side of the fill price.');
+    const opened = await demoBroker.openBotPosition(userId, {
+        symbol, assetClass: 'crypto', side, qty, price: fillRef, leverage,
+        sl: finalSl, tp: finalTp, strategyId: store.strategyId || '',
+    });
+    return {
+        orderId: opened.orderId,
+        sl: finalSl,
+        tp: finalTp,
+        qty,
+        entryPrice: opened.entryPrice || fillRef,
+        leverage,
+    };
+}
+
 async function placeOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+    if (store?.demo) {
+        return placeDemoOrder(userId, symbol, side, price, atr, actions, store, signal);
+    }
+    if (store?.venue === 'oanda' || store?.exchange === 'oanda') {
+        return placeOandaOrder(userId, symbol, side, price, atr, actions, store, signal);
+    }
     if (store?.exchange === 'binance') {
         return placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal);
     }
@@ -1702,7 +2020,7 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
         if (!Number.isFinite(balance)) balance = null;
     } catch (_) { /* fall back to the default size */ }
 
-    const qty = calculateEntryQuantity(sizeSource, price, balance);
+    const qty = calculateEntryQuantity(sizeSource, price, balance, atr);
     if (!Number.isFinite(qty) || qty <= 0) {
         throw new Error('Calculated order quantity is zero. Increase position size or check the current price.');
     }
@@ -1735,13 +2053,9 @@ async function getBybitStoreForUser(userId, envOverride = null) {
 }
 
 async function getBinanceStoreForUser(userId, envOverride = null) {
+    if (envOverride === 'testnet') return null; // Binance Demo Trading was removed
     const raw = await BinanceStore.findOne({ userId }).lean();
     if (!raw?.apiKey || !raw?.apiSecret) return null;
-    const testnet = raw.testnet !== false;
-    // A strategy that explicitly chose Binance Demo must never execute on a
-    // store that is currently configured for live (or the other way round).
-    if (envOverride === 'testnet' && !testnet) return null;
-    if (envOverride === 'mainnet' && testnet) return null;
     const apiKey = credentials.decrypt(raw.apiKey);
     const apiSecret = credentials.decrypt(raw.apiSecret);
     if (!apiKey || !apiSecret) return null;
@@ -1749,19 +2063,44 @@ async function getBinanceStoreForUser(userId, envOverride = null) {
         exchange: 'binance',
         apiKey,
         apiSecret,
-        testnet,
+        testnet: false,
     };
 }
 
 async function getExecutionStore(userId, exchange = 'bybit', exchangeAccount = '') {
-    const account = String(exchangeAccount || '');
+    const account = String(exchangeAccount || '').trim().toLowerCase();
+    // Per-user Scanr demo account: works for both crypto (Binance-based) and
+    // forex (OANDA-based) strategies; fills are simulated by demo_broker.js.
+    if (account === 'demo:paper' || account === 'demo') {
+        const { DemoAccount } = require('./models');
+        const exists = await DemoAccount.exists({ userId }).catch(() => null);
+        if (!exists) return null;
+        return {
+            demo: true,
+            userId,
+            exchange: 'demo',
+            venue: 'demo',
+            assetClass: exchange === 'oanda' ? 'forex' : 'crypto',
+            testnet: false,
+            practice: false,
+            currency: 'USD',
+        };
+    }
     const [accountExchange, accountEnv] = account.split(':');
     // An explicitly saved account must match the strategy's exchange. If it
     // does not, fail closed (alert-only) instead of silently routing orders to
     // the other exchange's active account.
     if (account && accountExchange !== exchange) return null;
+    if (exchange === 'oanda') {
+        // OANDA Practice was removed: only live accounts exist.
+        if (accountEnv && accountEnv !== 'live') return null;
+        const store = await getOandaStore(userId);
+        if (!store) return null;
+        return { ...store, exchange: 'oanda', venue: 'oanda', env: 'live', practice: false, testnet: false };
+    }
     if (exchange === 'binance') {
-        return getBinanceStoreForUser(userId, account ? accountEnv : null);
+        if (accountEnv && accountEnv !== 'mainnet' && accountEnv !== 'live') return null;
+        return getBinanceStoreForUser(userId, null);
     }
     return getBybitStoreForUser(userId, account ? accountEnv : null);
 }
@@ -1770,7 +2109,7 @@ async function binanceSigned(store, method, path, params = {}) {
     const result = await binanceApi.signedRequest({
         apiKey: store.apiKey,
         apiSecret: store.apiSecret,
-        testnet: store.testnet !== false,
+        testnet: false,
         market: 'futures',
         method,
         path,
@@ -1813,6 +2152,25 @@ async function getBinancePositions(store) {
 
 async function getExchangePositions(store) {
     if (!store) return [];
+    if (store.demo) return demoBroker.listPositionsForBot(store.userId, store.assetClass);
+    if (store.venue === 'oanda' || store.exchange === 'oanda') {
+        const rows = await oanda.getPositions(store);
+        return rows.map((p) => ({
+            symbol: p.symbol,
+            side: p.side === 'Buy' ? 'Buy' : 'Sell',
+            size: Number(p.size) || 0,
+            entryPrice: Number(p.entryPrice) || 0,
+            markPrice: Number(p.markPrice) || 0,
+            unrealisedPnl: Number(p.unrealisedPnl) || 0,
+            unrealizedPnl: Number(p.unrealisedPnl) || 0,
+            liquidationPrice: 0,
+            positionValue: Number(p.positionValue) || 0,
+            leverage: Number(p.leverage) || 1,
+            positionSide: p.side === 'Buy' ? 'LONG' : 'SHORT',
+            tradeIDs: p.tradeIDs || [],
+            assetClass: 'forex',
+        }));
+    }
     if (store.exchange === 'binance') return getBinancePositions(store);
     return getBybitPositions(store);
 }
@@ -1867,6 +2225,16 @@ async function closeBinancePosition(store, symbol) {
 async function getLastPrice(symbol, marketOrStore = null) {
     const market = marketFromStore(marketOrStore);
     try {
+        if (market.venue === 'oanda' || market.exchange === 'oanda') {
+            try {
+                const tick = await forexData.getTicker(symbol);
+                return Number(tick.price) || 0;
+            } catch (_) {
+                if (!market.apiToken) return 0;
+                const tick = await oanda.getTicker(market, symbol);
+                return Number(tick.price) || 0;
+            }
+        }
         if (market.exchange === 'bybit') {
             const base = market.testnet ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
             const r = await fetch(`${base}/v5/market/tickers?category=linear&symbol=${symbol}`);
@@ -1917,7 +2285,40 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') 
         ? storeOrExchange
         : await getExecutionStore(userId, storeOrExchange);
     if (!store) {
-        throw new Error(`${storeOrExchange === 'binance' ? 'Binance' : 'Bybit'} API credentials are not configured.`);
+        throw new Error(`${storeOrExchange === 'binance' ? 'Binance' : storeOrExchange === 'oanda' ? 'OANDA' : 'Bybit'} API credentials are not configured.`);
+    }
+    if (store.demo) {
+        const result = await demoBroker.closePosition(userId, { symbol, assetClass: store.assetClass });
+        return {
+            closed: true,
+            orderId: result.orderId || null,
+            qty: result.qty,
+            price: result.price,
+            pnl: result.pnl,
+            closedAt: result.closedAt,
+            source: 'exchange',
+        };
+    }
+    if (store.venue === 'oanda' || store.exchange === 'oanda') {
+        const open = await oanda.getPositions(store);
+        const mine = open.filter((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
+        if (!mine.length) return { closed: false, price: await getLastPrice(symbol, store) };
+        const closedResults = [];
+        for (const pos of mine) {
+            const result = await oanda.closePosition(store, symbol, { side: pos.side, units: 'ALL' });
+            closedResults.push(result);
+        }
+        const price = closedResults.find((r) => r.price > 0)?.price || await getLastPrice(symbol, store);
+        const pnl = closedResults.reduce((sum, r) => sum + (Number(r.pnl) || 0), 0);
+        return {
+            closed: true,
+            orderId: closedResults.map((r) => r.orderId).filter(Boolean).join(','),
+            qty: closedResults.reduce((sum, r) => sum + (Number(r.units) || 0), 0),
+            price,
+            pnl,
+            closedAt: closedResults[0]?.closedAt || new Date(),
+            source: 'exchange',
+        };
     }
     if (store.exchange === 'binance') return closeBinancePosition(store, symbol);
 
@@ -1951,6 +2352,7 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') 
 // ── Bot state registry ───────────────────────────────────────
 const bots   = new Map(); // userId → { timerId, status, strategyId, ... }
 const botLogs = new Map(); // userId → string[]
+const _logTrimCounts = new Map(); // userId → writes since last DB retention check
 let _io = null;
 
 // ── Strict singleton timer registry ──────────────────────────
@@ -1991,7 +2393,11 @@ function addLog(userId, level, message) {
     const strategyId = bots.get(userId)?.strategyId || null;
     BotLog.create({ userId, strategyId, level, message })
         .then(() => {
-            // Enforce 10,000 log limit per user — trim oldest if exceeded
+            // Enforce a 10,000-log cap per user, but only check the count every
+            // 250 writes instead of running countDocuments on every log line.
+            const pending = (_logTrimCounts.get(userId) || 0) + 1;
+            if (pending < 250) { _logTrimCounts.set(userId, pending); return; }
+            _logTrimCounts.set(userId, 0);
             BotLog.countDocuments({ userId }).then(count => {
                 if (count > 10000) {
                     const excess = count - 10000;
@@ -2142,9 +2548,28 @@ async function getBybitActualClose(store, trade) {
     };
 }
 
+async function getOandaActualClose(store, trade) {
+    const tradeId = String(trade.conditionsMet?.tradeId || trade.conditionsMet?.entryTradeId || '');
+    if (!tradeId) return null;
+    const t = await oanda.getTrade(store, tradeId);
+    if (String(t.state || '').toUpperCase() !== 'CLOSED') return null;
+    const exitPrice = Number(t.averageClosePrice) || Number(t.price) || null;
+    const pnl = Number(t.realizedPL) + Number(t.financing || 0);
+    return {
+        exitPrice,
+        pnl: Number.isFinite(pnl) ? pnl : null,
+        closedAt: t.closeTime ? new Date(t.closeTime) : new Date(),
+        source: 'exchange',
+    };
+}
+
 async function getActualCloseResult(store, trade) {
     if (!store) return null;
     try {
+        if (store.demo) return await demoBroker.getActualClose(store.userId, trade);
+        if (store.venue === 'oanda' || store.exchange === 'oanda') {
+            return await getOandaActualClose(store, trade);
+        }
         return store.exchange === 'binance'
             ? await getBinanceActualClose(store, trade)
             : await getBybitActualClose(store, trade);
@@ -2237,6 +2662,15 @@ async function checkClosedTrades(userId, store, strategyId, market = null) {
             `${trade.symbol} ${action} @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT${source === 'exchange' ? '' : ' (estimated)'}`,
         );
         emit(userId, 'strategy:trade_closed', { symbol: trade.symbol, type: closeType, pnl, exitPrice });
+        // In-app trade notification (respects the user's trade preference).
+        const closeLabel = closeType === 'sl_hit' ? 'Stop loss hit' : closeType === 'tp_hit' ? 'Take profit hit' : 'Position closed';
+        const pnlText = `${pnl >= 0 ? '+' : ''}${Number(pnl || 0).toFixed(2)} USDT`;
+        notifications.notifyTrade(userId, {
+            title: `${closeLabel}: ${notifications.displaySymbol(trade.symbol)} ${pnlText}`,
+            body: `${trade.side} closed at ${exitPrice} · entry ${trade.entryPrice}${source === 'exchange' ? '' : ' (estimated)'}${strategyDoc?.name ? ` · ${strategyDoc.name}` : ''}`,
+            link: '/journal',
+            data: { symbol: trade.symbol, side: trade.side, exitPrice, entryPrice: trade.entryPrice, pnl, pnlPct, closeType, tradeId: String(trade._id || '') },
+        }).catch(() => {});
 
         if (webhook && closeType !== 'closed') {
             sendStrategyBotAlert(webhook, closeType, {
@@ -2276,7 +2710,9 @@ async function _reconcileOpenTradesNow(userId) {
     const groups = new Map();
     for (const trade of openTrades) {
         const strategy = strategyById.get(String(trade.strategyId));
-        const exchange = trade.exchange === 'bybit' ? 'bybit' : (strategy?.exchange === 'bybit' ? 'bybit' : 'binance');
+        const isOanda = trade.exchange === 'oanda' || trade.assetClass === 'forex'
+            || strategy?.venue === 'oanda' || strategy?.exchange === 'oanda';
+        const exchange = isOanda ? 'oanda' : (trade.exchange === 'bybit' ? 'bybit' : (strategy?.exchange === 'bybit' ? 'bybit' : 'binance'));
         const account = strategy?.exchangeAccount || '';
         const key = `${exchange}:${account}`;
         if (!groups.has(key)) groups.set(key, { exchange, account, trades: [] });
@@ -2384,10 +2820,22 @@ async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, a
         if (!result.closed) throw new Error('No matching exchange position found.');
 
         // Read the real fill so the recorded exit/PnL is not the last tick.
-        let actual = await getActualCloseResult(store, openPos);
-        if (!actual) {
-            await new Promise((resolve) => setTimeout(resolve, 500));
+        let actual = null;
+        if (store?.venue === 'oanda' || store?.exchange === 'oanda') {
+            // OANDA's position-close response already carries the closing fill,
+            // realized P/L and timestamp for the trade(s) just closed.
+            actual = {
+                exitPrice: result.price || null,
+                pnl: Number.isFinite(Number(result.pnl)) ? Number(result.pnl) : null,
+                closedAt: result.closedAt ? new Date(result.closedAt) : new Date(),
+                source: 'exchange',
+            };
+        } else {
             actual = await getActualCloseResult(store, openPos);
+            if (!actual) {
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                actual = await getActualCloseResult(store, openPos);
+            }
         }
         const exitPrice = actual?.exitPrice || result.price || ind.price;
         let pnl = actual?.pnl;
@@ -2457,7 +2905,9 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
         if (!strategy || !strategy.isActive) { await stopBot(userId); return; }
 
         const blocks    = strategy.blocks || { filters: [], ifBlocks: [], exitConditions: [] };
-        const coins     = strategy.coins?.length ? strategy.coins : ['BTCUSDT', 'ETHUSDT'];
+        const defaultCoins = (strategy.assetClass === 'forex' || strategy.venue === 'oanda' || strategy.exchange === 'oanda')
+            ? ['EUR_USD'] : ['BTCUSDT', 'ETHUSDT'];
+        const coins     = strategy.coins?.length ? strategy.coins : defaultCoins;
         const maxTPD    = strategy.maxTradesPerDay || 3;
         const tf        = strategy.timeframe || '5m';
         const signalTimeframes = getStrategyTimeframes(strategy);
@@ -2518,20 +2968,31 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
             }
         }
 
-        const strategyExchange = strategy.exchange === 'bybit' ? 'bybit' : 'binance';
+        const strategyExchange = (strategy.venue === 'oanda' || strategy.assetClass === 'forex' || strategy.exchange === 'oanda')
+            ? 'oanda'
+            : (strategy.exchange === 'bybit' ? 'bybit' : 'binance');
         const store = await getExecutionStore(userId, strategyExchange, strategy.exchangeAccount);
+        if (store) store.strategyId = String(bot?.strategyId || strategy?._id || '');
+        if (strategyExchange === 'oanda' && !store) {
+            addLog(userId, 'warn', 'OANDA is not connected — cannot fetch OANDA candles or execute. Connect OANDA Live or the Scanr demo account in Settings.');
+            return;
+        }
         const market = marketForStrategy(strategy, store);
         const candlesFetcher = candlesFetcherOverride
             || ((symbol, interval, limit) => fetchCandlesForMarket(market, symbol, interval, limit));
         const candleCacheKey = candlesFetcherOverride ? 'test:override' : marketKey(market);
         const alertOnly = !store;
         if (alertOnly) {
-            addLog(userId, 'info', `No ${strategyExchange === 'binance' ? 'Binance' : 'Bybit'} API credentials — running in alert-only mode`);
+            addLog(userId, 'info', `No ${strategyExchange === 'oanda' ? 'OANDA' : strategyExchange === 'binance' ? 'Binance' : 'Bybit'} API credentials — running in alert-only mode`);
         } else {
-            const executionLabel = store.exchange === 'binance'
-                ? (store.testnet !== false ? 'Binance Demo' : 'Binance Live')
-                : (store.env === 'testnet' ? 'Bybit Demo' : 'Bybit Live');
-            addLog(userId, 'info', `Execution exchange: ${executionLabel}`);
+            const executionLabel = store.demo
+                ? 'Scanr Demo (paper)'
+                : strategyExchange === 'oanda'
+                    ? 'OANDA Live'
+                    : store.exchange === 'binance'
+                        ? 'Binance Live'
+                        : (store.env === 'testnet' ? 'Bybit Demo' : 'Bybit Live');
+            addLog(userId, 'info', `Execution account: ${executionLabel}`);
         }
 
         // Check if any open BotTrades were closed on Bybit (TP/SL hit)
@@ -2596,7 +3057,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
         const maxConcurrent = Math.max(1, Number(strategy.maxConcurrentPositions) || 1);
         let positionsOpen = openPositionCount;
 
-        const exchangeLabel = strategyExchange === 'binance' ? 'Binance' : 'Bybit';
+        const exchangeLabel = strategyExchange === 'oanda' ? 'OANDA' : strategyExchange === 'binance' ? 'Binance' : 'Bybit';
         if (posApiError) {
             if (bot.lastPosApiError !== posApiError) {
                 addLog(userId, 'warn', `${exchangeLabel} position API error — blocking new entries until it recovers: ${posApiError}`);
@@ -2668,6 +3129,16 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                 if (openPos) {
                     ind.tradeDir = openPos.side === 'SHORT' ? 'bearish' : 'bullish';
                     let exitReason = null;
+
+                    // 0) Optional time-based exit: close after N closed bars.
+                    const timeExitBars = Math.max(0, Math.round(Number(openPos.conditionsMet?.timeExitBars) || 0));
+                    if (timeExitBars > 0) {
+                        const tfKey = String(strategy.timeframe || '5m');
+                        const tfMs = { '1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '2h': 7200000, '4h': 14400000, '1d': 86400000 }[tfKey] || 300000;
+                        const openedMs = new Date(openPos.openedAt || openPos.createdAt).getTime();
+                        const barsHeld = Number.isFinite(openedMs) ? Math.floor((Date.now() - openedMs) / tfMs) : 0;
+                        if (barsHeld >= timeExitBars) exitReason = `time-exit (${timeExitBars} bars)`;
+                    }
 
                     // 1) Dedicated Exit Conditions zone.
                     if (exitConditions.length > 0) {
@@ -2754,24 +3225,47 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                             // Place order using the matched IF branch's timeframe
                             // (price/ATR may be from a 1m or 15m frame).
                             try {
-                                const { orderId, sl, tp, qty, entryPrice, leverage: filledLeverage } = await placeOrder(
+                                const {
+                                    orderId, tradeId, sl, tp, qty, entryPrice, leverage: filledLeverage, accountCurrency,
+                                } = await placeOrder(
                                     userId, sym, side, branchInd.price, branchInd.atr, actions, store, ind._pendingSignal
                                 );
                                 await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
                                 const branchPath = (matchedBranch.path || []).map((block) => block.timeframe || 'primary');
+                                const isForex = strategyExchange === 'oanda';
                                 await BotTrade.create({
                                     userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
                                     entryPrice: entryPrice || branchInd.price, sl, tp, quantity: qty,
+                                    units: isForex ? qty : 0,
+                                    assetClass: isForex ? 'forex' : 'crypto',
                                     leverage: filledLeverage ?? leverage, status: 'open',
                                     conditionsMet: {
                                         conditions: blockEvalStr,
                                         depth: matchedBranch.depth,
                                         timeframes: branchPath,
                                         entryOrderId: orderId || '',
+                                        tradeId: tradeId || '',
+                                        accountCurrency: accountCurrency || '',
+                                        timeExitBars: Math.max(0, Math.round(Number(getEntryBlock(actions)?.params?.timeExitBars) || 0)),
                                     },
                                 });
-                                addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} depth ${matchedBranch.depth} (${blockEvalStr}) → ${dir} @ ${entryPrice || branchInd.price} | ${filledLeverage ?? leverage}× | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | Qty: ${qty} | ${strategyExchange}`);
-                                emit(userId, 'strategy:order_placed', { symbol: sym, side: dir, entry: branchInd.price, sl, tp, leverage: filledLeverage ?? leverage });
+                                const sizeLabel = isForex ? `${qty} units` : `Qty: ${qty}`;
+                                const levLabel = isForex ? '' : ` | ${filledLeverage ?? leverage}×`;
+                                addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} depth ${matchedBranch.depth} (${blockEvalStr}) → ${dir} @ ${entryPrice || branchInd.price}${levLabel} | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | ${sizeLabel} | ${strategyExchange}`);
+                                emit(userId, 'strategy:order_placed', { symbol: sym, side: dir, entry: entryPrice || branchInd.price, sl, tp, leverage: filledLeverage ?? leverage });
+                                notifications.notifyTrade(userId, {
+                                    title: `Bot opened ${dir} ${notifications.displaySymbol(sym)}`,
+                                    body: [
+                                        strategy.name || 'Strategy',
+                                        `entry ${entryPrice || branchInd.price}`,
+                                        sl ? `SL ${sl}` : '',
+                                        tp ? `TP ${tp}` : '',
+                                        qty ? `qty ${qty}` : '',
+                                        (filledLeverage ?? leverage) > 1 ? `${filledLeverage ?? leverage}×` : '',
+                                    ].filter(Boolean).join(' · '),
+                                    link: '/bots',
+                                    data: { symbol: sym, side: dir, entryPrice: entryPrice || branchInd.price, sl, tp, qty, leverage: filledLeverage ?? leverage, event: 'trade_placed' },
+                                }).catch(() => {});
                                 // Discord notification
                                 getStrategyBotWebhook(userId).then(wh => {
                                     if (wh) sendStrategyBotAlert(wh, 'trade_placed', {
@@ -2829,10 +3323,14 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
 async function pollCandle(userId) {
     const bot = bots.get(userId);
     if (!bot || bot.paused) return;
-    if (bot.status === 'scanning') {
+    // pollBusy covers the pre-scan work (strategy/account lookup, candle
+    // lookahead) as well as runScanCycle, so a short "Scan every" interval
+    // can never overlap two polls.
+    if (bot.pollBusy || bot.status === 'scanning') {
         addLog(userId, 'info', 'Poll tick skipped — previous scan still running');
         return;
     }
+    bot.pollBusy = true;
     try {
         const strategy = await Strategy.findById(bot.strategyId).lean();
         // Bug 1+2: if startBot replaced this bot while we were awaiting, exit quietly
@@ -2841,63 +3339,72 @@ async function pollCandle(userId) {
         if (!strategy || !strategy.isActive) { await stopBot(userId); return; }
 
         const tf      = strategy.timeframe || '5m';
-        const refCoin = strategy.coins?.[0] || 'BTCUSDT';
+        const strategyExchange = (strategy.venue === 'oanda' || strategy.assetClass === 'forex' || strategy.exchange === 'oanda')
+            ? 'oanda'
+            : (strategy.exchange === 'bybit' ? 'bybit' : 'binance');
+        const refCoin = strategy.coins?.[0] || (strategyExchange === 'oanda' ? 'EUR_USD' : 'BTCUSDT');
         const timeframes = getStrategyTimeframes(strategy);
-        const strategyExchange = strategy.exchange === 'bybit' ? 'bybit' : 'binance';
         const store = await getExecutionStore(userId, strategyExchange, strategy.exchangeAccount);
+        if (store) store.strategyId = String(bot?.strategyId || strategy?._id || '');
+        if (strategyExchange === 'oanda') {
+            if (!store) {
+                if (!bot.noCredsLogged) {
+                    addLog(userId, 'warn', 'OANDA is not connected — connect OANDA Live or the Scanr demo account in Settings.');
+                    bot.noCredsLogged = true;
+                }
+                return;
+            }
+            bot.noCredsLogged = false;
+            // Forex closes on weekends / outside the instrument's trading
+            // sessions. Skip quietly instead of logging empty-candle errors.
+            const inst = await instruments.getInstrument(refCoin);
+            if (!instruments.isMarketOpen(inst, new Date())) {
+                if (!bot.marketClosedLogged) {
+                    addLog(userId, 'info', `${refCoin} market is closed — scanning pauses until the next session.`);
+                    bot.marketClosedLogged = true;
+                }
+                return;
+            }
+            bot.marketClosedLogged = false;
+        }
         const market = marketForStrategy(strategy, store);
         const candlesFetcher = (symbol, interval, limit) => fetchCandlesForMarket(market, symbol, interval, limit);
 
-        // Use the execution market (live vs demo) to detect a close on any of
-        // the selected signal timeframes.
-        const snapshots = await Promise.all(timeframes.map(async (frame) => [
-            frame,
-            await candlesFetcher(refCoin, frame, 2),
-        ]));
-        const lastCandleTs = (bot.lastCandleTs && typeof bot.lastCandleTs === 'object')
-            ? bot.lastCandleTs
-            : {};
+        // Detect a candle close only for the log message and the short
+        // finalization wait. The scan itself runs on EVERY poll tick (the
+        // bot's "Scan every" interval), not only when a candle closes.
         let newTimeframe = null;
-        for (const [frame, candles] of snapshots) {
-            if (!candles.length) continue;
-            const latestTs = candles[candles.length - 1].time;
-            if (!lastCandleTs[frame] || latestTs > lastCandleTs[frame]) {
-                lastCandleTs[frame] = latestTs;
-                if (!newTimeframe) newTimeframe = frame;
+        try {
+            const snapshots = await Promise.all(timeframes.map(async (frame) => [
+                frame,
+                await candlesFetcher(refCoin, frame, 2),
+            ]));
+            const lastCandleTs = (bot.lastCandleTs && typeof bot.lastCandleTs === 'object')
+                ? bot.lastCandleTs
+                : {};
+            for (const [frame, candles] of snapshots) {
+                if (!candles.length) continue;
+                const latestTs = candles[candles.length - 1].time;
+                if (!lastCandleTs[frame] || latestTs > lastCandleTs[frame]) {
+                    lastCandleTs[frame] = latestTs;
+                    if (!newTimeframe) newTimeframe = frame;
+                }
             }
+            bot.lastCandleTs = lastCandleTs;
+        } catch (_) {
+            // A lookahead-candle failure must not block the scheduled scan;
+            // runScanCycle fetches its own candles and reports its own errors.
         }
-        bot.lastCandleTs = lastCandleTs;
 
-        let scanned = false;
         if (newTimeframe) {
             addLog(userId, 'info', `New ${newTimeframe} candle detected - scanning`);
-            // Wait 500ms for Binance to finalize the closed candle before scanning
+            // Give the exchange a moment to finalize the just-closed candle.
             await new Promise(r => setTimeout(r, 500));
-            await runScanCycle(userId);
-            scanned = true;
         }
 
-        // External signals should not have to wait for the next candle close
-        // (which can be hours on high timeframes). Trigger a scan shortly
-        // after a signal arrives, throttled so a signal that never matches
-        // cannot cause a scan every 30 seconds.
-        if (!scanned && Date.now() - (bot.lastSignalScan || 0) >= 60000) {
-            const pending = await ExternalSignal.exists({
-                userId,
-                consumedAt: null,
-                expiresAt: { $gt: new Date() },
-                $or: [
-                    { strategyId: '' },
-                    { strategyId: String(bot.strategyId) },
-                    { strategyId: { $exists: false } },
-                ],
-            });
-            if (pending) {
-                bot.lastSignalScan = Date.now();
-                addLog(userId, 'info', 'External TradingView signal waiting — scanning now');
-                await runScanCycle(userId);
-            }
-        }
+        // Every timer tick is a scan tick (external signals are picked up by
+        // runScanCycle too), independent of candle closes.
+        await runScanCycle(userId);
     } catch (e) {
         const transient = isTransientNetworkError(e.message);
         addLog(
@@ -2907,6 +3414,8 @@ async function pollCandle(userId) {
                 ? `Connection issue while polling candles — retrying automatically: ${e.message}`
                 : `Candle poll error: ${e.message}`,
         );
+    } finally {
+        bot.pollBusy = false;
     }
 }
 
@@ -2929,7 +3438,8 @@ async function startBot(userId, strategyId, { resetDrawdown = false } = {}) {
 
         const bot = {
             strategyId, status: 'idle', paused: false, lastScan: null, lastCandleTs: null,
-            lastSignalScan: 0, timerId: setBotTimer(userId, strategy?.scanInterval),
+            lastSignalScan: 0, marketClosedLogged: false, noCredsLogged: false,
+            timerId: setBotTimer(userId, strategy?.scanInterval),
         };
         bots.set(userId, bot);
         addLog(userId, 'info', `Bot started - strategy: "${strategy?.name}" | exchange: ${strategy?.exchange || 'binance'} | coins: ${(strategy?.coins || []).join(', ') || 'default'} | if-blocks: ${(strategy?.blocks?.ifBlocks || []).length}`);
@@ -3051,7 +3561,9 @@ async function closeTradeManually(userId, tradeId) {
     if (trade.status !== 'open') throw new Error('Trade already closed');
 
     const strategyDoc = await Strategy.findById(trade.strategyId).lean().catch(() => null);
-    const exchange = trade.exchange === 'bybit' ? 'bybit' : (strategyDoc?.exchange === 'bybit' ? 'bybit' : 'binance');
+    const isOandaTrade = trade.exchange === 'oanda' || trade.assetClass === 'forex'
+        || strategyDoc?.venue === 'oanda' || strategyDoc?.exchange === 'oanda';
+    const exchange = isOandaTrade ? 'oanda' : (trade.exchange === 'bybit' ? 'bybit' : (strategyDoc?.exchange === 'bybit' ? 'bybit' : 'binance'));
     const store = await getExecutionStore(userId, exchange, strategyDoc?.exchangeAccount);
 
     let exitPrice = trade.entryPrice;
@@ -3078,6 +3590,14 @@ async function closeTradeManually(userId, tradeId) {
     if (store && !actual) {
         await new Promise((resolve) => setTimeout(resolve, 500));
         actual = await getActualCloseResult(store, trade);
+    }
+    if (exchange === 'oanda' && !actual && closeResult?.closed) {
+        actual = {
+            exitPrice: closeResult.price || null,
+            pnl: Number.isFinite(Number(closeResult.pnl)) ? Number(closeResult.pnl) : null,
+            closedAt: closeResult.closedAt ? new Date(closeResult.closedAt) : new Date(),
+            source: 'exchange',
+        };
     }
     if (actual) {
         exitPrice = actual.exitPrice;
@@ -3115,6 +3635,12 @@ async function closeTradeManually(userId, tradeId) {
     const pnlPct = (trade.entryPrice && trade.quantity)
         ? pnl / (trade.entryPrice * trade.quantity) * 100
         : null;
+    notifications.notifyTrade(userId, {
+        title: `Trade closed manually: ${notifications.displaySymbol(trade.symbol)} ${pnl >= 0 ? '+' : ''}${Number(pnl || 0).toFixed(2)} USDT`,
+        body: `${trade.side} closed at ${exitPrice} · entry ${trade.entryPrice}`,
+        link: '/journal',
+        data: { symbol: trade.symbol, side: trade.side, exitPrice, entryPrice: trade.entryPrice, pnl, pnlPct, event: 'manual_close', tradeId: String(trade._id || '') },
+    }).catch(() => {});
     getStrategyBotWebhook(userId).then(async wh => {
         if (!wh) return;
         const strategyDoc = await Strategy.findById(trade.strategyId).lean().catch(() => null);
@@ -3147,7 +3673,7 @@ module.exports = {
         blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal,
         findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, calculateEntryQuantity,
         getEntryBlock, getEntryDirection, getEntryLeverage, isWithinTradingHours, zonedHourMinute,
-        getTrend, getStrategyTimeframes, runScanCycle, bots,
+        getTrend, getStrategyTimeframes, runScanCycle, pollCandle, bots,
         getBinanceStoreForUser, getExecutionStore, getExchangePositions,
         getBinancePositions, closeBinancePosition, placeBinanceOrder,
         getActualCloseResult, resolveCloseType,

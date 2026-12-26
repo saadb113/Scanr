@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import PremiumGate from '../components/PremiumGate';
 import { api, API_BASE } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { useConfirm } from '../components/ConfirmDialog';
+import useFocusTrap from '../utils/useFocusTrap';
 import { REASON_LABEL, renderChartSnapshotPng, venueLabel } from '../utils/journalChart';
 import './Journal.css';
 
@@ -90,11 +92,11 @@ async function prepareScreenshot(file) {
   return out;
 }
 
-function emptyForm() {
+function emptyForm(isForex = false) {
   return {
-    symbol: 'BTCUSDT',
+    symbol: isForex ? 'EUR_USD' : 'BTCUSDT',
     side: 'LONG',
-    market: 'futures',
+    market: isForex ? 'forex' : 'futures',
     orderType: '',
     status: 'open',
     entryPrice: '',
@@ -143,12 +145,17 @@ function entryToForm(trade) {
 }
 
 function JournalContent() {
+  const { activeMode } = useAuth();
+  const { confirm } = useConfirm();
+  const isForex = activeMode === 'forex';
   const [trades, setTrades] = useState([]);
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
   const [q, setQ] = useState(() => initialParams.get('q') || '');
+  // The list request follows the debounced query; the input itself stays instant.
+  const [debouncedQ, setDebouncedQ] = useState(() => initialParams.get('q') || '');
   const [statusFilter, setStatusFilter] = useState('all');
   const [sourceFilter, setSourceFilter] = useState('all');
   const [fromDate, setFromDate] = useState(() => initialParams.get('from') || '');
@@ -162,13 +169,15 @@ function JournalContent() {
   const [selected, setSelected] = useState(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState(null);
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState(() => emptyForm(activeMode === 'forex'));
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
   const [shot, setShot] = useState(null);
   const [toast, setToast] = useState('');
   const fileRef = useRef(null);
   const toastTimer = useRef(null);
+  const detailModalRef = useRef(null);
+  const formModalRef = useRef(null);
   const backfilledRef = useRef(new Set());
   const backfillTriesRef = useRef(new Map());
   const backfillingRef = useRef(false);
@@ -186,10 +195,11 @@ function JournalContent() {
       const params = new URLSearchParams();
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (sourceFilter !== 'all') params.set('source', sourceFilter);
-      if (q.trim()) params.set('q', q.trim());
+      if (debouncedQ.trim()) params.set('q', debouncedQ.trim());
       if (fromDate) params.set('from', new Date(fromDate).toISOString());
       if (toDate) params.set('to', new Date(toDate).toISOString());
       if (dateBasis === 'closed') params.set('basis', 'closed');
+      params.set('assetClass', isForex ? 'forex' : 'crypto');
       const data = await api.get(`/api/journal${params.toString() ? `?${params}` : ''}`);
       const list = data.trades || [];
       setTrades(list);
@@ -210,14 +220,33 @@ function JournalContent() {
     } finally {
       setLoading(false);
     }
-  }, [q, statusFilter, sourceFilter, fromDate, toDate, dateBasis]);
+  }, [debouncedQ, statusFilter, sourceFilter, fromDate, toDate, dateBasis, isForex]);
 
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    const timer = window.setTimeout(load, 250);
+    const timer = window.setTimeout(() => setDebouncedQ(q), 250);
     return () => window.clearTimeout(timer);
-  }, [q]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [q]);
+
+  // While either dialog is open: Escape closes it (the form is not dismissed
+  // mid-save) and Tab / Shift+Tab stay inside it; focus returns to the opener.
+  useFocusTrap(detailModalRef, Boolean(selected) && !formOpen);
+  useFocusTrap(formModalRef, formOpen);
+  useEffect(() => {
+    if (!selected && !formOpen) return undefined;
+    const onKey = (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A confirm dialog sitting on top of the detail view handles Escape in
+      // its own document listener (and calls preventDefault). React removes the
+      // confirm card during that same keydown, so checking the DOM is too late —
+      // one keypress used to close both dialogs.
+      if (formOpen) { if (!saving) setFormOpen(false); }
+      else if (selected) setSelected(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected, formOpen, saving]);
 
   // Live: the backend closes auto-journaled trades as the exchange reports
   // them; poll so the page shows the update without a manual refresh.
@@ -287,7 +316,7 @@ function JournalContent() {
 
   function openNew() {
     setEditing(null);
-    setForm(emptyForm());
+    setForm(emptyForm(isForex));
     setShot(null);
     setFormError('');
     setFormOpen(true);
@@ -335,8 +364,8 @@ function JournalContent() {
 
   async function save() {
     setFormError('');
-    if (!/^[A-Za-z0-9]{2,20}$/.test(form.symbol.trim())) {
-      setFormError('Symbol must look like BTCUSDT.');
+    if (!/^[A-Za-z0-9_]{2,24}$/.test(form.symbol.trim())) {
+      setFormError(isForex ? 'Symbol must look like EUR_USD.' : 'Symbol must look like BTCUSDT.');
       return;
     }
     if (!(Number(form.entryPrice) > 0)) {
@@ -347,6 +376,7 @@ function JournalContent() {
     try {
       const body = {
         ...form,
+        assetClass: isForex ? 'forex' : 'crypto',
         symbol: form.symbol.trim().toUpperCase(),
         entryPrice: Number(form.entryPrice) || 0,
         exitPrice: Number(form.exitPrice) || 0,
@@ -378,7 +408,13 @@ function JournalContent() {
   }
 
   async function remove(trade) {
-    if (!window.confirm(`Delete this ${trade.symbol} entry? Its screenshots go too.`)) return;
+    const ok = await confirm({
+      title: `Delete this ${trade.symbol} entry?`,
+      message: 'Its notes and screenshots are removed too. This cannot be undone.',
+      confirmLabel: 'Delete entry',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       const result = await api.del(`/api/journal/${trade._id}`);
       if (!result?.ok) throw new Error(result?.error || 'Could not delete.');
@@ -437,7 +473,14 @@ function JournalContent() {
   async function removeSelected() {
     const ids = [...selectedIds];
     if (!ids.length || bulkDeleting) return;
-    if (!window.confirm(`Delete ${ids.length} selected journal ${ids.length === 1 ? 'entry' : 'entries'}? Their screenshots go too.`)) return;
+    const count = ids.length;
+    const ok = await confirm({
+      title: `Delete ${count} selected journal ${count === 1 ? 'entry' : 'entries'}?`,
+      message: 'Their notes and screenshots are removed too. This cannot be undone.',
+      confirmLabel: count === 1 ? 'Delete entry' : `Delete ${count} entries`,
+      tone: 'danger',
+    });
+    if (!ok) return;
     setBulkDeleting(true);
     try {
       const result = await api.post('/api/journal/bulk-delete', { ids });
@@ -502,32 +545,35 @@ function JournalContent() {
         </button>
       </header>
 
-      {stats && (
-        <section className="j-stats" aria-label="Journal summary">
+      {(stats || loading) && (
+        <section className="j-stats" aria-label="Journal summary" aria-busy={!stats}>
+          {/* The strip renders before the first response too (same cards, "—"
+              values) so the filters and list below never jump up and down when
+              the stats arrive — that shift used to be the page's whole CLS. */}
           <div className="j-stat">
             <span><i className="fa-solid fa-layer-group" /> Trades</span>
-            <strong>{stats.total}</strong>
-            <small>{stats.open} open</small>
+            <strong>{stats ? stats.total : '—'}</strong>
+            <small>{stats ? `${stats.open} open` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-bullseye" /> Win rate</span>
-            <strong>{stats.winRate == null ? '—' : `${stats.winRate}%`}</strong>
-            <small>{stats.wins}W / {stats.losses}L</small>
+            <strong>{stats ? (stats.winRate == null ? '—' : `${stats.winRate}%`) : '—'}</strong>
+            <small>{stats ? `${stats.wins}W / ${stats.losses}L` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-chart-line" /> Net P&amp;L</span>
-            <strong className={stats.netPnl > 0 ? 'pos' : stats.netPnl < 0 ? 'neg' : ''}>{fmtSigned(stats.netPnl)}</strong>
-            <small>{stats.closed} closed</small>
+            <strong className={stats ? (stats.netPnl > 0 ? 'pos' : stats.netPnl < 0 ? 'neg' : '') : ''}>{stats ? fmtSigned(stats.netPnl) : '—'}</strong>
+            <small>{stats ? `${stats.closed} closed` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-scale-balanced" /> Avg R</span>
-            <strong>{stats.avgR == null ? '—' : stats.avgR}</strong>
-            <small>profit factor {stats.profitFactor ?? '—'}</small>
+            <strong>{stats ? (stats.avgR == null ? '—' : stats.avgR) : '—'}</strong>
+            <small>{stats ? `profit factor ${stats.profitFactor ?? '—'}` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-trophy" /> Best / worst</span>
-            <strong>{stats.bestTrade == null ? '—' : fmtSigned(stats.bestTrade)}</strong>
-            <small>{stats.worstTrade == null ? '—' : `worst ${fmtSigned(stats.worstTrade)}`}</small>
+            <strong>{stats ? (stats.bestTrade == null ? '—' : fmtSigned(stats.bestTrade)) : '—'}</strong>
+            <small>{stats ? (stats.worstTrade == null ? '—' : `worst ${fmtSigned(stats.worstTrade)}`) : '—'}</small>
           </div>
         </section>
       )}
@@ -639,10 +685,19 @@ function JournalContent() {
         </div>
       )}
 
-      {error && <div className="j-error">{error}</div>}
+      {error && rows.length > 0 && <div className="j-error">{error}</div>}
 
       {loading ? (
         <div className="j-empty">Loading journal…</div>
+      ) : error && rows.length === 0 ? (
+        <div className="j-empty j-error-state" role="alert">
+          <i className="fa-solid fa-triangle-exclamation" />
+          <strong>Couldn’t load your journal</strong>
+          <span>{error} Your entries are still saved — this is only a loading problem.</span>
+          <button type="button" className="j-btn" onClick={() => { setLoading(true); load(); }}>
+            <i className="fa-solid fa-rotate-right" /> Try again
+          </button>
+        </div>
       ) : rows.length === 0 ? (
         <div className="j-empty">
           <i className="fa-solid fa-book-open" />
@@ -728,8 +783,12 @@ function JournalContent() {
             return (
               <article
                 key={trade._id}
+                role={selectMode ? undefined : 'button'}
+                tabIndex={selectMode ? undefined : 0}
+                aria-label={selectMode ? undefined : `${trade.symbol} ${trade.side} journal entry — open details`}
                 className={`j-card${win ? ' win' : trade.status === 'closed' ? ' loss' : ''}${selectMode ? ' selecting' : ''}${selectMode && checked ? ' selected' : ''}`}
                 onClick={() => (selectMode ? toggleSelect(trade._id) : setSelected(trade))}
+                onKeyDown={selectMode ? undefined : (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelected(trade); } }}
               >
                 {selectMode && (
                   <span className="j-card-check">
@@ -754,6 +813,7 @@ function JournalContent() {
                     {trade.status === 'open' && <span className="j-open">Open</span>}
                     {trade.status === 'pending' && <span className="j-pending">Limit · waiting</span>}
                     {trade.status === 'closed' && reason && <span className={`j-reason ${trade.closeReason}`}>{reason}</span>}
+                    {trade.status === 'closed' && !reason && <span className="j-reason">Closed</span>}
                     {trade.status === 'cancelled' && <span className="j-reason canceled">Canceled</span>}
                   </div>
                   <div className="j-card-line">
@@ -807,17 +867,17 @@ function JournalContent() {
       )}
 
       {selected && (
-        <div className="j-modal-bg" role="dialog" aria-modal="true" onClick={(e) => { if (e.target === e.currentTarget) setSelected(null); }}>
-          <div className="j-modal j-detail">
+        <div className="j-modal-bg" role="dialog" aria-modal="true" aria-labelledby="jDetailTitle" onClick={(e) => { if (e.target === e.currentTarget) setSelected(null); }}>
+          <div className="j-modal j-detail" ref={detailModalRef}>
             <div className="j-modal-head">
               <div>
                 <span className="j-eyebrow">{SOURCE_LABEL[selected.source] || selected.source}</span>
-                <h2>{selected.symbol} · {selected.side}{selected.leverage > 1 ? ` · ${selected.leverage}×` : ''}</h2>
+                <h2 id="jDetailTitle">{selected.symbol} · {selected.side}{selected.leverage > 1 ? ` · ${selected.leverage}×` : ''}</h2>
               </div>
-              <button type="button" className="j-close" onClick={() => setSelected(null)} aria-label="Close"><i className="fa-solid fa-xmark" /></button>
+              <button type="button" className="j-close" onClick={() => setSelected(null)} aria-label="Close" autoFocus><i className="fa-solid fa-xmark" /></button>
             </div>
             <div className="j-detail-grid">
-              <div><span>Status</span><b>{selected.status === 'closed' && REASON_LABEL[selected.closeReason] ? `Closed · ${REASON_LABEL[selected.closeReason]}` : selected.status === 'cancelled' ? 'Canceled' : selected.status === 'pending' ? 'Waiting for fill · limit order' : selected.status}</b></div>
+              <div><span>Status</span><b>{selected.status === 'closed' ? (REASON_LABEL[selected.closeReason] ? `Closed · ${REASON_LABEL[selected.closeReason]}` : 'Closed') : selected.status === 'cancelled' ? 'Canceled' : selected.status === 'pending' ? 'Waiting for fill · limit order' : 'Open'}</b></div>
               <div><span>Entry</span><b>{selected.entryPrice || '—'}</b></div>
               <div><span>Exit</span><b>{selected.exitPrice || '—'}</b></div>
               <div><span>Qty</span><b>{selected.quantity || '—'}</b></div>
@@ -883,19 +943,19 @@ function JournalContent() {
       )}
 
       {formOpen && (
-        <div className="j-modal-bg" role="dialog" aria-modal="true" onClick={(e) => { if (e.target === e.currentTarget && !saving) setFormOpen(false); }}>
-          <div className="j-modal">
+        <div className="j-modal-bg" role="dialog" aria-modal="true" aria-labelledby="jFormTitle" onClick={(e) => { if (e.target === e.currentTarget && !saving) setFormOpen(false); }}>
+          <div className="j-modal" ref={formModalRef}>
             <div className="j-modal-head">
               <div>
                 <span className="j-eyebrow">{editing ? 'Edit entry' : 'New entry'}</span>
-                <h2>{editing ? `${editing.symbol} · ${editing.side}` : 'Journal a trade'}</h2>
+                <h2 id="jFormTitle">{editing ? `${editing.symbol} · ${editing.side}` : 'Journal a trade'}</h2>
               </div>
               <button type="button" className="j-close" onClick={() => setFormOpen(false)} aria-label="Close" disabled={saving}><i className="fa-solid fa-xmark" /></button>
             </div>
 
             <div className="j-form">
               <label>Symbol
-                <input value={form.symbol} onChange={(e) => setField('symbol', e.target.value.toUpperCase())} placeholder="BTCUSDT" />
+                <input autoFocus value={form.symbol} onChange={(e) => setField('symbol', e.target.value.toUpperCase())} placeholder={isForex ? 'EUR_USD' : 'BTCUSDT'} />
               </label>
               <label>Side
                 <select value={form.side} onChange={(e) => setField('side', e.target.value)}>
@@ -907,6 +967,7 @@ function JournalContent() {
                 <select value={form.market} onChange={(e) => setField('market', e.target.value)}>
                   <option value="futures">Futures</option>
                   <option value="spot">Spot</option>
+                  {isForex && <option value="forex">Forex</option>}
                 </select>
               </label>
               <label>Status
@@ -944,13 +1005,13 @@ function JournalContent() {
                 <input type="datetime-local" value={form.closedAt} onChange={(e) => setField('closedAt', e.target.value)} />
               </label>
 
-              <label className="j-wide">Net P&amp;L (USDT)
+              <label className="j-wide">Net P&amp;L ({isForex ? 'account ccy' : 'USDT'})
                 <div className="j-inline">
                   <input type="number" step="any" value={form.pnl} onChange={(e) => setField('pnl', e.target.value)} />
                   <button type="button" className="j-btn" onClick={calculatePnl}>Calculate</button>
                 </div>
               </label>
-              <label>Fees (USDT)
+              <label>Fees ({isForex ? 'account ccy' : 'USDT'})
                 <input type="number" step="any" value={form.fees} onChange={(e) => setField('fees', e.target.value)} />
               </label>
 
@@ -1008,9 +1069,5 @@ function JournalContent() {
 }
 
 export default function Journal() {
-  return (
-    <PremiumGate>
-      <JournalContent />
-    </PremiumGate>
-  );
+  return <JournalContent />;
 }

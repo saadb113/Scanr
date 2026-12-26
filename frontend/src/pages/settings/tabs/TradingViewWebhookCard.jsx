@@ -125,6 +125,7 @@ export default function TradingViewWebhookCard() {
         <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
           <input
             type="checkbox"
+            aria-label="Enable TradingView webhook"
             checked={Boolean(config.enabled)}
             onChange={(e) => update('enabled', e.target.checked)}
           />
@@ -134,6 +135,7 @@ export default function TradingViewWebhookCard() {
           Mode
           <select
             className="s-input-full"
+            aria-label="Webhook mode"
             style={{ width: 150 }}
             value={config.mode}
             onChange={(e) => update('mode', e.target.value)}
@@ -150,6 +152,7 @@ export default function TradingViewWebhookCard() {
           <input
             className="s-input-full"
             readOnly
+            aria-label="Webhook URL"
             value={config.url}
             onFocus={(e) => e.target.select()}
             style={{ fontFamily: 'monospace', fontSize: 11 }}
@@ -163,6 +166,7 @@ export default function TradingViewWebhookCard() {
           Default symbol
           <input
             className="s-input-full"
+            aria-label="Default symbol"
             value={config.defaultSymbol || ''}
             onChange={(e) => update('defaultSymbol', e.target.value.toUpperCase())}
             placeholder="BTCUSDT"
@@ -174,6 +178,7 @@ export default function TradingViewWebhookCard() {
           <input
             className="s-input-full"
             type="number"
+            aria-label="Default quantity (base)"
             min="0"
             step="0.0001"
             value={config.defaultQty ?? 0}
@@ -186,6 +191,7 @@ export default function TradingViewWebhookCard() {
           <input
             className="s-input-full"
             type="number"
+            aria-label="Max quantity (0 = no cap)"
             min="0"
             step="0.0001"
             value={config.maxQty ?? 0}

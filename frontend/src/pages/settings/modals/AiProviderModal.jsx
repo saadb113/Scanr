@@ -138,10 +138,10 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
 
   return (
     <div className="int-modal-bg open" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="int-modal" style={{ maxWidth: 620 }}>
+      <div className="int-modal" role="dialog" aria-modal="true" aria-label={editing ? 'Edit AI provider' : 'Connect AI provider'} style={{ maxWidth: 620 }}>
         <div className="int-modal-hdr">
           <div className="int-modal-title">{editing ? '✏️ Edit AI provider' : '🤖 Connect AI provider'}</div>
-          <button className="int-modal-close" onClick={onClose}>✕</button>
+          <button type="button" className="int-modal-close" aria-label="Close" onClick={onClose}>✕</button>
         </div>
         <div className="int-modal-body">
           <div style={{ fontSize: 12, color: '#94a0b4', marginBottom: '0.9rem', lineHeight: 1.6 }}>
@@ -167,24 +167,26 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
           <div className="disc-section" style={{ marginTop: '1rem' }}>Connection</div>
 
           <div className="s-row">
-            <label>Display name</label>
+            <label htmlFor="aip-label">Display name</label>
             <input
+              id="aip-label"
               type="text" className="s-input-full" placeholder="e.g. My GPT-4o mini"
               value={form.label} onChange={(e) => set({ label: e.target.value })}
             />
           </div>
 
           <div className="s-row">
-            <label>API style</label>
-            <select className="s-input-full" value={form.apiStyle} onChange={(e) => set({ apiStyle: e.target.value })}>
+            <label htmlFor="aip-style">API style</label>
+            <select id="aip-style" className="s-input-full" value={form.apiStyle} onChange={(e) => set({ apiStyle: e.target.value })}>
               <option value="openai">OpenAI-compatible (/chat/completions)</option>
               <option value="anthropic">Anthropic (/messages)</option>
             </select>
           </div>
 
           <div className="s-row">
-            <label>Base URL</label>
+            <label htmlFor="aip-base-url">Base URL</label>
             <input
+              id="aip-base-url"
               type="text" className="s-input-full" placeholder="https://api.openai.com/v1"
               value={form.baseUrl} onChange={(e) => set({ baseUrl: e.target.value })}
               spellCheck={false} autoComplete="off"
@@ -193,8 +195,10 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
           </div>
 
           <div className="s-row">
-            <label>API key</label>
+            <label htmlFor="aip-key">API key</label>
             <PasswordField
+              id="aip-key"
+              ariaLabel="API key"
               value={form.apiKey}
               onChange={(v) => set({ apiKey: v })}
               placeholder={editing && provider?.hasKey ? `${provider.apiKeyMasked} — leave blank to keep` : 'sk-…'}
@@ -205,9 +209,10 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
           </div>
 
           <div className="s-row">
-            <label>Model</label>
+            <label htmlFor="aip-model">Model</label>
             <div style={{ display: 'flex', gap: 6 }}>
               <input
+                id="aip-model"
                 type="text" className="s-input-full" placeholder="gpt-4o-mini"
                 list="ai-model-options"
                 value={form.model} onChange={(e) => set({ model: e.target.value })}
@@ -237,15 +242,17 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
             <div className="s-row">
-              <label>Temperature</label>
+              <label htmlFor="aip-temperature">Temperature</label>
               <input
+                id="aip-temperature"
                 type="number" className="s-input-full" min="0" max="2" step="0.1"
                 value={form.temperature} onChange={(e) => set({ temperature: e.target.value })}
               />
             </div>
             <div className="s-row">
-              <label>Max tokens</label>
+              <label htmlFor="aip-max-tokens">Max tokens</label>
               <input
+                id="aip-max-tokens"
                 type="number" className="s-input-full" min="16" max="32000" step="16"
                 value={form.maxTokens} onChange={(e) => set({ maxTokens: e.target.value })}
               />
@@ -263,13 +270,13 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
           <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1.1rem' }}>
             <button
               onClick={save} disabled={busy === 'save'}
-              style={{ flex: 1, background: 'linear-gradient(115deg,#7A5CFF,#4D8DFF,#3FD9F0)', color: '#0A0716', border: 'none', borderRadius: 8, padding: '0.55rem', fontWeight: 700, fontSize: 14, cursor: busy === 'save' ? 'wait' : 'pointer', fontFamily: 'inherit' }}
+              style={{ flex: 1, background: '#2b7fff', color: '#ffffff', border: 'none', borderRadius: 8, padding: '0.55rem', fontWeight: 700, fontSize: 14, cursor: busy === 'save' ? 'wait' : 'pointer', fontFamily: 'inherit' }}
             >
               {busy === 'save' ? 'Saving…' : '💾 Save provider'}
             </button>
             <button
               onClick={testConnection} disabled={busy === 'test' || !form.baseUrl.trim() || !form.model.trim()}
-              style={{ background: '#0f1319', color: '#9aa3b5', border: '1px solid #1a2030', borderRadius: 8, padding: '0.5rem 0.9rem', fontWeight: 600, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}
+              style={{ background: '#0e1016', color: '#9aa3b5', border: '1px solid #14171f', borderRadius: 8, padding: '0.5rem 0.9rem', fontWeight: 600, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}
             >
               {busy === 'test' ? 'Testing…' : '🔌 Test'}
             </button>

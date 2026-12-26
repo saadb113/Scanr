@@ -10,19 +10,23 @@ function fmtUsd(value) {
 // Wallet balances tab. Ported from bytLoadAssets()/cdLoadAssets() — Terminal
 // shows every non-zero coin; Coin-Detail (via `filterToSymbols`) narrows the
 // table to just the current pair's base asset + USDT and adds sell buttons.
-export default function AssetsList({ creds, exchange = 'bybit', category = 'linear', clockOffset, filterToSymbols = null, onSell, onCountChange }) {
+export default function AssetsList({ creds, exchange = 'bybit', demo = false, category = 'linear', clockOffset, filterToSymbols = null, onSell, onCountChange }) {
   const [state, setState] = useState({ loading: true, error: null, coins: [], note: '' });
 
   const load = useCallback(async () => {
-    if (exchange === 'binance') {
+    if (demo || exchange === 'binance') {
       try {
-        const market = category === 'spot' ? 'spot' : 'futures';
-        const data = await api.get(`/api/binance/terminal/assets?market=${market}`);
-        let coins = category === 'spot'
-          ? (data?.spot?.coins || data?.coins || [])
-          : (data?.futures?.coins || data?.coins || []);
+        const market = demo ? (category === 'spot' ? 'spot' : 'futures') : (category === 'spot' ? 'spot' : 'futures');
+        const data = await api.get(`${demo ? '/api/demo/terminal/assets' : '/api/binance/terminal/assets'}?market=${market}`);
+        let coins = demo
+          ? (data?.coins || [])
+          : (category === 'spot'
+            ? (data?.spot?.coins || data?.coins || [])
+            : (data?.futures?.coins || data?.coins || []));
         let note = '';
-        if (category !== 'spot') {
+        if (demo) {
+          note = 'Scanr Demo uses virtual funds. Equity includes unrealised P&L on open demo positions.';
+        } else if (category !== 'spot') {
           const equity = Number(data?.futures?.equity) || 0;
           const sum = coins.reduce((total, coin) => total + (parseFloat(coin.usdValue) || 0), 0);
           if (coins.length && sum > equity * 1.05) {
@@ -59,7 +63,7 @@ export default function AssetsList({ creds, exchange = 'bybit', category = 'line
       setState({ loading: false, error: e.message, coins: [] });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, filterToSymbols?.join(','), exchange, category]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, filterToSymbols?.join(','), exchange, category, demo]);
 
   useEffect(() => {
     load();
@@ -67,7 +71,7 @@ export default function AssetsList({ creds, exchange = 'bybit', category = 'line
     return () => clearInterval(id);
   }, [load]);
 
-  if (exchange !== 'binance' && !creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
+  if (exchange !== 'binance' && !demo && !creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
   if (state.loading) return <div className="trd-empty">Loading…</div>;
   if (state.error) return <div className="trd-empty trd-error">✗ {state.error}</div>;
   if (!state.coins.length) return <div className="trd-empty">No assets found</div>;

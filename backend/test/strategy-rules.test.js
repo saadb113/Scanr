@@ -30,7 +30,7 @@ function baseInd() {
         atr: 5,
         stoch: { k: 10, d: 15, prevK: 5, prevD: 20 },
         adx: { adx: 30, plusDI: 30, minusDI: 10 },
-        supertrend: { direction: 'bullish', prevDirection: 'bearish', value: 100 },
+        supertrend: { direction: 'bullish', prevDirection: 'bearish', value: 100, hasPriorRealBar: true },
         ichimoku: {
             tenkan: 110, kijun: 100, prevTenkan: 95, prevKijun: 100,
             senkouA: 105, senkouB: 102, cloudA: 103, cloudB: 101,
@@ -714,4 +714,93 @@ test('Enter Position sizes with margin × leverage and resolves PnL SL/TP', () =
     assert.match(blockSummary(block), /ENTER LONG/);
     assert.match(blockSummary(block), /10×/);
     assert.match(blockSummary(block), /SL \$50/);
+});
+
+test('Enter Position: risk % sizing from percent or ATR stop distance', () => {
+    // Risk 1% of 10,000 = 100 USDT at risk. 2% stop on a 100 price = 2 USDT
+    // distance => 50 qty (5,000 notional, inside 10x leverage cap).
+    const riskPct = {
+        type: 'ENTER_POSITION',
+        params: { direction: 'long', sizeType: 'risk_pct', sizeValue: 1, leverage: 10, stopMode: 'percent', slPct: 2, tpMode: 'rr', tpRr: 2 },
+    };
+    assert.equal(calculateEntryQuantity(riskPct, 100, 10000), 50);
+
+    // ATR stop: 2 ATR of 1.5 = 3 distance => 100 / 3 qty.
+    const riskAtr = {
+        ...riskPct,
+        params: { ...riskPct.params, stopMode: 'atr', atrMult: 2 },
+    };
+    assert.equal(calculateEntryQuantity(riskAtr, 100, 10000, 1.5), parseFloat((100 / 3).toFixed(8)));
+
+    // Leverage caps the notional: 5% risk / 0.5% stop = 10x notional, with 2x leverage
+    // the position is capped at 2 x 10,000 = 20,000 => 200 qty at price 100.
+    const capped = {
+        ...riskPct,
+        params: { ...riskPct.params, sizeValue: 5, leverage: 2, slPct: 0.5 },
+    };
+    assert.equal(calculateEntryQuantity(capped, 100, 10000), 200);
+
+    // No balance / no ATR produces no trade rather than a silent default size.
+    assert.equal(calculateEntryQuantity(riskPct, 100, 0), 0);
+    assert.equal(calculateEntryQuantity(riskAtr, 100, 10000, 0), 0);
+});
+
+test('Enter Position: percent stop, RR take-profit and ATR take-profit', () => {
+    const base = {
+        type: 'ENTER_POSITION',
+        params: {
+            direction: 'long', sizeType: 'fixed_usdt', sizeValue: 100, leverage: 5,
+            stopMode: 'percent', slPct: 2, tpMode: 'rr', tpRr: 2,
+        },
+    };
+    const long = resolveProtection('Buy', 100, 2, [base], null, 5);
+    assert.equal(long.sl, 98);
+    assert.equal(long.tp, 104);
+
+    const sell = resolveProtection('Sell', 100, 2, [base], null, 5);
+    assert.equal(sell.sl, 102);
+    assert.equal(sell.tp, 96);
+
+    const atrTp = resolveProtection('Buy', 100, 2, [{
+        ...base,
+        params: { ...base.params, stopMode: 'atr', atrMult: 2, tpMode: 'atr', tpAtrMult: 3 },
+    }], null, 5);
+    assert.equal(atrTp.sl, 96); // 2 ATR * 2
+    assert.equal(atrTp.tp, 106); // 3 ATR * 2
+
+    // RR with an ATR stop: TP distance = ATR multiple * RR.
+    const atrRr = resolveProtection('Buy', 100, 2, [{
+        ...base,
+        params: { ...base.params, stopMode: 'atr', atrMult: 1.5, tpMode: 'rr', tpRr: 3 },
+    }], null, 5);
+    assert.equal(atrRr.sl, 97);
+    assert.equal(atrRr.tp, 109);
+
+    // Risk % sizing with default (pnl) stop mode falls back to slPct for the stop distance.
+    const riskDefault = resolveProtection('Buy', 100, 2, [{
+        ...base,
+        params: { ...base.params, sizeType: 'risk_pct', sizeValue: 1, stopMode: 'pnl', slPct: 1.5, tpMode: 'rr', tpRr: 2 },
+    }], null, 10);
+    assert.equal(riskDefault.sl, 98.5);
+    assert.equal(riskDefault.tp, 103);
+
+    // 0 ATR leaves an ATR stop unset rather than producing NaN levels.
+    const noAtr = resolveProtection('Buy', 100, 0, [{
+        ...base,
+        params: { ...base.params, stopMode: 'atr', tpMode: 'atr' },
+    }], null, 5);
+    assert.equal(noAtr.sl, null);
+    assert.equal(noAtr.tp, null);
+
+    // blockSummary reflects the advanced modes.
+    const summary = blockSummary({
+        type: 'ENTER_POSITION',
+        params: { direction: 'short', sizeType: 'risk_pct', sizeValue: 1, leverage: 3, stopMode: 'percent', slPct: 1.5, tpMode: 'rr', tpRr: 2.5, timeExitBars: 12 },
+    });
+    assert.match(summary, /ENTER SHORT/);
+    assert.match(summary, /Risk 1%/);
+    assert.match(summary, /3×/);
+    assert.match(summary, /SL 1\.5%/);
+    assert.match(summary, /TP 2\.5R/);
+    assert.match(summary, /exit after 12 bars/);
 });

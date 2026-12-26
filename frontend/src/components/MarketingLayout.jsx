@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { api } from '../api/client';
+import Brand from './Brand';
 import './MarketingLayout.css';
 
 const NAV_LINKS = [
@@ -59,7 +60,7 @@ export default function MarketingLayout({ children }) {
     <div className="mkt-root">
       <header className={`lp-header${navOpen ? ' nav-open' : ''}${scrolled ? ' scrolled' : ''}`}>
         <div className="lp-inner">
-          <Link to="/" className="lp-logo"><span className="lp-logo-text">{appName}</span><span className="lp-dot">.</span></Link>
+          <Link to="/" className="lp-logo" aria-label={`${appName} home`}><Brand name={appName} /></Link>
           <nav className="lp-nav">
             {NAV_LINKS.map((l) => <SiteLink key={l.to} to={l.to} className="lp-nav-a">{l.label}</SiteLink>)}
           </nav>
@@ -76,7 +77,7 @@ export default function MarketingLayout({ children }) {
       <footer className="lp-footer">
         <div className="lp-inner">
           <div className="lp-footer-brand">
-            <span className="lp-logo"><span className="lp-logo-text">{appName}</span><span className="lp-dot">.</span></span>
+            <span className="lp-logo"><Brand name={appName} /></span>
             <p>Professional crypto trading tools for serious traders.</p>
           </div>
           <nav className="lp-footer-nav">

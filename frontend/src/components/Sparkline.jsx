@@ -64,14 +64,12 @@ export default function Sparkline({ symbol, bullish = true, changePct = 0, class
     const pad = 2;
     const pts = data.map((v, i) => [(i / (data.length - 1)) * w, pad + (1 - (v - min) / range) * (h - pad * 2)]);
 
-    const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, color + '35');
-    grad.addColorStop(1, color + '00');
+    const fill = color + '35';
     ctx.beginPath();
     ctx.moveTo(pts[0][0], pts[0][1]);
     pts.forEach((p) => ctx.lineTo(p[0], p[1]));
     ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
-    ctx.fillStyle = grad; ctx.fill();
+    ctx.fillStyle = fill; ctx.fill();
 
     ctx.beginPath();
     ctx.moveTo(pts[0][0], pts[0][1]);

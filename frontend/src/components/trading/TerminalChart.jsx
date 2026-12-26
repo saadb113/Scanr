@@ -16,9 +16,9 @@ const TF_OPTIONS = [
 ];
 
 const INDICATOR_OPTIONS = [
-  { id: 'ema20', label: 'EMA 20', color: '#63e6ff' },
-  { id: 'ema50', label: 'EMA 50', color: '#a855f7' },
-  { id: 'bb', label: 'Bollinger Bands', color: '#8b7cff' },
+  { id: 'ema20', label: 'EMA 20', color: '#5598ff' },
+  { id: 'ema50', label: 'EMA 50', color: '#2b7fff' },
+  { id: 'bb', label: 'Bollinger Bands', color: '#2b7fff' },
   { id: 'vwap', label: 'VWAP', color: '#f0b90b' },
   { id: 'volume', label: 'Volume', color: '#8a94a6' },
 ];
@@ -146,6 +146,89 @@ function withAlpha(hex, alpha) {
   return `rgba(${(int >> 16) & 255}, ${(int >> 8) & 255}, ${int & 255}, ${alpha})`;
 }
 
+// Smart Money Concepts zones are rectangles over time + price. lightweight-charts
+// has no rectangle series, so they are drawn by a small series primitive on the
+// candle pane (active zones solid, mitigated/expired zones faded + dashed).
+function createZonePrimitive(zones, lastTime) {
+  let series = null;
+  let chartApi = null;
+  let requestUpdate = null;
+  const list = Array.isArray(zones) ? zones : [];
+
+  const renderer = {
+    draw: (target) => {
+      if (!series || !chartApi) return;
+      target.useBitmapCoordinateSpace((scope) => {
+        const ctx = scope.context;
+        if (!ctx) return;
+        const hr = scope.horizontalPixelRatio;
+        const vr = scope.verticalPixelRatio;
+        const timeScale = chartApi.timeScale();
+        const paneWidth = timeScale.width();
+        const bitmapWidth = scope.bitmapSize?.width ?? paneWidth * hr;
+        for (const z of list) {
+          if (!z) continue;
+          const xs = timeScale.timeToCoordinate(z.startTime);
+          const endTime = z.mitigatedAtTime ?? z.expiredAtTime ?? lastTime;
+          const xe = endTime != null ? timeScale.timeToCoordinate(endTime) : null;
+          const yT = series.priceToCoordinate(z.topPrice);
+          const yB = series.priceToCoordinate(z.bottomPrice);
+          if (xs == null || yT == null || yB == null) continue;
+          const x1 = Math.max(0, xs * hr);
+          const x2 = Math.min(bitmapWidth, (xe == null ? paneWidth : xe) * hr);
+          if (x2 <= x1 + 1) continue;
+          const y1 = Math.min(yT, yB) * vr;
+          const y2 = Math.max(yT, yB) * vr;
+          const dead = z.status !== 'active';
+          const stroke = z.direction === 'bearish' ? '#f43f5e' : '#22c55e';
+          ctx.save();
+          ctx.fillStyle = stroke;
+          ctx.globalAlpha = dead ? 0.07 : 0.16;
+          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.globalAlpha = dead ? 0.4 : 0.8;
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = Math.max(1, Math.round(hr));
+          ctx.setLineDash(dead ? [4 * hr, 3 * hr] : []);
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.setLineDash([]);
+          if (!dead && (x2 - x1) > 30 * hr && (y2 - y1) > 14 * vr) {
+            ctx.globalAlpha = 0.95;
+            ctx.fillStyle = stroke;
+            ctx.font = `700 ${Math.round(10 * hr)}px Inter, system-ui, sans-serif`;
+            ctx.textBaseline = 'top';
+            ctx.fillText(z.kind === 'ob' ? 'OB' : 'FVG', x1 + 4 * hr, y1 + 3 * vr);
+          }
+          ctx.restore();
+        }
+      });
+    },
+  };
+  // lightweight-charts caches views by reference: hand back the SAME view and
+  // renderer objects on every call and draw from the current closures.
+  const paneView = {
+    zOrder: () => 'normal',
+    renderer: () => renderer,
+  };
+  const views = [paneView];
+  return {
+    attached(param) {
+      series = param.series;
+      chartApi = param.chart;
+      requestUpdate = param.requestUpdate;
+      // attachPrimitive does not schedule a repaint by itself; ask for one so
+      // the zones appear as soon as they are switched on.
+      if (typeof requestUpdate === 'function') requestUpdate();
+    },
+    detached() {
+      series = null;
+      chartApi = null;
+      requestUpdate = null;
+    },
+    updateAllViews() { /* static rectangles, redrawn from the current data */ },
+    paneViews() { return views; },
+  };
+}
+
 export default function TerminalChart({
   symbol,
   exchange = 'bybit',
@@ -191,9 +274,20 @@ export default function TerminalChart({
   const levelsRef = useRef(levels);
   levelsRef.current = levels;
 
-  const venue = exchange === 'binance'
-    ? (testnet ? 'Binance Demo' : 'Binance')
-    : (testnet ? 'Bybit Demo' : 'Bybit');
+  const isForex = exchange === 'oanda' || exchange === 'forex';
+  const venue = isForex
+    ? 'Forex · Yahoo Finance'
+    : (exchange === 'binance'
+      ? (testnet ? 'Binance Demo' : 'Binance')
+      : (testnet ? 'Bybit Demo' : 'Bybit'));
+  const fxPrecision = /_JPY$/.test(String(symbol || '').toUpperCase()) ? 3
+    : /^(XAU_)/.test(String(symbol || '').toUpperCase()) ? 2
+      : /^(XAG_)/.test(String(symbol || '').toUpperCase()) ? 3 : 5;
+  const fmtLevel = (value) => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    return isForex ? n.toFixed(fxPrecision) : fmt2(n);
+  };
 
   useEffect(() => {
     setLevels({
@@ -224,8 +318,8 @@ export default function TerminalChart({
         vertLine: { color: 'rgba(160,175,200,0.28)', width: 1, style: LineStyle.Dashed },
         horzLine: { color: 'rgba(160,175,200,0.28)', width: 1, style: LineStyle.Dashed },
       },
-      rightPriceScale: { borderColor: '#1b2230', scaleMargins: { top: 0.08, bottom: 0.24 } },
-      timeScale: { borderColor: '#1b2230', timeVisible: true, secondsVisible: false, rightOffset: 5 },
+      rightPriceScale: { borderColor: '#14171f', scaleMargins: { top: 0.08, bottom: 0.24 } },
+      timeScale: { borderColor: '#14171f', timeVisible: true, secondsVisible: false, rightOffset: 5 },
     });
 
     candlesRef.current = chart.addSeries(CandlestickSeries, {
@@ -251,21 +345,21 @@ export default function TerminalChart({
     volumeRef.current.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
 
     ema20Ref.current = chart.addSeries(LineSeries, {
-      color: '#63e6ff', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+      color: '#5598ff', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
     });
     ema50Ref.current = chart.addSeries(LineSeries, {
-      color: '#a855f7', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+      color: '#2b7fff', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
     });
     bollUpperRef.current = chart.addSeries(LineSeries, {
-      color: '#8b7cff', lineWidth: 1, lineStyle: LineStyle.Dashed,
+      color: '#2b7fff', lineWidth: 1, lineStyle: LineStyle.Dashed,
       priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, visible: false,
     });
     bollMiddleRef.current = chart.addSeries(LineSeries, {
-      color: 'rgba(139,124,255,.65)', lineWidth: 1,
+      color: 'rgba(43, 127, 255, .65)', lineWidth: 1,
       priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, visible: false,
     });
     bollLowerRef.current = chart.addSeries(LineSeries, {
-      color: '#8b7cff', lineWidth: 1, lineStyle: LineStyle.Dashed,
+      color: '#2b7fff', lineWidth: 1, lineStyle: LineStyle.Dashed,
       priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, visible: false,
     });
     vwapRef.current = chart.addSeries(LineSeries, {
@@ -355,6 +449,9 @@ export default function TerminalChart({
     const removeEntry = (id) => {
       const old = customSeriesRef.current.get(id);
       if (!old) return;
+      if (old.zonePrimitives && candlesRef.current) {
+        old.zonePrimitives.forEach((p) => { try { candlesRef.current.detachPrimitive(p); } catch { /* already detached */ } });
+      }
       old.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
       customSeriesRef.current.delete(id);
       balancePanes();
@@ -375,10 +472,19 @@ export default function TerminalChart({
       const id = String(ind._id);
       removeEntry(id);
       const meta = result.meta || {};
-      const color = meta.color || ind.output?.color || '#8b7cff';
+      const color = meta.color || ind.output?.color || '#2b7fff';
       const lineWidth = Math.max(1, Math.min(4, Number(meta.thickness) || 2));
       const lineStyle = LW_LINE_STYLE[meta.lineStyle] || LineStyle.Solid;
       const style = result.style || 'line';
+      if (style === 'zone') {
+        // Smart Money Concepts zones (FVG / Order Blocks) drawn as rectangles on the candle pane.
+        const target = candlesRef.current;
+        if (!target) return;
+        const primitive = createZonePrimitive(result.zones || [], candles[candles.length - 1]?.time);
+        try { target.attachPrimitive(primitive); } catch { return; }
+        customSeriesRef.current.set(id, { series: [], style: 'zone', meta, zonePrimitives: [primitive] });
+        return;
+      }
       const isBool = Boolean(result.isBoolean || meta.isBoolean);
       const series = [];
       const baseOpts = {
@@ -395,7 +501,11 @@ export default function TerminalChart({
         ? [...upperPoints.map((p) => p.value), ...lowerPoints.map((p) => p.value)]
         : mainPoints.map((p) => p.value));
       if (!valueRange) return; // nothing finite to draw
+      // The preview API also returns a semantic `autoPane` flag (true for oscillators,
+      // momentum / normalized series, boolean logic — even when their values happen to
+      // sit inside the candle price range, e.g. RSI 45–65 on a $50 instrument).
       const inPane = isBool || style === 'oscillator' || style === 'histogram'
+        || result.autoPane === true
         || !overlapsPriceRange(valueRange, priceRange);
 
       if (!inPane) {
@@ -496,7 +606,13 @@ export default function TerminalChart({
     const load = async () => {
       try {
         let rows;
-        if (exchange === 'binance') {
+        if (isForex) {
+          const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(tf.label)}&limit=300`);
+          rows = (res?.candles || []).map((c) => ({
+            time: Math.floor(Number(c.time) / 1000), open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close), volume: Number(c.volume) || 0,
+          }));
+          candlesRef.current?.applyOptions({ priceFormat: { type: 'price', precision: fxPrecision, minMove: 10 ** -fxPrecision } });
+        } else if (exchange === 'binance') {
           if (category === 'spot') {
             try {
               rows = normaliseBinance(await fetchBinanceSpotKlines(symbol, tf.binance, 300, Boolean(testnet)));
@@ -550,7 +666,7 @@ export default function TerminalChart({
     load();
     const timer = setInterval(load, 10000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [symbol, exchange, category, testnet, timeframe]);
+  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision]);
 
   useEffect(() => {
     const series = candlesRef.current;
@@ -567,7 +683,7 @@ export default function TerminalChart({
         price, color, lineWidth: 1, lineStyle: style, axisLabelVisible: false, title,
       }));
     };
-    addLine(entry, '#a855f7', 'ENTRY', LineStyle.Solid);
+    addLine(entry, '#2b7fff', 'ENTRY', LineStyle.Solid);
     addLine(levels.sl, '#f4495f', 'SL', LineStyle.Dashed);
     addLine(levels.tp, '#22c585', 'TP', LineStyle.Dashed);
   }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp]);
@@ -716,7 +832,7 @@ export default function TerminalChart({
     .map((ind) => ({
       id: `custom:${ind._id}`,
       label: ind.output?.label || ind.name,
-      color: ind.output?.color || '#8b7cff',
+      color: ind.output?.color || '#2b7fff',
     }));
   // Two saved indicators can share the same output label (e.g. an SMA overlay and a logic
   // signal both labelled "SMA 14"); show the saved name as well so the menu is unambiguous.
@@ -793,7 +909,7 @@ export default function TerminalChart({
                         onClick={() => toggleIndicator(id)}
                         title={ind.description || ind.name}
                       >
-                        <span className="dot" style={{ background: ind.output?.color || '#8b7cff' }} />
+                        <span className="dot" style={{ background: ind.output?.color || '#2b7fff' }} />
                         {customMenuLabel(ind)}
                         {on && <i className="fa-solid fa-check" />}
                       </button>
@@ -858,7 +974,7 @@ export default function TerminalChart({
           >
             <div className="term-level-pill sl">
               <span className="k">SL</span>
-              <b>{fmt2(levels.sl)}</b>
+              <b>{fmtLevel(levels.sl)}</b>
               <small className={pnlAt(levels.sl) >= 0 ? 'up' : 'down'}>{fmtSigned(pnlAt(levels.sl))}</small>
             </div>
           </div>
@@ -876,7 +992,7 @@ export default function TerminalChart({
           >
             <div className="term-level-pill tp">
               <span className="k">TP</span>
-              <b>{fmt2(levels.tp)}</b>
+              <b>{fmtLevel(levels.tp)}</b>
               <small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>{fmtSigned(pnlAt(levels.tp))}</small>
             </div>
           </div>
@@ -895,9 +1011,9 @@ export default function TerminalChart({
               </span>
             </div>
             <div className="term-chart-levels">
-              <span className="entry">Entry <b>{fmt2(entry)}</b></span>
-              {levels.sl > 0 && <span className="sl">SL <b>{fmt2(levels.sl)}</b></span>}
-              {levels.tp > 0 && <span className="tp">TP <b>{fmt2(levels.tp)}</b></span>}
+              <span className="entry">Entry <b>{fmtLevel(entry)}</b></span>
+              {levels.sl > 0 && <span className="sl">SL <b>{fmtLevel(levels.sl)}</b></span>}
+              {levels.tp > 0 && <span className="tp">TP <b>{fmtLevel(levels.tp)}</b></span>}
               <span className="term-chart-drag-hint">{savingProtection ? 'Saving…' : 'drag SL/TP'}</span>
             </div>
           </div>

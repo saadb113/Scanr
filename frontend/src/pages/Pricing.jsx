@@ -1,10 +1,21 @@
+import { useEffect, useState } from 'react';
 import MarketingLayout from '../components/MarketingLayout';
 import FadeIn from '../components/FadeIn';
 import { useLifetimePrice } from '../hooks/useLifetimePrice';
+import { api } from '../api/client';
 import './Pricing.css';
 
 export default function Pricing() {
   const { lifetime, discountLabel } = useLifetimePrice();
+  const [refDiscount, setRefDiscount] = useState(null);
+
+  // Signed-in users who signed up through a referral link see their welcome
+  // 20%-off discount here until it is used on their first purchase.
+  useEffect(() => {
+    api.get('/api/referrals/discount')
+      .then((d) => { if (d?.eligible && d.pct > 0) setRefDiscount(d); })
+      .catch(() => { /* not signed in — no banner */ });
+  }, []);
 
   async function handleUpgradeClick() {
     try {
@@ -31,6 +42,15 @@ export default function Pricing() {
       </FadeIn>
 
       <div className="pricing-wrap">
+        {refDiscount && (
+          <div className="pc-ref-banner" role="status">
+            <span className="pc-ref-icon"><i className="fa-solid fa-gift" aria-hidden="true" /></span>
+            <div>
+              <strong>You have {refDiscount.pct}% off your first paid plan</strong>
+              <span>Invited by {refDiscount.referrerName || 'a Scanr user'} — your price: <b>${Math.max(0, display * (1 - refDiscount.pct / 100)).toFixed(2)}</b> instead of ${display}. Applies to any plan on your first purchase.</span>
+            </div>
+          </div>
+        )}
         <div className="pricing-grid">
           {/* FREE TIER */}
           <FadeIn className="pricing-card free">

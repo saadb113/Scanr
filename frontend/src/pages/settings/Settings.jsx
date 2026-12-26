@@ -4,6 +4,8 @@ import { api } from '../../api/client';
 import IntegrationsTab from './tabs/IntegrationsTab';
 import ProfileTab from './tabs/ProfileTab';
 import BinanceModal from './modals/BinanceModal';
+import OandaModal from './modals/OandaModal';
+import DemoModal from './modals/DemoModal';
 import AiProviderModal from './modals/AiProviderModal';
 import DiscordModal from './modals/DiscordModal';
 import TelegramModal from './modals/TelegramModal';
@@ -57,9 +59,67 @@ export default function Settings() {
   // Keep the page behind the popup still while it is open.
   useEffect(() => {
     if (!modal) return undefined;
-    const previous = document.body.style.overflow;
+    const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    return () => { document.body.style.overflow = previous; };
+    return () => { document.body.style.overflow = previousOverflow; };
+  }, [modal]);
+
+  // Move focus into the popup when it opens, close it on Escape (unless a
+  // confirmation dialog is stacked on top), and give focus back to the row that
+  // opened it when it closes.
+  useEffect(() => {
+    if (!modal) return undefined;
+    const previous = document.activeElement;
+    const focusTimer = window.setTimeout(() => {
+      const root = document.querySelector('.int-modal-bg.open .int-modal');
+      if (!root) return;
+      const target = root.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])')
+        || root.querySelector('.int-modal-close');
+      (target || root).focus?.();
+    }, 60);
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('.cfd-overlay')) return; // ConfirmDialog owns Escape
+      setModal(null);
+      setEditingProvider(null);
+      refreshIntegrations();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKey);
+      if (previous instanceof HTMLElement && previous.isConnected && !previous.hasAttribute('disabled')) previous.focus?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modal]);
+
+  // Popups: move focus inside on open, close on Escape (unless a confirm
+  // dialog is on top of it), and hand focus back to the opener on close.
+  useEffect(() => {
+    if (!modal) return undefined;
+    const opener = document.activeElement;
+    const focusTimer = window.setTimeout(() => {
+      const root = document.querySelector('.int-modal-bg.open .int-modal');
+      if (!root) return;
+      const first = root.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])')
+        || root.querySelector('.int-modal-close');
+      (first || root).focus?.();
+    }, 60);
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return;
+      if (document.querySelector('.cfd-overlay')) return; // confirm dialog owns Esc
+      setModal(null);
+      setEditingProvider(null);
+      setIntegrationsRefreshKey((k) => k + 1);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKey);
+      if (opener instanceof HTMLElement && opener.isConnected && !opener.hasAttribute('disabled')) {
+        opener.focus?.();
+      }
+    };
   }, [modal]);
 
   // Auto-open a tab when navigated here via "Edit Profile" or similar (Layout.jsx sets this).
@@ -187,6 +247,8 @@ export default function Settings() {
       {createPortal(
         <>
           <BinanceModal open={modal === 'binance'} onClose={() => { setModal(null); refreshIntegrations(); }} onSaved={refreshIntegrations} />
+          <OandaModal open={modal === 'oanda'} onClose={() => { setModal(null); refreshIntegrations(); }} onSaved={refreshIntegrations} />
+          <DemoModal open={modal === 'demo'} onClose={() => { setModal(null); refreshIntegrations(); }} onSaved={refreshIntegrations} />
           <AiProviderModal
             open={modal === 'ai-provider'}
             provider={editingProvider}

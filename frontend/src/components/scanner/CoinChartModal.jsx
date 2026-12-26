@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   createChart, CandlestickSeries, HistogramSeries,
   ColorType, CrosshairMode, LineStyle,
@@ -7,8 +7,34 @@ import CoinIcon from '../CoinIcon';
 
 const MAX_CANDLES = 200;
 const TF_SECONDS = { '1m': 60, '3m': 180, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400, '1w': 604800 };
+const CHART_FONT = '"Geist Mono", ui-monospace, SFMono-Regular, Consolas, monospace';
+const CHART_THEMES = {
+  dark: {
+    background: '#000000', textColor: '#8a94a6', grid: 'rgba(255,255,255,0.045)',
+    crosshair: 'rgba(160,175,200,0.32)', crosshairLabel: '#14171f', border: '#14171f',
+    up: '#22c585', down: '#f4495f', volUp: 'rgba(34,197,133,0.34)', volDown: 'rgba(244,73,95,0.34)',
+  },
+  light: {
+    background: '#ffffff', textColor: '#5f5a76', grid: 'rgba(15, 23, 42, 0.07)',
+    crosshair: 'rgba(15, 23, 42, 0.40)', crosshairLabel: '#1b1f2a', border: '#dde3ec',
+    up: '#0b8a55', down: '#d93b57', volUp: 'rgba(11,138,85,0.28)', volDown: 'rgba(217,59,87,0.24)',
+  },
+};
+const currentThemeName = () => (document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
+function applyChartTheme(chart, theme) {
+  chart.applyOptions({
+    layout: { background: { type: ColorType.Solid, color: theme.background }, textColor: theme.textColor },
+    grid: { vertLines: { color: theme.grid }, horzLines: { color: theme.grid } },
+    crosshair: {
+      vertLine: { color: theme.crosshair, labelBackgroundColor: theme.crosshairLabel },
+      horzLine: { color: theme.crosshair, labelBackgroundColor: theme.crosshairLabel },
+    },
+    rightPriceScale: { borderColor: theme.border },
+    timeScale: { borderColor: theme.border },
+  });
+}
 
-function buildChartData(data, timeframe) {
+function buildChartData(data, timeframe, theme = CHART_THEMES.dark) {
   const ohlc = data?.ohlcFull || data?.ohlc || [];
   if (ohlc.length < 2) return null;
   const volumes = data?.volumeFull || data?.volume || [];
@@ -38,58 +64,90 @@ function buildChartData(data, timeframe) {
     return {
       time: candle.time,
       value,
-      color: candle.close >= candle.open ? 'rgba(34,197,133,0.34)' : 'rgba(244,73,95,0.34)',
+      color: candle.close >= candle.open ? theme.volUp : theme.volDown,
     };
   });
 
   return { candles, volume };
 }
 
-export default function CoinChartModal({ sym, data, timeframe, timeframeOptions = [], onTimeframeChange, onClose }) {
+export default function CoinChartModal({ sym, data, timeframe, timeframeOptions = [], instrument = null, onTimeframeChange, onClose }) {
+  const isForex = instrument?.assetClass === 'forex';
   const containerRef = useRef(null);
   const chartRef = useRef(null);
   const candlesRef = useRef(null);
   const volumeRef = useRef(null);
   const fittedRef = useRef(false);
+  const closeRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
+  const [chartThemeName, setChartThemeName] = useState(currentThemeName);
+  const themeNameRef = useRef(chartThemeName);
+  useEffect(() => {
+    themeNameRef.current = chartThemeName;
+    const observer = new MutationObserver(() => setChartThemeName(currentThemeName()));
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+  }, [chartThemeName]);
 
-  const base = sym.replace('USDT', '');
+  const base = isForex ? (instrument?.displaySymbol || sym.replace('_', '/')) : sym.replace('USDT', '');
   const firstClose = data?.ohlcFull?.[0]?.[3] ?? data?.ohlc?.[0]?.[3];
   const lastClose = data?.price ?? data?.ohlcFull?.at(-1)?.[3] ?? data?.ohlc?.at(-1)?.[3];
   const bullish = lastClose != null && firstClose != null ? lastClose >= firstClose : true;
   const bias = bullish ? 'Bullish bias' : 'Bearish bias';
 
+  // Modal behaviour: close on Escape, lock background scroll, move focus into the
+  // dialog and put it back on the card that opened the dialog when it closes.
+  useEffect(() => {
+    const previousFocus = document.activeElement;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); onCloseRef.current?.(); }
+    };
+    document.addEventListener('keydown', onKey);
+    const focusTimer = window.setTimeout(() => closeRef.current?.focus(), 0);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.removeEventListener('keydown', onKey);
+      document.body.style.overflow = previousOverflow;
+      try { previousFocus?.focus?.(); } catch (_) { /* previous target may be gone */ }
+    };
+  }, []);
+
   useEffect(() => {
     const element = containerRef.current;
     if (!element) return undefined;
 
+    const initialTheme = CHART_THEMES[themeNameRef.current];
     const chart = createChart(element, {
       autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: '#000000' },
-        textColor: '#8a94a6',
-        fontFamily: 'IBM Plex Mono, monospace',
+        background: { type: ColorType.Solid, color: initialTheme.background },
+        textColor: initialTheme.textColor,
+        fontFamily: CHART_FONT,
         attributionLogo: false,
       },
       grid: {
-        vertLines: { color: 'rgba(255,255,255,0.045)' },
-        horzLines: { color: 'rgba(255,255,255,0.045)' },
+        vertLines: { color: initialTheme.grid },
+        horzLines: { color: initialTheme.grid },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
-        vertLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#1b2432' },
-        horzLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#1b2432' },
+        vertLine: { color: initialTheme.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: initialTheme.crosshairLabel },
+        horzLine: { color: initialTheme.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: initialTheme.crosshairLabel },
       },
-      rightPriceScale: { borderColor: '#1b2230', scaleMargins: { top: 0.08, bottom: 0.24 } },
-      timeScale: { borderColor: '#1b2230', timeVisible: true, secondsVisible: false, rightOffset: 5 },
+      rightPriceScale: { borderColor: initialTheme.border, scaleMargins: { top: 0.08, bottom: 0.24 } },
+      timeScale: { borderColor: initialTheme.border, timeVisible: true, secondsVisible: false, rightOffset: 5 },
     });
 
     candlesRef.current = chart.addSeries(CandlestickSeries, {
-      upColor: '#22c585',
-      downColor: '#f4495f',
-      borderUpColor: '#22c585',
-      borderDownColor: '#f4495f',
-      wickUpColor: '#22c585',
-      wickDownColor: '#f4495f',
+      upColor: initialTheme.up,
+      downColor: initialTheme.down,
+      borderUpColor: initialTheme.up,
+      borderDownColor: initialTheme.down,
+      wickUpColor: initialTheme.up,
+      wickDownColor: initialTheme.down,
     });
 
     volumeRef.current = chart.addSeries(HistogramSeries, {
@@ -111,10 +169,23 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
     };
   }, []);
 
+  // Re-theme the chart live if the page switches between dark and light while the modal is open.
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const theme = CHART_THEMES[chartThemeName] || CHART_THEMES.dark;
+    applyChartTheme(chart, theme);
+    candlesRef.current?.applyOptions({
+      upColor: theme.up, downColor: theme.down,
+      borderUpColor: theme.up, borderDownColor: theme.down,
+      wickUpColor: theme.up, wickDownColor: theme.down,
+    });
+  }, [chartThemeName]);
+
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart || !candlesRef.current) return;
-    const chartData = buildChartData(data, timeframe);
+    const chartData = buildChartData(data, timeframe, CHART_THEMES[chartThemeName] || CHART_THEMES.dark);
     if (!chartData) {
       candlesRef.current.setData([]);
       volumeRef.current?.setData([]);
@@ -127,7 +198,7 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
       fittedRef.current = true;
       chart.timeScale().fitContent();
     }
-  }, [data, timeframe]);
+  }, [data, timeframe, chartThemeName]);
 
   function openTerminal(event) {
     event.preventDefault();
@@ -142,8 +213,10 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
       <div className="coin-chart-modal" role="dialog" aria-modal="true" aria-label={`${base} chart`}>
         <div className="coin-chart-head">
           <div className="coin-chart-title">
-            <CoinIcon symbol={sym} size={20} />
-            <span className="sym">{base}/USDT</span>
+          {isForex ? (
+            <span className="cell-fx-mark" aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 20, height: 20, borderRadius: 6, background: 'rgba(43,182,115,.18)', color: '#22c585', fontSize: 9, fontWeight: 800 }}>FX</span>
+          ) : <CoinIcon symbol={sym} size={20} />}
+            <span className="sym">{isForex ? base : `${base}/USDT`}</span>
             <span className={`badge ${bullish ? 'badge-bull' : 'badge-bear'}`}>{bias}</span>
           </div>
           <div className="coin-chart-actions">
@@ -157,11 +230,11 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
                 <option key={option.value} value={option.value}>{option.label}</option>
               ))}
             </select>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={openTerminal}>
-              <i className="fa-solid fa-arrow-up-right-from-square" /> Open in Terminal
+            <button type="button" className="btn btn-primary btn-sm coin-chart-open" onClick={openTerminal} title="Open in Terminal" aria-label="Open in Terminal">
+              <i className="fa-solid fa-arrow-up-right-from-square" aria-hidden="true" />
             </button>
-            <button type="button" className="modal-close" onClick={onClose} aria-label="Close chart">
-              <i className="fa-solid fa-xmark" />
+            <button ref={closeRef} type="button" className="coin-chart-close" onClick={onClose} aria-label="Close chart">
+              <i className="fa-solid fa-xmark" aria-hidden="true" />
             </button>
           </div>
         </div>

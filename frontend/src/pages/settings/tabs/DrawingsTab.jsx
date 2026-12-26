@@ -49,9 +49,9 @@ export default function DrawingsTab() {
       </div>
 
       {!drawings ? (
-        <div style={{ textAlign: 'center', padding: '3rem', color: '#2e3a55', fontSize: 15 }}>Loading…</div>
+        <div style={{ textAlign: 'center', padding: '3rem', color: '#1b1f2a', fontSize: 15 }}>Loading…</div>
       ) : !symbols.length ? (
-        <div style={{ textAlign: 'center', padding: '3rem', color: '#2e3a55', fontSize: 15 }}>
+        <div style={{ textAlign: 'center', padding: '3rem', color: '#1b1f2a', fontSize: 15 }}>
           ✏️<br /><br />No saved drawings yet.<br /><span style={{ fontSize: 13 }}>Open a coin, draw something, and it'll appear here.</span>
         </div>
       ) : (

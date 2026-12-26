@@ -26,29 +26,39 @@
 
 .term-ai-panel { border-top: 1px solid var(--border-dim); margin-top: 0.85rem; padding-top: 0.75rem; }
 .term-ai-head { font-size: 10px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.4rem; }
-.term-ai-btn { width: 100%; padding: 0.5rem; background: rgba(168,85,247,0.1); border: 1px solid rgba(168,85,247,0.35); border-radius: 4px; color: #a855f7; font-size: 12px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); margin-top: 0.5rem; }
+.term-ai-btn { width: 100%; padding: 0.5rem; background: rgba(43, 127, 255, 0.1); border: 1px solid rgba(43, 127, 255, 0.35); border-radius: 4px; color: #2b7fff; font-size: 12px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); margin-top: 0.5rem; }
 .term-ai-btn:disabled { opacity: 0.6; cursor: not-allowed; }
-.term-ai-usage { margin-top: 6px; font-size: 11px; font-weight: 700; text-align: center; }
 .term-ai-info { font-size: 11px; color: var(--text-dim); margin-top: 0.3rem; text-align: center; }
 .term-ai-result { margin-top: 0.55rem; background: var(--bg-input); border: 1px solid var(--border-dim); border-radius: 6px; padding: 0.6rem; }
 .term-ai-metric { background: var(--bg-raised); border-radius: 4px; padding: 0.25rem 0.35rem; }
 .term-ai-metric div:first-child { font-size: 9px; color: var(--text-dim); text-transform: uppercase; }
 .term-ai-metric div:last-child { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--text-primary); }
-.term-ai-apply { width: 100%; padding: 0.3rem; background: rgba(168,85,247,0.15); border: 1px solid rgba(168,85,247,0.4); color: #a855f7; border-radius: 4px; font-size: 11px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); }
+.term-ai-apply { width: 100%; padding: 0.3rem; background: rgba(43, 127, 255, 0.15); border: 1px solid rgba(43, 127, 255, 0.4); color: #2b7fff; border-radius: 4px; font-size: 11px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); }
 
-.term-alert-form { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 0.5rem; align-items: end; margin-bottom: 0.85rem; }
-.term-set-alert-btn { background: var(--accent-green); color: #ffffff; border: none; border-radius: 4px; padding: 0.4rem 1rem; font-weight: 800; font-size: 12px; cursor: pointer; font-family: var(--font-ui); white-space: nowrap; height: 32px; }
-.term-dir-pill { flex: 1; padding: 0.35rem 0.4rem; border-radius: 4px; font-size: 11px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); background: var(--bg-input); color: var(--text-muted); border: 1px solid var(--border-mid); }
+/* Price alert form: Symbol | Target | Direction pills | Set Alert.
+   The terminal order form re-orders .trd-field items (order: 3) for its own
+   layout, so the alert form resets them explicitly — otherwise the button is
+   placed first and the fields overflow the grid. */
+.term-alert-form { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto auto; gap: 0.6rem; align-items: end; margin-bottom: 0.85rem; }
+.term-set-alert-btn { background: var(--accent-green); color: #ffffff; border: none; border-radius: 8px; padding: 0 18px; font-weight: 700; font-size: 12px; cursor: pointer; font-family: var(--font-ui); white-space: nowrap; height: 34px; }
+.terminal-page .term-alert-form .trd-field { order: 0; margin-bottom: 0; min-width: 0; }
+.terminal-page .term-alert-form .trd-field label { margin-bottom: 4px; }
+.terminal-page .term-alert-form .term-dir-row { display: flex; gap: 0.35rem; }
+.term-dir-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 34px; padding: 0 12px; border-radius: 8px; font-size: 11px; font-weight: 700; cursor: pointer; font-family: var(--font-ui); background: var(--bg-input); color: var(--text-muted); border: 1px solid var(--border-mid); white-space: nowrap; transition: border-color .15s, color .15s, background .15s; }
+.term-dir-pill i { font-size: 9px; }
+.term-dir-pill:hover { color: var(--text-primary); border-color: var(--border-strong); }
 .term-dir-pill.above.active { background: var(--green-dim); color: var(--accent-bull); border-color: var(--accent-bull); }
 .term-dir-pill.below.active { background: var(--red-dim); color: var(--accent-red); border-color: var(--accent-red); }
-.term-alert-row { display: flex; align-items: center; gap: 0.75rem; background: var(--bg-raised); border: 1px solid var(--border-dim); border-radius: 6px; padding: 0.5rem 0.75rem; font-size: 12px; }
+.term-alert-row { display: flex; align-items: center; gap: 0.75rem; background: var(--bg-raised); border: 1px solid var(--border-dim); border-radius: 10px; padding: 0.55rem 0.8rem; font-size: 12px; flex-wrap: wrap; }
 .term-alert-sym { font-weight: 700; color: var(--text-primary); min-width: 80px; font-family: var(--font-mono); }
 .term-alert-price { color: var(--accent-amber); font-weight: 700; font-family: var(--font-mono); }
-.term-alert-dir { font-size: 11px; padding: 0.12rem 0.45rem; border-radius: 3px; font-weight: 700; }
+.term-alert-dir { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 0.15rem 0.5rem; border-radius: 999px; font-weight: 700; }
+.term-alert-dir i { font-size: 9px; }
 .term-alert-dir.above { background: var(--green-dim); color: var(--accent-bull); }
 .term-alert-dir.below { background: var(--red-dim); color: var(--accent-red); }
 .term-alert-date { color: var(--text-dim); font-size: 11px; margin-left: auto; }
-.term-alert-del { background: none; border: none; color: var(--text-dim); cursor: pointer; font-size: 15px; line-height: 1; padding: 0.1rem 0.25rem; }
+.term-alert-del { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: none; border: 1px solid transparent; color: var(--text-dim); cursor: pointer; font-size: 12px; line-height: 1; padding: 0; }
+.term-alert-del:hover { color: var(--accent-red); border-color: var(--red-dim); background: var(--red-dim); }
 
 .term-toast {
   position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 500;
@@ -108,13 +118,22 @@
 /* -- Altrady-style single-chart terminal ------------------------------- */
 .terminal-page {
   grid-template-columns: minmax(0, 1fr) 376px;
-  grid-template-rows: 50px minmax(0, 1fr);
+  grid-template-rows: 50px auto;
+  align-content: start;
   height: calc(100vh - 60px);
   min-height: 0;
   /* One scroller for chart + dock + ticket: the grid itself scrolls, so the
      left column and the order sidebar never get their own scrollbars. */
   overflow-y: auto;
   overflow-x: hidden;
+}
+
+/* The chart fills the rest of the viewport; the Positions / Orders / Price
+   Alerts dock sits below the fold and is revealed by scrolling. */
+.term-chart-col {
+  flex: 0 0 auto;
+  height: calc(100vh - 150px);
+  min-height: 440px;
 }
 .term-market-strip {
   grid-column: 1 / -1;
@@ -194,9 +213,9 @@
 .tms-coin-list button.active { background: rgba(255, 255, 255, .07); color: var(--text-primary); }
 .tms-coin-list button small { color: var(--text-tertiary); margin-left: 2px; }
 .tms-coin-empty { padding: 14px 8px; text-align: center; color: var(--text-tertiary); font-size: 11.5px; }
-[data-theme="light"] .tms-coin-btn:hover { background: rgba(30, 20, 60, .05); }
+[data-theme="light"] .tms-coin-btn:hover { background: rgba(15, 23, 42, .05); }
 [data-theme="light"] .tms-coin-list button:hover,
-[data-theme="light"] .tms-coin-list button.active { background: rgba(30, 20, 60, .06); }
+[data-theme="light"] .tms-coin-list button.active { background: rgba(15, 23, 42, .06); }
 .tms-stat { display: flex; flex-direction: column; gap: 2px; min-width: 86px; }
 .tms-stat span { font-size: 9px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.08em; white-space: nowrap; }
 .tms-stat b { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--text-primary); white-space: nowrap; }
@@ -209,7 +228,7 @@
   border: 1px solid var(--border-mid); border-radius: 6px;
   font-family: var(--font-ui); font-size: 11px; cursor: pointer;
 }
-.tms-manage, .tms-connect { color: var(--accent-300); font-size: 11px; text-decoration: none; white-space: nowrap; }
+.tms-manage, .tms-connect { color: var(--accent-300); font-size: 11px; text-decoration: none; white-space: nowrap; padding: 6px 2px; }
 .tms-manage:hover, .tms-connect:hover { color: var(--text-primary); }
 
 .term-top-layout {
@@ -232,9 +251,11 @@
 .tch-icon { background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 4px 6px; font-size: 12px; }
 .tch-icon:hover { color: var(--text-primary); }
 .term-chart-col {
-  flex: 1 0 auto;
-  height: clamp(440px, calc(100vh - 190px), 760px);
-  min-height: 0;
+  /* Fill the rest of the viewport below the market strip; the dock tabs
+     (Positions, Orders, Price Alerts…) sit below the fold. */
+  flex: 0 0 auto;
+  height: calc(100vh - 150px);
+  min-height: 440px;
   display: flex;
   flex-direction: column;
 }
@@ -248,13 +269,15 @@
   border: 1px solid var(--border-subtle); border-radius: 8px; background: rgba(0,0,0,.18);
 }
 .term-chart-mode button {
-  height: 22px; padding: 0 8px; border: 0; border-radius: 5px;
+  height: 24px; padding: 0 9px; border: 0; border-radius: 5px;
   background: transparent; color: var(--text-tertiary);
   font: 600 9.5px var(--font-ui); cursor: pointer;
 }
 .term-chart-mode button:hover { color: var(--text-primary); }
 .term-chart-mode button.active { background: var(--bg-elevated); color: var(--text-primary); }
-.term-tradingview-chart { flex: 1 1 auto; min-height: 0; height: 100%; }
+.term-tradingview-chart { flex: 1 1 0; width: 100%; height: auto; min-height: 0; }
+.term-tradingview-chart > div,
+.term-tradingview-chart iframe { width: 100% !important; height: 100% !important; }
 .term-chart-toolbar {
   flex: 0 0 36px; display: flex; align-items: center; gap: 12px;
   padding: 0 10px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface);
@@ -275,7 +298,7 @@
   font: 600 9.5px var(--font-ui); cursor: pointer;
 }
 .term-chart-tool:hover { color: var(--text-primary); }
-.term-chart-tool.active { background: rgba(139,124,255,.14); color: var(--accent-300); }
+.term-chart-tool.active { background: rgba(43, 127, 255, .14); color: var(--accent-300); }
 .term-chart-tool i { font-size: 9px; }
 .term-chart-ind-menu {
   position: absolute; top: calc(100% + 6px); left: 0; z-index: 25;
@@ -328,8 +351,8 @@
   content: ''; display: inline-block; width: 10px; height: 2px;
   margin-right: 4px; vertical-align: middle; border-radius: 2px;
 }
-.term-chart-legend .ema20::before { background: #63e6ff; }
-.term-chart-legend .ema50::before { background: #a855f7; }
+.term-chart-legend .ema20::before { background: #5598ff; }
+.term-chart-legend .ema50::before { background: #2b7fff; }
 .term-chart-venue { padding-left: 10px; border-left: 1px solid var(--border-subtle); }
 .term-chart-reset {
   width: 24px; height: 24px; display: grid; place-items: center;
@@ -355,7 +378,7 @@
 .term-chart-pos-pnl small { margin-left: 4px; font-size: 8.5px; opacity: .8; }
 .term-chart-levels { display: flex; gap: 10px; font: 500 9.5px var(--font-mono); color: var(--text-tertiary); }
 .term-chart-levels b { color: var(--text-primary); }
-.term-chart-levels .entry b { color: #c4b5fd; }
+.term-chart-levels .entry b { color: #aacaff; }
 .term-chart-levels .sl b { color: var(--accent-red); }
 .term-chart-levels .tp b { color: var(--accent-bull); }
 .term-chart-status {
@@ -376,7 +399,7 @@
 .term-level-pill {
   position: absolute; top: 50%; right: 64px; display: flex; align-items: center;
   gap: 7px; height: 24px; padding: 0 8px; pointer-events: none;
-  border: 1px solid; border-radius: 6px; background: rgba(6,13,23,.96);
+  border: 1px solid; border-radius: 6px; background: rgba(15, 23, 42, .96);
   box-shadow: 0 4px 14px rgba(0,0,0,.45); color: #dbe4ef;
   font: 600 9px var(--font-mono); white-space: nowrap; transform: translateY(-50%);
 }
@@ -454,11 +477,11 @@
 .terminal-page .trd-field label { font-size: 10px; letter-spacing: 0.06em; margin-bottom: 4px; }
 .terminal-page .trd-input {
   height: 34px; padding: 0 8px; font-size: 12px; border-radius: 6px;
-  background: #0a0e15; border-color: #1c2533;
+  background: #0b0d12; border-color: #14171f;
 }
 .terminal-page .trd-input:focus { border-color: var(--accent-green); }
 .terminal-page .trd-cat-toggle { order: 8; margin: 2px 0 0; background: transparent; border: 1px solid var(--border-dim); padding: 2px; }
-.terminal-page .trd-cat-btn { font-size: 10px; padding: 4px; }
+.terminal-page .trd-cat-btn { font-size: 10px; padding: 4px; min-height: 26px; }
 .terminal-page .trd-symbol-field { order: 3; }
 .terminal-page .trd-dir-row { order: 0; gap: 6px; margin-bottom: 8px; background: transparent; }
 .terminal-page .trd-dir-btn {
@@ -478,7 +501,7 @@
 .terminal-page .trd-sltp-head label { font-size: 10px; }
 .terminal-page .trd-summary {
   order: 4; display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px;
-  padding: 8px 9px; margin-bottom: 8px; background: #0a0e15;
+  padding: 8px 9px; margin-bottom: 8px; background: #0b0d12;
 }
 .terminal-page .trd-sum-row { font-size: 10px; padding: 2px 0; }
 .terminal-page .trd-place-btn { order: 5; padding: 11px; font-size: 12px; border-radius: 6px; margin-top: 2px; }
@@ -487,27 +510,38 @@
 .terminal-page .trd-size-chips { display: flex; gap: 4px; margin-top: 6px; }
 .terminal-page .trd-size-chips button {
   flex: 1; background: var(--bg-input); border: 1px solid var(--border-mid); color: var(--text-muted);
-  font-size: 10px; border-radius: 4px; padding: 4px 0; cursor: pointer; font-family: var(--font-ui);
+  font-size: 10px; border-radius: 4px; padding: 4px 0; min-height: 26px; cursor: pointer; font-family: var(--font-ui);
 }
 .terminal-page .trd-size-chips button:hover { color: var(--text-primary); border-color: var(--accent-green); }
 .terminal-page .trd-size-chips button:disabled { opacity: 0.4; cursor: not-allowed; }
 
 @media (max-width: 1100px) {
+  /* Below desktop the terminal is a normal page again: market strip, chart +
+     dock, then the order ticket stacked in one column. (The desktop-only
+     "one viewport" rules further down are scoped to min-width: 1101px so they
+     cannot squeeze the chart row to 1fr and slide the ticket over the chart.) */
   .terminal-page {
     height: auto; min-height: calc(100vh - 56px); overflow: visible;
-    grid-template-columns: 1fr; grid-template-rows: auto auto auto;
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto;
   }
-  .term-market-strip { grid-column: 1; grid-row: 1; flex-wrap: wrap; gap: 12px; padding: 8px 12px; }
-  .term-top-layout { grid-column: 1; grid-row: 2; min-height: 68vh; border-right: none; }
+  .term-market-strip { grid-column: 1; grid-row: 1; flex-wrap: wrap; gap: 10px 18px; padding: 8px 12px; }
+  .term-top-layout { grid-column: 1; grid-row: 2; min-height: 0; border-right: none; }
   .term-order-sidebar { grid-column: 1; grid-row: 3; border-left: none; border-top: 1px solid var(--border-dim); overflow: visible; }
+  .term-chart-col { height: calc(100vh - 170px); min-height: 420px; }
 }
 
 .terminal-page .trd-cat-toggle.single { display: none; }
 
 
-/* reclaim vertical space for the chart */
-.terminal-page { margin-top: 0; height: calc(100vh - 60px); grid-template-rows: 50px minmax(0, 1fr); }
-.term-market-strip { padding: 0 14px; }
+/* reclaim vertical space for the chart (desktop only — see the max-width:1100
+   block above for the stacked tablet / phone layout) */
+@media (min-width: 1101px) {
+  /* Row 2 stays auto so a tall order ticket grows the grid instead of being
+     squeezed to 1fr and clipped: the terminal's own overflow-y scroller is the
+     one and only scrollbar for chart, dock and ticket. */
+  .terminal-page { margin-top: 0; height: calc(100vh - 60px); grid-template-rows: 50px auto; }
+  .term-market-strip { padding: 0 14px; }
+}
 .tms-stat span { font-size: 8px; }
 .tms-stat b { font-size: 11px; }
 .term-bottom-section .trd-tabs { height: 38px; min-height: 38px; }
@@ -548,7 +582,7 @@
 }
 .trd-history-table tbody tr:last-child td { border-bottom: none; }
 .trd-history-table tbody tr:hover { background: rgba(255, 255, 255, .03); }
-[data-theme="light"] .trd-history-table tbody tr:hover { background: rgba(30, 20, 60, .03); }
+[data-theme="light"] .trd-history-table tbody tr:hover { background: rgba(15, 23, 42, .03); }
 .trd-history-table .num { text-align: right; }
 .trd-history-table .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .trd-history-table .up { color: var(--accent-bull); font-weight: 700; }
@@ -597,3 +631,145 @@
 /* Reserve the panel height up front so opening History scrolls to a stable
    position instead of jumping again when the rows arrive. */
 .term-bottom-body .trd-page.trd-page-history { min-height: 340px; }
+
+/* -- Phones / narrow tablets: keep the terminal to one column with no sideways scroll -- */
+@media (max-width: 620px) {
+  /* Indicator names are secondary on a phone; the chart toolbar keeps the
+     timeframes, Indicators, Line and reset button and fits without scrolling. */
+  .term-chart-toolbar .term-chart-legend .ind { display: none; }
+}
+@media (max-width: 760px) {
+  .term-market-strip { gap: 8px 12px; padding: 8px 10px; }
+  .tms-ident { min-width: 0; flex: 0 1 auto; }
+  .tms-stat { min-width: 0; flex: 1 1 64px; }
+  .tms-right { margin-left: auto; gap: 8px; }
+  .term-chart-col { height: clamp(360px, 58vh, 560px); min-height: 360px; }
+  .term-chart-modebar { flex: 0 0 30px; padding: 0 8px; }
+  .term-chart-toolbar { gap: 8px; padding: 0 8px; }
+  .term-chart-tool { padding: 0 6px; }
+  .term-bottom-toggle {
+    position: sticky; right: 0; z-index: 2;
+    background: var(--bg-surface);
+    box-shadow: -10px 0 10px -9px rgba(0, 0, 0, .6);
+  }
+  .term-bottom-body .trd-page { padding: 10px; }
+  .term-alert-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .term-alert-form .term-set-alert-btn { grid-column: 1 / -1; }
+  .trd-history-table-wrap { overflow-x: auto; }
+}
+@media (max-width: 420px) {
+  .term-chart-toolbar { gap: 4px; padding: 0 6px; }
+  .term-chart-tool { padding: 0 4px; font-size: 9px; }
+  .term-chart-tfs { gap: 0; min-width: 0; flex: 0 1 auto; overflow-x: auto; scrollbar-width: none; }
+  .term-chart-tfs::-webkit-scrollbar { display: none; }
+  .term-chart-tfs button { padding: 0 5px; flex: 0 0 auto; }
+  .term-chart-legend { gap: 4px; }
+}
+
+/* -- Rounded container language: match the rest of the app's cards ---------- */
+.terminal-page { gap: 8px; }
+.term-market-strip {
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  box-shadow: var(--shadow-sm);
+}
+.term-top-layout { gap: 8px; }
+.term-chart-col {
+  border: 1px solid var(--border-default);
+  border-radius: 18px;
+  overflow: hidden;
+  background: #070708;
+}
+[data-theme="light"] .term-chart-col { background: #ffffff; }
+.term-bottom-section {
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  overflow: hidden;
+}
+.term-order-sidebar {
+  border: 1px solid var(--border-default);
+  border-radius: 18px;
+}
+.term-tradingview-chart { border-radius: 0 0 17px 17px; }
+
+/* -- Phones: chart page and order/AI page are separate, like a mobile exchange -- */
+.term-mobile-tradebar,
+.term-mobile-trade-head { display: none; }
+@media (max-width: 760px) {
+  .terminal-page { padding-bottom: 72px; }
+  .terminal-page.mobile-trade-open { padding-bottom: 24px; }
+  .terminal-page.mobile-trade-open .term-top-layout { display: none; }
+  .terminal-page.mobile-trade-open .term-mobile-tradebar { display: none; }
+  .terminal-page:not(.mobile-trade-open) .term-order-sidebar { display: none; }
+  .terminal-page .term-mobile-tradebar {
+    display: flex;
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    z-index: 75;
+    gap: 8px;
+    padding: 8px;
+    border: 1px solid var(--border-default);
+    border-radius: 16px;
+    background: rgba(15, 23, 42, 0.94);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(14px);
+  }
+  [data-theme="light"] .terminal-page .term-mobile-tradebar { background: rgba(255, 255, 255, 0.95); }
+  .term-mobile-tradebtn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 40px;
+    padding: 0 10px;
+    border: 1px solid var(--border-default);
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+    font: 600 12.5px var(--font-ui, sans-serif);
+    cursor: pointer;
+  }
+  [data-theme="light"] .term-mobile-tradebtn { background: rgba(15, 23, 42, 0.05); }
+  .term-mobile-tradebtn.primary {
+    border-color: transparent;
+    background: var(--grad);
+    color: #ffffff;
+    font-weight: 700;
+  }
+  .term-mobile-trade-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 10px;
+    padding: 0 2px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .term-mobile-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 32px;
+    padding: 0 10px 0 8px;
+    border: 1px solid var(--border-default);
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+    font: 600 11.5px var(--font-ui, sans-serif);
+    cursor: pointer;
+  }
+  [data-theme="light"] .term-mobile-back { background: rgba(15, 23, 42, 0.05); }
+  .term-mobile-back i { font-size: 9px; }
+  .term-mobile-trade-head strong {
+    font: 600 13px var(--font-display, var(--font-ui));
+    color: var(--text-primary);
+  }
+  .term-mobile-trade-pair {
+    margin-left: auto;
+    color: var(--text-tertiary);
+    font: 600 10.5px var(--font-mono);
+  }
+  .terminal-page.mobile-trade-open .term-order-sidebar { border-top: 0; padding-top: 10px; }
+}

@@ -3,9 +3,43 @@
 const express    = require('express');
 const router     = express.Router();
 const bot        = require('./strategyBot');
+const instruments = require('./instruments');
 const { Strategy, BotTrade, BotLog, StrategyBacktest } = require('./models');
+const { getOandaStore } = require('./utils/oandaStore');
 
 const VALID_TIMEFRAMES = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d']);
+const FX_TIMEFRAMES = new Set(['1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d']);
+
+// Malformed ids must read as "not found", never as a Mongoose CastError 500.
+const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
+const isObjectId = (value) => OBJECT_ID_RE.test(String(value || ''));
+const notFound = (res) => res.status(404).json({ ok: false, error: 'Not found' });
+
+function normalizeTfForAsset(value, assetClass = 'crypto', fallback = '5m') {
+    const tf = String(value || '').toLowerCase();
+    if (assetClass === 'forex') return FX_TIMEFRAMES.has(tf) ? tf : '15m';
+    return VALID_TIMEFRAMES.has(tf) ? tf : fallback;
+}
+
+function normalizeCoins(coins, assetClass = 'crypto') {
+    const list = Array.isArray(coins) ? coins : [];
+    if (assetClass !== 'forex') return list.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean);
+    return [...new Set(list.map((c) => instruments.normalizeForexSymbol(c)).filter(Boolean))];
+}
+
+function normalizeTradingAccount(value, assetClass = 'crypto') {
+    const raw = String(value || '').trim().toLowerCase();
+    if (!raw) return '';
+    // The Scanr demo account can execute both crypto and forex strategies.
+    if (raw === 'demo:paper' || raw === 'demo') return 'demo:paper';
+    const [venue, env] = raw.split(':');
+    if (assetClass === 'forex') {
+        // OANDA Practice was removed: only live OANDA accounts remain.
+        if (venue !== 'oanda') return '';
+        return env === 'live' ? 'oanda:live' : '';
+    }
+    return normalizeExchangeAccount(raw);
+}
 
 function normalizeTimeframe(value, fallback = '5m') {
     const tf = String(value || '').toLowerCase();
@@ -40,19 +74,23 @@ function normalizeMaxConcurrentPositions(value, fallback = 1) {
     return Math.min(20, Math.max(1, Math.round(number)));
 }
 
-// Connected-account id used by the bot. Scanr trades only on Binance now:
-// "binance:mainnet" or "binance:testnet". Anything else is rejected so a typo
-// can never silently route orders to the wrong account.
+// Connected-account id used by the bot. Scanr trades on Binance Live or the
+// per-user Scanr demo account: "binance:mainnet" or "demo:paper". Anything
+// else (including the removed Binance testnet id) is rejected so a typo can
+// never silently route orders to the wrong account.
 function normalizeExchangeAccount(value) {
     const raw = String(value || '').trim().toLowerCase();
     if (!raw) return '';
+    if (raw === 'demo:paper' || raw === 'demo') return 'demo:paper';
     const [exchange, env] = raw.split(':');
     if (exchange !== 'binance') return '';
-    return `binance:${env === 'testnet' ? 'testnet' : 'mainnet'}`;
+    if (env === 'testnet' || env === 'demo') return '';
+    return 'binance:mainnet';
 }
 
 function exchangeFromAccount(account, fallback = 'binance') {
-    return 'binance';
+    if (String(account || '').startsWith('demo:')) return 'demo';
+    return fallback === 'oanda' || fallback === 'binance' ? fallback : 'binance';
 }
 
 // GET /api/strategy — all strategies for user
@@ -145,21 +183,33 @@ router.get('/bot/log', (req, res) => {
 // (?from=&to=&strategyId=&limit=&levels=trade,signal,warn,error)
 router.get('/bot/logs', async (req, res) => {
     try {
-        const { from, to, strategyId, limit = '500', levels } = req.query;
+        const { from, to, strategyId, assetClass, limit = '500', levels } = req.query;
         const filter = { userId: req.session.userId };
         if (strategyId) filter.strategyId = strategyId;
+        else if (assetClass === 'crypto' || assetClass === 'forex') {
+            // Bot activity belongs to the mode of the strategy that produced it,
+            // so the Bots page for one market mode never shows the other's logs.
+            const ids = await Strategy.find({ userId: req.session.userId, assetClass }).distinct('_id');
+            filter.strategyId = { $in: ids.map(String) };
+        }
         if (levels) {
             const wanted = String(levels).split(',').map((l) => l.trim()).filter(Boolean).slice(0, 10);
             if (wanted.length) filter.level = { $in: wanted };
         }
         if (from || to) {
+            const fromDate = from ? new Date(from) : null;
+            const toDate = to ? new Date(to) : null;
+            if ((fromDate && Number.isNaN(fromDate.getTime())) || (toDate && Number.isNaN(toDate.getTime()))) {
+                return res.status(400).json({ ok: false, error: 'Invalid date filter (use ISO dates for "from" and "to").' });
+            }
             filter.timestamp = {};
-            if (from) filter.timestamp.$gte = new Date(from);
-            if (to)   filter.timestamp.$lte = new Date(to);
+            if (fromDate) filter.timestamp.$gte = fromDate;
+            if (toDate)   filter.timestamp.$lte = toDate;
         }
+        const safeLimit = Math.max(1, Math.min(parseInt(limit, 10) || 500, 2000));
         const logs = await BotLog.find(filter)
             .sort({ timestamp: -1 })
-            .limit(Math.min(parseInt(limit) || 500, 2000))
+            .limit(safeLimit)
             .lean();
         logs.reverse(); // oldest first for display
         res.json({ ok: true, logs, total: logs.length });
@@ -170,9 +220,13 @@ router.get('/bot/logs', async (req, res) => {
 // specific entries with { ids: [...] }. Optionally scoped to strategyId.
 router.delete('/bot/logs', async (req, res) => {
     try {
-        const { strategyId } = req.query;
+        const { strategyId, assetClass } = req.query;
         const filter = { userId: req.session.userId };
         if (strategyId) filter.strategyId = strategyId;
+        else if (assetClass === 'crypto' || assetClass === 'forex') {
+            const ids = await Strategy.find({ userId: req.session.userId, assetClass }).distinct('_id');
+            filter.strategyId = { $in: ids.map(String) };
+        }
 
         const requestedIds = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
         if (requestedIds.length) {
@@ -209,7 +263,9 @@ function normalizeLivePosition(position, exchange) {
     const leverage = Number(position.leverage) || 1;
     const unrealisedPnl = Number(position.unrealisedPnl ?? position.unRealizedProfit) || 0;
     const liquidationPrice = Number(position.liquidationPrice ?? position.liqPrice) || 0;
-    const margin = leverage > 0 ? (entryPrice * size) / leverage : 0;
+    const margin = Number(position.marginUsed) > 0
+        ? Number(position.marginUsed)
+        : (exchange === 'oanda' ? Number(position.marginUsed) || 0 : (leverage > 0 ? (entryPrice * size) / leverage : 0));
     return {
         symbol: position.symbol,
         side,
@@ -232,6 +288,7 @@ router.get('/bot/positions', async (req, res) => {
         const userId = req.session.userId;
         let strategy = null;
         if (req.query.strategyId) {
+            if (!isObjectId(req.query.strategyId)) return res.status(404).json({ ok: false, error: 'Strategy not found.' });
             strategy = await Strategy.findOne({ _id: req.query.strategyId, userId }).lean();
         }
         if (!strategy) strategy = await Strategy.findOne({ userId, isActive: true }).lean();
@@ -246,7 +303,7 @@ router.get('/bot/positions', async (req, res) => {
         // still marked open locally. Reconcile before returning positions.
         await bot.reconcileOpenTrades(userId, { throttleMs: 15000 });
 
-        const exchange = 'binance';
+        const exchange = (strategy.assetClass === 'forex' || strategy.venue === 'oanda' || strategy.exchange === 'oanda') ? 'oanda' : 'binance';
         const store = await bot.getExecutionStore(userId, exchange, strategy.exchangeAccount);
         if (!store) return res.json({ ok: true, positions: [], exchange, alertOnly: true });
 
@@ -259,9 +316,9 @@ router.get('/bot/positions', async (req, res) => {
         }
         res.json({
             ok: true,
-            exchange,
+            exchange: store.demo ? 'demo' : exchange,
             strategyId: String(strategy._id),
-            positions: positions.map((position) => normalizeLivePosition(position, exchange)),
+            positions: positions.map((position) => normalizeLivePosition(position, store.demo ? 'demo' : exchange)),
             liveError,
             updatedAt: Date.now(),
         });
@@ -297,20 +354,21 @@ function blocksProblem(blocks) {
 // POST /api/strategy — create new
 router.post('/', async (req, res) => {
     try {
-        const { name, blocks, pineScript, coins, timeframe, extraTimeframes, scanInterval, maxTradesPerDay, dailyDrawdownLimit, maxDrawdownLimit, maxConcurrentPositions, exchange, exchangeAccount } = req.body;
+        const { name, blocks, pineScript, coins, timeframe, extraTimeframes, scanInterval, maxTradesPerDay, dailyDrawdownLimit, maxDrawdownLimit, maxConcurrentPositions, exchange, exchangeAccount, assetClass, venue } = req.body;
         const problem = blocksProblem(blocks);
         if (problem) return res.status(400).json({ ok: false, error: problem });
-        const primaryTimeframe = normalizeTimeframe(timeframe);
-        const account = normalizeExchangeAccount(exchangeAccount);
-        const primaryExchange = 'binance';
+        const cls = assetClass === 'forex' || venue === 'oanda' ? 'forex' : 'crypto';
+        const primaryTimeframe = normalizeTfForAsset(timeframe, cls, '5m');
+        const account = normalizeTradingAccount(exchangeAccount, cls);
+        const primaryVenue = cls === 'forex' ? 'oanda' : 'binance';
         const s = await Strategy.create({
             userId: req.session.userId,
             name: String(name || '').trim().slice(0, 120) || 'My Strategy',
             blocks: blocks || { filters: [], conditions: [], actions: [] },
             pineScript: pineScript || '',
-            coins: coins || [],
+            coins: normalizeCoins(coins || (cls === 'forex' ? ['EUR_USD'] : []), cls),
             timeframe: primaryTimeframe,
-            extraTimeframes: normalizeExtraTimeframes(primaryTimeframe, extraTimeframes),
+            extraTimeframes: normalizeExtraTimeframes(primaryTimeframe, (extraTimeframes || []).filter((tf) => cls !== 'forex' || FX_TIMEFRAMES.has(String(tf).toLowerCase()))),
             scanInterval: normalizeScanInterval(scanInterval),
             maxTradesPerDay: normalizeMaxTrades(maxTradesPerDay, 3),
             // Bug fix (Strategy Builder React migration): dailyDrawdownLimit was accepted by
@@ -320,7 +378,9 @@ router.post('/', async (req, res) => {
             dailyDrawdownLimit: Number.isFinite(Number(dailyDrawdownLimit)) ? Number(dailyDrawdownLimit) : 50,
             maxDrawdownLimit: Math.max(0, Number(maxDrawdownLimit) || 0),
             maxConcurrentPositions: normalizeMaxConcurrentPositions(maxConcurrentPositions, 1),
-            exchange: primaryExchange,
+            exchange: primaryVenue,
+            venue: primaryVenue,
+            assetClass: cls,
             exchangeAccount: account,
         });
         res.json({ ok: true, strategy: s });
@@ -330,6 +390,7 @@ router.post('/', async (req, res) => {
 // POST /api/strategy/close-trade/:tradeId — manually close an open position
 router.post('/close-trade/:tradeId', async (req, res) => {
     try {
+        if (!isObjectId(req.params.tradeId)) return res.status(404).json({ ok: false, error: 'Trade not found' });
         const updated = await bot.closeTradeManually(req.session.userId, req.params.tradeId);
         res.json({ ok: true, trade: updated, alreadyClosed: Boolean(updated?.conditionsMet?.alreadyClosed) });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
@@ -337,6 +398,7 @@ router.post('/close-trade/:tradeId', async (req, res) => {
 
 // PUT /api/strategy/:id — update
 router.put('/:id', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
     try {
         // Never let a client change ownership or activation through a plain
         // update. Activation is controlled by /activate and /stop.
@@ -346,6 +408,9 @@ router.put('/:id', async (req, res) => {
             'maxConcurrentPositions', 'tradingHoursFrom', 'tradingHoursTo', 'exchange',
             'exchangeAccount',
         ];
+        const existing = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
+        if (!existing) return res.status(404).json({ ok: false, error: 'Not found' });
+        const assetClass = existing.assetClass === 'forex' || existing.venue === 'oanda' || existing.exchange === 'oanda' ? 'forex' : 'crypto';
         const update = {};
         for (const field of allowedFields) {
             if (req.body[field] !== undefined) update[field] = req.body[field];
@@ -353,15 +418,20 @@ router.put('/:id', async (req, res) => {
         const problem = blocksProblem(update.blocks);
         if (problem) return res.status(400).json({ ok: false, error: problem });
         if (update.name !== undefined) update.name = String(update.name || '').trim().slice(0, 120) || 'My Strategy';
-        if (update.exchange !== undefined) {
-            update.exchange = 'binance';
-        }
-        if (update.exchangeAccount !== undefined) {
-            const account = normalizeExchangeAccount(update.exchangeAccount);
-            update.exchangeAccount = account;
+        if (update.coins !== undefined) update.coins = normalizeCoins(update.coins, assetClass);
+        if (update.exchange !== undefined || update.exchangeAccount !== undefined) {
+            const rawAccount = update.exchangeAccount !== undefined ? update.exchangeAccount : existing.exchangeAccount;
+            const account = normalizeTradingAccount(rawAccount, assetClass);
+            if (update.exchangeAccount !== undefined) update.exchangeAccount = account;
             // The account is the source of truth for routing, so keep the
-            // strategy's exchange in sync with the account prefix.
-            if (account) update.exchange = exchangeFromAccount(account);
+            // strategy's exchange/venue in sync with the account prefix.
+            if (account) {
+                update.venue = assetClass === 'forex' ? 'oanda' : 'binance';
+                update.exchange = update.venue;
+            } else if (update.exchange !== undefined) {
+                update.venue = assetClass === 'forex' ? 'oanda' : 'binance';
+                update.exchange = update.venue;
+            }
         }
         if (update.maxDrawdownLimit !== undefined) {
             update.maxDrawdownLimit = Math.max(0, Number(update.maxDrawdownLimit) || 0);
@@ -370,10 +440,13 @@ router.put('/:id', async (req, res) => {
             update.maxConcurrentPositions = normalizeMaxConcurrentPositions(update.maxConcurrentPositions, 1);
         }
         if (update.timeframe !== undefined) {
-            update.timeframe = normalizeTimeframe(update.timeframe);
+            update.timeframe = normalizeTfForAsset(update.timeframe, assetClass, '5m');
         }
         if (update.extraTimeframes !== undefined) {
-            update.extraTimeframes = normalizeExtraTimeframes(update.timeframe || '5m', update.extraTimeframes);
+            update.extraTimeframes = normalizeExtraTimeframes(
+                update.timeframe || existing.timeframe || '5m',
+                (update.extraTimeframes || []).filter((tf) => assetClass !== 'forex' || FX_TIMEFRAMES.has(String(tf).toLowerCase())),
+            );
         }
         if (update.scanInterval !== undefined) {
             update.scanInterval = normalizeScanInterval(update.scanInterval);
@@ -394,6 +467,7 @@ router.put('/:id', async (req, res) => {
 
 // DELETE /api/strategy/:id
 router.delete('/:id', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
     try {
         const userId = req.session.userId;
         const s = await Strategy.findOne({ _id: req.params.id, userId });
@@ -408,9 +482,20 @@ router.delete('/:id', async (req, res) => {
 
 // POST /api/strategy/:id/activate — start bot
 router.post('/:id/activate', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
     try {
         const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
+        const isDemoAccount = String(s.exchangeAccount || '').toLowerCase().startsWith('demo:');
+        if (!isDemoAccount && (s.assetClass === 'forex' || s.venue === 'oanda' || s.exchange === 'oanda')) {
+            const store = await getOandaStore(req.session.userId);
+            if (!store) return res.status(400).json({ ok: false, error: 'Connect OANDA Live in Settings → Integrations before deploying a forex bot.' });
+        }
+        if (isDemoAccount) {
+            const { DemoAccount } = require('./models');
+            const exists = await DemoAccount.exists({ userId: req.session.userId }).catch(() => null);
+            if (!exists) return res.status(400).json({ ok: false, error: 'Create the Scanr demo account in Settings before deploying this bot.' });
+        }
         // Starting a stopped bot is a new deployment and gets a fresh max-DD
         // budget. Restarting a running bot to apply settings keeps the run.
         const result = await bot.startBot(req.session.userId, req.params.id, {
@@ -430,6 +515,7 @@ router.post('/:id/stop', async (req, res) => {
 
 // POST /api/strategy/:id/pause — hold new scans without closing the bot
 router.post('/:id/pause', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
     try {
         const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
@@ -440,6 +526,7 @@ router.post('/:id/pause', async (req, res) => {
 
 // POST /api/strategy/:id/resume — resume a paused bot
 router.post('/:id/resume', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
     try {
         const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
@@ -450,6 +537,7 @@ router.post('/:id/resume', async (req, res) => {
 
 // GET /api/strategy/:id/trades — bot trade history
 router.get('/:id/trades', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
     try {
         const trades = await BotTrade.find({
             userId: req.session.userId,

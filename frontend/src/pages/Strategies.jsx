@@ -1,7 +1,7 @@
 ﻿import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
-import PremiumGate from '../components/PremiumGate';
+import { useAuth } from '../context/AuthContext';
 import './Strategies.css';
 
 const FAV_KEY = 'scanr-strategy-favorites';
@@ -28,15 +28,13 @@ function createdLabel(strategy) {
 }
 
 export default function Strategies() {
-  return (
-    <PremiumGate>
-      <StrategiesContent />
-    </PremiumGate>
-  );
+  return <StrategiesContent />;
 }
 
 function StrategiesContent() {
   const navigate = useNavigate();
+  const { activeMode } = useAuth();
+  const isForex = activeMode === 'forex';
   const [saved, setSaved] = useState([]);
   const [savedLoading, setSavedLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -79,13 +77,15 @@ function StrategiesContent() {
 
   const myStrategies = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = saved.filter((s) => !q || `${s.name || ''} ${(s.coins || []).join(' ')}`.toLowerCase().includes(q));
+    const list = saved
+      .filter((s) => (s.assetClass === 'forex') === isForex)
+      .filter((s) => !q || `${s.name || ''} ${(s.coins || []).join(' ')}`.toLowerCase().includes(q));
     const sorted = [...list];
     if (sort === 'name-asc') sorted.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
     else if (sort === 'updated-desc') sorted.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
     else sorted.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
     return sorted;
-  }, [saved, query, sort]);
+  }, [saved, query, sort, isForex]);
 
   function chooseCreate(path) {
     setCreateOpen(false);
@@ -97,11 +97,12 @@ function StrategiesContent() {
       {/* â”€â”€ Hero â”€â”€ */}
       <section className="strategy-hero">
         <div className="strategy-hero-copy">
-          <span className="eyebrow"><i className="fa-solid fa-wand-magic-sparkles" /> SCANR STRATEGY STUDIO</span>
+          <span className="eyebrow"><i className="fa-solid fa-wand-magic-sparkles" /> SCANR STRATEGY STUDIO{isForex ? ' · FOREX' : ''}</span>
           <h1>Find your edge.<br /><em>Build your strategy.</em></h1>
           <p>
-            Create a strategy, test the rules against history, and refine it before
-            putting capital at risk.
+            {isForex
+              ? 'Build OANDA forex strategies, test the rules against historical candles and spreads, and refine them before trading.'
+              : 'Create a strategy, test the rules against history, and refine it before putting capital at risk.'}
           </p>
           <div className="strategy-hero-actions">
             <button type="button" className="btn btn-primary" onClick={() => navigate('/strategy')}>
@@ -125,14 +126,14 @@ function StrategiesContent() {
               <span className="hero-live"><i /> SIMULATED</span>
             </div>
             <div className="hero-pair">
-              <div><small>SOLUSDT · 4H</small><strong>Momentum pullback</strong></div>
+              <div><small>{isForex ? 'EUR/USD · 15M' : 'SOLUSDT · 4H'}</small><strong>{isForex ? 'Session breakout' : 'Momentum pullback'}</strong></div>
               <span className="hero-score">92</span>
             </div>
             <svg viewBox="0 0 440 130" preserveAspectRatio="none" aria-label="Illustrative strategy performance chart">
               <defs>
                 <linearGradient id="heroFill" x1="0" x2="0" y1="0" y2="1">
-                  <stop offset="0" stopColor="#8b7cff" stopOpacity=".28" />
-                  <stop offset="1" stopColor="#8b7cff" stopOpacity="0" />
+                  <stop offset="0" stopColor="#2b7fff" stopOpacity=".28" />
+                  <stop offset="1" stopColor="#2b7fff" stopOpacity="0" />
                 </linearGradient>
               </defs>
               <path
@@ -141,7 +142,7 @@ function StrategiesContent() {
               />
               <path
                 d="M0 104 C25 94 26 82 54 88 S90 104 112 80 S147 68 170 75 S200 50 223 63 S252 45 280 53 S312 70 336 43 S370 53 393 30 S420 37 440 12"
-                fill="none" stroke="#6f5bea" strokeWidth="3"
+                fill="none" stroke="#1d6fee" strokeWidth="3"
               />
             </svg>
             <div className="hero-visual-bottom">
@@ -217,7 +218,7 @@ function StrategiesContent() {
                   <button
                     type="button"
                     className={`favorite-btn${favorites.has(strategy._id) ? ' active' : ''}`}
-                    aria-label={`Save ${strategy.name}`}
+                    aria-label={`${favorites.has(strategy._id) ? 'Remove' : 'Add'} ${strategy.name || 'strategy'} ${favorites.has(strategy._id) ? 'from' : 'to'} favorites`}
                     aria-pressed={favorites.has(strategy._id)}
                     onClick={() => toggleFavorite(strategy._id)}
                   >
@@ -272,7 +273,9 @@ function StrategiesContent() {
       )}
 
       <p className="strategy-disclaimer">
-        Backtest performance is simulated and does not guarantee future results. Trading digital assets involves risk.
+        Backtest performance is simulated and does not guarantee future results. {isForex
+          ? 'Leveraged forex and metals trading carries a high level of risk and may not be suitable for all investors.'
+          : 'Trading digital assets involves risk.'}
       </p>
 
       {/* â”€â”€ Create strategy modal â”€â”€ */}
@@ -293,7 +296,7 @@ function StrategiesContent() {
             </div>
             <div className="modal-body">
               <div className="create-strategy-options">
-                <button type="button" className="create-option-card" onClick={() => chooseCreate('/strategy')}>
+                <button type="button" className="create-option-card" autoFocus onClick={() => chooseCreate('/strategy')}>
                   <span className="create-option-icon icon-blue"><i className="fa-solid fa-diagram-project" /></span>
                   <strong>Strategy Builder</strong>
                   <p>Build rules visually with indicators, filters, entries, and exits.</p>

@@ -1,13 +1,15 @@
 import { useState } from 'react';
 
-export default function PasswordField({ value, onChange, placeholder }) {
+export default function PasswordField({ value, onChange, placeholder, ariaLabel, id }) {
   const [visible, setVisible] = useState(false);
   return (
     <div style={{ position: 'relative' }}>
       <input
+        id={id}
         type={visible ? 'text' : 'password'}
         className="s-input-full"
         placeholder={placeholder}
+        aria-label={ariaLabel}
         style={{ paddingRight: '3rem' }}
         value={value}
         onChange={(e) => onChange(e.target.value)}

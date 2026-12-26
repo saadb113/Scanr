@@ -4,7 +4,9 @@ import TradingViewWebhookCard from './TradingViewWebhookCard';
 import { useConfirm } from '../../../components/ConfirmDialog';
 
 const CARDS = [
-  { id: 'binance', icon: 'fa-coins', name: 'Binance', group: 'Exchanges', desc: 'Spot + USDⓈ-M futures' },
+  { id: 'binance', icon: 'fa-coins', name: 'Binance Live', group: 'Exchanges', desc: 'Live crypto spot + USDⓈ-M futures' },
+  { id: 'oanda', icon: 'fa-money-bill-transfer', name: 'OANDA Live', group: 'Exchanges', desc: 'Live forex & metals trading' },
+  { id: 'demo', icon: 'fa-flask', name: 'Scanr Demo', group: 'Exchanges', desc: '$10,000 virtual paper account · no keys' },
   { id: 'discord', icon: 'fa-comment-dots', name: 'Discord', group: 'Alerts', desc: 'Trade alerts in a channel' },
   { id: 'telegram', icon: 'fa-paper-plane', name: 'Telegram', group: 'Alerts', desc: 'Alerts in your chat' },
   { id: 'tradingview', icon: 'fa-satellite-dish', name: 'TradingView', group: 'Automation', desc: 'Webhook signals' },
@@ -30,14 +32,18 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider, query = '
 
   const loadStatuses = useCallback(async () => {
     try {
-      const [binanceJ, discJ, tgJ, tvJ] = await Promise.all([
+      const [binanceJ, oandaJ, demoJ, discJ, tgJ, tvJ] = await Promise.all([
         api.get('/api/binance-store').catch(() => ({})),
+        api.get('/api/oanda-store').catch(() => ({})),
+        api.get('/api/demo-store').catch(() => ({})),
         api.get('/api/discord/config').catch(() => ({})),
         api.get('/api/telegram/config').catch(() => ({})),
         api.get('/api/tradingview/webhook').catch(() => ({})),
       ]);
       setStatus({
         binance: !!binanceJ?.connected,
+        oanda: !!oandaJ?.connected,
+        demo: !!demoJ?.connected,
         discord: !!discJ?.webhookUrl,
         telegram: !!(tgJ?.telegram?.chatId),
         tradingview: !!tvJ?.webhook?.enabled,
@@ -93,14 +99,14 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider, query = '
   const connectedCount = CARDS.filter((card) => status[card.id]).length;
 
   // Settings search: narrows connection cards and panels to what matches.
-  const q = String(query || '').trim().toLowerCase();
+    const q = String(query || '').trim().toLowerCase();
   const matches = (...parts) => !q || parts.filter(Boolean).join(' ').toLowerCase().includes(q);
   const visibleCards = CARDS.filter((card) => matches(card.name, card.desc, card.group));
   const showConnections = !q || visibleCards.length > 0 || matches('connections connected exchanges alerts automation');
   const showAi = matches('ai providers provider model copilot build with ai api key connect provider')
     || providers.some((p) => matches(p.label, p.model, p.baseUrl));
   const showWebhook = matches('tradingview webhook signals automation token alert');
-  const showExchange = matches('trading exchange binance');
+  const showExchange = matches('trading exchange binance oanda demo paper account');
   const noResults = Boolean(q) && !showConnections && !showAi && !showWebhook && !showExchange;
 
   return (
@@ -256,13 +262,19 @@ export default function IntegrationsTab({ onOpenModal, onEditProvider, query = '
       <section className="int-panel int-panel-sm" id="settings-exchange">
         <div className="int-panel-head">
           <div>
-            <div className="int-panel-title"><i className="fa-solid fa-arrow-right-arrow-left" /> Trading exchange</div>
-            <div className="int-panel-sub">Scanr now trades only on Binance — spot and USDⓈ-M futures, Demo or Live.</div>
+            <div className="int-panel-title"><i className="fa-solid fa-arrow-right-arrow-left" /> Trading accounts</div>
+            <div className="int-panel-sub">Choose a connected live exchange (Binance Live for crypto, OANDA Live for forex) or trade risk-free on your own Scanr Demo account with a $10,000 virtual balance. You can switch accounts any time from the Terminal or Bots page.</div>
           </div>
         </div>
         <div className="int-exchange-row">
-          <span className="int-select" aria-label="Trading exchange" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <i className="fa-solid fa-coins" /> Binance
+          <span className="int-select" aria-label="Binance Live account" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <i className="fa-solid fa-coins" /> Binance Live {status.binance ? '· Connected' : '· Not connected'}
+          </span>
+          <span className="int-select" aria-label="OANDA Live account" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <i className="fa-solid fa-money-bill-transfer" /> OANDA Live {status.oanda ? '· Connected' : '· Not connected'}
+          </span>
+          <span className="int-select" aria-label="Scanr Demo account" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <i className="fa-solid fa-flask" /> Scanr Demo {status.demo ? '· Ready' : '· Not created'}
           </span>
         </div>
       </section>

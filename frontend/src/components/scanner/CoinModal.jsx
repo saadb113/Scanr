@@ -24,7 +24,7 @@ export default function CoinModal({
   rsiLen, fastLen, slowLen, signalLen,
   posSettings, starred, onToggleWatchlist,
   initialDrawObjs, onSaveDrawing,
-  aiUsage, onAiUsageChange, aiCached, onAiCacheSet, onAiCacheClear,
+  aiCached, onAiCacheSet, onAiCacheClear,
   hasBybitCreds, navigate, onClose,
 }) {
   const { confirm, alert: notify } = useConfirm();
@@ -38,7 +38,7 @@ export default function CoinModal({
   const historyRef = useRef([JSON.stringify(initialDrawObjs || [])]);
 
   const [tool, setTool] = useState('brush');
-  const [color, setColor] = useState('#4a86f0');
+  const [color, setColor] = useState('#2b7fff');
   const [size, setSize] = useState(3);
   const isDrawingRef = useRef(false);
   const activeCanvasRef = useRef(null); // 'price' | 'rsi' | 'macd'
@@ -48,7 +48,6 @@ export default function CoinModal({
   const [aiLoading, setAiLoading] = useState(false);
   const [aiResult, setAiResult] = useState(aiCached?.result || null);
   const [aiError, setAiError] = useState(null);
-  const [aiLimitOpen, setAiLimitOpen] = useState(false);
 
   const canvasOf = (key) => (key === 'price' ? priceRef.current : key === 'rsi' ? rsiRef.current : macdRef.current);
 
@@ -358,11 +357,6 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
         body: JSON.stringify({ prompt, timezone: getClientTimezone() }),
       });
       const resData = await res.json();
-      if (res.status === 429 || resData?.error === 'limit_reached') {
-        if (resData?.usage) onAiUsageChange(resData.usage);
-        setAiLimitOpen(true);
-        throw new Error(resData.message || 'Daily AI limit reached');
-      }
       if (!res.ok) throw new Error(resData.error || `Server error ${res.status}`);
       // /api/ai/analyze always responds HTTP 200, even on failure (e.g. no
       // API key configured) — it signals failure via `ok:false` in the body
@@ -376,14 +370,6 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
       const analyzedAt = new Date().toLocaleString();
       setAiResult(parsed);
       onAiCacheSet({ result: parsed, price: data.price, analyzedAt });
-      if (resData?.usage) {
-        onAiUsageChange(resData.usage);
-      } else if (aiUsage && !aiUsage.isPremium) {
-        const used = Number(aiUsage.used || 0) + 1;
-        const limit = Number(aiUsage.limit || 20);
-        const remaining = Math.max(0, limit - used);
-        onAiUsageChange({ ...aiUsage, used, remaining, percentRemaining: limit > 0 ? Math.round((remaining / limit) * 1000) / 10 : 0 });
-      }
     } catch (e) {
       setAiError(e.message);
     } finally {
@@ -417,10 +403,6 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
     onClose();
     navigate(`/terminal?symbol=${encodeURIComponent(sym)}`);
   }
-
-  const usageLabel = aiUsage
-    ? (aiUsage.isPremium ? 'AI ∞' : `${Math.max(0, Math.min(100, Number(aiUsage.percentRemaining) || 0))}% left`)
-    : null;
 
   const coinMaxLev = 100; // live Bybit max-leverage lookup intentionally skipped — see positionCalc.js note
   const posCard = (aiResult && aiResult.direction !== 'NEUTRAL' && aiResult.entry && aiResult.sl)
@@ -529,7 +511,6 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
               <button type="button" className="btn btn-secondary btn-sm" onClick={exportBoth}>Export</button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={runAiAnalysis}>
                 <i className="fa-solid fa-wand-magic-sparkles" /> Analyze with AI
-                {usageLabel && <span className="badge badge-neutral">{usageLabel}</span>}
               </button>
               <button type="button" className="btn btn-primary btn-sm" onClick={openTerminal}>
                 Trade {sym.replace('USDT', '')}USDT →
@@ -624,31 +605,6 @@ Respond ONLY in this exact JSON format, no markdown, no extra text:
         </div>
       </div>
 
-      {aiLimitOpen && (
-        <div className="modal-scrim ai-limit-scrim" onClick={() => setAiLimitOpen(false)}>
-          <div className="ai-limit-modal" onClick={(event) => event.stopPropagation()}>
-            <div className="ai-limit-head">
-              <h3>Daily limit reached</h3>
-              <button type="button" className="modal-close" onClick={() => setAiLimitOpen(false)} aria-label="Close">
-                <i className="fa-solid fa-xmark" />
-              </button>
-            </div>
-            <div className="ai-limit-body">
-              <p className="ai-limit-copy">
-                Free users get 3 AI analyses per day.<br /><br />
-                Your limit resets at midnight (your timezone).<br /><br />
-                Upgrade to Premium for unlimited AI analysis.
-              </p>
-            </div>
-            <div className="ai-limit-foot">
-              <button type="button" className="btn btn-secondary" onClick={() => setAiLimitOpen(false)}>Maybe later</button>
-              <button type="button" className="btn btn-primary" onClick={() => navigate('/pricing')}>
-                <i className="fa-solid fa-rocket" /> Upgrade to Premium
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </>
   );
 }

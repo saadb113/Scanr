@@ -11,6 +11,9 @@
 // every auto-journaled trade ends up with an entry chart and, once closed, an
 // exit chart.
 
+const forexData = require('./forexData');
+const instruments = require('./instruments');
+
 const TIMEFRAMES = {
     '1m':  { minutes: 1,    bybit: '1' },
     '5m':  { minutes: 5,    bybit: '5' },
@@ -43,19 +46,28 @@ async function getJson(url, timeoutMs = 9000) {
 
 // Public candles, oldest-first, compact rows: [timeSec, open, high, low, close, volume].
 // `endTime` (ms) walks back from a historical moment; omitted means "latest".
-async function fetchKlines({ exchange, venue, market = 'futures', symbol, timeframe, limit = 180, endTime = null }) {
-    const sym = String(symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+async function fetchKlines({ exchange, venue, market = 'futures', symbol, timeframe, limit = 180, endTime = null, oandaStore = null }) {
+    const sym = String(symbol || '').toUpperCase().replace(/[^A-Z0-9_]/g, '');
     if (!sym) return [];
     const tf = normalizeTimeframe(timeframe);
     const spec = TIMEFRAMES[tf];
     const demo = venue === 'demo';
+    if (exchange === 'oanda') {
+        const symbolFx = instruments.normalizeForexSymbol(sym);
+        if (!symbolFx) return [];
+        const fxTf = ['1m', '5m', '15m', '1h', '4h', '1d'].includes(tf) ? tf : '5m';
+        const endMs = endTime || Date.now();
+        const fromMs = endMs - limit * spec.minutes * 60000;
+        const rows = await forexData.getCandlesRange(symbolFx, tf, fromMs, endMs, { maxBars: limit });
+        return rows.slice(-limit).map((c) => [
+            Math.floor(c.time / 1000), round(c.open), round(c.high), round(c.low), round(c.close), round(c.volume, 4),
+        ]).filter((c) => c[0] > 0 && c[4] > 0);
+    }
 
     if (exchange === 'binance') {
         const spot = market === 'spot';
-        const base = spot
-            ? (demo ? 'https://demo-api.binance.com' : 'https://api.binance.com')
-            : (demo ? 'https://demo-fapi.binance.com' : 'https://fapi.binance.com');
-        const params = new URLSearchParams({ symbol: sym, interval: tf, limit: String(limit) });
+        const base = spot ? 'https://api.binance.com' : 'https://fapi.binance.com';
+        const params = new URLSearchParams({ symbol: sym.replace(/_/g, ''), interval: tf, limit: String(limit) });
         if (endTime) {
             const end = Math.floor(endTime);
             params.set('endTime', String(end));
@@ -73,7 +85,7 @@ async function fetchKlines({ exchange, venue, market = 'futures', symbol, timefr
         const base = demo ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
         const params = new URLSearchParams({
             category: market === 'spot' ? 'spot' : 'linear',
-            symbol: sym,
+            symbol: sym.replace(/_/g, ''),
             interval: spec.bybit,
             limit: String(limit),
         });
@@ -136,6 +148,8 @@ async function ensureChart(doc, kind = 'entry') {
             timeframe,
             limit: 180,
             endTime,
+            userId: doc.userId,
+            oandaStore: exchange === 'oanda' ? await require('./utils/oandaStore').getOandaStore(doc.userId) : null,
         });
     } catch (_) {
         return null;

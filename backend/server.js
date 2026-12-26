@@ -18,8 +18,11 @@ const {
     Drawings, KimiSettings, KimiCache, BybitStore, BinanceStore,
     AgentSettings, AgentSession, AgentTrade, AgentState,
     FundedChallenge, ChallengeTrade, Contact,
-    Strategy, BotTrade, PriceAlert, AiProvider, AiUsage,
+    Strategy, BotTrade, PriceAlert, AiProvider, CopilotUsage,
+    OandaStore, DemoAccount, DemoPosition, DemoOrder, DemoTrade,
 } = require('./models');
+const demoRoutes      = require('./demo_routes');
+const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
 const dayAgent       = require('./dayAgent');
 const strategyRoutes = require('./strategy_routes');
@@ -27,9 +30,16 @@ const indicatorRoutes = require('./indicator_routes');
 const calendarRoutes = require('./calendar_routes');
 const unlockSync = require('./unlockSync');
 const newsSync = require('./newsSync');
-const macroSchedule = require('./macroSchedule');
+const macroSync = require('./macroSync');
 const journalRoutes = require('./journal_routes');
 const copilotRoutes = require('./copilot_routes');
+const notificationRoutes = require('./notification_routes');
+const referralRoutes = require('./referral_routes');
+const referrals = require('./referrals');
+const chatService = require('./chat');
+const chatRoutes = require('./chat_routes');
+const notifications = require('./notifications');
+const challengeRoutes = require('./challenge_routes');
 const journalSync  = require('./journal_sync');
 const journalBot   = require('./journal_bot');
 const backtestRoutes = require('./backtest_routes');
@@ -37,6 +47,11 @@ const strategyBacktestRoutes = require('./strategyBacktestRoutes');
 const strategyBot    = require('./strategyBot');
 const tradingViewWebhook = require('./tradingViewWebhook');
 const binanceApi     = require('./binance');
+const oandaRoutes    = require('./oanda_routes');
+const oanda          = require('./oanda');
+const forexData      = require('./forexData');
+const instruments    = require('./instruments');
+const { getOandaStore } = require('./utils/oandaStore');
 const credentials    = require('./utils/credentials');
 const { validateOutboundUrl, isDiscordWebhookUrl, createRateLimiter } = require('./utils/security');
 const { MongoSessionStore, ensureSessionIndexes } = require('./utils/sessionStore');
@@ -106,6 +121,10 @@ if (IS_PRODUCTION) app.set('trust proxy', 1);
 const io = new Server(httpServer, { cors: corsOptions });
 dayAgent.setIO(io);
 strategyBot.setIO(io);
+// Realtime in-app notification push (the frontend also polls as a fallback).
+notifications.setEmitter((userId, payload) => {
+    try { io.to(String(userId)).emit('notification:new', payload); } catch (_) { /* best effort */ }
+});
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: '4mb' }));
@@ -203,7 +222,15 @@ io.use((socket, next) => {
 });
 io.on('connection', socket => {
     const uid = socket.request.session?.userId;
-    if (uid) socket.join(uid);
+    if (uid) {
+        socket.join(uid);
+        // Community chat rooms: every signed-in socket receives public channel
+        // events; admins also receive private support thread events.
+        socket.join('chat-public');
+        User.findById(uid).select('role').lean()
+            .then((u) => { if (u && u.role === 'admin') socket.join('admins'); })
+            .catch(() => {});
+    }
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
 // Journal screenshots contain private trade data — require a signed-in session.
@@ -298,10 +325,6 @@ async function requireActiveAuth(req, res, next) {
             if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'License expired' });
             return res.redirect('/suspended?reason=expired');
         }
-        if (user.licenseStatus !== 'active') {
-            if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'License not active' });
-            return res.redirect('/license');
-        }
         next();
     } catch (e) { res.status(500).json({ error: e.message }); }
 }
@@ -337,7 +360,7 @@ function regenerateSession(req) {
 
 app.post('/api/auth/register', registerRateLimit, async (req, res) => {
     try {
-        const { firstName, lastName, email, password } = req.body || {};
+        const { firstName, lastName, email, password, ref } = req.body || {};
         if (typeof firstName !== 'string' || typeof lastName !== 'string'
             || typeof email !== 'string' || typeof password !== 'string') {
             return res.status(400).json({ error: 'All fields are required' });
@@ -360,14 +383,24 @@ app.post('/api/auth/register', registerRateLimit, async (req, res) => {
             lastName:  cleanLast,
             email:     cleanEmail,
             password:  hash,
+            licenseStatus: 'active',
             activeSessionToken: sessionToken,
             activeSessionAt: new Date(),
+            onboarding: { required: true, completed: false, tourRequired: true, tourCompleted: false },
         });
+        // Referral programme: attach the new account to the link that invited
+        // it. A bad or unknown code never blocks sign-up.
+        let referralResult = { applied: false, reason: 'no_code' };
+        const refRaw = typeof ref === 'string' ? ref.trim().slice(0, 64) : '';
+        if (refRaw) {
+            try { referralResult = await referrals.attributeSignup(user, refRaw); }
+            catch (err) { console.error('[register] referral attribution failed:', err.message); referralResult = { applied: false, reason: 'error' }; }
+        }
         await regenerateSession(req);
         req.session.userId = user._id.toString();
         req.session.role   = user.role;
         req.session.sessionToken = sessionToken;
-        res.json({ ok: true });
+        res.json({ ok: true, referral: referralResult });
     } catch (e) { console.error('[register]', e.message); res.status(500).json({ error: 'Could not create account' }); }
 });
 
@@ -443,9 +476,7 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
             if (settings.displayName)    user.displayName    = settings.displayName;
             if (settings.profilePicture) user.profilePicture = settings.profilePicture;
         }
-        // Admins always have full platform access, regardless of what is stored
-        // in the accountTier field (older admin docs predate that field).
-        user.accountTier = user.role === 'admin' ? 'premium' : (user.accountTier || 'free');
+        user.activeMode = settings?.activeMode === 'forex' ? 'forex' : 'crypto';
         res.json(user);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -463,6 +494,94 @@ app.get('/api/auth/session-check', async (req, res) => {
         }
         res.json({ valid: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Complete the post-signup onboarding wizard. Answers are shown to admins in
+// the user detail popup; accountChoice decides which account becomes active.
+const ONBOARDING_SOURCES = new Set([
+    'YouTube', 'Google Search', 'TikTok', 'Instagram', 'X (Twitter)', 'Reddit',
+    'Friend or referral', 'AI assistant', 'Other',
+]);
+const ONBOARDING_FOCUS = new Set(['Crypto', 'Forex', 'Crypto & Forex']);
+const ONBOARDING_EXPERIENCE = new Set(['Beginner', 'Some experience', 'Experienced']);
+const ONBOARDING_GOALS = new Set([
+    'Learn & practice', 'Automate with bots', 'Track & journal trades', 'Build & backtest strategies',
+]);
+const ONBOARDING_ACCOUNT_CHOICES = new Set(['Binance live', 'OANDA live', 'Scanr demo']);
+
+app.post('/api/onboarding', requireAuth, async (req, res) => {
+    try {
+        const userId = req.session.userId;
+        const body = req.body || {};
+        const source = String(body.source || '').trim();
+        const sourceOther = String(body.sourceOther || '').trim().slice(0, 160);
+        const tradingFocus = String(body.tradingFocus || '').trim();
+        const experience = String(body.experience || '').trim();
+        const goal = String(body.goal || '').trim();
+        const accountChoice = String(body.accountChoice || '').trim();
+        if (!ONBOARDING_SOURCES.has(source)) return res.status(400).json({ ok: false, error: 'Choose how you heard about Scanr.' });
+        if (source === 'Other' && !sourceOther) return res.status(400).json({ ok: false, error: 'Tell us where you heard about Scanr.' });
+        if (!ONBOARDING_FOCUS.has(tradingFocus)) return res.status(400).json({ ok: false, error: 'Choose what you trade.' });
+        if (!ONBOARDING_EXPERIENCE.has(experience)) return res.status(400).json({ ok: false, error: 'Choose your trading experience.' });
+        if (!ONBOARDING_GOALS.has(goal)) return res.status(400).json({ ok: false, error: 'Choose your main goal.' });
+        if (!ONBOARDING_ACCOUNT_CHOICES.has(accountChoice)) return res.status(400).json({ ok: false, error: 'Choose an account option.' });
+
+        // Starting a demo account creates it if the user chose "Scanr demo";
+        // exchange choices require that exchange to actually be connected.
+        const accounts = await demoRoutes.resolveTradingAccounts(userId, tradingFocus === 'Forex' ? 'forex' : 'crypto');
+        let activeAccount = '';
+        if (accountChoice === 'Scanr demo') {
+            await demoBroker.createOrReset(userId);
+            activeAccount = demoRoutes.DEMO_ACCOUNT_ID;
+        } else if (accountChoice === 'Binance live') {
+            if (!accounts.connections.binance) return res.status(400).json({ ok: false, error: 'Connect Binance before finishing with Binance live.' });
+            activeAccount = 'binance:mainnet';
+        } else if (accountChoice === 'OANDA live') {
+            if (!accounts.connections.oanda) return res.status(400).json({ ok: false, error: 'Connect OANDA before finishing with OANDA live.' });
+            activeAccount = 'oanda:live';
+        }
+
+        await User.findByIdAndUpdate(userId, {
+            $set: {
+                'onboarding.source': source,
+                'onboarding.sourceOther': source === 'Other' ? sourceOther : '',
+                'onboarding.tradingFocus': tradingFocus,
+                'onboarding.experience': experience,
+                'onboarding.goal': goal,
+                'onboarding.accountChoice': accountChoice,
+                'onboarding.completed': true,
+                'onboarding.required': false,
+                'onboarding.completedAt': new Date(),
+            },
+        });
+        const settingsUpdate = { activeAccount };
+        if (tradingFocus === 'Forex') settingsUpdate.activeMode = 'forex';
+        if (tradingFocus === 'Crypto') settingsUpdate.activeMode = 'crypto';
+        await Settings.findOneAndUpdate(
+            { userId },
+            { $set: settingsUpdate },
+            { upsert: true, setDefaultsOnInsert: true },
+        );
+
+        const fresh = await User.findById(userId).select('-password -activeSessionToken').lean();
+        res.json({ ok: true, user: fresh, activeAccount, activeMode: settingsUpdate.activeMode });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+// Mark the Dashboard guided tour as seen (finished or skipped). Kept separate
+// from the onboarding wizard so the tour only starts after the wizard closes.
+app.post('/api/onboarding/tour', requireAuth, async (req, res) => {
+    try {
+        const skipped = req.body?.skipped === true;
+        await User.findByIdAndUpdate(req.session.userId, {
+            $set: {
+                'onboarding.tourCompleted': true,
+                'onboarding.tourSkipped': skipped,
+                'onboarding.tourCompletedAt': new Date(),
+            },
+        });
+        res.json({ ok: true });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -633,22 +752,6 @@ app.post('/api/admin/users/reactivate/:id', requireAdmin, async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Change a user's account tier (free | premium). Admin accounts are always
-// premium and cannot be downgraded through this endpoint.
-app.post('/api/admin/users/:id/tier', requireAdmin, async (req, res) => {
-    try {
-        const { accountTier } = req.body;
-        if (!['free', 'premium'].includes(accountTier))
-            return res.status(400).json({ error: 'accountTier must be "free" or "premium"' });
-        const user = await User.findById(req.params.id).select('role').lean();
-        if (!user) return res.status(404).json({ error: 'Not found' });
-        if (user.role === 'admin' && accountTier !== 'premium')
-            return res.status(400).json({ error: 'Admin accounts always keep premium access' });
-        await User.findByIdAndUpdate(req.params.id, { accountTier });
-        res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
 app.post('/api/admin/users/flag-suspicious/:id', requireAdmin, async (req, res) => {
     try {
         await User.findByIdAndUpdate(req.params.id, { suspiciousActivity: true });
@@ -672,6 +775,13 @@ app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
         const user = await User.findById(req.params.id);
         if (!user) return res.status(404).json({ error: 'Not found' });
         if (user.role === 'admin') return res.status(400).json({ error: 'Cannot delete admin accounts' });
+        const userId = String(user._id);
+        await Promise.all([
+            DemoAccount.deleteMany({ userId }),
+            DemoPosition.deleteMany({ userId }),
+            DemoOrder.deleteMany({ userId }),
+            DemoTrade.deleteMany({ userId }),
+        ]).catch(() => {});
         await User.findByIdAndDelete(req.params.id);
         res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -728,18 +838,59 @@ app.get('/api/admin/settings', requireAdmin, async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Keys the admin Settings screen can persist. Saving is a patch: only keys
+// present in the request are touched, so saving one group never blanks another
+// (the old handler rewrote `whatsapp` to '' on every save and silently dropped
+// wallets, plan prices and pricing).
+const ADMIN_SETTING_KEYS = {
+    whatsapp: { max: 60 },
+    appName: { max: 80 },
+    telegramBotToken: { max: 250 },
+    walletTRC20: { max: 120 },
+    walletERC20: { max: 120 },
+    walletBEP20: { max: 120 },
+    pricePlanStandard: { max: 30 },
+    pricePlanPKR: { max: 30 },
+    pricing_lifetime_original: { max: 30 },
+    pricing_lifetime_discounted: { max: 30 },
+    pricing_discount_label: { max: 80 },
+};
+
 app.post('/api/admin/settings', requireAdmin, async (req, res) => {
     try {
-        const { whatsapp, appName, telegramBotToken } = req.body;
-        await AppSettings.findOneAndUpdate({ key: 'whatsapp' }, { key: 'whatsapp', value: whatsapp || '' }, { upsert: true });
-        await AppSettings.findOneAndUpdate({ key: 'appName'  }, { key: 'appName',  value: appName  || '' }, { upsert: true });
-        if (telegramBotToken !== undefined) {
-            await AppSettings.findOneAndUpdate({ key: 'telegramBotToken' }, { key: 'telegramBotToken', value: telegramBotToken.trim() }, { upsert: true });
+        const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+        const updates = {};
+        for (const [key, rule] of Object.entries(ADMIN_SETTING_KEYS)) {
+            if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+            const raw = body[key];
+            if (raw !== null && raw !== undefined && typeof raw !== 'string' && typeof raw !== 'number') {
+                return res.status(400).json({ ok: false, error: `${key} must be text or a number.` });
+            }
+            updates[key] = raw === null || raw === undefined ? '' : String(raw).trim().slice(0, rule.max);
+        }
+        if (!Object.keys(updates).length) {
+            return res.status(400).json({ ok: false, error: 'No settings to save.' });
+        }
+        for (const key of ['pricing_lifetime_original', 'pricing_lifetime_discounted']) {
+            const value = updates[key];
+            if (value !== undefined && value !== '' && !(Number.isFinite(Number(value)) && Number(value) >= 0)) {
+                return res.status(400).json({ ok: false, error: 'Pricing values must be positive numbers.' });
+            }
+        }
+        let restartTelegram = false;
+        for (const [key, value] of Object.entries(updates)) {
+            if (key === 'telegramBotToken') {
+                const prev = await AppSettings.findOne({ key }).lean();
+                if ((prev?.value || '') !== value) restartTelegram = true;
+            }
+            await AppSettings.findOneAndUpdate({ key }, { key, value }, { upsert: true });
+        }
+        if (restartTelegram) {
             tgBot.stopTelegramPolling();
             tgBot.startTelegramPolling();
         }
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
 // Public: fetch WhatsApp number for license/suspended pages
@@ -756,6 +907,33 @@ app.get('/api/public/app-name', async (req, res) => {
         const doc = await AppSettings.findOne({ key: 'appName' }).lean();
         res.json({ appName: doc?.value || '' });
     } catch (e) { res.json({ appName: '' }); }
+});
+
+// Public: lifetime pricing managed from Admin → Settings (Pricing). Consumed by
+// the Home / Pricing / Setup Guide pages through useLifetimePrice().
+app.get('/api/settings/pricing', async (req, res) => {
+    try {
+        const docs = await AppSettings.find({
+            key: { $in: ['pricing_lifetime_original', 'pricing_lifetime_discounted', 'pricing_discount_label'] },
+        }).lean();
+        const map = {};
+        docs.forEach((d) => { map[d.key] = d.value; });
+        const originalNum = Number(map.pricing_lifetime_original);
+        const original = Number.isFinite(originalNum) && originalNum > 0 ? originalNum : 49;
+        const discRaw = map.pricing_lifetime_discounted;
+        const discountedNum = discRaw !== undefined && discRaw !== '' ? Number(discRaw) : NaN;
+        const discounted = Number.isFinite(discountedNum) && discountedNum > 0 && discountedNum < original ? discountedNum : null;
+        const displayPrice = discounted ?? original;
+        res.json({
+            lifetime: {
+                original,
+                discounted,
+                displayPrice,
+                discountPct: discounted != null ? Math.round(((original - discounted) / original) * 100) : null,
+            },
+            discountLabel: map.pricing_discount_label || 'Limited Time Offer',
+        });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.post('/api/public/contact', contactRateLimit, async (req, res) => {
@@ -810,14 +988,26 @@ app.post('/api/webhook/tradingview/:token', tradingViewWebhook.handleAlert);
 // ═══════════════════════════════════════════════════════════════
 //  ALL OTHER /api/* ROUTES REQUIRE ACTIVE AUTH
 // ═══════════════════════════════════════════════════════════════
+// Public referral helper endpoints (code validation + link click tracking).
+app.use('/api/referrals', referralRoutes.publicRouter);
 app.use('/api/', requireActiveAuth);
+app.use('/api/referrals', referralRoutes.router);
+app.use('/api/admin/referrals', referralRoutes.adminRouter);
 app.use('/api/indicators', indicatorRoutes);
 app.use('/api/calendar', calendarRoutes);
 app.use('/api/strategy', strategyRoutes);
 app.use('/api/journal', journalRoutes);
+app.use('/api/challenge', challengeRoutes.router);
 app.use('/api/copilot', copilotRoutes);
+app.use('/api/notifications', notificationRoutes.router);
+app.use('/api/chat', chatRoutes.createRouter(io));
+app.use('/api/admin/notifications', notificationRoutes.adminRouter);
 app.use('/api/backtest/strategy', strategyBacktestRoutes);
 app.use('/api/backtest', backtestRoutes);
+// Forex/OANDA routes + instrument registry/market-data endpoints. All paths
+// are additive; the existing Binance routes above remain untouched.
+app.use('/api', oandaRoutes);
+app.use('/api', demoRoutes);
 
 // ─────────────────────────────────────────────────────────────
 //  API ROUTES  (all protected by requireActiveAuth above)
@@ -890,8 +1080,19 @@ app.get('/api/watchlist', async (req, res) => {
 });
 app.post('/api/watchlist', async (req, res) => {
     try {
-        await upsert(Watchlist, { symbols: req.body.symbols || [] }, req.appUserId);
-        res.json({ ok: true });
+        const raw = req.body?.symbols;
+        if (raw !== undefined && !Array.isArray(raw)) {
+            return res.status(400).json({ ok: false, error: 'symbols must be an array' });
+        }
+        // Watchlist entries are market symbols only (BTCUSDT, EUR_USD, XAU_USD…):
+        // drop non-strings, trim/uppercase, de-duplicate and cap the list.
+        const symbols = [...new Set((raw || [])
+            .filter((s) => typeof s === 'string')
+            .map((s) => s.trim().toUpperCase())
+            .filter((s) => /^[A-Z0-9_]{2,24}$/.test(s)))]
+            .slice(0, 200);
+        await upsert(Watchlist, { symbols }, req.appUserId);
+        res.json({ ok: true, symbols });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1110,7 +1311,8 @@ function binancePublicStatus(doc) {
     return {
         connected: Boolean(doc?.connected && doc?.apiKey && doc?.apiSecret),
         scope: doc?.scope || 'futures',
-        testnet: doc ? doc.testnet !== false : true,
+        // Binance Demo Trading / testnet was removed; keys always target live.
+        testnet: false,
         apiKeyMasked: masked || '',
         lastTestedAt: doc?.lastTestedAt || null,
         lastTestOk: doc?.lastTestOk ?? null,
@@ -1135,7 +1337,8 @@ app.post('/api/settings/binance/save', async (req, res) => {
             return res.json({ ok: true, binance: binancePublicStatus(null) });
         }
 
-        const testnet = body.testnet === true || body.testnet === 'true';
+        // Binance Demo Trading / testnet was removed: only live keys are accepted.
+        const testnet = false;
         const scope = normalizeBinanceScope(body.scope);
         const apiKey = String(body.apiKey || '').trim();
         const apiSecret = String(body.apiSecret || '').trim();
@@ -1185,7 +1388,7 @@ app.post('/api/settings/binance/test', async (req, res) => {
         const body = req.body || {};
         let apiKey = String(body.apiKey || '').trim();
         let apiSecret = String(body.apiSecret || '').trim();
-        let testnet = body.testnet === true || body.testnet === 'true';
+        let testnet = false;
         let scope = normalizeBinanceScope(body.scope);
         let savedDoc = null;
 
@@ -1199,7 +1402,6 @@ app.post('/api/settings/binance/test', async (req, res) => {
             if (!apiKey || !apiSecret) {
                 return res.status(400).json({ ok: false, error: 'Saved Binance credentials could not be decrypted. Re-save them.' });
             }
-            if (body.testnet === undefined) testnet = savedDoc.testnet !== false;
             if (body.scope === undefined) scope = savedDoc.scope || 'futures';
         } else if (!apiKey || !apiSecret) {
             return res.status(400).json({ ok: false, error: 'Enter both the API key and API secret.' });
@@ -1242,14 +1444,14 @@ async function getBinanceTerminalStore(userId) {
     const apiKey = credentials.decrypt(doc.apiKey);
     const apiSecret = credentials.decrypt(doc.apiSecret);
     if (!apiKey || !apiSecret) throw new Error('Saved Binance credentials could not be decrypted. Re-save them.');
-    return { apiKey, apiSecret, testnet: doc.testnet !== false };
+    return { apiKey, apiSecret, testnet: false };
 }
 
 async function binanceTerminalRequest(store, method, path, params = {}, market = 'futures') {
     const result = await binanceApi.signedRequest({
         apiKey: store.apiKey,
         apiSecret: store.apiSecret,
-        testnet: store.testnet !== false,
+        testnet: false,
         market,
         method,
         path,
@@ -1313,7 +1515,7 @@ async function binanceTerminalClose(store, symbol) {
     const positions = await binanceTerminalPositions(store);
     const position = positions.find((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
     if (!position) throw new Error(`No open Binance position for ${symbol}.`);
-    const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+    const filters = await binanceApi.getExchangeFilters(symbol, false);
     const dual = await binanceTerminalDual(store);
     const params = {
         symbol,
@@ -1328,7 +1530,7 @@ async function binanceTerminalClose(store, symbol) {
 }
 
 async function binanceTerminalPlaceProtection(store, position, sl, tp) {
-    const filters = await binanceApi.getExchangeFilters(position.symbol, store.testnet !== false);
+    const filters = await binanceApi.getExchangeFilters(position.symbol, false);
     const dual = await binanceTerminalDual(store);
     const positionSide = dual ? (position.side === 'Buy' ? 'LONG' : 'SHORT') : undefined;
     const place = (type, trigger) => {
@@ -1350,29 +1552,52 @@ async function binanceTerminalPlaceProtection(store, position, sl, tp) {
     return created;
 }
 
+// Tiny per-user read cache for hot Binance endpoints. Multiple mounted
+// dashboard/terminal components and quick tab switches often ask for the same
+// account snapshot within a few seconds; share that response instead of
+// signing a fresh exchange request every time. TTLs stay short so positions and
+// orders remain effectively live.
+const _binanceReadCache = new Map();
+async function binanceReadCached(userId, key, ttlMs, loader) {
+    const cacheKey = `${userId}:${key}`;
+    const hit = _binanceReadCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < ttlMs) return hit.value;
+    const value = await loader();
+    _binanceReadCache.set(cacheKey, { at: Date.now(), value });
+    if (_binanceReadCache.size > 1000) {
+        const cutoff = Date.now() - 10 * 60 * 1000;
+        for (const [k, v] of _binanceReadCache) if (v.at < cutoff) _binanceReadCache.delete(k);
+        if (_binanceReadCache.size > 2000) _binanceReadCache.delete(_binanceReadCache.keys().next().value);
+    }
+    return value;
+}
+
 app.get('/api/binance/terminal/positions', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
-        res.json({ ok: true, positions: await binanceTerminalPositions(store) });
+        const positions = await binanceReadCached(req.appUserId, 'terminal-positions', 3000, () => binanceTerminalPositions(store));
+        res.json({ ok: true, positions });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
 app.get('/api/binance/terminal/orders', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
-        const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/openOrders');
-        const orders = (Array.isArray(data) ? data : []).map((o) => ({
-            orderId: String(o.orderId),
-            symbol: o.symbol,
-            side: o.side === 'BUY' ? 'Buy' : 'Sell',
-            orderType: o.type === 'LIMIT' ? 'Limit' : o.type === 'MARKET' ? 'Market' : o.type,
-            price: o.price,
-            qty: o.origQty,
-            stopLoss: 0,
-            takeProfit: 0,
-            orderStatus: o.status,
-            createdTime: o.time,
-        }));
+        const orders = await binanceReadCached(req.appUserId, 'terminal-orders', 3000, async () => {
+            const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/openOrders');
+            return (Array.isArray(data) ? data : []).map((o) => ({
+                orderId: String(o.orderId),
+                symbol: o.symbol,
+                side: o.side === 'BUY' ? 'Buy' : 'Sell',
+                orderType: o.type === 'LIMIT' ? 'Limit' : o.type === 'MARKET' ? 'Market' : o.type,
+                price: o.price,
+                qty: o.origQty,
+                stopLoss: 0,
+                takeProfit: 0,
+                orderStatus: o.status,
+                createdTime: o.time,
+            }));
+        });
         res.json({ ok: true, orders });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
@@ -1468,16 +1693,25 @@ function mergeBinanceCoins(spotCoins = [], futuresCoins = []) {
 
 app.get('/api/binance/terminal/assets', async (req, res) => {
     try {
-        const store = await getBinanceTerminalStore(req.appUserId);
         const market = String(req.query.market || '').toLowerCase();
+        const cacheKey = `${req.appUserId}:terminal-assets:${market || 'all'}`;
+        const cachedSnapshot = _binanceReadCache.get(cacheKey);
+        if (cachedSnapshot && Date.now() - cachedSnapshot.at < 5000) {
+            return res.json(cachedSnapshot.value);
+        }
+        const store = await getBinanceTerminalStore(req.appUserId);
 
         if (market === 'spot') {
             const spot = await binanceSpotAssets(store);
-            return res.json({ ok: true, market: 'spot', ...spot, spot, futures: null });
+            const payload = { ok: true, market: 'spot', ...spot, spot, futures: null };
+            _binanceReadCache.set(cacheKey, { at: Date.now(), value: payload });
+            return res.json(payload);
         }
         if (market === 'futures') {
             const futures = await binanceFuturesAssets(store);
-            return res.json({ ok: true, market: 'futures', ...futures, spot: null, futures });
+            const payload = { ok: true, market: 'futures', ...futures, spot: null, futures };
+            _binanceReadCache.set(cacheKey, { at: Date.now(), value: payload });
+            return res.json(payload);
         }
 
         const [spotResult, futuresResult] = await Promise.allSettled([
@@ -1499,7 +1733,7 @@ app.get('/api/binance/terminal/assets', async (req, res) => {
                 { $set: { scope: 'spot_futures' } },
             ).catch(() => {});
         }
-        res.json({
+        const payload = {
             ok: true,
             coins: mergeBinanceCoins(spot?.coins || [], futures?.coins || []),
             equity: (spot?.equity || 0) + (futures?.equity || 0),
@@ -1510,7 +1744,9 @@ app.get('/api/binance/terminal/assets', async (req, res) => {
                 spot: spotResult.status === 'rejected' ? (spotResult.reason?.message || 'Spot unavailable') : '',
                 futures: futuresResult.status === 'rejected' ? (futuresResult.reason?.message || 'Futures unavailable') : '',
             },
-        });
+        };
+        _binanceReadCache.set(cacheKey, { at: Date.now(), value: payload });
+        res.json(payload);
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
@@ -1521,6 +1757,9 @@ app.get('/api/binance/terminal/history', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
         const days = Math.min(180, Math.max(1, Number(req.query.days) || 90));
+        const historyCacheKey = `${req.appUserId}:terminal-history:${days}`;
+        const cachedHistory = _binanceReadCache.get(historyCacheKey);
+        if (cachedHistory && Date.now() - cachedHistory.at < 30000) return res.json(cachedHistory.value);
         const startTime = Date.now() - days * 86400000;
 
         const [realized, commission, funding] = await Promise.all([
@@ -1571,22 +1810,65 @@ app.get('/api/binance/terminal/history', async (req, res) => {
             } catch { /* one symbol can fail without hiding the rest */ }
         }));
 
+        const journalTrades = await JournalTrade.find({
+            userId: String(req.appUserId || req.session?.userId || ''),
+            status: 'closed',
+            closedAt: { $gte: new Date(startTime - 3600000) },
+        }).select('symbol side entryPrice exitPrice quantity leverage openedAt closedAt closeOrderId').lean().catch(() => []);
+        const usedJournal = new Set();
         const trades = [...groups.values()]
-            .map((row) => ({
-                id: row.id,
-                symbol: row.symbol,
-                side: row.side,
-                qty: row.qty,
-                price: row.qty > 0 ? row.quote / row.qty : 0,
-                pnl: row.pnl,
-                time: row.time,
-                status: 'closed',
-                source: 'binance',
-            }))
+            .map((row) => {
+                // Entry context for the share card: exact order match first, then
+                // the closest same-symbol journal close within 10 minutes.
+                const at = Number(row.time) || 0;
+                let j = journalTrades.find((jt) => String(jt.closeOrderId || '') === String(row.id) && jt.symbol === row.symbol && !usedJournal.has(String(jt._id)));
+                if (!j) {
+                    let best = 0;
+                    for (const jt of journalTrades) {
+                        if (jt.symbol !== row.symbol || usedJournal.has(String(jt._id)) || !jt.closedAt) continue;
+                        const diff = Math.abs(new Date(jt.closedAt).getTime() - at);
+                        if (diff <= 10 * 60 * 1000 && (!best || diff < best.diff)) best = { jt, diff };
+                    }
+                    j = best ? best.jt : null;
+                }
+                if (j) usedJournal.add(String(j._id));
+                const exitPrice = row.qty > 0 ? row.quote / row.qty : 0;
+                const side = row.side === 'SELL' ? 'SELL' : 'BUY';
+                let entryPrice = Number(j?.entryPrice) || 0;
+                if (!(entryPrice > 0) && row.qty > 0 && exitPrice > 0) {
+                    entryPrice = side === 'SELL' ? exitPrice - row.pnl / row.qty : exitPrice + row.pnl / row.qty;
+                }
+                const leverage = Math.max(1, Number(j?.leverage) || 1);
+                const notional = entryPrice * row.qty;
+                const margin = leverage > 0 ? notional / leverage : notional;
+                const pnlPct = margin > 0 ? (row.pnl / margin) * 100 : 0;
+                return {
+                    id: row.id,
+                    symbol: row.symbol,
+                    side,
+                    qty: row.qty,
+                    price: exitPrice,
+                    pnl: row.pnl,
+                    time: row.time,
+                    status: 'closed',
+                    source: 'binance',
+                    entryPrice,
+                    exitPrice,
+                    pnlPct,
+                    leverage,
+                    openedAt: j?.openedAt || null,
+                    closedAt: j?.closedAt || new Date(at).toISOString(),
+                    fees: Math.abs(Number(row.commission) || 0),
+                    currency: 'USDT',
+                    venue: 'binance',
+                };
+            })
             .sort((a, b) => b.time - a.time)
             .slice(0, 100);
 
-        res.json({ ok: true, trades, daily });
+        const historyPayload = { ok: true, trades, daily };
+        _binanceReadCache.set(historyCacheKey, { at: Date.now(), value: historyPayload });
+        res.json(historyPayload);
     } catch (e) {
         res.status(400).json({ ok: false, error: e.message });
     }
@@ -1609,7 +1891,7 @@ app.post('/api/binance/terminal/order', async (req, res) => {
         if (!symbol || !(qty > 0)) return res.status(400).json({ ok: false, error: 'Symbol and quantity are required.' });
         if (orderType === 'LIMIT' && !(price > 0)) return res.status(400).json({ ok: false, error: 'Limit price is required.' });
 
-        const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false, market);
+        const filters = await binanceApi.getExchangeFilters(symbol, false, market);
         const qtyStr = binanceApi.roundDownToStep(qty, filters.stepSize);
         const finalQty = Number(qtyStr);
         if (!(finalQty > 0) || finalQty < filters.minQty) {
@@ -1619,18 +1901,15 @@ app.post('/api/binance/terminal/order', async (req, res) => {
         if (market === 'spot') {
             let refPrice = price;
             if (!(refPrice > 0)) {
-                for (const testnet of [store.testnet !== false, false]) {
-                    try {
-                        const ticker = await binanceApi.publicRequest({
-                            testnet,
-                            market: 'spot',
-                            path: '/api/v3/ticker/price',
-                            params: { symbol },
-                        });
-                        refPrice = Number(ticker?.price) || 0;
-                        if (refPrice > 0) break;
-                    } catch (_) { /* try mainnet */ }
-                }
+                try {
+                    const ticker = await binanceApi.publicRequest({
+                        testnet: false,
+                        market: 'spot',
+                        path: '/api/v3/ticker/price',
+                        params: { symbol },
+                    });
+                    refPrice = Number(ticker?.price) || 0;
+                } catch (_) { /* handled below */ }
             }
             if (filters.minNotional > 0 && refPrice > 0 && finalQty * refPrice < filters.minNotional) {
                 return res.status(400).json({ ok: false, error: `Order is below Binance Spot's $${filters.minNotional} minimum.` });
@@ -1649,6 +1928,12 @@ app.post('/api/binance/terminal/order', async (req, res) => {
             const avgPrice = executedQty > 0 && quoteQty > 0
                 ? quoteQty / executedQty
                 : (Number(order.price) || refPrice || 0);
+            notifications.notifyTrade(req.appUserId, {
+                title: `Spot order placed: ${side === 'BUY' ? 'Buy' : 'Sell'} ${notifications.displaySymbol(symbol)}`,
+                body: `${orderType} · qty ${executedQty} · price ${Number(avgPrice || 0).toLocaleString('en-US', { maximumFractionDigits: 6 })}`,
+                link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
+                data: { symbol, side, orderType, qty: executedQty, price: avgPrice, market: 'spot' },
+            }).catch(() => {});
             return res.json({
                 ok: true, market: 'spot', orderId: order.orderId,
                 qty: executedQty, price: avgPrice, quoteQty,
@@ -1699,6 +1984,12 @@ app.post('/api/binance/terminal/order', async (req, res) => {
         }
 
         res.json({ ok: true, orderId: entry.orderId, qty: finalQty, price: entryPrice, sl, tp, protection: protection.length });
+        notifications.notifyTrade(req.appUserId, {
+            title: `Order placed: ${side === 'BUY' ? 'Long' : 'Short'} ${notifications.displaySymbol(symbol)}`,
+            body: `${orderType} · qty ${finalQty}${entryPrice ? ` · price ${entryPrice}` : ''}${leverage > 1 ? ` · ${leverage}×` : ''}${sl ? ` · SL ${sl}` : ''}${tp ? ` · TP ${tp}` : ''}`,
+            link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
+            data: { symbol, side, orderType, qty: finalQty, price: entryPrice, sl, tp, leverage, market: 'futures' },
+        }).catch(() => {});
         // The terminal journals this order right after it gets the response;
         // pick up the exchange's real average fill price and SL/TP shortly after.
         setTimeout(() => { journalSync.syncUserJournal(req.appUserId).catch(() => {}); }, 3000);
@@ -1745,6 +2036,17 @@ app.post('/api/binance/terminal/protection', async (req, res) => {
             await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/algoOrder', { symbol, algoId: order.algoId }).catch(() => {});
         }
         if (sl > 0 || tp > 0) await binanceTerminalPlaceProtection(store, position, sl, tp);
+        // Keep bot-managed open trade records in sync with protection edited
+        // from the Terminal, so the history shows the stop that was really live.
+        const protectionUpdate = {};
+        if (sl > 0) protectionUpdate.sl = sl;
+        if (tp > 0) protectionUpdate.tp = tp;
+        if (Object.keys(protectionUpdate).length) {
+            await BotTrade.updateMany(
+                { userId: req.appUserId, symbol, status: 'open' },
+                { $set: protectionUpdate },
+            ).catch(() => {});
+        }
         res.json({ ok: true });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
@@ -1814,186 +2116,6 @@ app.get('/api/pnl-calendar', async (req, res) => {
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
-// ── Funded Account Challenges ──────────────────────────────────
-app.get('/api/challenge', async (req, res) => {
-    try {
-        const docs = await FundedChallenge.find({ userId: req.appUserId }).sort({ createdAt: -1 }).lean();
-        res.json({ ok: true, challenges: docs });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-app.post('/api/challenge', async (req, res) => {
-    try {
-        const { title, accountSize, profitTargetPct, maxDailyDrawdownPct, maxTotalDrawdownPct, startDate, durationDays } = req.body;
-        if (!accountSize) return res.status(400).json({ ok: false, error: 'Account size is required' });
-        const doc = await FundedChallenge.create({
-            userId: req.appUserId, title: title || 'My Challenge',
-            accountSize: parseFloat(accountSize),
-            profitTargetPct:     parseFloat(profitTargetPct)     || 10,
-            maxDailyDrawdownPct: parseFloat(maxDailyDrawdownPct) || 5,
-            maxTotalDrawdownPct: parseFloat(maxTotalDrawdownPct) || 10,
-            startDate: startDate || new Date().toISOString().split('T')[0],
-            durationDays: parseInt(durationDays) || 30,
-        });
-        res.json({ ok: true, challenge: doc });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-app.delete('/api/challenge/:id', async (req, res) => {
-    try {
-        await FundedChallenge.deleteOne({ _id: req.params.id, userId: req.appUserId });
-        res.json({ ok: true });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-
-// ── Challenge detail routes ────────────────────────────────────
-const BNFUT = 'https://fapi.binance.com/fapi/v1/ticker/price';
-
-async function bnPrice(symbol) {
-    const r = await fetch(`${BNFUT}?symbol=${symbol.toUpperCase()}`);
-    const d = await r.json();
-    return parseFloat(d.price);
-}
-
-async function recalcChallenge(challenge) {
-    const uid = challenge.userId;
-    const cid = challenge._id.toString();
-    const trades = await ChallengeTrade.find({ challengeId: cid, userId: uid, status: 'closed' }).lean();
-    const today  = new Date().toISOString().split('T')[0];
-
-    let totalPnl = 0, dailyPnl = 0, wins = 0, losses = 0;
-    let peakPnl = 0, totalDrawdown = 0, dailyDrawdown = 0;
-    let runningPnl = 0;
-
-    for (const t of trades) {
-        const pnl = t.pnl || 0;
-        totalPnl += pnl;
-        runningPnl += pnl;
-        if (runningPnl > peakPnl) peakPnl = runningPnl;
-        const dd = runningPnl - peakPnl;
-        if (dd < totalDrawdown) totalDrawdown = dd;
-        const tDate = t.closedAt ? new Date(t.closedAt).toISOString().split('T')[0] : null;
-        if (tDate === today) { dailyPnl += pnl; }
-        if (pnl > 0) wins++; else losses++;
-    }
-    // Compute worst daily PnL among all days
-    const byDay = {};
-    for (const t of trades) {
-        const d = t.closedAt ? new Date(t.closedAt).toISOString().split('T')[0] : 'unknown';
-        byDay[d] = (byDay[d] || 0) + (t.pnl || 0);
-    }
-    for (const v of Object.values(byDay)) { if (v < dailyDrawdown) dailyDrawdown = v; }
-
-    const maxDD     = challenge.accountSize * (challenge.maxTotalDrawdownPct / 100);
-    const maxDayDD  = challenge.accountSize * (challenge.maxDailyDrawdownPct / 100);
-    const target    = challenge.accountSize * (challenge.profitTargetPct / 100);
-    let status = challenge.status === 'passed' || challenge.status === 'failed' ? challenge.status : 'active';
-    if (status === 'active') {
-        if (totalPnl >= target)             status = 'passed';
-        else if (-dailyPnl >= maxDayDD)     status = 'failed';
-        else if (-totalDrawdown >= maxDD)   status = 'failed';
-    }
-
-    await FundedChallenge.updateOne({ _id: challenge._id }, {
-        totalPnl, dailyPnl, dailyDate: today, peakPnl,
-        dailyDrawdown, totalDrawdown, tradesCount: trades.length, wins, losses, status,
-    });
-    return { totalPnl, dailyPnl, dailyDrawdown, totalDrawdown, wins, losses, tradesCount: trades.length, status };
-}
-
-app.get('/api/challenge/:id', async (req, res) => {
-    try {
-        const doc = await FundedChallenge.findOne({ _id: req.params.id, userId: req.appUserId }).lean();
-        if (!doc) return res.status(404).json({ ok: false, error: 'Not found' });
-        res.json({ ok: true, challenge: doc });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-
-app.get('/api/challenge/:id/trades', async (req, res) => {
-    try {
-        const trades = await ChallengeTrade.find({ challengeId: req.params.id, userId: req.appUserId })
-            .sort({ openedAt: -1 }).lean();
-        res.json({ ok: true, trades });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-
-app.get('/api/challenge/:id/trades/open', async (req, res) => {
-    try {
-        const trades = await ChallengeTrade.find({ challengeId: req.params.id, userId: req.appUserId, status: 'open' })
-            .sort({ openedAt: -1 }).lean();
-        res.json({ ok: true, trades });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-
-app.post('/api/challenge/:id/trade/place', async (req, res) => {
-    try {
-        const challenge = await FundedChallenge.findOne({ _id: req.params.id, userId: req.appUserId });
-        if (!challenge) return res.status(404).json({ ok: false, error: 'Challenge not found' });
-        if (challenge.status !== 'active') return res.status(400).json({ ok: false, error: 'Challenge is not active' });
-        const { symbol, side, orderType, quantity, leverage, sl, tp } = req.body;
-        if (!symbol || !side || !quantity) return res.status(400).json({ ok: false, error: 'symbol, side, quantity required' });
-        if (!sl || !tp) return res.status(400).json({ ok: false, error: 'Stop loss and take profit are required' });
-        // Fetch current price from Binance Futures
-        const entryPrice = await bnPrice(symbol);
-        const trade = await ChallengeTrade.create({
-            userId: req.appUserId, challengeId: req.params.id,
-            symbol: symbol.toUpperCase(), side: side.toLowerCase(),
-            orderType: orderType || 'market',
-            entryPrice, quantity: parseFloat(quantity),
-            leverage: parseInt(leverage) || 1,
-            sl: parseFloat(sl), tp: parseFloat(tp),
-            status: 'open',
-        });
-        res.json({ ok: true, trade });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-
-app.post('/api/challenge/:id/trade/close', async (req, res) => {
-    try {
-        const challenge = await FundedChallenge.findOne({ _id: req.params.id, userId: req.appUserId });
-        if (!challenge) return res.status(404).json({ ok: false, error: 'Challenge not found' });
-        const { tradeId } = req.body;
-        if (!tradeId) return res.status(400).json({ ok: false, error: 'tradeId required' });
-        const trade = await ChallengeTrade.findOne({ _id: tradeId, challengeId: req.params.id, userId: req.appUserId, status: 'open' });
-        if (!trade) return res.status(404).json({ ok: false, error: 'Open trade not found' });
-        // Fetch current price
-        const exitPrice = await bnPrice(trade.symbol);
-        // Calculate PnL: (exitPrice - entryPrice) / entryPrice * quantity * leverage * (side === 'long' ? 1 : -1)
-        const dir  = trade.side === 'long' ? 1 : -1;
-        const pnl  = ((exitPrice - trade.entryPrice) / trade.entryPrice) * trade.quantity * (trade.leverage || 1) * dir;
-        const rrAchieved = trade.sl && trade.tp
-            ? parseFloat((Math.abs(exitPrice - trade.entryPrice) / Math.abs(trade.sl - trade.entryPrice)).toFixed(2))
-            : null;
-        await ChallengeTrade.updateOne({ _id: tradeId }, { exitPrice, pnl, rrAchieved, status: 'closed', closedAt: new Date() });
-        const metrics = await recalcChallenge(challenge);
-        res.json({ ok: true, exitPrice, pnl, metrics });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-
-app.get('/api/challenge/:id/daily-pnl', async (req, res) => {
-    try {
-        const challenge = await FundedChallenge.findOne({ _id: req.params.id, userId: req.appUserId }).lean();
-        if (!challenge) return res.status(404).json({ ok: false, error: 'Not found' });
-        const trades = await ChallengeTrade.find({ challengeId: req.params.id, userId: req.appUserId, status: 'closed' }).lean();
-        const byDay = {};
-        for (const t of trades) {
-            const d = t.closedAt ? new Date(t.closedAt).toISOString().split('T')[0] : null;
-            if (!d) continue;
-            byDay[d] = (byDay[d] || 0) + (t.pnl || 0);
-        }
-        // Fill dates from startDate to today
-        const start  = new Date(challenge.startDate);
-        const end    = new Date();
-        const result = [];
-        let running  = 0;
-        for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-            const ds  = d.toISOString().split('T')[0];
-            const pnl = byDay[ds] || 0;
-            running  += pnl;
-            result.push({ date: ds, pnl: parseFloat(pnl.toFixed(2)), running: parseFloat(running.toFixed(2)) });
-        }
-        res.json({ ok: true, data: result });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-
 // ── Dashboard summary ──────────────────────────────────────────
 async function dashBybitReq(creds, method, path, params = {}, body = null) {
     const crypto = require('crypto');
@@ -2033,72 +2155,15 @@ function dashCalcRSI(closes, period = 14) {
     return avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
 }
 
-app.get('/api/dashboard/summary', async (req, res) => {
-    try {
-        const bybitDoc = credentials.decryptBybitStoreDoc(await BybitStore.findOne({ userId: req.appUserId }).lean());
-        const env      = bybitDoc?.activeEnv || 'mainnet';
-        const cred     = bybitDoc?.[env];
-        const creds    = cred?.apiKey && cred?.apiSecret ? { ...cred, env } : null;
-
-        let balance = { available: 0, total: 0, mode: env, connected: !!creds, coins: [] };
-        if (creds) {
-            try {
-                const r = await dashBybitReq(creds, 'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' });
-                const w = r.result?.list?.[0];
-                balance.total     = parseFloat(w?.totalEquity)           || 0;
-                balance.available = parseFloat(w?.totalAvailableBalance) || 0;
-                balance.coins     = (w?.coin || [])
-                    .map(c => ({
-                        coin: c.coin,
-                        walletBalance: parseFloat(c.walletBalance) || 0,
-                        usdValue: parseFloat(c.usdValue) || 0,
-                    }))
-                    .filter(c => c.walletBalance > 0 || c.usdValue > 0)
-                    .sort((a, b) => b.usdValue - a.usdValue);
-            } catch {}
-        }
-
-        let openPositions = [];
-        if (creds) {
-            try {
-                const r = await dashBybitReq(creds, 'GET', '/v5/position/list', { category: 'linear', settleCoin: 'USDT' });
-                openPositions = (r.result?.list || []).filter(p => +p.size > 0);
-            } catch {}
-        }
-        const primaryPos = openPositions[0] || null;
-        let openPosition = null;
-        if (primaryPos) {
-            const ep   = parseFloat(primaryPos.avgPrice);
-            const mp   = parseFloat(primaryPos.markPrice);
-            const upnl = parseFloat(primaryPos.unrealisedPnl);
-            const pct  = ep > 0 ? (upnl / (ep * parseFloat(primaryPos.size))) * 100 : 0;
-            openPosition = { symbol: primaryPos.symbol, side: primaryPos.side, entryPrice: ep, markPrice: mp, unrealizedPnl: upnl, pnlPercent: parseFloat(pct.toFixed(2)) };
-        }
-
-        const wlDoc  = await Watchlist.findOne({ userId: req.appUserId }).lean();
-        const syms   = (wlDoc?.symbols || []).filter(Boolean);
-        const openSymMap = {};
-        openPositions.forEach(p => { openSymMap[p.symbol] = parseFloat(p.unrealisedPnl); });
-
-        const watchlist = await Promise.all(syms.map(async sym => {
-            try {
-                const [tkRes, klRes] = await Promise.all([
-                    fetch(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${sym}`).then(r => r.json()),
-                    fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${sym}&interval=5m&limit=50`).then(r => r.json()),
-                ]);
-                const price    = parseFloat(tkRes.lastPrice) || 0;
-                const change24 = parseFloat(tkRes.priceChangePercent) || 0;
-                const closes   = Array.isArray(klRes) ? klRes.map(c => parseFloat(c[4])) : [];
-                const rsi      = dashCalcRSI(closes);
-                const hasPos   = sym in openSymMap;
-                return { symbol: sym, price, rsi: parseFloat(rsi.toFixed(1)), change24h: parseFloat(change24.toFixed(2)), hasPosition: hasPos, positionPnl: hasPos ? openSymMap[sym] : null };
-            } catch {
-                return { symbol: sym, price: 0, rsi: 50, change24h: 0, hasPosition: sym in openSymMap, positionPnl: null };
-            }
-        }));
-
-        res.json({ balance, openPosition, watchlist });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+// Legacy Bybit dashboard summary. Bybit is retired; the React dashboard uses
+// the Binance terminal endpoints. Keep the shape for older clients, but return
+// immediately — this used to poll and fetch watchlist candles for every user.
+app.get('/api/dashboard/summary', (req, res) => {
+    res.json({
+        balance: { available: 0, total: 0, mode: 'mainnet', connected: false, coins: [] },
+        openPosition: null,
+        watchlist: [],
+    });
 });
 
 // ── Dashboard market overview (public Binance data, cached) ─────
@@ -2246,53 +2311,37 @@ async function getDashCreds(userId) {
     if (!cred?.apiKey || !cred?.apiSecret) return null;
     return { ...cred, env };
 }
-app.get('/api/dashboard/spot-assets', async (req, res) => {
-    try {
-        const creds = await getDashCreds(req.appUserId);
-        if (!creds) return res.json({ ok: true, coins: [] });
-        const r = await dashBybitReq(creds, 'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' });
-        const coins = (r.result?.list?.[0]?.coin || []).filter(c =>
-            parseFloat(c.walletBalance) > 0 || parseFloat(c.usdValue) > 0
-        );
-        res.json({ ok: true, coins });
-    } catch(e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-app.get('/api/dashboard/futures-positions', async (req, res) => {
-    try {
-        const creds = await getDashCreds(req.appUserId);
-        if (!creds) return res.json({ ok: true, positions: [] });
-        const r = await dashBybitReq(creds, 'GET', '/v5/position/list', { category: 'linear', settleCoin: 'USDT' });
-        const positions = (r.result?.list || []).filter(p => +p.size > 0);
-        res.json({ ok: true, positions });
-    } catch(e) { res.status(500).json({ ok: false, error: e.message }); }
-});
-app.get('/api/dashboard/orders', async (req, res) => {
-    try {
-        const creds = await getDashCreds(req.appUserId);
-        if (!creds) return res.json({ ok: true, orders: [] });
-        const r = await dashBybitReq(creds, 'GET', '/v5/order/realtime', { category: 'linear', settleCoin: 'USDT' });
-        const orders = r.result?.list || [];
-        res.json({ ok: true, orders });
-    } catch(e) { res.status(500).json({ ok: false, error: e.message }); }
-});
+app.get('/api/dashboard/spot-assets', (req, res) => res.json({ ok: true, coins: [] }));
+app.get('/api/dashboard/futures-positions', (req, res) => res.json({ ok: true, positions: [] }));
+app.get('/api/dashboard/orders', (req, res) => res.json({ ok: true, orders: [] }));
 
 // Dashboard position actions. Closing/moving protection from the dashboard must
 // not expose exchange secrets to the browser, so both actions are signed here.
 app.post('/api/dashboard/close-position', async (req, res) => {
     try {
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
-        const exchange = 'binance';
+        const wantsDemo = String(req.body?.venue || '').toLowerCase() === 'demo'
+            || String(req.body?.exchange || '').toLowerCase() === 'demo'
+            || String(req.body?.account || '').toLowerCase() === 'demo:paper';
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
+        if (wantsDemo) {
+            const result = await demoBroker.closePosition(req.appUserId, {
+                symbol, assetClass: req.body?.assetClass,
+            });
+            return res.json({ ok: true, symbol, exchange: 'demo', price: result.price || 0, pnl: result.pnl || 0 });
+        }
+        const exchange = req.body?.venue === 'oanda' || req.body?.assetClass === 'forex' || String(req.body?.exchange || '').toLowerCase() === 'oanda'
+            ? 'oanda' : 'binance';
         const store = await strategyBot.getExecutionStore(req.appUserId, exchange);
         if (!store) {
             return res.status(400).json({
                 ok: false,
-                error: 'Binance credentials are not configured.',
+                error: `${exchange === 'oanda' ? 'OANDA' : 'Binance'} credentials are not configured.`,
             });
         }
         const result = await strategyBot.closeExternalPosition(req.appUserId, symbol, store);
         if (!result?.closed) {
-            return res.status(400).json({ ok: false, error: `No open Binance position for ${symbol}.` });
+            return res.status(400).json({ ok: false, error: `No open ${exchange === 'oanda' ? 'OANDA' : 'Binance'} position for ${symbol}.` });
         }
         res.json({ ok: true, symbol, exchange, price: result.price || 0 });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
@@ -2390,16 +2439,21 @@ app.post('/api/telegram/test', requireActiveAuth, async (req, res) => {
         const doc = await Settings.findOne({ userId: req.appUserId }).lean();
         const chatId = doc?.telegram?.chatId;
         const botToken = tgBot.getBotToken();
-        if (!botToken) return res.json({ ok: false, error: 'Admin has not configured Telegram' });
+        if (!botToken) return res.json({ ok: false, error: 'Admin has not configured Telegram yet. Add a bot token in Admin > Settings.' });
         if (!chatId) return res.json({ ok: false, error: 'Link your Telegram account first' });
-        const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
-        const text = '✅ <b>Scanr Notifications Connected</b>\n\nTelegram alerts are working correctly.\nYou will receive trade notifications here.';
-        const resp = await fetch(url, {
+        const base = String(process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '');
+        const text = '<b>Scanr Notifications Connected</b>\n\nTelegram alerts are working correctly.\nYou will receive your selected alerts here.';
+        const resp = await fetch(`${base}/bot${botToken}/sendMessage`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+            signal: AbortSignal.timeout(15000),
         });
-        if (!resp.ok) throw new Error(`Telegram API returned ${resp.status}`);
+        let data = null;
+        try { data = await resp.json(); } catch (_) { /* non-JSON body */ }
+        if (!resp.ok || (data && data.ok === false)) {
+            return res.json({ ok: false, error: data?.description || `Telegram API returned ${resp.status}` });
+        }
         res.json({ ok: true });
     } catch(e) { res.json({ ok: false, error: e.message }); }
 });
@@ -2433,18 +2487,35 @@ app.get('/api/alerts/price', requireActiveAuth, async (req, res) => {
 
 app.post('/api/alerts/price', requireActiveAuth, async (req, res) => {
     try {
-        const { symbol, targetPrice, direction, currentPriceWhenSet } = req.body;
+        const { symbol, targetPrice, direction, currentPriceWhenSet } = req.body || {};
         if (!symbol || !targetPrice || !direction) return res.status(400).json({ error: 'Missing fields' });
+        // Clean + validate instead of trusting the client: the scanner poller
+        // compares live prices against targetPrice, so junk symbols, negative
+        // or non-numeric prices and unknown directions are rejected up front.
+        const rawSymbol = String(symbol).trim().toUpperCase().replace(/\//g, '_');
+        let cleanSymbol = rawSymbol.slice(0, 24);
+        if (!/^[A-Z0-9_]{2,24}$/.test(cleanSymbol) || !/[A-Z]/.test(cleanSymbol)) return res.status(400).json({ error: 'Enter a valid symbol such as BTCUSDT or EUR_USD.' });
+        // Bare crypto tickers ("BTC") default to the Binance USDT pair ("BTCUSDT").
+        if (!cleanSymbol.includes('_') && !/(USDT|USDC|BUSD|FDUSD)$/.test(cleanSymbol) && /^[A-Z0-9]{2,10}$/.test(cleanSymbol)) cleanSymbol += 'USDT';
+        const price = Number(targetPrice);
+        if (!Number.isFinite(price) || price <= 0) return res.status(400).json({ error: 'Enter a valid target price above zero.' });
+        const dir = String(direction).toLowerCase();
+        if (!['above', 'below'].includes(dir)) return res.status(400).json({ error: 'Direction must be above or below.' });
         const count = await PriceAlert.countDocuments({ userId: req.appUserId, triggered: false });
         if (count >= 10) return res.status(400).json({ error: 'Max 10 active alerts allowed' });
-        const alert = await PriceAlert.create({ userId: req.appUserId, symbol: symbol.toUpperCase(), targetPrice: parseFloat(targetPrice), direction, currentPriceWhenSet: parseFloat(currentPriceWhenSet) || 0 });
+        const ref = Number(currentPriceWhenSet);
+        const existing = await PriceAlert.findOne({ userId: req.appUserId, symbol: cleanSymbol, targetPrice: price, direction: dir, triggered: false }).lean();
+        if (existing) return res.json({ ok: true, alert: existing, duplicate: true });
+        const alert = await PriceAlert.create({ userId: req.appUserId, symbol: cleanSymbol, targetPrice: price, direction: dir, currentPriceWhenSet: Number.isFinite(ref) && ref > 0 ? ref : 0 });
         res.json({ ok: true, alert });
-    } catch(e) { res.status(500).json({ error: e.message }); }
+    } catch(e) { res.status(400).json({ error: e.message }); }
 });
 
 app.delete('/api/alerts/price/:id', requireActiveAuth, async (req, res) => {
     try {
-        await PriceAlert.deleteOne({ _id: req.params.id, userId: req.appUserId });
+        if (!/^[a-f0-9]{24}$/i.test(String(req.params.id || ''))) return res.status(404).json({ error: 'Alert not found.' });
+        const result = await PriceAlert.deleteOne({ _id: req.params.id, userId: req.appUserId });
+        if (!result.deletedCount) return res.status(404).json({ error: 'Alert not found.' });
         res.json({ ok: true });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -2501,24 +2572,6 @@ app.post('/api/ai/analyze', requireActiveAuth, async (req, res) => {
             return res.status(400).json({ ok: false, error: 'No AI provider connected. Add one in Settings → Integrations.' });
         }
 
-        let quota = null;
-        if (provider.isManaged) {
-            quota = await consumeFreeQuota(req.appUserId, aiDailyLimitFor(req.appUser));
-            if (!quota.ok) {
-                return res.status(429).json({
-                    ok: false,
-                    error: 'limit_reached',
-                    message: quota.error,
-                    usage: {
-                        used: quota.used,
-                        limit: quota.limit,
-                        remaining: 0,
-                        percentRemaining: 0,
-                    },
-                });
-            }
-        }
-
         const candidates = managedPool || [provider];
         let out = null;
         let lastError = null;
@@ -2544,13 +2597,6 @@ app.post('/api/ai/analyze', requireActiveAuth, async (req, res) => {
         res.json({
             ok: true,
             result: text,
-            usage: quota ? {
-                used: quota.used,
-                limit: quota.limit,
-                remaining: quota.remaining,
-                percentRemaining: quota.percentRemaining,
-                isPremium: false,
-            } : null,
         });
     } catch(e) {
         const msg = e.message || 'AI analysis failed';
@@ -2574,7 +2620,6 @@ function maskKey(key) {
 // ── Server-managed provider pool ───────────────────────────────────────
 // Priority: Gemini Flash-Lite → Groq Qwen → Pollinations (keyless demo).
 // The pool is only used when a user has not connected their own provider.
-// All managed providers count against the same per-user daily ledger.
 const FREE_PROVIDER_ID = 'env-default';
 const FREE_AI_ENABLED = String(process.env.DEFAULT_AI_ENABLED ?? 'true').toLowerCase() !== 'false';
 const FREE_AI = {
@@ -2586,17 +2631,7 @@ const FREE_AI = {
     apiKey: process.env.DEFAULT_AI_API_KEY || '',
     temperature: Number.isFinite(Number(process.env.DEFAULT_AI_TEMPERATURE)) ? Number(process.env.DEFAULT_AI_TEMPERATURE) : 0.4,
     maxTokens: Math.max(256, Number(process.env.DEFAULT_AI_MAX_TOKENS) || 1024),
-    dailyLimit: Math.max(1, Number(process.env.DEFAULT_AI_DAILY_LIMIT) || 20),
-    premiumDailyLimit: Math.max(1, Number(process.env.PREMIUM_AI_DAILY_LIMIT) || 200),
-    adminDailyLimit: Math.max(1, Number(process.env.ADMIN_AI_DAILY_LIMIT) || 1000),
 };
-
-function aiDailyLimitFor(user) {
-    if (!user) return FREE_AI.dailyLimit;
-    if (user.role === 'admin') return FREE_AI.adminDailyLimit;
-    if (user.accountTier === 'premium') return FREE_AI.premiumDailyLimit;
-    return FREE_AI.dailyLimit;
-}
 
 // Gemini's OpenAI-compatible endpoint is a full path, not a bare host.
 const MANAGED_PROVIDERS = [];
@@ -2609,7 +2644,10 @@ if (process.env.GEMINI_API_KEY) {
         apiStyle: 'openai',
         apiKey: process.env.GEMINI_API_KEY,
         temperature: 0.4,
-        maxTokens: Math.max(512, Number(process.env.GEMINI_MAX_TOKENS) || 1600),
+        // Strategy/indicator JSON with several IF / ELSE IF branches needs
+        // more room than a short chat answer; 1600 tokens truncated complex
+        // proposals into unparseable JSON, so give the managed model headroom.
+        maxTokens: Math.max(512, Number(process.env.GEMINI_MAX_TOKENS) || 3200),
         isManaged: true,
         hasKey: true,
         apiKeyMasked: 'server-managed',
@@ -2624,7 +2662,7 @@ if (process.env.GROQ_API_KEY) {
         apiStyle: 'openai',
         apiKey: process.env.GROQ_API_KEY,
         temperature: 0.35,
-        maxTokens: Math.max(512, Number(process.env.GROQ_MAX_TOKENS) || 1600),
+        maxTokens: Math.max(512, Number(process.env.GROQ_MAX_TOKENS) || 3000),
         isManaged: true,
         hasKey: true,
         apiKeyMasked: 'server-managed',
@@ -2665,97 +2703,6 @@ function freeProvider() {
     };
 }
 
-// Per-user daily counters stored in MongoDB. Every account has its own
-// independent cap — there is no shared global cap.
-async function consumeFreeQuota(userId, limit) {
-    const day = new Date().toISOString().slice(0, 10);
-    const max = Math.max(1, Number(limit) || FREE_AI.dailyLimit);
-
-    // Atomic conditional increment: only succeeds while count < limit.
-    let doc = await AiUsage.findOneAndUpdate(
-        { userId, day, count: { $lt: max } },
-        { $inc: { count: 1 } },
-        { new: true }
-    );
-
-    if (!doc) {
-        // First request of the day for this user — create the counter.
-        try {
-            doc = await AiUsage.create({ userId, day, count: 1 });
-        } catch (e) {
-            if (e?.code === 11000) {
-                // A concurrent request created it; retry the conditional
-                // increment once so both requests still count correctly.
-                doc = await AiUsage.findOneAndUpdate(
-                    { userId, day, count: { $lt: max } },
-                    { $inc: { count: 1 } },
-                    { new: true }
-                );
-            } else {
-                throw e;
-            }
-        }
-    }
-
-    if (!doc) {
-        const current = await AiUsage.findOne({ userId, day }).lean();
-        const used = current?.count || max;
-        return {
-            ok: false,
-            error: `The free AI limit (${max} messages/day) is used up. Connect your own provider in Settings → Integrations to keep building.`,
-            used,
-            limit: max,
-            remaining: 0,
-            percentRemaining: 0,
-        };
-    }
-
-    const remaining = Math.max(0, max - doc.count);
-    return {
-        ok: true,
-        used: doc.count,
-        limit: max,
-        remaining,
-        percentRemaining: max > 0 ? Math.round((remaining / max) * 1000) / 10 : 0,
-    };
-}
-
-// Read-only quota summary for the UI (chat header, chart-analysis panels,
-// and the home/copilot meters). Does not increment usage.
-async function getAiQuota(user) {
-    const day = new Date().toISOString().slice(0, 10);
-    const limit = aiDailyLimitFor(user);
-    const userId = String(user?._id || user || '');
-    const doc = userId ? await AiUsage.findOne({ userId, day }).lean() : null;
-    const used = doc?.count || 0;
-    const remaining = Math.max(0, limit - used);
-    return {
-        used,
-        limit,
-        remaining,
-        percentRemaining: limit > 0 ? Math.round((remaining / limit) * 1000) / 10 : 0,
-        isPremium: false,
-    };
-}
-
-app.get('/api/ai/quota', requireActiveAuth, async (req, res) => {
-    try {
-        res.json({ ok: true, ...(await getAiQuota(req.appUser)) });
-    } catch (e) {
-        res.status(500).json({ ok: false, error: e.message });
-    }
-});
-
-// Legacy chart-analysis usage endpoint used by useAiAnalysis / Terminal /
-// CoinDetail. It now reports the same shared daily ledger.
-app.get('/api/analysis/usage', requireActiveAuth, async (req, res) => {
-    try {
-        res.json({ ok: true, ...(await getAiQuota(req.appUser)) });
-    } catch (e) {
-        res.status(500).json({ ok: false, error: e.message });
-    }
-});
-
 // Never send a raw key back to the browser.
 function publicProvider(doc) {
     return {
@@ -2775,6 +2722,42 @@ function publicProvider(doc) {
         lastTestedAt: doc.lastTestedAt,
         updatedAt: doc.updatedAt,
     };
+}
+
+// Free Copilot allowance: chats answered by the server-managed pool are capped
+// per user per UTC day (override with COPILOT_FREE_DAILY_LIMIT). Chats on a
+// user-connected AI provider are unlimited and not counted.
+const COPILOT_FREE_DAILY_LIMIT = Math.max(1, Number(process.env.COPILOT_FREE_DAILY_LIMIT) || 20);
+function copilotDayKey(date = new Date()) { return date.toISOString().slice(0, 10); }
+function copilotQuota(day, used) {
+    const limit = COPILOT_FREE_DAILY_LIMIT;
+    const count = Math.max(0, Number(used) || 0);
+    return {
+        day,
+        limit,
+        used: count,
+        remaining: Math.max(0, limit - count),
+        resetsAt: new Date(Date.parse(`${day}T00:00:00.000Z`) + 86400000).toISOString(),
+    };
+}
+async function copilotUsageFor(userId) {
+    const day = copilotDayKey();
+    let doc = null;
+    try { doc = await CopilotUsage.findOne({ userId, day }).lean(); } catch (_) { /* db hiccup */ }
+    return copilotQuota(day, doc?.count || 0);
+}
+async function consumeCopilotUsage(userId) {
+    const day = copilotDayKey();
+    try {
+        const doc = await CopilotUsage.findOneAndUpdate(
+            { userId, day },
+            { $inc: { count: 1 } },
+            { upsert: true, new: true, setDefaultsOnInsert: true },
+        ).lean();
+        return copilotQuota(day, doc?.count || 0);
+    } catch (_) {
+        return copilotUsageFor(userId);
+    }
 }
 
 async function validateProviderInput(body) {
@@ -2799,7 +2782,8 @@ app.get('/api/ai/providers', requireActiveAuth, async (req, res) => {
             const hasDefault = providers.some((p) => p.isDefault);
             providers.push({ ...publicProvider(free), isDefault: !hasDefault });
         }
-        res.json({ ok: true, providers });
+        const copilot = await copilotUsageFor(req.session.userId || req.appUserId);
+        res.json({ ok: true, providers, copilot });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -2990,23 +2974,31 @@ app.post('/api/ai/chat', requireActiveAuth, async (req, res) => {
         if (!provider) {
             return res.status(400).json({ ok: false, error: 'No AI provider connected. Add one in Settings → Integrations.' });
         }
-        let freeQuota = null;
-        if (provider.isManaged) {
-            freeQuota = await consumeFreeQuota(req.appUserId, aiDailyLimitFor(req.appUser));
-            if (!freeQuota.ok) {
+        // The server-managed (free) pool has a daily per-user allowance; a
+        // user-connected provider is unlimited and leaves the counter alone.
+        const isFreeChat = Boolean(managedPool) || Boolean(provider.isManaged);
+        const copilotUser = req.session.userId || req.appUserId;
+        if (isFreeChat) {
+            const before = await copilotUsageFor(copilotUser);
+            if (before.remaining <= 0) {
                 return res.status(429).json({
                     ok: false,
-                    error: freeQuota.error,
-                    usage: {
-                        used: freeQuota.used,
-                        limit: freeQuota.limit,
-                        remaining: 0,
-                        percentRemaining: 0,
-                    },
+                    limitReached: true,
+                    error: `Daily free Copilot limit reached (${before.used}/${before.limit}). It resets at midnight UTC — or connect your own AI provider in Settings → Integrations for unlimited chats.`,
+                    copilot: before,
                 });
             }
         }
-        const marketContext = await buildMarketContext(messages);
+        // Forex mode builds live context from OANDA instead of Binance/USDT
+        // symbols. The crypto path below is unchanged.
+        let oandaStore = null;
+        let activeMode = 'crypto';
+        try {
+            const sDoc = await Settings.findOne({ userId: req.session.userId }).lean();
+            activeMode = sDoc?.activeMode === 'forex' ? 'forex' : 'crypto';
+            if (activeMode === 'forex') oandaStore = await getOandaStore(req.session.userId);
+        } catch (_) { /* default crypto context */ }
+        const marketContext = await buildMarketContext(messages, { assetClass: activeMode, oandaStore });
         const combinedSystem = [system, marketContext].filter(Boolean).join('\n\n');
 
         // Try the managed pool in order (Gemini → Groq → Pollinations).
@@ -3032,18 +3024,14 @@ app.post('/api/ai/chat', requireActiveAuth, async (req, res) => {
         if (!String(out.text || '').trim()) {
             throw new Error('The model answered with internal reasoning only. Raise "Max tokens" for this provider in Settings → Integrations (try 4096).');
         }
+        const copilotAfter = isFreeChat ? await consumeCopilotUsage(copilotUser) : await copilotUsageFor(copilotUser);
         res.json({
             ok: true,
             reply: out.text,
             usage: out.usage,
             model: out.model,
+            copilot: copilotAfter,
             provider: { label: usedProvider.label, model: out.model || usedProvider.model, managed: !!usedProvider.isManaged },
-            free: freeQuota ? {
-                used: freeQuota.used,
-                limit: freeQuota.limit,
-                remaining: freeQuota.remaining,
-                percentRemaining: freeQuota.percentRemaining,
-            } : undefined,
         });
     } catch (e) {
         res.status(502).json({ ok: false, error: e.message });
@@ -3093,7 +3081,7 @@ async function createAdminIfNeeded() {
         return;
     }
     const hash = await bcrypt.hash(password, 10);
-    await User.create({ firstName: 'Admin', lastName: '', email: email.toLowerCase(), password: hash, role: 'admin', accountTier: 'premium', licenseStatus: 'active' });
+    await User.create({ firstName: 'Admin', lastName: '', email: email.toLowerCase(), password: hash, role: 'admin', licenseStatus: 'active' });
     console.log(`Admin account created: ${email}`);
 }
 
@@ -3102,16 +3090,53 @@ async function checkPriceAlerts() {
     try {
         const alerts = await PriceAlert.find({ triggered: false }).lean();
         if (!alerts.length) return;
-        // Group by symbol to batch fetch
+        // One bulk ticker request covers every symbol regardless of how many
+        // users have alerts; fall back to per-symbol only if the bulk call fails.
         const symbols = [...new Set(alerts.map(a => a.symbol))];
         const prices = {};
-        await Promise.all(symbols.map(async sym => {
+        try {
+            const r = await fetch('https://fapi.binance.com/fapi/v1/ticker/price', { signal: AbortSignal.timeout(8000) });
+            const j = await r.json();
+            if (Array.isArray(j)) {
+                for (const row of j) {
+                    const px = Number(row?.price);
+                    if (row?.symbol && Number.isFinite(px) && px > 0) prices[row.symbol] = px;
+                }
+            }
+        } catch (_) { /* fallback below */ }
+        if (!Object.keys(prices).length) {
+            await Promise.all(symbols.map(async sym => {
+                try {
+                    const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${encodeURIComponent(sym)}`, { signal: AbortSignal.timeout(8000) });
+                    const j = await r.json();
+                    if (j.price) prices[sym] = parseFloat(j.price);
+                } catch (_) {}
+            }));
+        }
+        // Spot fallback: coins that are not on Binance USDT-M futures (or when the
+        // futures feed is unavailable) still resolve through the spot ticker.
+        const missingCryptoSymbols = symbols.filter((sym) => !String(sym).includes('_') && !(Number(prices[sym]) > 0));
+        if (missingCryptoSymbols.length) {
+            await Promise.all(missingCryptoSymbols.slice(0, 20).map(async (sym) => {
+                try {
+                    const r = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(sym)}`, { signal: AbortSignal.timeout(6000) });
+                    if (!r.ok) return;
+                    const j = await r.json();
+                    const px = Number(j?.price);
+                    if (j?.symbol === sym && Number.isFinite(px) && px > 0) prices[sym] = px;
+                } catch (_) {}
+            }));
+        }
+        // Forex alerts (symbols such as EUR_USD) use the free forex data feed,
+        // so they work whether or not an OANDA trading account is connected.
+        const fxAlerts = alerts.filter((a) => String(a.symbol || '').includes('_'));
+        if (fxAlerts.length) {
             try {
-                const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${sym}`);
-                const j = await r.json();
-                if (j.price) prices[sym] = parseFloat(j.price);
-            } catch(_) {}
-        }));
+                const fxSymbols = [...new Set(fxAlerts.map((a) => instruments.normalizeForexSymbol(a.symbol)).filter(Boolean))];
+                const rows = await forexData.getTickers(fxSymbols);
+                for (const row of rows) if (row.price > 0) prices[row.symbol] = row.price;
+            } catch (_) { /* skip FX alerts for this cycle */ }
+        }
         for (const alert of alerts) {
             const currentPrice = prices[alert.symbol];
             if (!currentPrice) continue;
@@ -3122,6 +3147,8 @@ async function checkPriceAlerts() {
             await PriceAlert.findByIdAndUpdate(alert._id, { triggered: true, triggeredAt: new Date() });
             // Emit to user's socket room
             io.to(alert.userId).emit('price_alert:triggered', { ...alert, currentPrice });
+            // In-app notification (respects the user's price_alert preference)
+            notifications.notifyPriceAlert(alert, currentPrice).catch(() => {});
             // Send Discord notification
             try {
                 const settings = await Settings.findOne({ userId: alert.userId }).lean();
@@ -3141,23 +3168,41 @@ connectDB()
         await ensureSessionIndexes();
         // Drop stale singleton_1 index from AppSettings (leftover from old schema)
         try { await AppSettings.collection.dropIndex('singleton_1'); } catch (_) {}
+        // Seed the instrument registry (crypto universe from the frontend lists,
+        // plus provisional OANDA forex instruments) without overwriting synced specs.
+        try { await instruments.ensureInstrumentSeeds(); } catch (e) { console.warn('[instruments] seed skipped:', e.message); }
         await createAdminIfNeeded();
-        // Promote pre-existing admin accounts (created before accountTier
-        // existed) so the admin UI and every premium check see them as premium.
+        try { await chatService.ensureSeed(); } catch (e) { console.warn('[chat] seed skipped:', e.message); }
+        // All features are currently available to every account, so make sure
+        // previously registered normal users are not left stuck on the old
+        // inactive-license screen.
         await User.updateMany(
-            { role: 'admin', accountTier: { $ne: 'premium' } },
-            { $set: { accountTier: 'premium' } }
+            { role: 'user', licenseStatus: 'inactive' },
+            { $set: { licenseStatus: 'active' } }
         );
+        // Binance Demo Trading (testnet) and OANDA Practice were removed in
+        // favour of Scanr's own per-user demo account. Old environment keys do
+        // not work against live APIs; disconnect them so the user reconnects a
+        // live key instead of hitting confusing auth errors.
+        await BinanceStore.updateMany(
+            { testnet: { $ne: false } },
+            { $set: { testnet: false, connected: false, lastTestOk: false, lastTestMessage: 'Binance Demo Trading was removed. Add a live Binance API key, or use the Scanr demo account.' } },
+        ).catch(() => {});
+        await OandaStore.updateMany(
+            { practice: { $ne: false } },
+            { $set: { practice: false, connected: false, lastTestOk: false, lastTestMessage: 'OANDA Practice was removed. Connect a live OANDA account, or use the Scanr demo account.' } },
+        ).catch(() => {});
         tgBot.startTelegramPolling();
-        // Seed the editable FOMC/CPI/Jobs macro schedule once (idempotent).
-        macroSchedule.seedMacroSchedule().catch((e) => console.error('[MacroSeed] startup failed:', e.message));
         httpServer.listen(PORT, () => {
             console.log(`RSI + MACD Scanner running at http://localhost:${PORT}`);
-            // Economic Calendar data jobs: DefiLlama unlocks (8h) + CryptoPanic news (10m).
+            // Economic Calendar data jobs: macro feed (30m), DefiLlama unlocks (8h) + RSS news (10m).
             if (process.env.DISABLE_CALENDAR_JOBS !== '1') {
+                macroSync.startMacroScheduler();
                 unlockSync.startUnlockScheduler();
                 newsSync.startNewsScheduler();
             }
+            // Warm the shared calendar payload so the first page load is instant.
+            calendarRoutes.warmEventsCache().catch(() => {});
         });
         // Trading jobs are heavy and can resume old bots on boot. Small hosts
         // can disable them with DISABLE_TRADING_JOBS=1 while keeping the rest
@@ -3166,6 +3211,9 @@ connectDB()
             await autopilot.resumeOnBoot();
             await dayAgent.resumeOnBoot();
             await strategyBot.resumeActiveBots();
+            // Scanr demo accounts: check open positions / pending limit orders
+            // against live prices even when no Terminal tab is open.
+            demoBroker.startEngine(12000);
 
             // Exchange TP/SL can close a position after a strategy has stopped
             // (max drawdown, manual stop). Keep the local records accurate even

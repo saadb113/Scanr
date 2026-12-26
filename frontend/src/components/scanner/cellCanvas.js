@@ -103,16 +103,14 @@ export function drawCell(canvas, data, colors = {}, priceType = 'candle', candle
 
   if (priceType === 'line') {
     const points = closes.map((value, i) => [(i + 0.5) * step, toY(value)]);
-    const gradient = ctx.createLinearGradient(0, 0, 0, priceH);
-    gradient.addColorStop(0, rgba(lineColor, 0.22));
-    gradient.addColorStop(1, rgba(lineColor, 0));
+    const fill = rgba(lineColor, 0.1);
     ctx.beginPath();
     ctx.moveTo(points[0][0], points[0][1]);
     points.forEach(([x, y]) => ctx.lineTo(x, y));
     ctx.lineTo(W, priceH);
     ctx.lineTo(0, priceH);
     ctx.closePath();
-    ctx.fillStyle = gradient;
+    ctx.fillStyle = fill;
     ctx.fill();
 
     ctx.beginPath();

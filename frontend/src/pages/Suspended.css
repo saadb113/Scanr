@@ -14,7 +14,7 @@
 }
 .susp-wa-btn:hover { opacity: 0.88; }
 .susp-logout-btn {
-  width: 100%; padding: 0.75rem; background: transparent; border: 1px solid #1e2535;
+  width: 100%; padding: 0.75rem; background: transparent; border: 1px solid #14171f;
   border-radius: 9px; color: #94a0b4; font-size: 0.9rem; font-weight: 700;
   cursor: pointer; font-family: inherit; transition: all 0.15s; box-sizing: border-box;
 }

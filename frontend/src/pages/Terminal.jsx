@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import PremiumGate from '../components/PremiumGate';
 import OrderForm from '../components/trading/OrderForm';
 import TerminalChart from '../components/trading/TerminalChart';
 import TradingViewChart from '../components/trading/TradingViewChart';
@@ -11,10 +10,14 @@ import TradeHistory from '../components/trading/TradeHistory';
 import AutopilotPanel from '../components/trading/AutopilotPanel';
 import ModifyPositionModal from '../components/trading/ModifyPositionModal';
 import ModifyOrderModal from '../components/trading/ModifyOrderModal';
+import TradeShareModal from '../components/trading/TradeShareModal';
 import { useExchangeAccounts } from '../hooks/useExchangeAccounts';
 import { useAutopilot } from '../hooks/useAutopilot';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
 import { api, API_BASE } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import ForexOrderForm from '../components/trading/ForexOrderForm';
+import ForexDockPanel from '../components/trading/ForexDockPanel';
 import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import { TF_LABELS, fetchBinanceTicker24hr, fetchBybitTicker, bybitRequest } from '../utils/bybit';
@@ -25,22 +28,47 @@ import '../components/trading/trading.css';
 import './Terminal.css';
 
 export default function Terminal() {
-  return (
-    <PremiumGate>
-      <TerminalContent />
-    </PremiumGate>
-  );
+  const { activeMode } = useAuth();
+  const mode = activeMode === 'forex' ? 'forex' : 'crypto';
+  // One Terminal page for both modes; the market data, venue and ticket logic
+  // switch on `isForex` instead of rendering a separate forex page.
+  return <TerminalContent key={mode} isForex={mode === 'forex'} />;
 }
 
 const AI_TF_OPTIONS = ['1', '3', '5', '15', '30', '45', '60', '240', 'D', 'W', 'M'];
+const AI_TF_OPTIONS_FX = ['5m', '15m', '1h', '4h', '1d'];
 
-function TerminalContent() {
+function TerminalContent({ isForex = false }) {
   const [searchParams] = useSearchParams();
-  const exchangeAccounts = useExchangeAccounts();
+  const exchangeAccounts = useExchangeAccounts(isForex ? 'forex' : 'crypto');
   const {
-    exchange, accounts, selectedAccountId, selectAccount,
-    bybitCreds: creds, binanceConnected, binanceTestnet, clockOffset,
+    accounts, selectedAccountId, selectAccount, connections,
+    binanceTestnet, clockOffset, bybitCreds: creds,
   } = exchangeAccounts;
+  const [oandaStore, setOandaStore] = useState(null);
+  const [fxInstruments, setFxInstruments] = useState([]);
+  useEffect(() => {
+    if (!isForex) return undefined;
+    let cancelled = false;
+    const loadStore = () => api.get('/api/oanda-store')
+      .then((s) => { if (!cancelled) setOandaStore(s || { connected: false }); })
+      .catch(() => { if (!cancelled) setOandaStore({ connected: false }); });
+    loadStore();
+    api.get('/api/instruments?assetClass=forex').then((d) => { if (!cancelled) setFxInstruments(d?.instruments || []); }).catch(() => {});
+    const timer = setInterval(() => { if (!document.hidden) loadStore(); }, 30000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [isForex]);
+  const activeAccount = accounts.find((account) => account.id === selectedAccountId) || accounts[0] || null;
+  const demo = activeAccount?.kind === 'demo';
+  const exchange = isForex ? 'oanda' : 'binance';
+  const binanceConnected = isForex ? false : (Boolean(connections?.binance) || demo);
+  const oandaConnected = isForex ? (Boolean(connections?.oanda) || demo) : false;
+  const fxStore = demo
+    ? { connected: true, demo: true, currency: 'USD' }
+    : (oandaStore || { connected: false });
+  // `/api/oanda/terminal/*` and `/api/binance/terminal/*` are used for live
+  // accounts; the demo account talks to `/api/demo/terminal/*` everywhere.
+  const activeAccountId = activeAccount?.id || '';
   const autopilot = useAutopilot();
   const ai = useAiAnalysis();
 
@@ -54,9 +82,15 @@ function TerminalContent() {
     let prefill = null;
     try { prefill = JSON.parse(sessionStorage.getItem('bybit_prefill')); } catch { prefill = null; }
     sessionStorage.removeItem('bybit_prefill');
-    const startSym = prefill?.sym
-      ? prefill.sym.toUpperCase()
-      : (requested ? (requested.endsWith('USDT') ? requested : `${requested}USDT`) : 'BTCUSDT');
+    let startSym;
+    if (isForex) {
+      const fx = requested.replace(/[^A-Z0-9_]/g, '');
+      startSym = fx.includes('_') ? fx : (fx.length === 6 ? `${fx.slice(0, 3)}_${fx.slice(3)}` : 'EUR_USD');
+    } else {
+      startSym = prefill?.sym
+        ? prefill.sym.toUpperCase()
+        : (requested ? (requested.endsWith('USDT') ? requested : `${requested}USDT`) : 'BTCUSDT');
+    }
     bootRef.current = { startSym, prefill };
   }
 
@@ -68,10 +102,10 @@ function TerminalContent() {
   const [alertCount, setAlertCount] = useState(0);
   const [toast, setToast] = useState(null);
   const [modifyPosition, setModifyPosition] = useState(null);
+  const [shareTrade, setShareTrade] = useState(null);
   const [modifyOrder, setModifyOrder] = useState(null);
   const [applySignal, setApplySignal] = useState(null);
-  const [aiTf, setAiTf] = useState('1');
-  const [aiLimitModalOpen, setAiLimitModalOpen] = useState(false);
+  const [aiTf, setAiTf] = useState(isForex ? '15m' : '1');
   const [ticker, setTicker] = useState(null);
   const [tickerLoaded, setTickerLoaded] = useState(false);
   const [livePositions, setLivePositions] = useState([]);
@@ -80,6 +114,7 @@ function TerminalContent() {
     try { return localStorage.getItem('scanr-chart-mode') || 'scanr'; } catch { return 'scanr'; }
   });
   const [sideTab, setSideTab] = useState('trade');
+  const [mobileTradeOpen, setMobileTradeOpen] = useState(false);
   const [bottomOpen, setBottomOpen] = useState(false);
   const [coinPickerOpen, setCoinPickerOpen] = useState(false);
   const [coinQuery, setCoinQuery] = useState('');
@@ -94,25 +129,66 @@ function TerminalContent() {
   const coinPickerRef = useRef(null);
 
   const coinMatches = useMemo(() => {
-    const q = coinQuery.toUpperCase().replace('USDT', '').trim();
+    const raw = coinQuery.toUpperCase().trim();
+    if (isForex) {
+      const q = raw.replace(/[^A-Z0-9]/g, '');
+      return fxInstruments
+        .filter((item) => {
+          if (!q) return true;
+          const compact = String(item.symbol || '').replace(/[^A-Z0-9]/g, '');
+          const disp = String(item.displaySymbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+          return compact.includes(q) || disp.includes(q);
+        })
+        .slice(0, 40)
+        .map((item) => item.symbol);
+    }
+    const q = raw.replace('USDT', '').trim();
     return FUTURES_UNIVERSE
       .filter((item) => !q || item.includes(q))
       .slice(0, 40);
-  }, [coinQuery]);
+  }, [coinQuery, isForex, fxInstruments]);
 
   useEffect(() => {
     if (!coinPickerOpen) return undefined;
     const close = (e) => {
       if (coinPickerRef.current && !coinPickerRef.current.contains(e.target)) setCoinPickerOpen(false);
     };
+    const onKey = (e) => { if (e.key === 'Escape') setCoinPickerOpen(false); };
     document.addEventListener('click', close);
-    return () => document.removeEventListener('click', close);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('click', close);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [coinPickerOpen]);
 
   useEffect(() => {
     let cancelled = false;
     setTicker(null);
     setTickerLoaded(false);
+    if (isForex) {
+      const loadFxTicker = async () => {
+        try {
+          const res = await api.get(`/api/market/tickers?symbols=${encodeURIComponent(symbol)}`);
+          const t = (res?.tickers || [])[0];
+          if (!cancelled && t) {
+            setTicker({
+              lastPrice: t.price,
+              price: t.price, // ForexOrderForm prices its previews / limits from ticker.price
+              priceChangePercent: Number(t.changePct) || 0,
+              quoteVolume: null,
+              spreadPips: t.spreadPips,
+              bid: t.bid,
+              ask: t.ask,
+            });
+          }
+        } catch { /* strip falls back to a dash */ }
+        finally { if (!cancelled) setTickerLoaded(true); }
+      };
+      loadFxTicker();
+      const fxId = setInterval(loadFxTicker, 10000);
+      return () => { cancelled = true; clearInterval(fxId); };
+    }
     async function loadTicker() {
       try {
         if (exchange === 'bybit') {
@@ -134,21 +210,31 @@ function TerminalContent() {
     loadTicker();
     const id = setInterval(loadTicker, 15000);
     return () => { cancelled = true; clearInterval(id); };
-  }, [symbol, exchange, binanceTestnet, creds?.env]);
+  }, [symbol, exchange, binanceTestnet, creds?.env, isForex]);
 
   // The chart's position overlay needs the live position list even when the
   // Positions tab is not mounted (PositionsList owns its own polling there).
   useEffect(() => {
-    if (category !== 'linear') { setLivePositions([]); return undefined; }
-    if (exchange === 'binance' && !binanceConnected) { setLivePositions([]); return undefined; }
-    if (exchange === 'bybit' && !creds?.apiKey) { setLivePositions([]); return undefined; }
+    if (category !== 'linear' && !demo) { setLivePositions([]); return undefined; }
+    if (isForex && !oandaConnected) { setLivePositions([]); return undefined; }
+    if (!isForex && exchange === 'binance' && !binanceConnected) { setLivePositions([]); return undefined; }
+    if (!isForex && exchange === 'bybit' && !creds?.apiKey) { setLivePositions([]); return undefined; }
 
     let cancelled = false;
     const load = async () => {
       try {
         let positions = [];
-        if (exchange === 'binance') {
-          const data = await api.get('/api/binance/terminal/positions');
+        if (isForex) {
+          const data = await api.get(demo ? '/api/demo/terminal/positions?assetClass=forex' : '/api/oanda/terminal/positions');
+          positions = (data?.positions || []).map((p) => ({
+            ...p,
+            avgPrice: Number(p.avgPrice ?? p.entryPrice) || 0,
+            unrealisedPnl: Number(p.unrealisedPnl ?? p.unrealizedPnl) || 0,
+            positionIM: Number(p.marginUsed) || 0,
+            leverage: Number(p.leverage) || 1,
+          }));
+        } else if (exchange === 'binance') {
+          const data = await api.get(demo ? '/api/demo/terminal/positions?assetClass=crypto' : '/api/binance/terminal/positions');
           positions = data?.positions || [];
         } else {
           const r = await bybitRequest(
@@ -165,9 +251,9 @@ function TerminalContent() {
       }
     };
     load();
-    const id = setInterval(load, 5000);
+    const id = setInterval(load, isForex ? 8000 : 5000);
     return () => { cancelled = true; clearInterval(id); };
-  }, [exchange, category, binanceConnected, creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, liveRefresh]);
+  }, [exchange, category, binanceConnected, creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, liveRefresh, isForex, oandaConnected, demo, activeAccountId]);
 
   useEffect(() => {
     try { localStorage.setItem('scanr-chart-mode', chartMode); } catch { /* ignore */ }
@@ -186,8 +272,13 @@ function TerminalContent() {
 
   async function updateChartProtection({ sl, tp }) {
     if (!chartPosition) throw new Error('No open position on this symbol.');
-    if (exchange === 'binance') {
-      const result = await api.post('/api/binance/terminal/protection', {
+    if (isForex) {
+      const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/oanda/terminal/protection', {
+        symbol: chartPosition.symbol, side: chartPosition.side, sl, tp,
+      });
+      if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
+    } else if (exchange === 'binance') {
+      const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/binance/terminal/protection', {
         symbol: chartPosition.symbol, sl, tp,
       });
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
@@ -201,6 +292,17 @@ function TerminalContent() {
     setLiveRefresh((value) => value + 1);
     showToast('SL/TP updated');
     api.post('/api/journal/sync', { symbol: chartPosition.symbol }).catch(() => {});
+  }
+
+  function openMobileTrade(tab) {
+    setSideTab(tab);
+    setMobileTradeOpen(true);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function closeMobileTrade() {
+    setMobileTradeOpen(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
   function openTab(tab) {
@@ -280,13 +382,15 @@ function TerminalContent() {
     if (!result?.ok) return;
     try {
       const timeframe = activeTerminalTimeframe();
-      const isTestnet = exchange === 'binance' ? Boolean(binanceTestnet) : creds?.env === 'testnet';
       const market = result.market === 'spot' || result.category === 'spot' ? 'spot' : 'futures';
+      // Demo orders are journaled as venue "demo"; their chart snapshot still
+      // uses live public market data (Scanr Demo prices are live).
+      const journalVenue = demo ? 'demo' : 'live';
       const chartInfo = {
         exchange,
         market,
-        testnet: isTestnet,
-        venue: isTestnet ? 'demo' : 'live',
+        testnet: false,
+        venue: 'live',
         timeframe,
       };
       // A limit order is journaled as "pending" until it fills — its entry
@@ -300,7 +404,7 @@ function TerminalContent() {
         side: result.side === 'Sell' ? 'SHORT' : 'LONG',
         market,
         exchange,
-        venue: chartInfo.venue,
+        venue: journalVenue,
         timeframe,
         orderType: result.orderType || '',
         status: isLimit ? 'pending' : 'open',
@@ -311,7 +415,7 @@ function TerminalContent() {
         takeProfit: Number(result.tp) || 0,
         openedAt: new Date().toISOString(),
         orderId: result.orderId || '',
-        setup: 'Terminal order',
+        setup: demo ? 'Demo terminal order' : 'Terminal order',
         notes: isLimit
           ? 'Auto-journaled when the limit order was placed. Entry details and chart are saved when it fills.'
           : 'Auto-journaled when the order was placed in the terminal.',
@@ -378,7 +482,7 @@ function TerminalContent() {
   const prevPositionsRef = useRef(new Map());
   const positionContextRef = useRef('');
   useEffect(() => {
-    const context = `${exchange}|${category}|${binanceTestnet ? 'demo' : 'live'}|${creds?.apiKey || ''}`;
+    const context = `${exchange}|${activeAccountId}|${category}|${demo ? 'demo' : 'live'}|${creds?.apiKey || ''}`;
     const prev = prevPositionsRef.current;
     if (positionContextRef.current && positionContextRef.current !== context) {
       prev.clear(); // account / market switched — not a close
@@ -410,6 +514,8 @@ function TerminalContent() {
     const account = accounts.find((item) => item.id === id);
     if (!account) return;
     await selectAccount(id);
+    setLivePositions([]);
+    setLiveRefresh((value) => value + 1);
     setActiveTab('positions');
   }
 
@@ -426,7 +532,6 @@ function TerminalContent() {
       setApplySignal({ nonce: Date.now(), entry: p.entry, sl: p.sl, tp: p.tp, dir: p.dir });
       setSideTab('trade');
     }
-    ai.fetchUsage();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -451,7 +556,7 @@ function TerminalContent() {
     const sock = window.io(API_BASE || undefined, { withCredentials: true });
     sock.on('price_alert:triggered', (data) => {
       loadAlerts();
-      showToast(`💰 Price Alert: ${data.symbol} hit ${data.targetPrice}`);
+      showToast(`Price alert: ${data.symbol} hit ${data.targetPrice}`);
     });
     return () => sock.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -460,21 +565,34 @@ function TerminalContent() {
   const loadAlerts = useCallback(async () => {
     try {
       const list = await api.get('/api/alerts/price');
-      setAlerts(list || []);
-      setAlertCount((list || []).length);
+      const mine = (Array.isArray(list) ? list : []).filter((a) => String(a.symbol || '').includes('_') === isForex);
+      setAlerts(mine);
+      setAlertCount(mine.length);
     } catch { /* ignore */ }
-  }, []);
+  }, [isForex]);
 
   useEffect(() => { if (activeTab === 'pricealerts') loadAlerts(); }, [activeTab, loadAlerts]);
 
   async function submitAlert() {
     setPaErr(null);
-    const s = paSymbol.trim().toUpperCase();
+    let s = paSymbol.trim().toUpperCase().replace(/[^A-Z0-9_/]/g, '');
+    if (isForex) {
+      s = s.replace(/\//g, '_');
+      if (/^[A-Z]{6}$/.test(s)) s = `${s.slice(0, 3)}_${s.slice(3)}`;
+      if (!/^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(s)) { setPaErr('Enter a forex pair such as EUR_USD.'); return; }
+    }
     const price = parseFloat(paPrice);
     if (!s) { setPaErr('Enter a symbol.'); return; }
     if (Number.isNaN(price) || price <= 0) { setPaErr('Enter a valid price.'); return; }
+    // Reject targets already on the wrong side of the live price — those would
+    // fire on the very next price-alert poll and look like a glitch.
+    const livePrice = Number(ticker?.price ?? ticker?.lastPrice) || 0;
+    if (livePrice > 0 && s === String(symbol || '').toUpperCase().replace(/\//g, '_')) {
+      if (paDir === 'above' && price <= livePrice) { setPaErr(`Target must be above the current price (${livePrice}).`); return; }
+      if (paDir === 'below' && price >= livePrice) { setPaErr(`Target must be below the current price (${livePrice}).`); return; }
+    }
     try {
-      await api.post('/api/alerts/price', { symbol: s, targetPrice: price, direction: paDir, currentPriceWhenSet: 0 });
+      await api.post('/api/alerts/price', { symbol: s, targetPrice: price, direction: paDir, currentPriceWhenSet: livePrice || 0 });
       setPaSymbol(''); setPaPrice('');
       loadAlerts();
     } catch (e) {
@@ -488,10 +606,8 @@ function TerminalContent() {
 
   async function runAI() {
     try {
-      await ai.run(symbol, aiTf);
-    } catch (e) {
-      if (e.limitReached) setAiLimitModalOpen(true);
-    }
+      await ai.run(symbol, aiTf, { assetClass: isForex ? 'forex' : 'crypto' });
+    } catch { /* error is rendered in the AI panel */ }
   }
 
   function applyAiToForm() {
@@ -501,10 +617,22 @@ function TerminalContent() {
     setSideTab('trade');
   }
 
-  const symBase = symbol.replace('USDT', '');
+  const fxInst = isForex ? fxInstruments.find((i) => i.symbol === symbol) : null;
+  const symBase = isForex
+    ? (fxInst?.displaySymbol || symbol.replace('_', '/'))
+    : symbol.replace('USDT', '');
+  const symbolSub = demo
+    ? (isForex ? 'Scanr Demo · Forex' : `Scanr Demo · ${category === 'linear' ? 'Perp' : 'Spot'}`)
+    : isForex
+      ? `OANDA${oandaConnected ? ' Live' : ''} · Forex`
+      : `${exchange === 'binance' ? 'Binance' : 'Bybit'} · ${category === 'linear' ? 'Perp' : 'Spot'}`;
+  const displayPairHdr = isForex
+    ? symBase
+    : `${symBase}/USDT`;
 
   return (
-    <div className="terminal-page">
+    <div className={`terminal-page${mobileTradeOpen ? ' mobile-trade-open' : ''}`}>
+      <h1 className="visually-hidden">Trading terminal - {displayPairHdr} on {demo ? 'Scanr Demo' : isForex ? 'OANDA Live' : 'Binance'}</h1>
       {toast && <div className="term-toast">{toast}</div>}
 
       <div className="term-market-strip">
@@ -515,17 +643,12 @@ function TerminalContent() {
             onClick={(e) => { e.stopPropagation(); setCoinPickerOpen((v) => !v); setCoinQuery(''); }}
             aria-haspopup="listbox"
             aria-expanded={coinPickerOpen}
-            title="Switch chart and trading coin"
+            title={isForex ? 'Switch chart and trading pair' : 'Switch chart and trading coin'}
           >
-            <CoinIcon symbol={symbol} size={26} />
+            {isForex ? <span className="fx-flag" aria-hidden="true">FX</span> : <CoinIcon symbol={symbol} size={26} />}
             <span className="tms-coin-text">
-              <span className="tms-sym">{symBase}/USDT</span>
-              <span className="tms-exch">
-                {exchange === 'binance'
-                  ? `Binance${binanceTestnet ? ' Demo' : ''}`
-                  : `Bybit${creds?.env === 'testnet' ? ' Demo' : ''}`}
-                {' · '}{category === 'linear' ? 'Perp' : 'Spot'}
-              </span>
+              <span className="tms-sym">{displayPairHdr}</span>
+              <span className="tms-exch">{symbolSub}</span>
             </span>
             <i className="fa-solid fa-chevron-down" aria-hidden="true" />
           </button>
@@ -533,21 +656,33 @@ function TerminalContent() {
             <div className="tms-coin-menu" onClick={(e) => e.stopPropagation()}>
               <input
                 className="tms-coin-search"
-                placeholder="Search coin…"
+                placeholder={isForex ? 'Search pair…' : 'Search coin…'}
+                aria-label={isForex ? 'Search currency pair' : 'Search coin'}
                 autoFocus
                 value={coinQuery}
                 onChange={(e) => setCoinQuery(e.target.value)}
               />
-              <div className="tms-coin-list" role="listbox">
+              <div className="tms-coin-list" role="listbox" aria-label={isForex ? 'Currency pairs' : 'Coins'}>
                 {coinMatches.map((item) => (
                   <button
                     type="button"
                     key={item}
+                    role="option"
+                    aria-selected={item === symbol}
                     className={item === symbol ? 'active' : ''}
                     onClick={() => { setSymbol(item); setCoinPickerOpen(false); setCoinQuery(''); }}
                   >
-                    <CoinIcon symbol={item} size={18} />
-                    <span>{item.replace('USDT', '')}<small>/USDT</small></span>
+                    {isForex ? (
+                      <>
+                        <span className="fx-flag" style={{ width: 18, height: 18, fontSize: 8, borderRadius: 5 }}>FX</span>
+                        <span>{fxInstruments.find((i) => i.symbol === item)?.displaySymbol || item.replace('_', '/')}<small>{item}</small></span>
+                      </>
+                    ) : (
+                      <>
+                        <CoinIcon symbol={item} size={18} />
+                        <span>{item.replace('USDT', '')}<small>/USDT</small></span>
+                      </>
+                    )}
                   </button>
                 ))}
                 {!coinMatches.length && <div className="tms-coin-empty">No match</div>}
@@ -564,8 +699,12 @@ function TerminalContent() {
           {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label="Loading 24h change" /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
         </div>
         <div className="tms-stat">
-          <span>24h volume</span>
-          {!tickerLoaded ? <b className="tms-skel" aria-label="Loading 24h volume" /> : <b>{fmtVol(quoteVol)}</b>}
+          <span>{isForex ? 'Spread (est.)' : '24h volume'}</span>
+          {!tickerLoaded ? (
+            <b className="tms-skel" aria-label={isForex ? 'Loading spread' : 'Loading 24h volume'} />
+          ) : isForex ? (
+            <b>{Number.isFinite(Number(ticker?.spreadPips)) ? `${Number(ticker.spreadPips).toFixed(2)} pips` : '—'}</b>
+          ) : <b>{fmtVol(quoteVol)}</b>}
         </div>
         <div className="tms-right">
           {accounts.length ? (
@@ -590,19 +729,26 @@ function TerminalContent() {
               symbol={symbol}
               exchange={exchange}
               category={category}
-              testnet={exchange === 'binance' ? binanceTestnet : creds?.env === 'testnet'}
+              testnet={false}
               position={chartPosition}
               onUpdateProtection={updateChartProtection}
             />
           ) : (
             <TradingViewChart symbol={symbol} exchange={exchange} category={category} />
           )}
-          {((exchange === 'binance' && binanceTestnet) || (exchange === 'bybit' && creds?.env === 'testnet')) && (
+          {demo ? (
             <div className="term-demo-note">
               <i className="fa-solid fa-circle-info" />
               {chartMode === 'tradingview'
-                ? `TradingView shows live market data. Orders execute on ${exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.`
-                : `Chart and orders use ${exchange === 'binance' ? 'Binance Demo' : 'Bybit Demo'}.`}
+                ? 'TradingView shows live market data. Scanr Demo orders are simulated with virtual funds.'
+                : 'Live market data on a Scanr Demo account — orders are simulated with virtual funds.'}
+            </div>
+          ) : isForex && (
+            <div className="term-demo-note">
+              <i className="fa-solid fa-circle-info" />
+              {chartMode === 'tradingview'
+                ? 'TradingView shows live OANDA market data. Orders execute on your OANDA live account.'
+                : 'Charts and prices use free forex data (Yahoo Finance). Orders execute on your OANDA live account.'}
             </div>
           )}
         </div>
@@ -615,7 +761,7 @@ function TerminalContent() {
             <button type="button" className={`trd-tab ${activeTab === 'history' ? 'active' : ''}`} onClick={() => openTab('history')}>History</button>
             {category === 'linear' && exchange === 'bybit' && (
               <button type="button" className={`trd-tab ${activeTab === 'autopilot' ? 'active' : ''}`} onClick={() => openTab('autopilot')}>
-                Autopilot <span className="trd-tab-badge" style={{ background: '#3b0764', color: '#a855f7' }}>{autopilot.running ? 'ON' : 'OFF'}</span>
+                Autopilot <span className="trd-tab-badge" style={{ background: '#1b1f2a', color: '#2b7fff' }}>{autopilot.running ? 'ON' : 'OFF'}</span>
               </button>
             )}
             <button type="button" className={`trd-tab ${activeTab === 'pricealerts' ? 'active' : ''}`} onClick={() => openTab('pricealerts')}>Price Alerts <span className="trd-tab-badge">{alertCount}</span></button>
@@ -627,18 +773,40 @@ function TerminalContent() {
           {bottomOpen && (
           <div className="term-bottom-body">
 
+          {isForex ? (
+            <ForexDockPanel
+              tab={activeTab}
+              store={fxStore}
+              demo={demo}
+              symbol={symbol}
+              price={Number(ticker?.price) || 0}
+              instruments={fxInstruments}
+              refreshKey={liveRefresh}
+              onToast={(text, ok) => showToast((ok === 'err' ? '✗ ' : '✓ ') + text)}
+              onCounts={({ positions: p, orders: o, alerts: a }) => {
+                if (p != null) setPosCount(p);
+                if (o != null) setOrdCount(o);
+                if (a != null) setAlertCount(a);
+              }}
+              onShareTrade={setShareTrade}
+            />
+          ) : (
+          <>
           {activeTab === 'positions' && (
             <div className="trd-page">
-              <div className="term-page-head"><span>Live positions · auto-refreshes every 5s</span></div>
+              <div className="term-page-head"><span>{demo ? 'Demo positions' : 'Live positions'} · auto-refreshes every 5s</span></div>
               <PositionsList
-                key={`${exchange}-${category}-positions`}
+                key={`${activeAccountId}-${exchange}-${category}-positions`}
                 exchange={exchange}
+                demo={demo}
+                demoClass={isForex ? 'forex' : 'crypto'}
                 creds={creds} clockOffset={clockOffset} category={category}
                 showAutopilotButton={exchange === 'bybit'}
                 autopilotActiveSymbol={autopilot.running ? (autopilot.position?.sym || autopilot.position?.symbol) : null}
                 onStartAutopilot={(pos) => autopilot.start(pos)}
                 onStopAutopilot={() => autopilot.stop()}
                 onModify={(p) => setModifyPosition(p)}
+                onShareTrade={setShareTrade}
                 onCountChange={setPosCount}
                 onBeforeClose={handlePositionClosing}
                 onClosed={(text, isErr) => {
@@ -653,8 +821,10 @@ function TerminalContent() {
             <div className="trd-page">
               <div className="term-page-head"><span>Pending limit orders</span></div>
               <OrdersList
-                key={`${exchange}-${category}-orders`}
+                key={`${activeAccountId}-${exchange}-${category}-orders`}
                 exchange={exchange}
+                demo={demo}
+                demoClass={isForex ? 'forex' : 'crypto'}
                 creds={creds} clockOffset={clockOffset} category={category} allowModify={exchange === 'bybit'}
                 onModify={(o) => setModifyOrder(o)}
                 onCountChange={setOrdCount}
@@ -664,19 +834,22 @@ function TerminalContent() {
           )}
           {activeTab === 'assets' && (
             <div className="trd-page">
-              <div className="term-page-head"><span>{exchange === 'binance' ? `Binance ${category === 'spot' ? 'spot' : 'futures'} balances` : 'Bybit wallet balances'}</span></div>
-              <AssetsList key={`${exchange}-${category}-assets`} exchange={exchange} creds={creds} clockOffset={clockOffset} category={category} />
+              <div className="term-page-head"><span>{demo ? 'Scanr Demo · virtual balance' : exchange === 'binance' ? `Binance ${category === 'spot' ? 'spot' : 'futures'} balances` : 'Bybit wallet balances'}</span></div>
+              <AssetsList key={`${activeAccountId}-${exchange}-${category}-assets`} exchange={exchange} demo={demo} creds={creds} clockOffset={clockOffset} category={category} />
             </div>
           )}
           {activeTab === 'history' && (
             <div className="trd-page trd-page-history">
               <div className="term-page-head"><span>Closed trades · last 90 days</span></div>
               <TradeHistory
-                key={`${exchange}-${category}-history`}
+                key={`${activeAccountId}-${exchange}-${category}-history`}
                 exchange={exchange}
+                demo={demo}
+                demoClass={isForex ? 'forex' : 'crypto'}
                 creds={creds}
                 clockOffset={clockOffset}
                 category={category}
+                onShareTrade={setShareTrade}
               />
             </div>
           )}
@@ -698,9 +871,9 @@ function TerminalContent() {
                 </div>
                 <div className="trd-field">
                   <label>Direction</label>
-                  <div style={{ display: 'flex', gap: '0.25rem' }}>
-                    <button type="button" className={`term-dir-pill above ${paDir === 'above' ? 'active' : ''}`} onClick={() => setPaDir('above')}>📈 Above</button>
-                    <button type="button" className={`term-dir-pill below ${paDir === 'below' ? 'active' : ''}`} onClick={() => setPaDir('below')}>📉 Below</button>
+                  <div className="term-dir-row">
+                    <button type="button" className={`term-dir-pill above ${paDir === 'above' ? 'active' : ''}`} onClick={() => setPaDir('above')}><i className="fa-solid fa-arrow-up" aria-hidden="true" /> Above</button>
+                    <button type="button" className={`term-dir-pill below ${paDir === 'below' ? 'active' : ''}`} onClick={() => setPaDir('below')}><i className="fa-solid fa-arrow-down" aria-hidden="true" /> Below</button>
                   </div>
                 </div>
                 <button type="button" className="term-set-alert-btn" onClick={submitAlert}>Set Alert</button>
@@ -712,14 +885,16 @@ function TerminalContent() {
                     <div key={a._id} className="term-alert-row">
                       <span className="term-alert-sym">{a.symbol}</span>
                       <span className="term-alert-price">{a.targetPrice}</span>
-                      <span className={`term-alert-dir ${a.direction}`}>{a.direction === 'above' ? '📈 Above' : '📉 Below'}</span>
+                      <span className={`term-alert-dir ${a.direction}`}><i className={`fa-solid ${a.direction === 'above' ? 'fa-arrow-up' : 'fa-arrow-down'}`} aria-hidden="true" /> {a.direction === 'above' ? 'Above' : 'Below'}</span>
                       <span className="term-alert-date">{new Date(a.createdAt).toLocaleString()}</span>
-                      <button type="button" className="term-alert-del" onClick={() => deleteAlert(a._id)}>✕</button>
+                      <button type="button" className="term-alert-del" onClick={() => deleteAlert(a._id)} aria-label={`Delete ${a.symbol} alert`} title="Delete alert"><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
                     </div>
                   ))}
                 </div>
               )}
             </div>
+          )}
+          </>
           )}
           </div>
           )}
@@ -727,12 +902,35 @@ function TerminalContent() {
       </div>
 
       <div className="term-order-sidebar">
+        <div className="term-mobile-trade-head">
+          <button type="button" className="term-mobile-back" onClick={closeMobileTrade}>
+            <i className="fa-solid fa-chevron-left" aria-hidden="true" /> Chart
+          </button>
+          <strong>{sideTab === 'ai' ? 'AI Analysis' : 'Place order'}</strong>
+          <span className="term-mobile-trade-pair">{displayPairHdr}</span>
+        </div>
         <div className="term-side-tabs">
           <button type="button" className={sideTab === 'trade' ? 'active' : ''} onClick={() => setSideTab('trade')}>Trade</button>
           <button type="button" className={sideTab === 'ai' ? 'active' : ''} onClick={() => setSideTab('ai')}>AI Analysis</button>
         </div>
 
         {sideTab === 'trade' ? (
+        isForex ? (
+        <ForexOrderForm
+          symbol={symbol}
+          instruments={fxInstruments}
+          ticker={ticker}
+          store={fxStore}
+          demo={demo}
+          account={null}
+          applySignal={applySignal}
+          onPlaceOrder={(result) => {
+            setLiveRefresh((v) => v + 1);
+            openTab(result?.orderType === 'Limit' ? 'orders' : 'positions');
+          }}
+          onToast={(text, ok) => showToast((ok === false ? '✗ ' : '✓ ') + text)}
+        />
+        ) : (
         <OrderForm
           symbol={symbol}
           onSymbolChange={setSymbol}
@@ -741,7 +939,8 @@ function TerminalContent() {
           creds={creds}
           exchange={exchange}
           binanceConnected={binanceConnected}
-          binanceTestnet={binanceTestnet}
+          binanceTestnet={false}
+          demo={demo}
           clockOffset={clockOffset}
           qtyModes={['cost']}
           showAutopilotToggle={exchange === 'bybit'}
@@ -755,21 +954,17 @@ function TerminalContent() {
           applySignal={applySignal}
           advancedCollapsible
         />
+        )
         ) : (
         <div className="term-ai-panel">
           <div className="term-ai-head">🤖 AI Analysis</div>
           <select className="trd-input" value={aiTf} onChange={(e) => setAiTf(e.target.value)}>
-            {AI_TF_OPTIONS.map((tf) => <option key={tf} value={tf}>{TF_LABELS[tf]}</option>)}
+            {(isForex ? AI_TF_OPTIONS_FX : AI_TF_OPTIONS).map((tf) => <option key={tf} value={tf}>{isForex ? tf.toUpperCase() : TF_LABELS[tf]}</option>)}
           </select>
           <button type="button" className="term-ai-btn" disabled={ai.loading} onClick={runAI}>
             {ai.loading ? '⏳ Analyzing…' : '🤖 Analyze with AI'}
           </button>
-          {ai.usage && (
-            <div className="term-ai-usage" style={{ color: ai.usage.isPremium ? 'var(--accent-bull)' : (Number(ai.usage.percentRemaining) <= 20 ? 'var(--accent-red)' : 'var(--text-muted)') }}>
-              {ai.usage.isPremium ? 'AI ∞' : `AI ${Math.max(0, Math.min(100, Number(ai.usage.percentRemaining) || 0))}% left today`}
-            </div>
-          )}
-          <div className="term-ai-info">{symBase} · {TF_LABELS[aiTf]}</div>
+          <div className="term-ai-info">{symBase} · {isForex ? aiTf.toUpperCase() : TF_LABELS[aiTf]}</div>
           {ai.error && !ai.loading && <div style={{ color: 'var(--accent-red)', fontSize: 12, padding: '0.5rem' }}>✗ {ai.error.message}</div>}
           {ai.result && !ai.loading && (
             <div className="term-ai-result">
@@ -794,32 +989,31 @@ function TerminalContent() {
         )}
       </div>
 
+      {/* Phones: chart and order ticket are separate pages, like a mobile
+          exchange app. Hidden on desktop via CSS. */}
+      <div className="term-mobile-tradebar">
+        <button type="button" className="term-mobile-tradebtn primary" onClick={() => openMobileTrade('trade')}>
+          <i className="fa-solid fa-right-left" aria-hidden="true" /> Trade
+        </button>
+        <button type="button" className={`term-mobile-tradebtn${sideTab === 'ai' ? ' active' : ''}`} onClick={() => openMobileTrade('ai')}>
+          <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" /> AI Analysis
+        </button>
+      </div>
+
       <ModifyPositionModal
-        open={!!modifyPosition} position={modifyPosition} category={category} exchange={exchange} creds={creds} clockOffset={clockOffset}
-        onClose={() => setModifyPosition(null)} onSaved={() => {}}
+        open={!!modifyPosition} position={modifyPosition} category={category} exchange={exchange} demo={demo} creds={creds} clockOffset={clockOffset}
+        onClose={() => setModifyPosition(null)} onSaved={() => { setLiveRefresh((v) => v + 1); }}
       />
       <ModifyOrderModal
         open={!!modifyOrder} order={modifyOrder} category={category} exchange={exchange} creds={creds} clockOffset={clockOffset}
         onClose={() => setModifyOrder(null)} onSaved={() => {}}
       />
-
-      {aiLimitModalOpen && (
-        <div className="trd-modal-overlay" onClick={() => setAiLimitModalOpen(false)}>
-          <div className="trd-modal-box" onClick={(e) => e.stopPropagation()}>
-            <div className="trd-modal-title">🤖 Daily Limit Reached</div>
-            <div style={{ fontSize: 13, color: 'var(--text-muted)', lineHeight: 1.6 }}>
-              Free users get a limited number of AI analyses per day. Upgrade to Premium for unlimited AI analysis.
-            </div>
-            <button type="button" className="trd-modal-save" onClick={() => { window.location.href = '/pricing'; }}>🚀 Upgrade to Premium</button>
-            <button type="button" className="trd-place-btn long" style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }} onClick={() => setAiLimitModalOpen(false)}>Maybe Later</button>
-          </div>
-        </div>
-      )}
-
-      {!accounts.length && (
-        <div className="term-no-creds-hint">
-          No exchange connected — add Bybit or Binance credentials in Settings → Integrations.
-        </div>
+      {shareTrade && (
+        <TradeShareModal
+          trade={shareTrade}
+          onClose={() => setShareTrade(null)}
+          onToast={(text, isErr) => showToast((isErr ? '✗ ' : '✓ ') + text)}
+        />
       )}
     </div>
   );

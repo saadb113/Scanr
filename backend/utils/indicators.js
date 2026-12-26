@@ -240,51 +240,121 @@ function calcADX(candles, period = 14) {
 }
 
 // ── Supertrend ───────────────────────────────────────────────
+// Shared single source of truth for the Indicator Builder (BUILTIN Supertrend)
+// and the Strategy Builder (native SUPERTREND block). Mirrors TradingView's
+// ta.supertrend(factor, atrPeriod):
+//   - ATR is Wilder's RMA of true range (seeded by the SMA of the first
+//     `period` true ranges, same as Pine ta.atr / ta.rma);
+//   - basic bands = hl2 ± multiplier × ATR, with the ratchet rules below;
+//   - the first ATR-valid bar starts in the "down" direction (upper band);
+//   - afterwards the direction only flips when close crosses the active band.
+// Returns the full aligned series:
+//   values[i]      = active Supertrend line at bar i (null before warm-up)
+//   directions[i]  = 'bullish' | 'bearish' | null
+//   firstValidBar  = index of the first computed bar (-1 if never)
+//   computedBars   = number of bars with a real computed direction
+function calcSupertrendSeries(candles, period = 10, multiplier = 3) {
+    const list = Array.isArray(candles) ? candles : [];
+    const n = list.length;
+    const p = Math.max(1, Math.round(Number(period) || 10));
+    const multRaw = Number(multiplier);
+    const mult = Number.isFinite(multRaw) && multRaw > 0 ? multRaw : 3;
+    const values = new Array(n).fill(null);
+    const directions = new Array(n).fill(null);
 
+    // True range: bar 0 uses high − low; later bars include the previous close gap.
+    const tr = new Array(n).fill(null);
+    for (let i = 0; i < n; i += 1) {
+        const c = list[i];
+        if (i === 0) tr[i] = Number(c.high) - Number(c.low);
+        else {
+            const pc = Number(list[i - 1].close);
+            tr[i] = Math.max(Number(c.high) - Number(c.low), Math.abs(Number(c.high) - pc), Math.abs(Number(c.low) - pc));
+        }
+    }
+    // Wilder RMA of TR, seeded with the SMA of the first `p` true ranges.
+    const atr = new Array(n).fill(null);
+    if (n >= p) {
+        let sum = 0;
+        for (let i = 0; i < p; i += 1) sum += tr[i];
+        let rma = sum / p;
+        atr[p - 1] = rma;
+        for (let i = p; i < n; i += 1) {
+            rma = (rma * (p - 1) + tr[i]) / p;
+            atr[i] = rma;
+        }
+    }
+
+    let upperBand = null;
+    let lowerBand = null;
+    let superTrend = null;
+    let started = false;
+    let computedBars = 0;
+    let firstValidBar = -1;
+
+    for (let i = 0; i < n; i += 1) {
+        if (atr[i] == null) continue;
+        const high = Number(list[i].high);
+        const low = Number(list[i].low);
+        const close = Number(list[i].close);
+        const src = (high + low) / 2;
+        const rawUpper = src + mult * atr[i];
+        const rawLower = src - mult * atr[i];
+        const prevUpper = upperBand == null ? 0 : upperBand;
+        const prevLower = lowerBand == null ? 0 : lowerBand;
+        const prevClose = i > 0 ? Number(list[i - 1].close) : null;
+        lowerBand = rawLower > prevLower || (prevClose != null && prevClose < prevLower) ? rawLower : prevLower;
+        upperBand = rawUpper < prevUpper || (prevClose != null && prevClose > prevUpper) ? rawUpper : prevUpper;
+
+        // TV's direction: 1 = down (plot upper band), -1 = up (plot lower band).
+        let dir;
+        if (!started) {
+            // na(atr[1]) on the first ATR-valid bar -> TV starts in the down
+            // direction (upper band). This is NOT a flip: there is no prior
+            // real bar to flip from.
+            dir = 1;
+        } else if (superTrend === prevUpper) {
+            dir = close > upperBand ? -1 : 1;
+        } else {
+            dir = close < lowerBand ? 1 : -1;
+        }
+        superTrend = dir === -1 ? lowerBand : upperBand;
+        values[i] = superTrend;
+        directions[i] = dir === -1 ? 'bullish' : 'bearish';
+        if (firstValidBar < 0) firstValidBar = i;
+        computedBars += 1;
+        started = true;
+    }
+
+    return { values, directions, firstValidBar, computedBars };
+}
+
+// Latest-value view of the shared Supertrend series for strategy snapshots.
+// `hasPriorRealBar` is false until at least two bars have a computed direction,
+// so flip_bullish / flip_bearish can never fire on the first computable bar.
 function calcSupertrend(candles, period = 10, multiplier = 3) {
-    if (candles.length < period + 2) {
-        return { direction: 'neutral', prevDirection: 'neutral', value: null };
+    const list = Array.isArray(candles) ? candles : [];
+    const series = calcSupertrendSeries(list, period, multiplier);
+    let last = -1;
+    let prev = -1;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (series.directions[i] == null) continue;
+        if (last < 0) last = i;
+        else { prev = i; break; }
     }
-
-    const trs = [];
-    for (let i = 1; i < candles.length; i++) {
-        const h  = candles[i].high;
-        const l  = candles[i].low;
-        const pc = candles[i - 1].close;
-        trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+    if (last < 0) {
+        return {
+            direction: 'neutral', prevDirection: 'neutral', value: null,
+            hasPriorRealBar: false, firstValidBar: -1, computedBars: 0,
+        };
     }
-
-    let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
-    let finalUpper = null, finalLower = null;
-    let trendUp = true, prevTrendUp = true;
-    let value = null;
-
-    for (let i = period; i < candles.length; i++) {
-        if (i > period) atr = (atr * (period - 1) + trs[i - 1]) / period;
-
-        const hl2        = (candles[i].high + candles[i].low) / 2;
-        const basicUpper = hl2 + multiplier * atr;
-        const basicLower = hl2 - multiplier * atr;
-        const prevClose  = candles[i - 1].close;
-
-        finalUpper = finalUpper == null
-            ? basicUpper
-            : (basicUpper < finalUpper || prevClose > finalUpper ? basicUpper : finalUpper);
-        finalLower = finalLower == null
-            ? basicLower
-            : (basicLower > finalLower || prevClose < finalLower ? basicLower : finalLower);
-
-        prevTrendUp = trendUp;
-        if (candles[i].close > finalUpper) trendUp = true;
-        else if (candles[i].close < finalLower) trendUp = false;
-
-        value = trendUp ? finalLower : finalUpper;
-    }
-
     return {
-        direction:     trendUp ? 'bullish' : 'bearish',
-        prevDirection: prevTrendUp ? 'bullish' : 'bearish',
-        value,
+        direction: series.directions[last],
+        prevDirection: prev >= 0 ? series.directions[prev] : 'neutral',
+        value: series.values[last],
+        hasPriorRealBar: prev >= 0,
+        firstValidBar: series.firstValidBar,
+        computedBars: series.computedBars,
     };
 }
 
@@ -548,6 +618,7 @@ module.exports = {
     calcStochastic,
     calcVolumeRatio,
     calcADX,
+    calcSupertrendSeries,
     calcSupertrend,
     calcIchimoku,
     calcVWAP,

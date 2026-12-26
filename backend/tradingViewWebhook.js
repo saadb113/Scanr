@@ -68,15 +68,29 @@ async function getOrCreate(userId) {
 }
 
 function normalizeSymbol(value) {
-    const symbol = String(value || '')
+    let raw = String(value || '')
         .trim()
         .toUpperCase()
         .split(':')
         .pop()
+        .trim();
+    // OANDA instruments use canonical BASE_QUOTE symbols. TradingView tickers
+    // often omit the underscore (EURUSD) or add a broker suffix (EURUSD+).
+    raw = raw.replace(/[!+].*$/, '');
+    if (/^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(raw)) return raw;
+    const compact = raw
         .replace(/\.(P|PERP|PERPETUAL)$/, '')
+        .replace(/[^A-Z0-9]/g, '')
         .replace(/(PERP|PERPETUAL)$/, '')
-        .replace(/[^A-Z0-9]/g, '');
-    return /^[A-Z0-9]{3,20}$/.test(symbol) ? symbol : '';
+        .replace(/P$/, '');
+    if (/^[A-Z]{6}$/.test(compact)) {
+        const base = compact.slice(0, 3);
+        const quote = compact.slice(3);
+        const currencies = new Set(['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'NZD', 'CAD', 'CHF']);
+        const metals = new Set(['XAU', 'XAG', 'XPT', 'XPD']);
+        if (currencies.has(quote) || currencies.has(base) || metals.has(base)) return `${base}_${quote}`;
+    }
+    return /^[A-Z0-9]{3,20}$/.test(compact) ? compact : '';
 }
 
 function normalizeAction(value) {
@@ -341,7 +355,7 @@ async function handleAlert(req, res) {
         const account = await User.findById(doc.userId).select('role licenseStatus licenseExpiresAt').lean();
         if (!account) return res.status(403).json({ ok: false, error: 'Account not available.' });
         if (account.role !== 'admin') {
-            if (account.licenseStatus !== 'active') return res.status(403).json({ ok: false, error: 'License is not active.' });
+            if (account.licenseStatus === 'suspended') return res.status(403).json({ ok: false, error: 'License is not active.' });
             if (account.licenseExpiresAt && new Date() > new Date(account.licenseExpiresAt)) {
                 return res.status(403).json({ ok: false, error: 'License has expired.' });
             }

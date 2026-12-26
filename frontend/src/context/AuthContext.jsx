@@ -18,10 +18,17 @@ export function AuthProvider({ children }) {
       ]);
       if (checkRes.status === 'rejected') { setUser(null); return; }
       const me = meRes.status === 'fulfilled' ? meRes.value : null;
-      setUser(me && me._id ? me : null);
+      setUser(me && me._id ? { ...me, activeMode: me.activeMode === 'forex' ? 'forex' : 'crypto' } : null);
     } catch {
       setUser(null);
     }
+  }, []);
+
+  const setActiveMode = useCallback(async (mode) => {
+    const next = mode === 'forex' ? 'forex' : 'crypto';
+    await api.post('/api/settings', { activeMode: next });
+    setUser((prev) => (prev ? { ...prev, activeMode: next } : prev));
+    return next;
   }, []);
 
   useEffect(() => {
@@ -45,8 +52,10 @@ export function AuthProvider({ children }) {
     setUser(null);
   }, []);
 
+  const activeMode = user?.activeMode === 'forex' ? 'forex' : 'crypto';
+
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, refreshUser }}>
+    <AuthContext.Provider value={{ user, loading, login, register, logout, refreshUser, activeMode, setActiveMode }}>
       {children}
     </AuthContext.Provider>
   );

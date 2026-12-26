@@ -31,7 +31,7 @@ export default function CoinsTab() {
 
   return (
     <div className="sp-card" style={{ maxWidth: 500 }}>
-      <div className="sp-card-title">Active Coins &nbsp;<span style={{ color: '#4a86f0', fontWeight: 700 }}>({symbols.length}/{UNIVERSE.length})</span></div>
+      <div className="sp-card-title">Active Coins &nbsp;<span style={{ color: '#2b7fff', fontWeight: 700 }}>({symbols.length}/{UNIVERSE.length})</span></div>
       <div className="coin-list-wrap">
         <input className="coin-list-search" placeholder="Filter coins…" autoComplete="off" value={query} onChange={(e) => setQuery(e.target.value)} />
         <div className="coin-list-actions">

@@ -1,331 +1,559 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import Chart from 'chart.js/auto';
 import { api } from '../api/client';
+import PnlChart from '../components/challenge/PnlChart';
 import Pagination from '../components/Pagination';
 import { useConfirm } from '../components/ConfirmDialog';
 import { useExternalScript } from '../utils/useExternalScript';
+import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
+import CoinIcon from '../components/CoinIcon';
+import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
+import {
+  challengeStatus,
+  fmtMoney,
+  fmtPrice,
+  fmtSignedMoney,
+  isChallengeExpired,
+} from '../utils/challenge';
 import './ChallengeDetail.css';
 
-const fmt2 = (n) => (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2);
-const BADGE_LABELS = { active: 'ACTIVE', 'on-track': '✅ ON TRACK', 'at-risk': '⚠️ AT RISK', passed: '✅ PASSED', failed: '❌ FAILED' };
 const PER_PAGE = 10;
+const SYMBOL_RE = /^[A-Z0-9]{4,20}$/;
 
-function computeDisplayStatus(c) {
-  if (c.status === 'passed' || c.status === 'failed') return c.status;
-  const target = c.accountSize * (c.profitTargetPct / 100);
-  const maxDD = c.accountSize * (c.maxTotalDrawdownPct / 100);
-  const maxDayDD = c.accountSize * (c.maxDailyDrawdownPct / 100);
-  if ((c.totalPnl || 0) >= target) return 'passed';
-  if (-(c.dailyDrawdown || 0) >= maxDayDD) return 'failed';
-  if (-(c.totalDrawdown || 0) >= maxDD) return 'failed';
-  const totalDDPct = maxDD > 0 ? (-(c.totalDrawdown || 0) / maxDD) * 100 : 0;
-  const dailyDDPct = maxDayDD > 0 ? (-(c.dailyDrawdown || 0) / maxDayDD) * 100 : 0;
-  if (totalDDPct > 70 || dailyDDPct > 70) return 'at-risk';
-  return 'on-track';
+const STATUS_META = {
+  'on-track': { label: 'On Track', icon: 'fa-circle-check' },
+  'at-risk': { label: 'At Risk', icon: 'fa-triangle-exclamation' },
+  passed: { label: 'Passed', icon: 'fa-trophy' },
+  failed: { label: 'Failed', icon: 'fa-circle-xmark' },
+};
+
+async function fetchQuote(symbol) {
+  const d = await api.get(`/api/challenge/price?symbol=${encodeURIComponent(symbol)}`);
+  const price = Number(d?.price);
+  if (!Number.isFinite(price) || price <= 0) throw new Error('No market price available.');
+  return price;
 }
 
-// The legacy page called a non-existent `/api/proxy/binance` endpoint for price
-// previews (dead route, silently swallowed by try/catch). Binance's futures
-// ticker is a public, unauthenticated, CORS-enabled endpoint, so we call it
-// directly from the browser instead of reproducing that dead proxy call.
-async function fetchBinancePrice(symbol) {
-  const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${symbol}`);
-  const d = await r.json();
-  return d?.price ? parseFloat(d.price) : null;
-}
+// Terminal-style coin picker (search + list) so the challenge chart and the
+// order form always trade the same pair.
+function PairPicker({ symbol, onChange }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const pickerRef = useRef(null);
 
-function Metrics({ challenge }) {
-  const c = challenge;
-  const target = c.accountSize * (c.profitTargetPct / 100);
-  const maxDD = c.accountSize * (c.maxTotalDrawdownPct / 100);
-  const maxDayDD = c.accountSize * (c.maxDailyDrawdownPct / 100);
+  const matches = useMemo(() => {
+    const q = query.toUpperCase().replace('USDT', '').trim();
+    return FUTURES_UNIVERSE.filter((item) => !q || item.includes(q)).slice(0, 40);
+  }, [query]);
 
-  const profitPct = target > 0 ? Math.min(100, Math.max(0, ((c.totalPnl || 0) / target) * 100)) : 0;
-  const totalDDPct = maxDD > 0 ? Math.min(100, (-(c.totalDrawdown || 0) / maxDD) * 100) : 0;
-  const dailyDDPct = maxDayDD > 0 ? Math.min(100, (-(c.dailyDrawdown || 0) / maxDayDD) * 100) : 0;
+  useEffect(() => {
+    if (!open) return undefined;
+    const close = (e) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('click', close);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('click', close);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
 
-  const pC = profitPct >= 100 ? 'var(--green)' : 'var(--blue)';
-  const tC = totalDDPct > 70 ? 'var(--red)' : totalDDPct > 40 ? 'var(--amber)' : 'var(--text-muted)';
-  const dC = dailyDDPct > 70 ? 'var(--red)' : dailyDDPct > 40 ? 'var(--amber)' : 'var(--text-muted)';
-
-  const endDt = new Date(c.startDate);
-  endDt.setDate(endDt.getDate() + (c.durationDays || 30));
-  const daysLeft = Math.max(0, Math.ceil((endDt - new Date()) / 86400000));
+  const base = String(symbol || '').replace(/USDT$/i, '') || 'BTC';
 
   return (
-    <div className="cd-metrics">
-      <div className="cd-meter">
-        <div className="cd-meter-lbl"><span>Profit Progress</span><span>{fmt2(c.totalPnl || 0)} / ${target.toFixed(0)}</span></div>
-        <div className="cd-bar-bg"><div className="cd-bar-fill" style={{ width: `${profitPct}%`, background: pC }} /></div>
-      </div>
-      <div className="cd-meter">
-        <div className="cd-meter-lbl"><span>Daily Drawdown</span><span>{dailyDDPct.toFixed(1)}% used</span></div>
-        <div className="cd-bar-bg"><div className="cd-bar-fill" style={{ width: `${dailyDDPct}%`, background: dC }} /></div>
-      </div>
-      <div className="cd-meter">
-        <div className="cd-meter-lbl"><span>Total Drawdown</span><span>{totalDDPct.toFixed(1)}% used</span></div>
-        <div className="cd-bar-bg"><div className="cd-bar-fill" style={{ width: `${totalDDPct}%`, background: tC }} /></div>
-      </div>
-      <div className="cd-days-chip">{daysLeft}<small>days left</small></div>
+    <div className="cd-pair" ref={pickerRef}>
+      <button
+        type="button"
+        className="cd-pair-btn"
+        onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); setQuery(''); }}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label="Switch chart and trading coin"
+        title="Switch chart and trading coin"
+      >
+        <CoinIcon symbol={symbol} size={24} />
+        <span className="cd-pair-text">
+          <span className="cd-pair-sym">{base}/USDT</span>
+          <span className="cd-pair-sub">Binance · Perp</span>
+        </span>
+        <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+      </button>
+      {open && (
+        <div className="cd-pair-menu" onClick={(e) => e.stopPropagation()}>
+          <input
+            className="cd-pair-search"
+            placeholder="Search coin…"
+            aria-label="Search coin"
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <div className="cd-pair-list" role="listbox" aria-label="Coins">
+            {matches.map((item) => (
+              <button
+                type="button"
+                key={item}
+                role="option"
+                aria-selected={item === symbol}
+                className={item === symbol ? 'active' : ''}
+                onClick={() => { onChange(item); setOpen(false); setQuery(''); }}
+              >
+                <CoinIcon symbol={item} size={18} />
+                <span>{item.replace('USDT', '')}<small>/USDT</small></span>
+              </button>
+            ))}
+            {!matches.length && <div className="cd-pair-empty">No match</div>}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function TVChart({ symbol }) {
+function TVChart({ symbol, onSymbolChange }) {
   const ready = useExternalScript('https://s3.tradingview.com/tv.js');
   const containerRef = useRef(null);
-  const widgetRef = useRef(null);
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  // Same hook as the Terminal: measures the container and rebuilds the widget
+  // at its exact pixel size, so the chart fills the card on every screen.
+  useTradingViewWidget(containerRef, symbol, {
+    exchange: 'BINANCE',
+    suffix: '.P',
+    interval: '5',
+    theme: isLight ? 'light' : 'dark',
+    hide_side_toolbar: typeof window !== 'undefined' && window.innerWidth < 720,
+    toolbar_bg: isLight ? '#f4f6fa' : '#0b0d12',
+    withdateranges: true,
+    save_image: false,
+    allow_symbol_change: false,
+  });
 
-  useEffect(() => {
-    if (!ready || !window.TradingView) return;
-    if (widgetRef.current) {
-      try { widgetRef.current.remove(); } catch { /* ignore */ }
-    }
-    widgetRef.current = new window.TradingView.widget({
-      container_id: containerRef.current.id,
-      symbol,
-      interval: '5',
-      theme: 'dark',
-      style: '1',
-      hide_side_toolbar: false,
-      allow_symbol_change: true,
-      height: 480,
-      width: '100%',
-      locale: 'en',
-      toolbar_bg: '#0d1117',
-      withdateranges: true,
-      save_image: false,
-    });
-  }, [ready, symbol]);
-
-  return <div className="cd-chart-wrap"><div id="tv-chart" ref={containerRef} /></div>;
-}
-
-function PnlChart({ data }) {
-  const canvasRef = useRef(null);
-  const chartRef = useRef(null);
-
-  useEffect(() => {
-    if (!data) return;
-    const labels = data.map((d) => d.date.slice(5));
-    const vals = data.map((d) => d.pnl);
-    const running = data.map((d) => d.running);
-    const colors = vals.map((v) => (v >= 0 ? 'rgba(0,229,160,0.7)' : 'rgba(255,77,106,0.7)'));
-    const borderC = vals.map((v) => (v >= 0 ? '#00e5a0' : '#ff4d6a'));
-
-    if (chartRef.current) chartRef.current.destroy();
-    chartRef.current = new Chart(canvasRef.current.getContext('2d'), {
-      data: {
-        labels,
-        datasets: [
-          { type: 'bar', label: 'Daily PnL', data: vals, backgroundColor: colors, borderColor: borderC, borderWidth: 1, borderRadius: 3, yAxisID: 'y' },
-          { type: 'line', label: 'Running Total', data: running, borderColor: '#4da8ff', borderWidth: 2, pointRadius: 2, fill: false, tension: 0.3, yAxisID: 'y' },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: { legend: { labels: { color: '#9aa3b5', font: { size: 11 } } } },
-        scales: {
-          x: { ticks: { color: '#8b96a9', font: { size: 10 } }, grid: { color: '#1c2435' } },
-          y: { ticks: { color: '#9aa3b5', font: { size: 10 }, callback: (v) => `$${v.toFixed(0)}` }, grid: { color: '#1c2435' } },
-        },
-      },
-    });
-    return () => chartRef.current?.destroy();
-  }, [data]);
-
-  return <div className="cd-pnl-chart"><canvas ref={canvasRef} /></div>;
-}
-
-function OpenPositionsTab({ trades, priceMap, onClose }) {
-  const [page, setPage] = useState(1);
-  if (!trades.length) return <div className="cd-tbl-empty">No open positions</div>;
-  const slice = trades.slice((page - 1) * PER_PAGE, page * PER_PAGE);
   return (
-    <>
-      <table className="cd-tbl">
-        <thead>
-          <tr><th>Symbol</th><th>Side</th><th>Size</th><th>Entry</th><th>Current</th><th>Unr. PnL</th><th>SL</th><th>TP</th><th /></tr>
-        </thead>
-        <tbody>
-          {slice.map((t) => {
-            const cur = priceMap[t.symbol] || t.entryPrice;
-            const dir = t.side === 'long' ? 1 : -1;
-            const upnl = ((cur - t.entryPrice) / t.entryPrice) * t.quantity * (t.leverage || 1) * dir;
-            return (
-              <tr key={t._id}>
-                <td className="mono">{t.symbol}</td>
-                <td className={`side-${t.side}`}>{t.side.toUpperCase()}</td>
-                <td className="mono">${parseFloat(t.quantity).toFixed(2)}</td>
-                <td className="mono">{parseFloat(t.entryPrice).toFixed(4)}</td>
-                <td className="mono">{cur.toFixed(4)}</td>
-                <td className={`mono ${upnl >= 0 ? 'green' : 'red'}`}>{fmt2(upnl)}</td>
-                <td className="mono">{t.sl ? parseFloat(t.sl).toFixed(4) : '—'}</td>
-                <td className="mono">{t.tp ? parseFloat(t.tp).toFixed(4) : '—'}</td>
-                <td><button className="cd-close-btn" onClick={() => onClose(t._id)}>Close</button></td>
+    <div className="cd-chart-wrap">
+      <div className="cd-chart-bar">
+        <PairPicker symbol={symbol} onChange={onSymbolChange} />
+      </div>
+      <div id="cdTradingViewChart" ref={containerRef} className="cd-tv-chart" />
+      {!ready && <div className="cd-chart-loading"><i className="fa-solid fa-spinner fa-spin" /> Loading chart…</div>}
+    </div>
+  );
+}
+
+
+function SideBadge({ side }) {
+  return <span className={`cd-side-pill ${side}`}>{side === 'long' ? 'LONG' : 'SHORT'}</span>;
+}
+
+function OpenPositionsTab({ trades, pending, priceMap, onClose, onCancel, busyId }) {
+  const [page, setPage] = useState(1);
+  const pages = Math.max(1, Math.ceil(trades.length / PER_PAGE));
+  const safePage = Math.min(page, pages);
+  const slice = trades.slice((safePage - 1) * PER_PAGE, safePage * PER_PAGE);
+
+  if (!trades.length && !pending.length) {
+    return <div className="cd-tbl-empty"><i className="fa-regular fa-folder-open" /> No open positions or pending orders</div>;
+  }
+
+  return (
+    <div className="cd-positions">
+      {trades.length > 0 && (
+        <div className="cd-table-wrap">
+          <table className="cd-tbl">
+            <thead>
+              <tr>
+                <th scope="col">Symbol</th><th scope="col">Side</th><th scope="col">Margin</th><th scope="col">Lev</th><th scope="col">Entry</th><th scope="col">Mark</th><th scope="col">Unr. PnL</th><th scope="col">SL / TP</th><th scope="col"><span className="sr-only">Actions</span></th>
               </tr>
-            );
-          })}
-        </tbody>
-      </table>
-      <Pagination page={page} perPage={PER_PAGE} total={trades.length} onChange={setPage} />
-    </>
+            </thead>
+            <tbody>
+              {slice.map((t) => {
+                const cur = Number(priceMap[t.symbol]) || Number(t.entryPrice) || 0;
+                const dir = t.side === 'long' ? 1 : -1;
+                const entry = Number(t.entryPrice) || 0;
+                const upnl = entry > 0 ? ((cur - entry) / entry) * (Number(t.quantity) || 0) * (Number(t.leverage) || 1) * dir : 0;
+                return (
+                  <tr key={t._id}>
+                    <td className="mono strong">{t.symbol}</td>
+                    <td><SideBadge side={t.side} /></td>
+                    <td className="mono">{fmtMoney(t.quantity, 0)}</td>
+                    <td className="mono">{t.leverage || 1}x</td>
+                    <td className="mono">${fmtPrice(t.entryPrice)}</td>
+                    <td className="mono">${fmtPrice(cur)}</td>
+                    <td className={`mono ${upnl >= 0 ? 'green' : 'red'}`}>{fmtSignedMoney(upnl)}</td>
+                    <td className="mono cd-sl-tp">{t.sl ? `$${fmtPrice(t.sl)}` : '—'} <span>/</span> {t.tp ? `$${fmtPrice(t.tp)}` : '—'}</td>
+                    <td>
+                      <button type="button" className="cd-close-btn" disabled={busyId === t._id} onClick={() => onClose(t._id)}>
+                        {busyId === t._id ? <i className="fa-solid fa-spinner fa-spin" /> : 'Close'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {trades.length > 0 && <Pagination page={safePage} perPage={PER_PAGE} total={trades.length} onChange={setPage} />}
+
+      {pending.length > 0 && (
+        <div className="cd-pending-block">
+          <div className="cd-pending-title"><i className="fa-regular fa-clock" /> Pending Limit Orders</div>
+          <div className="cd-table-wrap">
+            <table className="cd-tbl">
+              <thead>
+                <tr>
+                  <th scope="col">Symbol</th><th scope="col">Side</th><th scope="col">Limit Price</th><th scope="col">Margin</th><th scope="col">Lev</th><th scope="col">SL / TP</th><th scope="col"><span className="sr-only">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                {pending.map((t) => (
+                  <tr key={t._id}>
+                    <td className="mono strong">{t.symbol}</td>
+                    <td><SideBadge side={t.side} /></td>
+                    <td className="mono">${fmtPrice(t.limitPrice ?? t.entryPrice)}</td>
+                    <td className="mono">{fmtMoney(t.quantity, 0)}</td>
+                    <td className="mono">{t.leverage || 1}x</td>
+                    <td className="mono cd-sl-tp">{t.sl ? `$${fmtPrice(t.sl)}` : '—'} <span>/</span> {t.tp ? `$${fmtPrice(t.tp)}` : '—'}</td>
+                    <td>
+                      <button type="button" className="cd-cancel-btn" disabled={busyId === t._id} onClick={() => onCancel(t._id)}>
+                        {busyId === t._id ? <i className="fa-solid fa-spinner fa-spin" /> : 'Cancel'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="cd-pending-hint">Limit orders fill automatically when the market reaches the limit price.</div>
+        </div>
+      )}
+    </div>
   );
 }
 
 function HistoryTab({ trades }) {
   const [page, setPage] = useState(1);
-  if (!trades.length) return <div className="cd-tbl-empty">No closed trades yet</div>;
-  const slice = trades.slice((page - 1) * PER_PAGE, page * PER_PAGE);
+  if (!trades.length) return <div className="cd-tbl-empty"><i className="fa-regular fa-clock" /> No closed trades yet</div>;
+  const pages = Math.max(1, Math.ceil(trades.length / PER_PAGE));
+  const safePage = Math.min(page, pages);
+  const slice = trades.slice((safePage - 1) * PER_PAGE, safePage * PER_PAGE);
+
   return (
     <>
-      <table className="cd-tbl">
-        <thead>
-          <tr><th>Date</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Exit</th><th>PnL</th><th>RR</th><th>Result</th></tr>
-        </thead>
-        <tbody>
-          {slice.map((t) => {
-            const pnl = parseFloat(t.pnl) || 0;
-            const dt = t.closedAt ? new Date(t.closedAt).toLocaleDateString() : '—';
-            return (
-              <tr key={t._id}>
-                <td>{dt}</td>
-                <td className="mono">{t.symbol}</td>
-                <td className={`side-${t.side}`}>{t.side.toUpperCase()}</td>
-                <td className="mono">{parseFloat(t.entryPrice).toFixed(4)}</td>
-                <td className="mono">{t.exitPrice ? parseFloat(t.exitPrice).toFixed(4) : '—'}</td>
-                <td className={`mono ${pnl >= 0 ? 'green' : 'red'}`}>{fmt2(pnl)}</td>
-                <td className="mono">{t.rrAchieved ? `${t.rrAchieved}:1` : '—'}</td>
-                <td>{pnl >= 0 ? <span className="cd-win-badge">WIN</span> : <span className="cd-loss-badge">LOSS</span>}</td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-      <Pagination page={page} perPage={PER_PAGE} total={trades.length} onChange={setPage} />
+      <div className="cd-table-wrap">
+        <table className="cd-tbl">
+          <thead>
+            <tr><th scope="col">Closed</th><th scope="col">Symbol</th><th scope="col">Side</th><th scope="col">Margin</th><th scope="col">Entry</th><th scope="col">Exit</th><th scope="col">PnL</th><th scope="col">R</th><th scope="col">Result</th></tr>
+          </thead>
+          <tbody>
+            {slice.map((t) => {
+              const pnl = Number(t.pnl) || 0;
+              const rr = t.rrAchieved == null ? null : Number(t.rrAchieved);
+              const dt = t.closedAt
+                ? new Date(t.closedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                : '—';
+              return (
+                <tr key={t._id}>
+                  <td className="mono cd-date-cell">{dt}</td>
+                  <td className="mono strong">{t.symbol}</td>
+                  <td><SideBadge side={t.side} /></td>
+                  <td className="mono">{fmtMoney(t.quantity, 0)} <span className="cd-muted">· {t.leverage || 1}x</span></td>
+                  <td className="mono">${fmtPrice(t.entryPrice)}</td>
+                  <td className="mono">{t.exitPrice ? `$${fmtPrice(t.exitPrice)}` : '—'}</td>
+                  <td className={`mono ${pnl >= 0 ? 'green' : 'red'}`}>{fmtSignedMoney(pnl)}</td>
+                  <td className={`mono ${rr == null ? '' : rr >= 0 ? 'green' : 'red'}`}>
+                    {rr != null && Number.isFinite(rr) ? `${rr >= 0 ? '+' : ''}${rr.toFixed(2)}R` : '—'}
+                  </td>
+                  <td>
+                    {pnl > 0 && <span className="cd-win-badge">WIN</span>}
+                    {pnl < 0 && <span className="cd-loss-badge">LOSS</span>}
+                    {pnl === 0 && <span className="cd-be-badge">BE</span>}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <Pagination page={safePage} perPage={PER_PAGE} total={trades.length} onChange={setPage} />
     </>
   );
 }
 
-function OrderForm({ challengeId, onPlaced, onSymbolChange }) {
-  const [symbol, setSymbol] = useState('BTCUSDT');
+function OrderForm({ challengeId, canTrade, symbol, onPlaced, onSymbolChange, onMobileBack }) {
   const [side, setSide] = useState('long');
   const [orderType, setOrderType] = useState('market');
+  const [limitPrice, setLimitPrice] = useState('');
   const [qty, setQty] = useState('');
   const [leverage, setLeverage] = useState(1);
   const [sl, setSl] = useState('');
   const [tp, setTp] = useState('');
   const [previewPrice, setPreviewPrice] = useState(null);
+  const [priceLoading, setPriceLoading] = useState(false);
+  const [priceError, setPriceError] = useState('');
   const [placing, setPlacing] = useState(false);
   const [msg, setMsg] = useState(null);
+  const priceSeqRef = useRef(0);
 
-  // Debounced price preview whenever the symbol changes.
   useEffect(() => {
     const sym = symbol.trim().toUpperCase();
-    if (sym.length < 3) return;
-    const id = setTimeout(() => {
-      fetchBinancePrice(sym).then((p) => { if (p) setPreviewPrice(p); }).catch(() => {});
-      onSymbolChange?.(sym);
-    }, 600);
-    return () => clearTimeout(id);
-  }, [symbol, onSymbolChange]);
+    if (!SYMBOL_RE.test(sym)) {
+      setPreviewPrice(null);
+      setPriceError(symbol.trim() ? 'Enter a valid symbol (e.g. BTCUSDT).' : '');
+      setPriceLoading(false);
+      return undefined;
+    }
+    const seq = ++priceSeqRef.current;
+    setPriceLoading(true);
+    setPriceError('');
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const price = await fetchQuote(sym);
+        if (cancelled || seq !== priceSeqRef.current) return;
+        setPreviewPrice(price);
+        setPriceError('');
+      } catch (e) {
+        if (cancelled || seq !== priceSeqRef.current) return;
+        setPreviewPrice(null);
+        setPriceError(e.message || 'Could not fetch market price.');
+      } finally {
+        if (!cancelled && seq === priceSeqRef.current) setPriceLoading(false);
+      }
+    }, 450);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [symbol]);
 
   useEffect(() => {
-    if (msg === null) return;
-    const id = setTimeout(() => setMsg(null), 4000);
+    if (msg === null) return undefined;
+    const id = setTimeout(() => setMsg(null), 5000);
     return () => clearTimeout(id);
   }, [msg]);
 
-  const slNum = parseFloat(sl);
-  const tpNum = parseFloat(tp);
-  let rrText = previewPrice ? '—' : 'fetching price…';
-  let rrColor = 'var(--text-muted)';
-  if (slNum && tpNum && previewPrice) {
-    const slDist = Math.abs(previewPrice - slNum);
-    const tpDist = Math.abs(tpNum - previewPrice);
-    if (slDist > 0) {
-      const rr = (tpDist / slDist).toFixed(2);
-      rrText = `${rr}:1  (entry ≈ $${previewPrice.toFixed(4)})`;
-      rrColor = parseFloat(rr) >= 1 ? 'var(--green)' : 'var(--amber)';
+  const qtyNum = Number(qty);
+  const slNum = Number(sl);
+  const tpNum = Number(tp);
+  const limitNum = Number(limitPrice);
+  const entry = orderType === 'limit' ? limitNum : previewPrice;
+
+  const validation = useMemo(() => {
+    if (!canTrade) return 'This challenge is no longer active.';
+    if (!SYMBOL_RE.test(symbol.trim().toUpperCase())) return 'Enter a valid futures symbol.';
+    if (priceLoading) return 'Fetching market price…';
+    if (priceError) return priceError;
+    if (orderType === 'limit') {
+      if (!Number.isFinite(limitNum) || limitNum <= 0) return 'Enter a valid limit price.';
+      if (previewPrice && side === 'long' && limitNum > previewPrice) return `Long limit must be at or below market ($${fmtPrice(previewPrice)}).`;
+      if (previewPrice && side === 'short' && limitNum < previewPrice) return `Short limit must be at or above market ($${fmtPrice(previewPrice)}).`;
+    } else if (!Number.isFinite(previewPrice) || previewPrice <= 0) {
+      return 'Waiting for market price.';
+    }
+    if (!Number.isFinite(qtyNum) || qtyNum <= 0) return 'Enter a quantity greater than 0.';
+    if (!Number.isFinite(slNum) || slNum <= 0) return 'Enter a stop loss.';
+    if (!Number.isFinite(tpNum) || tpNum <= 0) return 'Enter a take profit.';
+    if (entry && Number.isFinite(entry)) {
+      if (side === 'long' && !(slNum < entry)) return 'Stop loss must be below entry for a long.';
+      if (side === 'short' && !(slNum > entry)) return 'Stop loss must be above entry for a short.';
+      if (side === 'long' && !(tpNum > entry)) return 'Take profit must be above entry for a long.';
+      if (side === 'short' && !(tpNum < entry)) return 'Take profit must be below entry for a short.';
+    }
+    return '';
+  }, [canTrade, symbol, priceLoading, priceError, orderType, limitNum, previewPrice, side, qtyNum, slNum, tpNum, entry]);
+
+  let riskReward = null;
+  let riskUsd = null;
+  let rewardUsd = null;
+  if (entry && Number.isFinite(entry) && Number.isFinite(slNum) && Number.isFinite(tpNum) && Number.isFinite(qtyNum)) {
+    const riskDist = Math.abs(entry - slNum);
+    const rewardDist = Math.abs(tpNum - entry);
+    if (riskDist > 0 && rewardDist > 0) {
+      riskReward = rewardDist / riskDist;
+      if (Number.isFinite(qtyNum) && qtyNum > 0) {
+        riskUsd = (riskDist / entry) * qtyNum * leverage;
+        rewardUsd = (rewardDist / entry) * qtyNum * leverage;
+      }
     }
   }
 
-  async function handlePlace() {
-    const sym = symbol.trim().toUpperCase();
-    const qtyNum = parseFloat(qty);
-    if (!sym) return setMsg({ text: '✗ Symbol required', color: 'var(--red)' });
-    if (!qtyNum || qtyNum < 1) return setMsg({ text: '✗ Quantity required', color: 'var(--red)' });
-    if (!slNum) return setMsg({ text: '✗ Stop loss required', color: 'var(--red)' });
-    if (!tpNum) return setMsg({ text: '✗ Take profit required', color: 'var(--red)' });
+  function switchOrderType(next) {
+    setOrderType(next);
+    setMsg(null);
+    if (next === 'limit' && !limitPrice && previewPrice) setLimitPrice(String(previewPrice));
+  }
 
+  function applyPriceToLimit() {
+    if (previewPrice) setLimitPrice(String(previewPrice));
+  }
+
+  async function handlePlace() {
+    if (validation) {
+      setMsg({ ok: false, text: validation });
+      return;
+    }
     setPlacing(true);
+    setMsg(null);
     try {
       const d = await api.post(`/api/challenge/${challengeId}/trade/place`, {
-        symbol: sym, side, orderType, quantity: qtyNum, leverage, sl: slNum, tp: tpNum,
+        symbol: symbol.trim().toUpperCase(),
+        side,
+        orderType,
+        limitPrice: orderType === 'limit' ? limitNum : undefined,
+        quantity: qtyNum,
+        leverage,
+        sl: slNum,
+        tp: tpNum,
       });
-      setMsg({ text: `✓ Trade placed @ $${parseFloat(d.trade.entryPrice).toFixed(4)}`, color: 'var(--green)' });
-      setQty(''); setSl(''); setTp('');
-      await onPlaced();
+      const isPending = d.trade?.status === 'pending';
+      setMsg({
+        ok: true,
+        text: isPending
+          ? `Limit order placed at $${fmtPrice(d.trade.limitPrice)}`
+          : `Trade placed at $${fmtPrice(d.trade.entryPrice)}`,
+      });
+      setQty('');
+      setSl('');
+      setTp('');
+      if (orderType === 'limit') setLimitPrice('');
+      await onPlaced?.();
     } catch (e) {
-      setMsg({ text: `✗ ${e.message}`, color: 'var(--red)' });
+      setMsg({ ok: false, text: e.message || 'Could not place trade.' });
     } finally {
       setPlacing(false);
     }
   }
 
+  if (!canTrade) {
+    return (
+      <aside className="cd-sidebar cd-sidebar-ended">
+        <div className="cd-mobile-trade-head">
+          <button type="button" className="cd-mobile-back" onClick={onMobileBack}>
+            <i className="fa-solid fa-chevron-left" aria-hidden="true" /> Chart
+          </button>
+          <strong>Place Trade</strong>
+          <span className="cd-mobile-trade-pair">{String(symbol || '').replace('USDT', '')}/USDT</span>
+        </div>
+        <div className="cd-sidebar-title">Place Trade</div>
+        <div className="cd-ended-box">
+          <i className="fa-solid fa-lock" />
+          <strong>Challenge trading locked</strong>
+          <span>This challenge has ended. You can still review positions and history, and close any open positions.</span>
+        </div>
+      </aside>
+    );
+  }
+
   return (
-    <div className="cd-sidebar">
-      <div className="cd-sidebar-title">Place Trade</div>
+    <aside className="cd-sidebar">
+      <div className="cd-mobile-trade-head">
+        <button type="button" className="cd-mobile-back" onClick={onMobileBack}>
+          <i className="fa-solid fa-chevron-left" aria-hidden="true" /> Chart
+        </button>
+        <strong>Place Trade</strong>
+        <span className="cd-mobile-trade-pair">{String(symbol || '').replace('USDT', '')}/USDT</span>
+      </div>
+      <div className="cd-sidebar-title"><i className="fa-solid fa-bolt" /> Place Trade</div>
 
       <div className="cd-field">
-        <label>Symbol</label>
-        <input type="text" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} />
+        <label htmlFor="cd-symbol">Symbol</label>
+        <div className="cd-symbol-row">
+          <input
+            id="cd-symbol"
+            type="text"
+            value={symbol}
+            spellCheck="false"
+            autoComplete="off"
+            placeholder="BTCUSDT"
+            onChange={(e) => onSymbolChange?.(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+          />
+          <div className="cd-price-chip">
+            {priceLoading ? <i className="fa-solid fa-spinner fa-spin" /> : previewPrice ? `$${fmtPrice(previewPrice)}` : '—'}
+          </div>
+        </div>
+        {priceError && <div className="cd-field-err">{priceError}</div>}
       </div>
 
       <div className="cd-side-btns">
-        <button className={`cd-long-btn${side === 'long' ? ' active' : ''}`} onClick={() => setSide('long')}>▲ LONG</button>
-        <button className={`cd-short-btn${side === 'short' ? ' active' : ''}`} onClick={() => setSide('short')}>▼ SHORT</button>
+        <button type="button" aria-pressed={side === 'long'} className={`cd-long-btn${side === 'long' ? ' active' : ''}`} onClick={() => { setSide('long'); setMsg(null); }}>
+          <i className="fa-solid fa-arrow-trend-up" /> LONG
+        </button>
+        <button type="button" aria-pressed={side === 'short'} className={`cd-short-btn${side === 'short' ? ' active' : ''}`} onClick={() => { setSide('short'); setMsg(null); }}>
+          <i className="fa-solid fa-arrow-trend-down" /> SHORT
+        </button>
       </div>
 
       <div className="cd-type-row">
-        <button className={`cd-type-btn${orderType === 'market' ? ' active' : ''}`} onClick={() => setOrderType('market')}>Market</button>
-        <button className={`cd-type-btn${orderType === 'limit' ? ' active' : ''}`} onClick={() => setOrderType('limit')}>Limit</button>
+        <button type="button" aria-pressed={orderType === 'market'} className={`cd-type-btn${orderType === 'market' ? ' active' : ''}`} onClick={() => switchOrderType('market')}>Market</button>
+        <button type="button" aria-pressed={orderType === 'limit'} className={`cd-type-btn${orderType === 'limit' ? ' active' : ''}`} onClick={() => switchOrderType('limit')}>Limit</button>
+      </div>
+
+      {orderType === 'limit' && (
+        <div className="cd-field">
+          <label htmlFor="cd-limit">Limit Price</label>
+          <div className="cd-symbol-row">
+            <input id="cd-limit" type="number" min="0" step="any" placeholder="0.00" value={limitPrice} onChange={(e) => setLimitPrice(e.target.value)} />
+            <button type="button" className="cd-use-market" onClick={applyPriceToLimit}>Market</button>
+          </div>
+        </div>
+      )}
+
+      <div className="cd-field">
+        <label htmlFor="cd-qty">Quantity (USDT margin)</label>
+        <input id="cd-qty" type="number" placeholder="100" min="1" step="any" value={qty} onChange={(e) => setQty(e.target.value)} />
       </div>
 
       <div className="cd-field">
-        <label>Quantity (USDT)</label>
-        <input type="number" placeholder="100" min="1" value={qty} onChange={(e) => setQty(e.target.value)} />
-      </div>
-
-      <div className="cd-field">
-        <label>Leverage — <span>{leverage}</span>x</label>
+        <label htmlFor="cd-lev">Leverage — <span className="cd-lev-val">{leverage}x</span></label>
         <div className="cd-lev-row">
-          <input type="range" min="1" max="125" value={leverage} onChange={(e) => setLeverage(parseInt(e.target.value, 10))} />
+          <input id="cd-lev" type="range" min="1" max="125" step="1" aria-label={`Leverage ${leverage}x`} value={leverage} onChange={(e) => setLeverage(Number(e.target.value))} />
+          <span className="cd-lev-badge">{leverage}x</span>
         </div>
       </div>
 
-      <div className="cd-field">
-        <label>Stop Loss</label>
-        <input type="number" placeholder="0.00" step="any" value={sl} onChange={(e) => setSl(e.target.value)} />
+      <div className="cd-two-fields">
+        <div className="cd-field">
+          <label htmlFor="cd-sl">Stop Loss</label>
+          <input id="cd-sl" type="number" placeholder="0.00" step="any" value={sl} onChange={(e) => setSl(e.target.value)} />
+        </div>
+        <div className="cd-field">
+          <label htmlFor="cd-tp">Take Profit</label>
+          <input id="cd-tp" type="number" placeholder="0.00" step="any" value={tp} onChange={(e) => setTp(e.target.value)} />
+        </div>
       </div>
 
-      <div className="cd-field">
-        <label>Take Profit</label>
-        <input type="number" placeholder="0.00" step="any" value={tp} onChange={(e) => setTp(e.target.value)} />
+      <div className="cd-rr-box">
+        <div className="cd-rr-row">
+          <span>Risk : Reward</span>
+          <strong className={riskReward == null ? '' : riskReward >= 1 ? 'good' : 'warn'}>
+            {riskReward == null ? '—' : `${riskReward.toFixed(2)} : 1`}
+          </strong>
+        </div>
+        {riskReward != null && riskUsd != null && rewardUsd != null && (
+          <div className="cd-rr-sub">
+            <span>Risk {fmtMoney(riskUsd, 2)}</span>
+            <span>Reward {fmtMoney(rewardUsd, 2)}</span>
+          </div>
+        )}
       </div>
 
-      <div className="cd-field">
-        <label>Risk:Reward</label>
-        <div className="cd-rr-display" style={{ color: rrColor }}>{rrText}</div>
-      </div>
+      {validation && (qty || sl || tp || orderType === 'limit') && !msg?.ok && (
+        <div className="cd-validation-hint"><i className="fa-solid fa-circle-info" /> {validation}</div>
+      )}
 
-      <button className={`cd-place-btn ${side}`} disabled={placing} onClick={handlePlace}>
-        {side === 'long' ? '▲ Place Long' : '▼ Place Short'}
+      <button type="button" className={`cd-place-btn ${side}`} disabled={placing || Boolean(validation)} onClick={handlePlace}>
+        {placing
+          ? <><i className="fa-solid fa-spinner fa-spin" /> Placing…</>
+          : <>{side === 'long' ? <i className="fa-solid fa-arrow-trend-up" /> : <i className="fa-solid fa-arrow-trend-down" />} Place {orderType === 'limit' ? 'Limit' : ''} {side === 'long' ? 'Long' : 'Short'}</>}
       </button>
-      {msg && <div className="cd-place-msg" style={{ color: msg.color }}>{msg.text}</div>}
-    </div>
+      {msg && (
+        <div className={`cd-place-msg ${msg.ok ? 'ok' : 'err'}`} role="status">
+          <i className={`fa-solid ${msg.ok ? 'fa-circle-check' : 'fa-circle-exclamation'}`} /> {msg.text}
+        </div>
+      )}
+    </aside>
   );
 }
 
@@ -334,121 +562,299 @@ export default function ChallengeDetail() {
   const { confirm, alert: notify } = useConfirm();
   const [challenge, setChallenge] = useState(null);
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState('open');
   const [openTrades, setOpenTrades] = useState([]);
-  const [openPriceMap, setOpenPriceMap] = useState({});
+  const [pendingTrades, setPendingTrades] = useState([]);
+  const [priceMap, setPriceMap] = useState({});
   const [historyTrades, setHistoryTrades] = useState([]);
   const [dailyPnl, setDailyPnl] = useState(null);
+  const [dailyLoading, setDailyLoading] = useState(false);
+  const [dailyError, setDailyError] = useState('');
+  // One pair drives both the chart and the order ticket. The chart only
+  // follows a complete valid symbol (not every keystroke in the ticket input).
+  const [symbol, setSymbol] = useState('BTCUSDT');
   const [chartSymbol, setChartSymbol] = useState('BTCUSDT');
+  const handleSymbolChange = useCallback((next) => {
+    const clean = String(next || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    setSymbol(clean);
+    if (SYMBOL_RE.test(clean)) setChartSymbol(clean);
+  }, []);
+  const [busyTradeId, setBusyTradeId] = useState('');
+  // Phones: chart page and order ticket page are separate (like the Terminal).
+  const [mobileTradeOpen, setMobileTradeOpen] = useState(false);
+
+  // Go to chart opens at the top of the workspace, whichever page we came from.
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  const loadChallenge = useCallback(async () => {
+    const d = await api.get(`/api/challenge/${id}`);
+    if (!d.ok) throw new Error(d.error || 'Failed to load challenge');
+    setChallenge(d.challenge);
+    return d.challenge;
+  }, [id]);
 
   const loadTrades = useCallback(async () => {
     const d = await api.get(`/api/challenge/${id}/trades`);
     if (!d.ok) return;
-    setOpenTrades(d.trades.filter((t) => t.status === 'open'));
-    setHistoryTrades(d.trades.filter((t) => t.status === 'closed'));
+    setHistoryTrades((d.trades || []).filter((t) => t.status === 'closed'));
   }, [id]);
 
-  const refreshOpenPositions = useCallback(async () => {
-    const d = await api.get(`/api/challenge/${id}/trades/open`);
-    if (!d.ok) return;
-    setOpenTrades(d.trades);
-    const symbols = [...new Set(d.trades.map((t) => t.symbol))];
-    const priceMap = {};
-    await Promise.all(symbols.map(async (sym) => {
-      const p = await fetchBinancePrice(sym).catch(() => null);
-      if (p) priceMap[sym] = p;
-    }));
-    setOpenPriceMap(priceMap);
+  const refreshOpenPositions = useCallback(async ({ silent = false } = {}) => {
+    try {
+      const d = await api.get(`/api/challenge/${id}/trades/open`);
+      if (!d.ok) return;
+      setOpenTrades(d.trades || []);
+      setPendingTrades(d.pending || []);
+      setPriceMap(d.prices || {});
+    } catch (e) {
+      if (!silent) throw e;
+    }
   }, [id]);
 
   const loadDailyPnl = useCallback(async () => {
-    const d = await api.get(`/api/challenge/${id}/daily-pnl`);
-    if (d.ok) setDailyPnl(d.data);
+    setDailyLoading(true);
+    setDailyError('');
+    try {
+      const d = await api.get(`/api/challenge/${id}/daily-pnl`);
+      if (!d.ok) throw new Error(d.error || 'Failed to load daily P&L');
+      setDailyPnl(d.data || []);
+    } catch (e) {
+      setDailyError(e.message || 'Failed to load daily P&L.');
+    } finally {
+      setDailyLoading(false);
+    }
   }, [id]);
 
   useEffect(() => {
-    let poller;
+    let cancelled = false;
+    let openTimer;
+    let challengeTimer;
+    setChallenge(null);
+    setError('');
+    setLoading(true);
+    setTab('open');
+    setMobileTradeOpen(false);
+    setOpenTrades([]);
+    setPendingTrades([]);
+    setHistoryTrades([]);
+    setPriceMap({});
+    setDailyPnl(null);
+    setDailyError('');
+
     (async () => {
       try {
-        const d = await api.get(`/api/challenge/${id}`);
-        if (!d.ok) throw new Error(d.error || 'Failed to load');
-        setChallenge(d.challenge);
-        await loadTrades();
-        poller = setInterval(refreshOpenPositions, 10000);
+        await loadChallenge();
       } catch (e) {
-        setError(e.message);
+        if (!cancelled) {
+          setError(e.message || 'Failed to load challenge.');
+          setLoading(false);
+        }
+        return;
       }
+      if (cancelled) return;
+      await Promise.all([
+        loadTrades().catch(() => {}),
+        refreshOpenPositions({ silent: true }).catch(() => {}),
+      ]);
+      if (!cancelled) setLoading(false);
     })();
-    return () => clearInterval(poller);
-  }, [id, loadTrades, refreshOpenPositions]);
+
+    openTimer = setInterval(() => {
+      if (!cancelled) refreshOpenPositions({ silent: true }).catch(() => {});
+    }, 10000);
+    challengeTimer = setInterval(() => {
+      if (!cancelled) loadChallenge().catch(() => {});
+    }, 60000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(openTimer);
+      clearInterval(challengeTimer);
+    };
+  }, [id, loadChallenge, loadTrades, refreshOpenPositions]);
+
+  function openMobileTrade() {
+    setMobileTradeOpen(true);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function closeMobileTrade() {
+    setMobileTradeOpen(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
 
   function switchTab(next) {
     setTab(next);
     if (next === 'pnl') loadDailyPnl();
-    if (next === 'open') refreshOpenPositions();
-    if (next === 'history') loadTrades();
+    if (next === 'open') refreshOpenPositions({ silent: true }).catch(() => {});
+    if (next === 'history') loadTrades().catch(() => {});
   }
 
   async function handleClose(tradeId) {
     const ok = await confirm({
       title: 'Close this position?',
-      message: 'The position is closed at the current market price and added to your history.',
+      message: 'The position will be closed at the current market price and moved to trade history.',
       confirmLabel: 'Close position',
       tone: 'danger',
     });
     if (!ok) return;
+    setBusyTradeId(tradeId);
     try {
       const d = await api.post(`/api/challenge/${id}/trade/close`, { tradeId });
       if (!d.ok) throw new Error(d.error || 'Close failed');
-      if (d.metrics) setChallenge((c) => ({ ...c, ...d.metrics }));
-      await loadTrades();
-      loadDailyPnl();
+      if (d.challenge) setChallenge(d.challenge);
+      else if (d.metrics) setChallenge((c) => (c ? { ...c, ...d.metrics } : c));
+      await Promise.all([
+        loadTrades().catch(() => {}),
+        refreshOpenPositions({ silent: true }).catch(() => {}),
+        loadDailyPnl().catch(() => {}),
+      ]);
     } catch (e) {
-      notify({ title: 'Could not close the position', message: e.message });
+      notify({ title: 'Could not close the position', message: e.message || 'Close failed' });
+    } finally {
+      setBusyTradeId('');
     }
   }
 
-  if (error) return <div className="cd-loading"><span style={{ color: 'var(--red)' }}>Failed to load: {error}</span></div>;
-  if (!challenge) return <div className="cd-loading">Loading challenge…</div>;
+  async function handleCancel(tradeId) {
+    const ok = await confirm({
+      title: 'Cancel this limit order?',
+      message: 'The pending order will be removed and will not be filled.',
+      confirmLabel: 'Cancel order',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setBusyTradeId(tradeId);
+    try {
+      const d = await api.post(`/api/challenge/${id}/trade/cancel`, { tradeId });
+      if (!d.ok) throw new Error(d.error || 'Cancel failed');
+      await refreshOpenPositions({ silent: true });
+    } catch (e) {
+      notify({ title: 'Could not cancel the order', message: e.message || 'Cancel failed' });
+    } finally {
+      setBusyTradeId('');
+    }
+  }
 
-  const dispStatus = computeDisplayStatus(challenge);
+  async function handlePlaced() {
+    await Promise.all([
+      refreshOpenPositions({ silent: true }).catch(() => {}),
+      loadTrades().catch(() => {}),
+    ]);
+    setTab('open');
+  }
+
+  if (loading) {
+    return (
+      <div className="cd-page">
+        <div className="cd-loading"><i className="fa-solid fa-spinner fa-spin" /> Loading challenge…</div>
+      </div>
+    );
+  }
+
+  if (error || !challenge) {
+    return (
+      <div className="cd-page">
+        <div className="cd-error-card">
+          <i className="fa-solid fa-triangle-exclamation" />
+          <strong>Could not load this challenge</strong>
+          <span>{error || 'Challenge not found.'}</span>
+          <div className="cd-error-actions">
+            <Link className="cd-back" to="/challenge"><i className="fa-solid fa-arrow-left" /> Back to Challenges</Link>
+            <button type="button" className="cd-retry-btn" onClick={() => { window.location.reload(); }}><i className="fa-solid fa-rotate" /> Retry</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const status = challengeStatus(challenge);
+  const statusMeta = STATUS_META[status] || STATUS_META['on-track'];
+  const canTrade = challenge.status === 'active' && !isChallengeExpired(challenge);
 
   return (
-    <div className="cd-page">
-      <div className="cd-toprow">
-        <Link className="cd-back" to="/challenge">← Challenges</Link>
-        <div className="cd-title">{challenge.title} — ${(challenge.accountSize || 0).toLocaleString()}</div>
-        <span className={`cd-badge ${dispStatus === 'active' ? 'active' : dispStatus}`}>{BADGE_LABELS[dispStatus] || dispStatus.toUpperCase()}</span>
+    <div className={`cd-page${mobileTradeOpen ? ' mobile-trade-open' : ''}`}>
+      <div className="cd-topbar">
+        <Link className="cd-back" to={`/challenge/${challenge._id}`}><i className="fa-solid fa-arrow-left" aria-hidden="true" /> Summary</Link>
+        <div className="cd-topbar-title">
+          <strong>{challenge.title || 'Challenge'}</strong>
+          <span>{fmtMoney(challenge.accountSize)} · {Number(challenge.profitTargetPct) || 0}% target</span>
+        </div>
+        <span className={`cd-badge ${status}`}>
+          <i className={`fa-solid ${statusMeta.icon}`} aria-hidden="true" /> {statusMeta.label}
+        </span>
       </div>
-
-      <Metrics challenge={challenge} />
 
       <div className="cd-layout">
         <div className="cd-left">
-          <TVChart symbol={chartSymbol} />
+          <TVChart symbol={chartSymbol} onSymbolChange={handleSymbolChange} />
 
-          <div className="cd-tabs">
-            <button className={`cd-tab${tab === 'open' ? ' active' : ''}`} onClick={() => switchTab('open')}>Open Positions</button>
-            <button className={`cd-tab${tab === 'history' ? ' active' : ''}`} onClick={() => switchTab('history')}>Trade History</button>
-            <button className={`cd-tab${tab === 'pnl' ? ' active' : ''}`} onClick={() => switchTab('pnl')}>Daily PnL</button>
+          <div className="cd-tabs" role="tablist" aria-label="Challenge positions and history">
+            <button type="button" role="tab" aria-selected={tab === 'open'} className={`cd-tab${tab === 'open' ? ' active' : ''}`} onClick={() => switchTab('open')}>
+              Open Positions {openTrades.length + pendingTrades.length > 0 && <span className="cd-tab-count">{openTrades.length + pendingTrades.length}</span>}
+            </button>
+            <button type="button" role="tab" aria-selected={tab === 'history'} className={`cd-tab${tab === 'history' ? ' active' : ''}`} onClick={() => switchTab('history')}>
+              Trade History {historyTrades.length > 0 && <span className="cd-tab-count">{historyTrades.length}</span>}
+            </button>
+            <button type="button" role="tab" aria-selected={tab === 'pnl'} className={`cd-tab${tab === 'pnl' ? ' active' : ''}`} onClick={() => switchTab('pnl')}>
+              Daily PnL
+            </button>
           </div>
 
-          <div className={`cd-tab-content${tab === 'open' ? ' active' : ''}`}>
-            {tab === 'open' && <OpenPositionsTab trades={openTrades} priceMap={openPriceMap} onClose={handleClose} />}
-          </div>
-          <div className={`cd-tab-content${tab === 'history' ? ' active' : ''}`}>
+          <div className="cd-tab-content">
+            {tab === 'open' && (
+              <OpenPositionsTab
+                trades={openTrades}
+                pending={pendingTrades}
+                priceMap={priceMap}
+                onClose={handleClose}
+                onCancel={handleCancel}
+                busyId={busyTradeId}
+              />
+            )}
             {tab === 'history' && <HistoryTab trades={historyTrades} />}
-          </div>
-          <div className={`cd-tab-content${tab === 'pnl' ? ' active' : ''}`}>
-            {tab === 'pnl' && <PnlChart data={dailyPnl} />}
+            {tab === 'pnl' && (
+              dailyLoading && dailyPnl === null ? (
+                <div className="cd-tbl-empty"><i className="fa-solid fa-spinner fa-spin" /> Loading daily P&L…</div>
+              ) : dailyError ? (
+                <div className="cd-tbl-empty cd-error-text">
+                  <i className="fa-solid fa-triangle-exclamation" /> {dailyError}
+                  <button type="button" className="cd-retry-btn" onClick={loadDailyPnl}>Retry</button>
+                </div>
+              ) : !dailyPnl || !dailyPnl.length ? (
+                <div className="cd-tbl-empty"><i className="fa-regular fa-chart-bar" /> No daily P&L yet</div>
+              ) : (
+                <>
+                  <div className="cd-pnl-summary">
+                    <span>Total P&L <strong className={Number(challenge.totalPnl) >= 0 ? 'green' : 'red'}>{fmtSignedMoney(challenge.totalPnl)}</strong></span>
+                    <span>Best day <strong className="green">{fmtSignedMoney(Math.max(0, ...dailyPnl.map((d) => d.pnl)))}</strong></span>
+                    <span>Worst day <strong className="red">{fmtSignedMoney(Math.min(0, ...dailyPnl.map((d) => d.pnl)))}</strong></span>
+                  </div>
+                  <PnlChart data={dailyPnl} />
+                </>
+              )
+            )}
           </div>
         </div>
 
         <OrderForm
           challengeId={id}
-          onPlaced={async () => { await loadTrades(); setTab('open'); await refreshOpenPositions(); }}
-          onSymbolChange={setChartSymbol}
+          canTrade={canTrade}
+          symbol={symbol}
+          onPlaced={handlePlaced}
+          onSymbolChange={handleSymbolChange}
+          onMobileBack={closeMobileTrade}
         />
+      </div>
+
+      {/* Phones only: opens the separate order ticket page. */}
+      <div className="cd-mobile-tradebar">
+        <button type="button" className="cd-mobile-tradebtn primary" onClick={openMobileTrade}>
+          <i className="fa-solid fa-right-left" aria-hidden="true" /> Trade
+        </button>
       </div>
     </div>
   );

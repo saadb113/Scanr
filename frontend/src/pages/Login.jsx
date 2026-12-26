@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+﻿import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { getDeviceFingerprint } from '../utils/fingerprint';
@@ -50,7 +50,7 @@ export default function Login() {
     <div className="auth-shell">
       <div className="auth-visual">
         <div className="auth-visual-content">
-          <div className="brand">Scanr<span className="brand-dot">.</span></div>
+          <div className="brand brand-lockup">Scanr<i className="brand-dot" aria-hidden="true" /></div>
           <h2>Everything your trading desk needs, in one login.</h2>
           <p>Scanner, AI analysis, strategy automation and a live terminal — all synced to one account.</p>
           <div className="auth-stat-list">
@@ -71,7 +71,7 @@ export default function Login() {
       </div>
       <div className="auth-form-side">
         <div className="auth-card">
-          <div className="brand">Scanr<span className="brand-dot">.</span></div>
+          <div className="brand brand-lockup">Scanr<i className="brand-dot" aria-hidden="true" /></div>
 
           {kicked && (
             <div className="auth-banner warn">

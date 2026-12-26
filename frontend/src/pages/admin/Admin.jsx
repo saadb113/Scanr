@@ -8,6 +8,8 @@ import AdminRevenue from './AdminRevenue';
 import AdminSettings from './AdminSettings';
 import AdminContacts from './AdminContacts';
 import AdminCalendar from './AdminCalendar';
+import AdminAnnouncements from './AdminAnnouncements';
+import Brand from '../../components/Brand';
 import './Admin.css';
 
 // "Payments" tab intentionally omitted — its entire backend
@@ -15,6 +17,7 @@ import './Admin.css';
 // server-side, same as the public payment flow. Nothing to show.
 const TABS = [
   { key: 'calendar', label: 'Economic Calendar' },
+  { key: 'announcements', label: 'Announcements' },
   { key: 'licenses', label: '🗝️ Licenses' },
   { key: 'users', label: '👥 Users' },
   { key: 'revenue', label: '💰 Revenue' },
@@ -29,7 +32,7 @@ export default function Admin() {
     const param = new URLSearchParams(window.location.search).get('tab');
     return TABS.some((t) => t.key === param) ? param : 'licenses';
   });
-  const [appName, setAppName] = useState('SCANR');
+  const [appName, setAppName] = useState('Scanr');
   const [unreadContacts, setUnreadContacts] = useState(0);
 
   useEffect(() => {
@@ -46,7 +49,7 @@ export default function Admin() {
   return (
     <div className="adm-root">
       <div className="adm-hdr">
-        <div className="adm-hdr-logo">{appName}<span>.</span> <span style={{ fontSize: 13, color: 'var(--muted)', fontWeight: 600 }}>Admin</span></div>
+        <div className="adm-hdr-logo"><Brand name={appName} /><span className="adm-hdr-tag">Admin</span></div>
         <div className="adm-hdr-right">
           <a className="adm-hdr-link" href="/dashboard">← Back to App</a>
           <button className="adm-logout-btn" onClick={handleLogout}>Sign Out</button>
@@ -64,6 +67,7 @@ export default function Admin() {
 
       <div className="adm-content">
         {tab === 'calendar' && <AdminCalendar />}
+        {tab === 'announcements' && <AdminAnnouncements />}
         {tab === 'licenses' && <AdminLicenses />}
         {tab === 'users' && <AdminUsers />}
         {tab === 'revenue' && <AdminRevenue />}

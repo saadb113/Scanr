@@ -11,6 +11,7 @@
  */
 
 const { NewsItem, CalendarJobStatus } = require('./models');
+const notifications = require('./notifications');
 const config = require('./utils/calendarConfig');
 
 const MAX_ROWS = 4000;
@@ -66,6 +67,57 @@ function extractLink(item) {
     const href = text.match(/href=["']([^"']+)["']/i);
     if (href) return href[1];
     return text.replace(/^<!\[CDATA\[|\]\]>$/g, '').trim();
+}
+
+function extractImage(item) {
+    const clean = (raw) => {
+        let url = decodeEntities(String(raw || '')).trim();
+        if (url.startsWith('//')) url = `https:${url}`;
+        return /^https?:\/\//i.test(url) ? url.slice(0, 900) : '';
+    };
+    const isUsable = (url, type = '', medium = '') => {
+        if (!url) return false;
+        if (/video|audio/i.test(medium)) return false;
+        if (type && !/^image\//i.test(type)) return false;
+        if (!type && /\.(mp4|webm|mov|m4v|mp3|m4a|ogg)(\?|$)/i.test(url)) return false;
+        return true;
+    };
+    // 1) MRSS media:content image
+    let m; const mediaRe = /<media:content\b[^>]*>/gi;
+    while ((m = mediaRe.exec(item))) {
+        const tag = m[0];
+        const url = clean(tag.match(/\burl=["']([^"']+)["']/i)?.[1]);
+        const type = tag.match(/\btype=["']([^"']+)["']/i)?.[1] || '';
+        const medium = tag.match(/\bmedium=["']([^"']+)["']/i)?.[1] || '';
+        if (isUsable(url, type, medium)) return url;
+    }
+    // 2) MRSS media:thumbnail
+    const thumbRe = /<media:thumbnail\b[^>]*>/gi;
+    while ((m = thumbRe.exec(item))) {
+        const url = clean(m[0].match(/\burl=["']([^"']+)["']/i)?.[1]);
+        if (isUsable(url)) return url;
+    }
+    // 3) RSS enclosure image
+    const encRe = /<enclosure\b[^>]*>/gi;
+    while ((m = encRe.exec(item))) {
+        const tag = m[0];
+        const url = clean(tag.match(/\burl=["']([^"']+)["']/i)?.[1]);
+        const type = tag.match(/\btype=["']([^"']+)["']/i)?.[1] || '';
+        if (isUsable(url, type)) return url;
+    }
+    // 4) <image><url>…</url></image> or itunes:image
+    const imageTag = xmlTag(item, ['image']);
+    if (imageTag) {
+        const url = clean(xmlTag(imageTag, ['url']) || imageTag.match(/\bhref=["']([^"']+)["']/i)?.[1]);
+        if (isUsable(url)) return url;
+    }
+    const itunes = item.match(/<itunes:image\b[^>]*\bhref=["']([^"']+)["'][^>]*>/i);
+    if (itunes) { const url = clean(itunes[1]); if (isUsable(url)) return url; }
+    // 5) First <img src> inside the description / content:encoded
+    const body = xmlTag(item, ['content:encoded', 'description', 'summary', 'content']);
+    const img = body.match(/<img\b[^>]*\bsrc=["']([^"']+)["']/i);
+    if (img) { const url = clean(img[1]); if (isUsable(url)) return url; }
+    return '';
 }
 
 const BULLISH_RE = /\b(surge|surges|soar|soars|rally|rallies|jump|jumps|gain|gains|rise|rises|rising|climb|climbs|record high|all-time high|bullish|rebound|rebounds|breakout|approve|approves|approval|adoption|inflow|inflows|accumulat\w*|buy|buys|upbeat|boost)\b/i;
@@ -161,6 +213,7 @@ function parseRssItems(xml, feed, nowDate) {
             sentiment_votes: votes,
             published_at: published,
             category_filter: feed.slug,
+            image_url: extractImage(item),
             fetched_at: nowDate,
         });
     }
@@ -237,6 +290,15 @@ async function runNewsSync() {
                 },
             });
         }
+        // Which of these rows are genuinely new? Only fresh headlines become
+        // in-app notifications (capped per sync inside notifications.notifyNewsItems).
+        let newItems = [];
+        if (ops.length) {
+            const extIds = [...new Set(ops.map((it) => it.external_id))];
+            const existingRows = await NewsItem.find({ external_id: { $in: extIds } }).select('external_id category_filter').lean();
+            const existingKeys = new Set(existingRows.map((r) => `${r.external_id}|${r.category_filter}`));
+            newItems = ops.filter((it) => !existingKeys.has(`${it.external_id}|${it.category_filter}`));
+        }
         if (writes.length) {
             await NewsItem.bulkWrite(writes, { ordered: false });
             await NewsItem.deleteMany({ published_at: { $lt: new Date(now.getTime() - 30 * 86400000) } });
@@ -245,6 +307,10 @@ async function runNewsSync() {
                 const old = await NewsItem.find({}).sort({ published_at: 1 }).limit(count - MAX_ROWS).select('_id').lean();
                 if (old.length) await NewsItem.deleteMany({ _id: { $in: old.map((d) => d._id) } });
             }
+        }
+        // In-app news notifications for the newest fresh headlines (best effort).
+        if (newItems.length) {
+            try { await notifications.notifyNewsItems(newItems); } catch (_) { /* never fail the sync */ }
         }
         // Remove legacy CryptoPanic rows that are no longer refreshed.
         await NewsItem.deleteMany({ external_id: /^cp:/ }).catch(() => {});
@@ -314,5 +380,5 @@ module.exports = {
     stopNewsScheduler,
     deriveSentiment,
     FEEDS,
-    __test: { parseRssItems, decodeEntities, stripHtml, deriveSentimentFromText, extractCoins, getApiKey },
+    __test: { parseRssItems, decodeEntities, stripHtml, deriveSentimentFromText, extractCoins, extractImage, getApiKey },
 };

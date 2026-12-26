@@ -4,8 +4,8 @@
    sequential pipeline cards, inline parameter fields and live preview panel.
    ========================================================================== */
 
-.ind-page .strat-lib-block .blk-icon i { font-size: 11px; color: #9cc2ff; }
-.ind-page .strat-lib-block .blk-icon { color: #9cc2ff; }
+.ind-page .strat-lib-block .blk-icon i { font-size: 11px; color: #8abaff; }
+.ind-page .strat-lib-block .blk-icon { color: #8abaff; }
 .ind-page .ind-lib { flex-basis: 278px; }
 .ind-page .ind-inspector {
   display: flex;
@@ -31,7 +31,7 @@
   color: var(--s-dim);
   text-align: center;
 }
-.ind-pipeline-empty i { font-size: 26px; color: rgba(74, 134, 240, 0.65); }
+.ind-pipeline-empty i { font-size: 26px; color: rgba(43, 127, 255, 0.65); }
 .ind-pipeline-empty strong { color: var(--s-text); font-size: 14px; font-weight: 600; }
 .ind-pipeline-empty span { max-width: 340px; font-size: 11.5px; line-height: 1.5; }
 
@@ -43,7 +43,7 @@
   top: -18px;
   width: 1px;
   height: 18px;
-  background: linear-gradient(180deg, rgba(74, 134, 240, 0.55), rgba(74, 134, 240, 0.2));
+  background: rgba(43, 127, 255, 0.55);
 }
 .ind-connector { display: none; }
 
@@ -59,15 +59,15 @@
   box-shadow: 0 8px 22px -18px rgba(0, 0, 0, 0.9);
   transition: border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
 }
-.ind-step-card:hover { border-color: rgba(74, 134, 240, 0.32); }
+.ind-step-card:hover { border-color: rgba(43, 127, 255, 0.32); }
 .ind-step-card.drag-over {
-  border-color: rgba(74, 134, 240, 0.75);
-  background: rgba(74, 134, 240, 0.06);
+  border-color: rgba(43, 127, 255, 0.75);
+  background: rgba(43, 127, 255, 0.06);
 }
 .ind-step-card.dragging { opacity: 0.45; }
 .ind-step-card.output {
-  border-color: rgba(74, 134, 240, 0.38);
-  background: linear-gradient(158deg, rgba(74, 134, 240, 0.09), rgba(17, 17, 19, 0.96) 58%);
+  border-color: rgba(43, 127, 255, 0.38);
+  background: rgba(43, 127, 255, 0.09);
 }
 .ind-step-card.invalid {
   border-color: rgba(244, 73, 95, 0.65);
@@ -75,11 +75,11 @@
 }
 .ind-step-card.collapsed { cursor: pointer; }
 .ind-step-card.collapsed:hover {
-  border-color: rgba(74, 134, 240, 0.45);
+  border-color: rgba(43, 127, 255, 0.45);
   background: var(--s-surface-3);
 }
 .ind-step-card.collapsed.output:hover {
-  border-color: rgba(74, 134, 240, 0.6);
+  border-color: rgba(43, 127, 255, 0.6);
 }
 
 .ind-step-head {
@@ -104,9 +104,9 @@
   font-weight: 600;
 }
 .ind-step-card.output .ind-step-number {
-  border-color: rgba(74, 134, 240, 0.45);
+  border-color: rgba(43, 127, 255, 0.45);
   background: var(--s-blue-soft);
-  color: #bcd7ff;
+  color: #8abaff;
 }
 .ind-step-icon {
   display: grid;
@@ -116,7 +116,7 @@
   height: 24px;
   border-radius: 6px;
   background: var(--s-surface-3);
-  color: #9cc2ff;
+  color: #8abaff;
   font-size: 11px;
 }
 .ind-type-select {
@@ -134,7 +134,7 @@
   outline: none;
   cursor: pointer;
 }
-.ind-type-select:focus { border-color: rgba(74, 134, 240, 0.55); }
+.ind-type-select:focus { border-color: rgba(43, 127, 255, 0.55); }
 .ind-step-summary {
   flex: 1;
   min-width: 0;
@@ -190,6 +190,11 @@
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ind-collapsed-summary:focus-visible {
+  outline: 2px solid rgba(43, 127, 255, 0.75);
+  outline-offset: 3px;
+  border-radius: 4px;
 }
 .ind-collapsed-name {
   color: var(--s-text);
@@ -281,7 +286,7 @@
 .ind-field input:focus,
 .ind-field select:focus,
 .ind-meta-field input:focus,
-.ind-meta-field textarea:focus { border-color: rgba(74, 134, 240, 0.6); box-shadow: 0 0 0 3px rgba(74, 134, 240, 0.1); }
+.ind-meta-field textarea:focus { border-color: rgba(43, 127, 255, 0.6); box-shadow: 0 0 0 3px rgba(43, 127, 255, 0.1); }
 .ind-field.has-error input,
 .ind-field.has-error select { border-color: var(--s-red); box-shadow: 0 0 0 2px rgba(244, 73, 95, 0.12); }
 .ind-field-error {
@@ -295,7 +300,7 @@
   position: absolute;
   right: 6px;
   top: 0;
-  color: #9cc2ff;
+  color: #8abaff;
   font-family: var(--font-mono, 'IBM Plex Mono', monospace);
   font-size: 9px;
   font-style: normal;
@@ -334,7 +339,7 @@
   color: var(--s-dim);
   font-size: 10.5px;
 }
-.ind-hint-line i { color: #9cc2ff; }
+.ind-hint-line i { color: #8abaff; }
 
 .ind-step-errors {
   display: flex;
@@ -351,21 +356,20 @@
 .ind-step-errors span { display: flex; align-items: flex-start; gap: 6px; }
 .ind-step-errors i { margin-top: 2px; font-size: 9px; }
 
+/* Sits at the end of the pipeline in normal flow: no sticky footer, so no
+   backdrop strip is ever painted over the last step while scrolling. */
 .ind-add-step-wrap {
-  position: sticky;
-  bottom: 0;
-  z-index: 3;
   display: flex;
   justify-content: center;
-  padding: 12px 0 2px;
-  background: linear-gradient(180deg, transparent, var(--s-bg) 62%);
+  padding: 16px 0 6px;
+  background: none;
 }
 .ind-add-step {
   height: 36px;
   padding: 0 18px;
   border-radius: 999px;
   font-size: 12.5px;
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55), 0 8px 22px rgba(74, 134, 240, 0.34);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55), 0 8px 22px rgba(43, 127, 255, 0.34);
 }
 
 /* ── Preview panel ─────────────────────────────────────────────────── */
@@ -388,14 +392,31 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 0;
+  min-height: 28px;
+  padding: 4px 6px 4px 0;
   border: 0;
+  border-radius: 6px;
   background: none;
   color: var(--s-muted);
   cursor: pointer;
 }
+.ind-preview-toggle:hover .strat-eyebrow,
+.ind-preview-toggle:hover i { color: var(--s-text); }
 .ind-preview-toggle .strat-eyebrow { color: var(--s-muted); }
 .ind-preview-toggle i { font-size: 9px; color: var(--s-dim); }
+.ind-preview-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 9px;
+  border: 1px solid rgba(245, 201, 120, 0.28);
+  border-radius: 9px;
+  background: rgba(245, 201, 120, 0.07);
+  color: #f5c978;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.ind-preview-note i { margin-top: 2px; font-size: 10px; }
 .ind-live-dot {
   display: inline-flex;
   align-items: center;
@@ -423,11 +444,11 @@
   overflow: hidden;
 }
 [data-theme="light"] .ind-preview-chart-wrap {
-  --ind-chart-close: rgba(48, 44, 84, 0.6);
-  --ind-chart-grid: rgba(30, 20, 60, 0.1);
-  --ind-chart-zero: rgba(30, 20, 60, 0.2);
-  background: #f7f6fd;
-  border-color: rgba(30, 20, 60, 0.1);
+  --ind-chart-close: rgba(15, 23, 42, 0.6);
+  --ind-chart-grid: rgba(15, 23, 42, 0.1);
+  --ind-chart-zero: rgba(15, 23, 42, 0.2);
+  background: #f4f6fa;
+  border-color: rgba(15, 23, 42, 0.1);
 }
 .ind-preview-chart {
   display: block;
@@ -470,7 +491,7 @@
   flex: 0 0 auto;
   margin-left: auto;
   white-space: nowrap;
-  color: #bcd7ff;
+  color: #8abaff;
   font-family: var(--font-mono, 'IBM Plex Mono', monospace);
   font-size: 11px;
   font-weight: 600;
@@ -558,13 +579,40 @@
 .ind-usage-note { opacity: 0.8; }
 
 /* Picker modal */
-.ind-picker-modal { max-width: 720px; width: min(720px, 94vw); }
-.ind-picker-body { display: flex; flex-direction: column; gap: 10px; }
-.ind-picker-body .strat-search { margin: 0; }
+.ind-picker-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 94vw);
+  max-width: 720px;
+  max-height: min(calc(100dvh - 20px), 640px);
+  padding: 0;
+  overflow: hidden;
+  border-color: var(--s-line-strong);
+  background: var(--s-surface-2);
+}
+.ind-picker-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.ind-picker-body .strat-search { margin: 0; flex: 0 0 auto; }
+.ind-picker-cats { display: flex; flex-wrap: wrap; gap: 6px; flex: 0 0 auto; }
+.ind-picker-empty {
+  grid-column: 1 / -1;
+  padding: 26px 10px;
+  color: var(--s-dim);
+  font-size: 12px;
+  text-align: center;
+}
 .ind-picker-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 380px;
   overflow-y: auto;
   padding-right: 2px;
@@ -582,7 +630,7 @@
   cursor: pointer;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
-.ind-picker-item:hover { border-color: rgba(74, 134, 240, 0.45); background: var(--s-surface-3); }
+.ind-picker-item:hover { border-color: rgba(43, 127, 255, 0.45); background: var(--s-surface-3); }
 .ind-picker-ic {
   display: grid;
   place-items: center;
@@ -591,13 +639,28 @@
   height: 28px;
   border-radius: 7px;
   background: var(--s-surface-3);
-  color: #9cc2ff;
+  color: #8abaff;
   font-size: 12px;
 }
 .ind-picker-item strong { display: block; font-size: 12px; font-weight: 600; }
 .ind-picker-item small { display: block; margin-top: 2px; color: var(--s-dim); font-size: 9.5px; letter-spacing: 0.06em; }
 
-.ind-pine-modal { max-width: 780px; width: min(780px, 94vw); }
+.ind-pine-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(780px, 94vw);
+  max-width: 780px;
+  max-height: 88dvh;
+  padding: 0;
+  overflow: hidden;
+  border-color: var(--s-line-strong);
+  background: var(--s-surface-2);
+}
+.ind-pine-modal .strat-pine-out {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+}
 .ind-load-error {
   display: flex;
   flex-direction: column;
@@ -621,22 +684,32 @@
   .ind-page .strat-canvas { padding: 14px; }
 }
 @media (max-width: 900px) {
-  .ind-builder { flex-direction: row !important; flex-wrap: wrap; overflow: auto; }
-  .ind-page .ind-lib {
-    display: flex !important;
-    flex: 0 0 100%;
-    max-height: 290px;
-    border-right: 0;
-    border-bottom: 1px solid var(--s-line);
-  }
-  .ind-canvas-panel { flex: 1 1 100%; min-height: 420px; }
-  .ind-page .strat-canvas { flex: 1; min-height: 0; overflow-y: auto; }
-  .ind-page .ind-inspector { flex: 1 1 100%; border-left: 0; border-top: 1px solid var(--s-line); overflow: visible; }
+  /* On phones / tablets the builder is a normal scrolling page: the steps,
+     Add Step button and preview follow each other vertically instead of being
+     trapped inside fixed-height inner scroll panes. The palette now lives in
+     the Add Step dialog, so only the pipeline + preview remain. */
+  .ind-page { height: auto !important; overflow: visible !important; padding-bottom: 96px; }
+  .ind-builder { flex-direction: column !important; flex-wrap: nowrap; overflow: visible; }
+  .ind-page .ind-canvas-panel { flex: 0 0 auto; width: 100%; max-width: 100%; min-width: 0; min-height: 0; }
+  .ind-page .strat-canvas { flex: none; min-height: 0; overflow-y: visible; }
+  .ind-page .ind-inspector { flex: 0 0 auto; width: 100%; border-left: 0; border-top: 1px solid var(--s-line); overflow: visible; }
 }
 @media (max-width: 640px) {
   .ind-step-body { padding-left: 12px; }
   .ind-step-errors { padding-left: 12px; }
-  .ind-picker-grid { grid-template-columns: minmax(0, 1fr); }
+  .ind-picker-grid { grid-template-columns: minmax(0, 1fr); max-height: none; }
   .ind-step-head { flex-wrap: wrap; }
   .ind-step-summary { display: none; }
+}
+
+/* Rounded workspace panels (tablet/mobile): matches the rounded builder card
+   on desktop. Toolbar on top, canvas in the middle, inspector closes the card. */
+@media (max-width: 900px) {
+  .ind-page { border-radius: 22px; }
+  .ind-page .strat-toolbar { border-radius: 22px 22px 0 0; }
+  .ind-page .ind-canvas-panel { border-radius: 0; overflow: hidden; }
+  .ind-page .ind-inspector { border-radius: 0 0 22px 22px; overflow: hidden; }
+}
+@media (max-width: 768px) {
+  .ind-page .mobile-lib-panel { border-radius: 18px 18px 0 0; overflow: hidden; }
 }

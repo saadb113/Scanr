@@ -1,20 +1,17 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../../api/client';
 
-const DEFAULT_COLORS = { rsi: '#4a86f0', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#6ea2fb', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', price: '#e5e9f2', lw: 2 };
+const DEFAULT_COLORS = { rsi: '#2b7fff', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#5598ff', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', price: '#e5e9f2', lw: 2 };
 
 export default function AppearanceTab() {
   const [colors, setColors] = useState(DEFAULT_COLORS);
   const [priceType, setPriceType] = useState('line');
-  const [accent, setAccent] = useState('#4a86f0');
   const [savedMsg, setSavedMsg] = useState(false);
-  const [accentMsg, setAccentMsg] = useState(false);
 
   useEffect(() => {
     api.get('/api/settings').then((s) => {
       if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
       if (s.priceType) setPriceType(s.priceType);
-      if (s.accentColor) setAccent(s.accentColor);
     }).catch(() => {});
   }, []);
 
@@ -26,17 +23,6 @@ export default function AppearanceTab() {
     await api.post('/api/settings', { colors, priceType });
     setSavedMsg(true);
     setTimeout(() => setSavedMsg(false), 2500);
-  }
-
-  async function saveAccent() {
-    await api.post('/api/settings', { accentColor: accent });
-    window.applyAccentColor?.(accent);
-    setAccentMsg(true);
-    setTimeout(() => setAccentMsg(false), 2500);
-  }
-
-  function resetAccent() {
-    setAccent('#4a86f0');
   }
 
   return (
@@ -79,29 +65,9 @@ export default function AppearanceTab() {
       </div>
 
       <div className="sp-card">
-        <div className="sp-card-title">Accent Color</div>
-        <div className="s-row" style={{ alignItems: 'center' }}>
-          <label>Accent Color</label>
-          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-            <input type="color" value={accent} onChange={(e) => setAccent(e.target.value)} style={{ width: '2.4rem', height: '2rem', border: 'none', background: 'none', cursor: 'pointer', padding: 0 }} />
-            <input
-              type="text" maxLength={7} value={accent}
-              onChange={(e) => { if (/^#[0-9a-fA-F]{0,6}$/.test(e.target.value)) setAccent(e.target.value); }}
-              style={{ width: '6rem', background: 'var(--bg-input,#090c12)', border: '1px solid var(--border,#1a2030)', borderRadius: 6, padding: '0.35rem 0.5rem', color: 'var(--text-primary,#e5e9f2)', fontFamily: 'monospace', fontSize: 13, outline: 'none' }}
-            />
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.7rem' }}>
-          <button onClick={saveAccent} style={{ flex: 1, background: 'linear-gradient(115deg,#7A5CFF,#4D8DFF,#3FD9F0)', color: '#0A0716', border: 'none', borderRadius: 8, padding: '0.45rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
-          <button onClick={resetAccent} style={{ background: 'none', border: '1px solid var(--border,#1a2030)', color: 'var(--text-muted,#94a0b4)', borderRadius: 8, padding: '0.45rem 0.75rem', fontSize: 13, fontWeight: 700, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>Reset</button>
-        </div>
-        {accentMsg && <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--accent-bull,#22c585)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
-      </div>
-
-      <div className="sp-card">
         <div className="sp-card-title">Save Appearance</div>
         <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: '0.6rem' }}>Colors, volume, chart type and line width above.</p>
-        <button onClick={save} style={{ background: 'linear-gradient(115deg,#7A5CFF,#4D8DFF,#3FD9F0)', color: '#0A0716', border: 'none', borderRadius: 8, padding: '0.5rem 1.2rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
+        <button onClick={save} style={{ background: '#2b7fff', color: '#ffffff', border: 'none', borderRadius: 8, padding: '0.5rem 1.2rem', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'var(--font-ui)' }}>💾 Save</button>
         {savedMsg && <div style={{ fontSize: 13, color: 'var(--accent-bull,#22c585)', marginTop: '0.4rem', fontWeight: 600 }}>✓ Saved!</div>}
       </div>
     </div>

@@ -56,10 +56,10 @@
 .journal-page h1 em {
   font: italic 400 1.06em/1 var(--font-serif);
   letter-spacing: -0.02em;
-  background: var(--grad);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  background: none;
+  
+  
+  color: var(--accent-500);
 }
 
 .j-head p {
@@ -114,9 +114,9 @@
 .j-btn.j-new-btn {
   background: var(--grad);
   border-color: transparent;
-  color: #0A0716;
+  color: #ffffff;
   font-weight: 650;
-  box-shadow: 0 14px 30px -14px rgba(120, 110, 255, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  box-shadow: 0 14px 30px -14px rgba(43, 127, 255, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.45);
 }
 
 .j-btn.primary:hover:not(:disabled),
@@ -140,7 +140,7 @@
 .j-btn-sm { height: 31px; padding: 0 11px; font-size: 11.5px; border-radius: 10px; }
 
 .j-btn.active {
-  border-color: rgba(139, 124, 255, 0.55);
+  border-color: rgba(43, 127, 255, 0.55);
   background: var(--accent-bg);
   color: var(--accent-300);
 }
@@ -165,14 +165,14 @@
   padding: 18px 20px 16px;
   border-radius: 18px;
   border: 1px solid var(--border-default);
-  background: linear-gradient(158deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.035) 54%, rgba(255, 255, 255, 0.06));
+  background: rgba(255, 255, 255, 0.07);
   box-shadow: var(--shadow-md);
   backdrop-filter: var(--glass-blur);
   transition: border-color var(--fast) var(--ease);
 }
 
 [data-theme="light"] .j-stat {
-  background: linear-gradient(158deg, rgba(255, 255, 255, 0.86), rgba(255, 255, 255, 0.62));
+  background: rgba(255, 255, 255, 0.74);
 }
 
 .j-stat:hover { border-color: var(--border-strong); }
@@ -192,7 +192,8 @@
 
 .j-stat strong {
   margin-top: 6px;
-  font: 500 26px/1 var(--font-mono);
+  /* 1.15 (not 1) leaves room for the "$" glyph box so nothing is clipped */
+  font: 500 26px/1.15 var(--font-mono);
   letter-spacing: -0.05em;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
@@ -214,13 +215,13 @@
   margin-bottom: 16px;
   border-radius: 18px;
   border: 1px solid var(--border-default);
-  background: linear-gradient(158deg, rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.025) 54%, rgba(255, 255, 255, 0.045));
+  background: rgba(255, 255, 255, 0.05);
   box-shadow: var(--shadow-sm);
   backdrop-filter: var(--glass-blur);
 }
 
 [data-theme="light"] .j-filters {
-  background: linear-gradient(158deg, rgba(255, 255, 255, 0.84), rgba(255, 255, 255, 0.6));
+  background: rgba(255, 255, 255, 0.72);
 }
 
 .j-toolbar {
@@ -252,7 +253,7 @@
   padding: 0 12px 0 34px;
   border-radius: 11px;
   border: 1px solid var(--border-default);
-  background: rgba(6, 6, 14, 0.38);
+  background: rgba(15, 23, 42, 0.38);
   color: var(--text-primary);
   font: inherit;
   font-size: 12.5px;
@@ -265,8 +266,8 @@
 
 .j-search input:focus {
   outline: none;
-  border-color: rgba(139, 124, 255, 0.55);
-  box-shadow: 0 0 0 4px rgba(139, 124, 255, 0.12);
+  border-color: rgba(43, 127, 255, 0.55);
+  box-shadow: 0 0 0 4px rgba(43, 127, 255, 0.12);
 }
 
 .j-selectwrap { position: relative; display: inline-flex; }
@@ -291,7 +292,7 @@
   padding: 0 32px 0 12px;
   border-radius: 11px;
   border: 1px solid var(--border-default);
-  background: rgba(6, 6, 14, 0.38);
+  background: rgba(15, 23, 42, 0.38);
   color: var(--text-primary);
   font: inherit;
   font-size: 12.5px;
@@ -303,11 +304,11 @@
 
 .j-selectwrap select:focus {
   outline: none;
-  border-color: rgba(139, 124, 255, 0.55);
-  box-shadow: 0 0 0 4px rgba(139, 124, 255, 0.12);
+  border-color: rgba(43, 127, 255, 0.55);
+  box-shadow: 0 0 0 4px rgba(43, 127, 255, 0.12);
 }
 
-.j-selectwrap select option { background: #12111C; color: var(--text-primary); }
+.j-selectwrap select option { background: #0e1016; color: var(--text-primary); }
 [data-theme="light"] .j-selectwrap select option { background: #FFFFFF; color: var(--text-primary); }
 
 /* Date + time range row */
@@ -349,7 +350,7 @@
   padding: 0 10px;
   border-radius: 10px;
   border: 1px solid var(--border-default);
-  background: rgba(6, 6, 14, 0.38);
+  background: rgba(15, 23, 42, 0.38);
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
@@ -363,8 +364,8 @@
 
 .j-date input:focus {
   outline: none;
-  border-color: rgba(139, 124, 255, 0.55);
-  box-shadow: 0 0 0 4px rgba(139, 124, 255, 0.12);
+  border-color: rgba(43, 127, 255, 0.55);
+  box-shadow: 0 0 0 4px rgba(43, 127, 255, 0.12);
 }
 
 .j-presets { display: inline-flex; gap: 6px; margin-left: 4px; }
@@ -385,7 +386,7 @@
 
 .j-chip:hover {
   background: var(--accent-bg);
-  border-color: rgba(139, 124, 255, 0.45);
+  border-color: rgba(43, 127, 255, 0.45);
   color: var(--accent-200);
 }
 
@@ -409,7 +410,7 @@
   margin-bottom: 16px;
   padding: 9px 12px;
   border-radius: 14px;
-  border: 1px solid rgba(139, 124, 255, 0.35);
+  border: 1px solid rgba(43, 127, 255, 0.35);
   background: var(--grad-soft);
   box-shadow: var(--shadow-sm);
 }
@@ -439,7 +440,7 @@
   padding: 10px 16px;
   border-radius: 12px;
   border: 1px solid var(--border-strong);
-  background: rgba(16, 15, 26, 0.95);
+  background: rgba(15, 23, 42, 0.95);
   color: var(--text-primary);
   font-size: 12.5px;
   box-shadow: var(--shadow-xl);
@@ -465,24 +466,28 @@
 
 [data-theme="light"] .j-empty { background: rgba(255, 255, 255, 0.4); }
 
-.j-empty i {
+.j-empty > i {
   display: grid;
   place-items: center;
   width: 46px;
   height: 46px;
   margin-bottom: 4px;
   border-radius: 14px;
-  border: 1px solid rgba(139, 124, 255, 0.25);
+  border: 1px solid rgba(43, 127, 255, 0.25);
   background: var(--grad-soft);
   color: var(--accent-300);
   font-size: 17px;
 }
 
-[data-theme="light"] .j-empty i { color: var(--accent-600); }
+[data-theme="light"] .j-empty > i { color: var(--accent-600); }
 
 .j-empty strong { font: 500 17px/1.2 var(--font-display); letter-spacing: -0.02em; color: var(--text-primary); }
 .j-empty span { max-width: 44ch; font-size: 12.5px; line-height: 1.6; }
 .j-empty .j-btn { margin-top: 8px; }
+
+/* A failed list request is not an empty journal — own state, own colour, retry */
+.j-empty.j-error-state { border-style: solid; border-color: rgba(244, 73, 95, 0.28); }
+.j-empty.j-error-state > i { border-color: rgba(244, 73, 95, 0.32); background: rgba(244, 73, 95, 0.1); color: #ff8896; }
 
 /* ── Journal cards ────────────────────────────────────────────────────── */
 .j-list {
@@ -500,7 +505,7 @@
   padding: 14px;
   border-radius: 18px;
   border: 1px solid var(--border-default);
-  background: linear-gradient(158deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03) 54%, rgba(255, 255, 255, 0.055));
+  background: rgba(255, 255, 255, 0.06);
   box-shadow: var(--shadow-md);
   backdrop-filter: var(--glass-blur);
   cursor: pointer;
@@ -508,13 +513,14 @@
   transition: border-color var(--fast) var(--ease), transform var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
 }
 
-[data-theme="light"] .j-card { background: linear-gradient(158deg, rgba(255, 255, 255, 0.86), rgba(255, 255, 255, 0.6)); }
+[data-theme="light"] .j-card { background: rgba(255, 255, 255, 0.73); }
 
 .j-card:hover {
   border-color: var(--border-strong);
   transform: translateY(-2px);
   box-shadow: var(--shadow-lg);
 }
+.j-card:focus-visible { outline: 2px solid var(--accent-500); outline-offset: 2px; }
 
 .j-card.win { border-left: 2px solid color-mix(in srgb, var(--bull-500) 70%, transparent); }
 .j-card.loss { border-left: 2px solid color-mix(in srgb, var(--bear-500) 65%, transparent); }
@@ -524,7 +530,7 @@
   height: 84px;
   border-radius: 12px;
   overflow: hidden;
-  background: rgba(6, 6, 14, 0.45);
+  background: rgba(15, 23, 42, 0.45);
   border: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
@@ -534,7 +540,7 @@
   align-self: start;
 }
 
-[data-theme="light"] .j-card-shot { background: rgba(20, 17, 40, 0.06); }
+[data-theme="light"] .j-card-shot { background: rgba(15, 23, 42, 0.06); }
 
 .j-card-shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
 
@@ -562,10 +568,10 @@
 .j-side.long { background: var(--bull-bg); color: var(--bull-500); }
 .j-side.short { background: var(--bear-bg); color: var(--bear-500); }
 .j-lev { background: rgba(255, 255, 255, 0.07); color: var(--text-tertiary); }
-[data-theme="light"] .j-lev { background: rgba(30, 20, 60, 0.06); }
+[data-theme="light"] .j-lev { background: rgba(15, 23, 42, 0.06); }
 
 .j-src { font-family: var(--font-ui); font-weight: 600; background: rgba(255, 255, 255, 0.06); color: var(--text-tertiary); }
-[data-theme="light"] .j-src { background: rgba(30, 20, 60, 0.06); }
+[data-theme="light"] .j-src { background: rgba(15, 23, 42, 0.06); }
 .j-src.terminal, .j-src.bot { background: var(--accent-bg); color: var(--accent-300); }
 [data-theme="light"] .j-src.terminal, [data-theme="light"] .j-src.bot { color: var(--accent-600); }
 
@@ -573,7 +579,7 @@
 .j-pending { background: var(--warn-bg); color: var(--warn-500); }
 
 .j-reason { background: rgba(255, 255, 255, 0.07); color: var(--text-secondary); }
-[data-theme="light"] .j-reason { background: rgba(30, 20, 60, 0.06); }
+[data-theme="light"] .j-reason { background: rgba(15, 23, 42, 0.06); }
 .j-reason.TP { background: var(--bull-bg); color: var(--bull-500); }
 .j-reason.SL, .j-reason.liquidation { background: var(--bear-bg); color: var(--bear-500); }
 .j-reason.manual { background: var(--accent-bg); color: var(--accent-300); }
@@ -627,7 +633,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-[data-theme="light"] .j-r { background: rgba(30, 20, 60, 0.06); }
+[data-theme="light"] .j-r { background: rgba(15, 23, 42, 0.06); }
 
 .j-setup {
   padding: 3px 7px;
@@ -642,7 +648,7 @@
   text-overflow: ellipsis;
 }
 
-[data-theme="light"] .j-setup { background: rgba(30, 20, 60, 0.05); }
+[data-theme="light"] .j-setup { background: rgba(15, 23, 42, 0.05); }
 
 .j-tag {
   padding: 2px 8px;
@@ -662,12 +668,12 @@
 .j-card.selecting:hover { transform: none; box-shadow: var(--shadow-md); }
 
 .j-card.selected {
-  border-color: rgba(139, 124, 255, 0.65);
-  background: linear-gradient(158deg, rgba(139, 124, 255, 0.18), rgba(255, 255, 255, 0.035) 60%);
-  box-shadow: 0 0 0 1px rgba(139, 124, 255, 0.35), var(--shadow-md);
+  border-color: rgba(43, 127, 255, 0.65);
+  background: rgba(43, 127, 255, 0.18);
+  box-shadow: 0 0 0 1px rgba(43, 127, 255, 0.35), var(--shadow-md);
 }
 
-[data-theme="light"] .j-card.selected { background: linear-gradient(158deg, rgba(139, 124, 255, 0.16), rgba(255, 255, 255, 0.7)); }
+[data-theme="light"] .j-card.selected { background: rgba(43, 127, 255, 0.16); }
 
 .j-card-check { display: flex; align-items: center; justify-content: center; }
 .j-card-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent-500); cursor: pointer; }
@@ -754,7 +760,7 @@
   background: rgba(255, 255, 255, 0.04);
 }
 
-[data-theme="light"] .j-detail-grid > div { background: rgba(30, 20, 60, 0.035); }
+[data-theme="light"] .j-detail-grid > div { background: rgba(15, 23, 42, 0.035); }
 
 .j-detail-grid span {
   font-size: 9.5px;
@@ -784,7 +790,7 @@
   background: rgba(255, 255, 255, 0.035);
 }
 
-[data-theme="light"] .j-note { background: rgba(30, 20, 60, 0.03); }
+[data-theme="light"] .j-note { background: rgba(15, 23, 42, 0.03); }
 
 .j-note span {
   font-size: 10px;
@@ -834,7 +840,7 @@
   transition: border-color var(--fast);
 }
 
-[data-theme="light"] .j-shot-grid figure { background: rgba(30, 20, 60, 0.03); }
+[data-theme="light"] .j-shot-grid figure { background: rgba(15, 23, 42, 0.03); }
 .j-shot-grid figure:hover { border-color: var(--border-strong); }
 
 .j-shot-grid img { width: 100%; height: 128px; object-fit: cover; display: block; }
@@ -925,7 +931,7 @@
   padding: 0 12px;
   border-radius: 11px;
   border: 1px solid var(--border-default);
-  background: rgba(6, 6, 14, 0.38);
+  background: rgba(15, 23, 42, 0.38);
   color: var(--text-primary);
   font: 500 12.5px var(--font-ui);
   letter-spacing: normal;
@@ -947,7 +953,7 @@
   cursor: pointer;
 }
 
-.j-form select option { background: #12111C; color: var(--text-primary); }
+.j-form select option { background: #0e1016; color: var(--text-primary); }
 [data-theme="light"] .j-form select option { background: #FFFFFF; color: var(--text-primary); }
 
 .j-form textarea {
@@ -962,8 +968,8 @@
 .j-form select:focus,
 .j-form textarea:focus {
   outline: none;
-  border-color: rgba(139, 124, 255, 0.55);
-  box-shadow: 0 0 0 4px rgba(139, 124, 255, 0.12);
+  border-color: rgba(43, 127, 255, 0.55);
+  box-shadow: 0 0 0 4px rgba(43, 127, 255, 0.12);
 }
 
 .j-form .j-wide { grid-column: 1 / -1; }
@@ -1021,7 +1027,7 @@
   padding: 3px;
   border: 1px solid var(--border-default);
   border-radius: 12px;
-  background: rgba(6, 6, 14, .38);
+  background: rgba(15, 23, 42, .38);
 }
 [data-theme="light"] .j-viewtoggle { background: rgba(255, 255, 255, .62); }
 .j-viewtoggle button {
@@ -1046,16 +1052,16 @@
 [data-theme="light"] .j-viewtoggle button.active {
   background: #fff;
   color: var(--text-primary);
-  box-shadow: 0 2px 6px rgba(40, 20, 90, .14);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, .14);
 }
 .j-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--border-default);
   border-radius: 18px;
-  background: linear-gradient(158deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .025));
+  background: rgba(255, 255, 255, 0.05);
   box-shadow: var(--shadow-sm);
 }
-[data-theme="light"] .j-table-wrap { background: linear-gradient(158deg, rgba(255, 255, 255, .86), rgba(255, 255, 255, .62)); }
+[data-theme="light"] .j-table-wrap { background: rgba(255, 255, 255, 0.74); }
 .j-table { width: 100%; border-collapse: collapse; min-width: 940px; font-size: 12px; }
 .j-table th {
   position: sticky; top: 0; z-index: 1;
@@ -1065,7 +1071,7 @@
   letter-spacing: .07em;
   text-transform: uppercase;
   color: var(--text-tertiary);
-  background: rgba(10, 9, 18, .8);
+  background: rgba(15, 23, 42, .8);
   border-bottom: 1px solid var(--border-default);
   white-space: nowrap;
 }
@@ -1076,8 +1082,8 @@
 .j-table tbody tr:last-child td { border-bottom: 0; }
 .j-table tbody tr { cursor: pointer; transition: background var(--fast); }
 .j-table tbody tr:hover { background: rgba(255, 255, 255, .045); }
-[data-theme="light"] .j-table tbody tr:hover { background: rgba(30, 20, 60, .04); }
-.j-table tbody tr.selected { background: rgba(139, 124, 255, .1); }
+[data-theme="light"] .j-table tbody tr:hover { background: rgba(15, 23, 42, .04); }
+.j-table tbody tr.selected { background: rgba(43, 127, 255, .1); }
 .j-table tbody tr.win td:first-child { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--bull-500) 70%, transparent); }
 .j-table tbody tr.loss td:first-child { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--bear-500) 65%, transparent); }
 .j-table tbody tr:focus-visible { outline: 2px solid var(--accent-500); outline-offset: -2px; }
@@ -1090,11 +1096,11 @@
   font: 600 10.5px var(--font-ui); white-space: nowrap;
   background: rgba(255, 255, 255, .06); color: var(--text-tertiary);
 }
-[data-theme="light"] .j-tstatus { background: rgba(30, 20, 60, .06); }
+[data-theme="light"] .j-tstatus { background: rgba(15, 23, 42, .06); }
 .j-tstatus.pos { background: var(--bull-bg); color: var(--bull-500); }
 .j-tstatus.neg { background: var(--bear-bg); color: var(--bear-500); }
-.j-tstatus.open { background: rgba(139, 124, 255, .13); color: var(--accent-300); }
-[data-theme="light"] .j-tstatus.open { color: #5b49d6; }
+.j-tstatus.open { background: rgba(43, 127, 255, .13); color: var(--accent-300); }
+[data-theme="light"] .j-tstatus.open { color: #1d6fee; }
 .j-tstatus.muted { color: var(--text-tertiary); }
 .j-td-pnl { font-weight: 700; color: var(--text-primary); }
 .j-td-pnl.pos { color: var(--bull-500); }
@@ -1127,10 +1133,10 @@
   transition: background var(--fast), color var(--fast), border-color var(--fast);
 }
 .j-page-num:hover { color: var(--text-primary); background: rgba(255, 255, 255, .06); }
-[data-theme="light"] .j-page-num:hover { background: rgba(30, 20, 60, .05); }
+[data-theme="light"] .j-page-num:hover { background: rgba(15, 23, 42, .05); }
 .j-page-num.active {
-  background: var(--grad); color: #0A0716; border-color: transparent; font-weight: 700;
-  box-shadow: 0 8px 18px -12px rgba(120, 110, 255, .8);
+  background: var(--grad); color: #ffffff; border-color: transparent; font-weight: 700;
+  box-shadow: 0 8px 18px -12px rgba(43, 127, 255, .8);
 }
 .j-page-gap { color: var(--text-disabled); font-size: 11px; padding: 0 1px; }
 .j-basis-btn {

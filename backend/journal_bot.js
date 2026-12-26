@@ -15,16 +15,21 @@ const charts = require('./journal_charts');
 const journalSync = require('./journal_sync');
 
 const running = new Set();
+let syncingAll = false;
+const SYNC_CONCURRENCY = Math.max(1, Math.min(16, Number(process.env.JOURNAL_BOT_SYNC_CONCURRENCY) || 4));
 const WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
 function venueFor(exchange, strategy, stores) {
     const account = String(strategy?.exchangeAccount || '').toLowerCase();
-    if (account.includes('testnet') || account.includes('demo')) return 'demo';
-    if (account.includes('mainnet') || account.includes('live')) return 'live';
-    if (exchange === 'binance') {
-        const bn = stores.binance;
-        return bn ? (bn.testnet !== false ? 'demo' : 'live') : 'demo';
+    // Scanr demo account (demo:paper) records as venue "demo" for every market.
+    if (account.startsWith('demo:')) return 'demo';
+    if (exchange === 'oanda') {
+        if (account.includes('practice')) return 'practice';
+        return 'live';
     }
+    if (account.includes('testnet')) return 'demo';
+    if (account.includes('mainnet') || account.includes('live')) return 'live';
+    if (exchange === 'binance') return 'live';
     const by = stores.bybit;
     if (by) return (by.activeEnv || 'mainnet') === 'testnet' ? 'demo' : 'live';
     return 'live';
@@ -48,13 +53,14 @@ async function syncUserBotJournal(userId) {
 
         const strategyIds = [...new Set(trades.map((t) => String(t.strategyId)))];
         const strategies = await Strategy.find({ _id: { $in: strategyIds } })
-            .select('name timeframe exchange exchangeAccount').lean().catch(() => []);
+            .select('name timeframe exchange exchangeAccount assetClass venue').lean().catch(() => []);
         const strategyById = new Map(strategies.map((s) => [String(s._id), s]));
-        const [bn, by] = await Promise.all([
+        const [bn, by, oa] = await Promise.all([
             BinanceStore.findOne({ userId }).select('testnet connected').lean().catch(() => null),
             BybitStore.findOne({ userId }).select('activeEnv').lean().catch(() => null),
+            require('./models').OandaStore.findOne({ userId }).select('practice connected').lean().catch(() => null),
         ]);
-        const stores = { binance: bn, bybit: by };
+        const stores = { binance: bn, bybit: by, oanda: oa };
 
         let created = 0;
         let updated = 0;
@@ -62,7 +68,8 @@ async function syncUserBotJournal(userId) {
         for (const trade of trades) {
             try {
                 const strategy = strategyById.get(String(trade.strategyId));
-                const exchange = trade.exchange === 'binance' ? 'binance' : 'bybit';
+                const isForexTrade = trade.exchange === 'oanda' || trade.assetClass === 'forex' || strategy?.venue === 'oanda' || strategy?.assetClass === 'forex';
+                const exchange = isForexTrade ? 'oanda' : (trade.exchange === 'binance' ? 'binance' : 'bybit');
                 const venue = venueFor(exchange, strategy, stores);
                 const timeframe = timeframeFor(trade, strategy);
                 const closed = trade.status === 'closed';
@@ -95,7 +102,10 @@ async function syncUserBotJournal(userId) {
                         strategyId: String(trade.strategyId),
                         symbol: String(trade.symbol).toUpperCase(),
                         side,
-                        market: 'futures',
+                        market: isForexTrade ? 'forex' : 'futures',
+                        assetClass: isForexTrade ? 'forex' : 'crypto',
+                        accountCurrency: isForexTrade ? (trade.conditionsMet?.accountCurrency || 'USD') : 'USDT',
+                        tradeId: isForexTrade ? String(trade.conditionsMet?.tradeId || '') : '',
                         orderType: 'Market',
                         status: closed ? 'closed' : 'open',
                         exchange,
@@ -103,7 +113,7 @@ async function syncUserBotJournal(userId) {
                         timeframe,
                         entryPrice: Number(trade.entryPrice) || 0,
                         exitPrice,
-                        quantity: Number(trade.quantity) || 0,
+                        quantity: Number(isForexTrade ? (trade.units || trade.quantity) : trade.quantity) || 0,
                         leverage: Math.max(1, Number(trade.leverage) || 1),
                         stopLoss,
                         takeProfit,
@@ -177,15 +187,27 @@ async function syncUserBotJournal(userId) {
 }
 
 async function syncAllBotUsers() {
-    let userIds = [];
+    if (syncingAll) return; // don't overlap passes
+    syncingAll = true;
     try {
-        const since = new Date(Date.now() - WINDOW_MS);
-        userIds = await BotTrade.distinct('userId', { $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }] });
-    } catch (_) {
-        return;
-    }
-    for (const userId of userIds) {
-        try { await syncUserBotJournal(userId); } catch (_) { /* next tick */ }
+        let userIds = [];
+        try {
+            const since = new Date(Date.now() - WINDOW_MS);
+            userIds = await BotTrade.distinct('userId', { $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }] });
+        } catch (_) {
+            return;
+        }
+        if (!userIds.length) return;
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < userIds.length) {
+                const userId = userIds[cursor++];
+                try { await syncUserBotJournal(userId); } catch (_) { /* next tick */ }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(SYNC_CONCURRENCY, userIds.length) }, () => worker()));
+    } finally {
+        syncingAll = false;
     }
 }
 

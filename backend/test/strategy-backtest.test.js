@@ -280,3 +280,72 @@ test('backtest diagnostics report stop distance and entry-candle exits', async (
     assert.ok(result.stats.entryBarStops > 0);
     assert.ok(result.warnings.some((warning) => /stopped on their entry candle/i.test(warning)));
 });
+
+const alwaysEntry = [{ id: 'always', type: 'RSI', params: { period: 14, condition: '>', value: -1 }, operator: 'AND' }];
+
+test('risk % sizing, percent stop and RR take-profit size and protect a backtest trade', async () => {
+    const actions = [{
+        id: 'entry',
+        type: 'ENTER_POSITION',
+        params: {
+            direction: 'long', sizeType: 'risk_pct', sizeValue: 1, leverage: 5,
+            stopMode: 'percent', slPct: 2, tpMode: 'rr', tpRr: 2,
+        },
+    }];
+    const result = await simulate(makePrepared({ entryConditions: alwaysEntry, actions }), strategy, config);
+    assert.ok(result.stats.totalTrades > 0, 'risk-sized strategy should trade');
+
+    const first = result.trades[0];
+    const riskPerUnit = first.entryPrice - first.sl;
+    assert.ok(Math.abs(riskPerUnit / first.entryPrice - 0.02) < 1e-6, 'stop sits 2% below entry');
+    assert.ok(Math.abs(riskPerUnit * first.size - 100) < 0.01, '1% of 10,000 equity is at risk');
+    assert.ok(Math.abs((first.tp - first.entryPrice) / riskPerUnit - 2) < 1e-6, 'TP is 2R');
+    assert.ok(first.notional <= 10000 * 5 + 1e-6, 'first trade notional stays inside the 5x cap');
+    for (const trade of result.trades) {
+        assert.ok(trade.sl != null && trade.tp != null, 'every trade carries SL and TP');
+    }
+});
+
+test('short trade uses ATR stop and ATR take-profit multiples', async () => {
+    const actions = [{
+        id: 'entry',
+        type: 'ENTER_POSITION',
+        params: {
+            direction: 'short', sizeType: 'pct_capital', sizeValue: 2, leverage: 3,
+            stopMode: 'atr', atrPeriod: 20, atrMult: 2, tpMode: 'atr', tpAtrMult: 1.5,
+        },
+    }];
+    const result = await simulate(makePrepared({ entryConditions: alwaysEntry, actions }), strategy, config);
+    assert.ok(result.stats.totalTrades > 0, 'ATR-protected short should trade');
+    const first = result.trades[0];
+    assert.equal(first.direction, 'SHORT');
+    assert.ok(first.sl > first.entryPrice, 'short stop is above entry');
+    assert.ok(first.tp < first.entryPrice, 'short target is below entry');
+    const ratio = (first.entryPrice - first.tp) / (first.sl - first.entryPrice);
+    assert.ok(Math.abs(ratio - 0.75) < 1e-6, `TP distance should be 1.5 / 2 of the stop distance (got ${ratio})`);
+    for (const trade of result.trades) {
+        assert.ok(['sl', 'tp', 'end'].includes(trade.closeReason), `unexpected close reason ${trade.closeReason}`);
+    }
+});
+
+test('exit after N bars closes the position on schedule', async () => {
+    const actions = [{
+        id: 'entry',
+        type: 'ENTER_POSITION',
+        params: {
+            direction: 'long', sizeType: 'fixed_usdt', sizeValue: 500, leverage: 2,
+            stopMode: 'percent', slPct: 50, tpMode: 'pnl', tpPnl: 0, timeExitBars: 5,
+        },
+    }];
+    const result = await simulate(makePrepared({ entryConditions: alwaysEntry, actions }), strategy, config);
+    assert.ok(result.stats.totalTrades > 0, 'time-exit strategy should trade');
+    assert.equal(result.warnings.some((warning) => /no SL\/TP target/i.test(warning)), false, 'time-exit is a valid exit');
+    const timeExits = result.trades.filter((trade) => trade.closeReason === 'time-exit');
+    assert.ok(timeExits.length > 0, 'trades should close via time-exit');
+    for (const trade of result.trades) {
+        assert.ok(['time-exit', 'end'].includes(trade.closeReason), `unexpected close reason ${trade.closeReason}`);
+        if (trade.closeReason === 'time-exit') assert.equal(trade.holdBars, 5, 'time exit fires exactly N bars after entry');
+    }
+    const anyLongHold = result.trades.some((trade) => trade.holdBars > 5 && trade.closeReason !== 'end');
+    assert.equal(anyLongHold, false, 'no trade may be held past N bars (except a final open position marked end)');
+});

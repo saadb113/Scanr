@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
 import { fetchBinanceKlines } from '../utils/bybit';
+import useFocusTrap from '../utils/useFocusTrap';
 import './Strategy.css';
 import './IndicatorBuilder.css';
 
@@ -20,8 +22,60 @@ function deepClone(obj) {
 function optionValue(opt) { return typeof opt === 'object' ? opt.value : opt; }
 function optionLabel(opt) { return typeof opt === 'object' ? opt.label : String(opt); }
 
+// Smart Money Concepts pipelines pass non-numeric state between steps: zone
+// producers (FVG / Order Block) feed zone-aware blocks or a Zone output, and
+// Swing Structure feeds structure blocks or a bias-line Output.
+function outputProduces(type, blocks) { return blocks?.[type]?.produces || 'series'; }
+function inputRole(type, params, key, blocks) {
+  if (type === 'OUTPUT') return (params?.style || 'line') === 'zone' ? 'zone' : 'series';
+  return blocks?.[type]?.inputRoles?.[key] || 'series';
+}
+function roleCompatible(role, produces) {
+  if (role === 'zone') return produces === 'zone';
+  if (role === 'structure') return produces === 'structure';
+  return produces !== 'zone';
+}
+function compatiblePriorSteps(type, params, key, priorSteps, blocks) {
+  const role = inputRole(type, params, key, blocks);
+  return (priorSteps || []).filter((s) => roleCompatible(role, outputProduces(s.type, blocks)));
+}
+function refPlaceholder(type, params, key, blocks) {
+  const role = inputRole(type, params, key, blocks);
+  if (role === 'zone') return 'Select a zone step (FVG / Order Block)…';
+  if (role === 'structure') return 'Select a Swing Structure step…';
+  return 'Select step…';
+}
+const CAT_LABELS = { SMC: 'SMART MONEY' };
+const catLabel = (cat) => CAT_LABELS[cat] || cat;
+
+// The Output block carries settings for every render style; only show the ones
+// that actually affect the selected style (oscillator bounds, band/zone fill).
+function isOutputParamActive(key, style) {
+  const s = style || 'line';
+  if (key === 'min' || key === 'max') return s === 'oscillator';
+  if (key === 'fillOpacity') return s === 'band' || s === 'zone';
+  if ((key === 'thickness' || key === 'lineStyle') && s === 'zone') return false;
+  return true;
+}
+
 function paramsVisible(def, params) {
-  return (def?.params || []).filter((p) => !p.showFor || !params?.indicator || p.showFor.includes(params.indicator));
+  const isOutputDef = def?.outputKind === 'output' || def?.category === 'OUTPUT';
+  return (def?.params || []).filter((p) => {
+    if (p.showFor && !p.showFor.includes(params?.indicator)) return false;
+    if (isOutputDef && !isOutputParamActive(p.key, params?.style)) return false;
+    return true;
+  });
+}
+
+// Reset every now-hidden parameter to its default so a value typed for another
+// style / built-in indicator can never leave an invisible validation error behind.
+function pruneHiddenParams(def, params) {
+  const next = { ...(params || {}) };
+  for (const p of def?.params || []) {
+    const visible = paramsVisible(def, next).some((v) => v.key === p.key);
+    if (!visible) next[p.key] = p.default;
+  }
+  return next;
 }
 
 const INPUT_KEY_LABELS = { input: 'Input', a: 'Input A', b: 'Input B', upper: 'Upper', lower: 'Lower' };
@@ -41,7 +95,7 @@ function collapseSummaryParts(step, def, allSteps, params) {
   const visible = paramsVisible(def, params);
   const outputKeys = ['label', 'style'];
   if ((params?.style || 'line') === 'oscillator') outputKeys.push('min', 'max');
-  if ((params?.style || 'line') === 'band') outputKeys.push('fillOpacity');
+  if ((params?.style || 'line') === 'band' || params?.style === 'zone') outputKeys.push('fillOpacity');
   const keyParams = step.type === 'OUTPUT'
     ? visible.filter((p) => outputKeys.includes(p.key))
     : visible;
@@ -88,10 +142,10 @@ function makeStep(type, blocks, priorSteps = [], fixedId = null) {
   const params = { ...(def?.defaults || {}) };
   const inputs = {};
   const req = type === 'OUTPUT' ? (params.style === 'band' ? ['upper', 'lower'] : ['input']) : (def?.inputs || []);
-  const cands = priorSteps.filter((s) => s.type !== 'OUTPUT');
   req.forEach((key, i) => {
-    const cand = cands[cands.length - 1 - i] || cands[cands.length - 1];
-    if (cand) inputs[key] = cand.id;
+    const cands = compatiblePriorSteps(type, params, key, priorSteps.filter((s) => s.type !== 'OUTPUT'), blocks);
+    const pick = cands[Math.max(0, cands.length - 1 - i)] || cands[cands.length - 1];
+    if (pick) inputs[key] = pick.id;
   });
   return { id: fixedId || uid(), type, params, inputs };
 }
@@ -99,7 +153,7 @@ function makeStep(type, blocks, priorSteps = [], fixedId = null) {
 function starterSteps(blocks) {
   const s1 = { id: uid(), type: 'INPUT', params: { source: 'close' }, inputs: {} };
   const s2 = { id: uid(), type: 'SMA', params: { period: 14 }, inputs: { input: s1.id } };
-  const outParams = { ...(blocks?.OUTPUT?.defaults || {}), style: 'line', label: 'SMA 14', color: '#8b7cff', thickness: 2 };
+  const outParams = { ...(blocks?.OUTPUT?.defaults || {}), style: 'line', label: 'SMA 14', color: '#2b7fff', thickness: 2 };
   const s3 = { id: uid(), type: 'OUTPUT', params: outParams, inputs: { input: s2.id } };
   return [s1, s2, s3];
 }
@@ -207,6 +261,18 @@ function validateLocal(steps, blocks, limits = {}) {
         addIssue(step.id, key, `${label} cannot reference a later step (circular reference).`);
       } else if (list[refIndex]?.type === 'OUTPUT') {
         addIssue(step.id, key, `${label} cannot reference the Output block.`);
+      } else {
+        const wantRole = inputRole(step.type, params, key, blocks);
+        const refRole = outputProduces(list[refIndex]?.type, blocks);
+        if (wantRole === 'zone' && refRole !== 'zone') {
+          addIssue(step.id, key, `${label}: "${key}" needs a zone-producing step (Fair Value Gap or Order Block).`);
+        } else if (wantRole === 'structure' && refRole !== 'structure') {
+          addIssue(step.id, key, `${label}: "${key}" needs a Swing Structure step first.`);
+        } else if (wantRole === 'series' && refRole === 'zone') {
+          addIssue(step.id, key, `${label}: "${key}" needs a numeric step — zone steps feed their SMC blocks or a Zone output.`);
+        } else if (wantRole === 'series' && refRole === 'structure' && step.type !== 'OUTPUT') {
+          addIssue(step.id, key, `${label}: "${key}" needs a numeric step — Swing Structure feeds its SMC blocks or the Output.`);
+        }
       }
     }
     if (step.type === 'OUTPUT' && params.style === 'band' && inputs.upper && inputs.lower && inputs.upper === inputs.lower) {
@@ -245,8 +311,17 @@ function buildSyntheticCandles(tf) {
   return out;
 }
 
-async function loadSampleCandles(symbol, tf) {
+async function loadSampleCandles(symbol, tf, isForex = false) {
   try {
+    if (isForex) {
+      const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(tf)}&limit=180`);
+      const list = (res?.candles || []).map((c) => ({
+        time: Number(c.time), open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close),
+        volume: Number(c.volume) || 0,
+      })).filter((c) => c.time > 0 && c.close > 0 && Number.isFinite(c.close));
+      if (list.length > 10) return { list, source: 'Yahoo Finance · forex data' };
+      return { list: buildSyntheticCandles(tf), source: 'Sample data (offline fallback)' };
+    }
     const rows = await fetchBinanceKlines(symbol, tf, 180);
     const list = (rows || []).map((r) => ({
       time: Number(r[0]),
@@ -299,7 +374,11 @@ function PreviewChart({ candles, result }) {
   for (const v of probeVals) { vMin = Math.min(vMin, v); vMax = Math.max(vMax, v); }
   const cSpan = Math.max(1e-9, cMax - cMin);
   const overlapsPrice = !probeVals.length || (vMax >= cMin - cSpan * 0.02 && vMin <= cMax + cSpan * 0.02);
-  const paneForced = !boolOut && (style === 'line' || style === 'band') && !overlapsPrice;
+  // The backend preview decides pane routing semantically (oscillators, momentum
+  // and normalized series always get their own pane; price-scale lines overlay the
+  // candles). Keep the numeric test only as a fallback for older responses.
+  const paneForced = !boolOut && (style === 'line' || style === 'band')
+    && (typeof result?.autoPane === 'boolean' ? result.autoPane : !overlapsPrice);
   const isSubPane = boolOut || style === 'oscillator' || style === 'histogram' || paneForced;
   const drawOscLine = style === 'oscillator' || (boolOut && style !== 'histogram') || (paneForced && style === 'line');
   const drawGuides = boolOut || (style === 'oscillator' && !paneForced);
@@ -320,6 +399,9 @@ function PreviewChart({ candles, result }) {
   }
   const overlayVals = [];
   if (!isSubPane && result?.series) result.series.forEach((p) => overlayVals.push(p.value));
+  if (result?.zones?.length) {
+    for (const z of result.zones) overlayVals.push(z.topPrice, z.bottomPrice);
+  }
   if (result?.band) {
     result.band.upper?.series?.forEach((p) => overlayVals.push(p.value));
     result.band.lower?.series?.forEach((p) => overlayVals.push(p.value));
@@ -425,16 +507,61 @@ function PreviewChart({ candles, result }) {
   const paneBandPolygon = paneForced ? buildBandPolygon(yInd) : '';
 
   const dashArray = result?.meta?.lineStyle === 'dashed' ? '7 4' : result?.meta?.lineStyle === 'dotted' ? '2 3' : undefined;
-  const color = result?.meta?.color || '#8b7cff';
+  const color = result?.meta?.color || '#2b7fff';
   const thickness = Math.max(1, Math.min(4, Number(result?.meta?.thickness) || 2));
+
+  // Smart Money Concepts zones: rectangles spanning from the zone's start bar
+  // to its mitigation/expiry bar (or the latest candle while still active).
+  const timeIndex = new Map(candles.map((c, i) => [c.time, i]));
+  const barPx = (W - padL - padR) / Math.max(1, n - 1);
+  const zoneRects = (result?.zones || []).map((z, zi) => {
+    const iStart = timeIndex.get(z.startTime);
+    if (iStart == null) return null;
+    const endTime = z.mitigatedAtTime ?? z.expiredAtTime ?? candles[n - 1].time;
+    const iEnd = timeIndex.has(endTime) ? timeIndex.get(endTime) : n - 1;
+    const xa = x(iStart) - barPx * 0.35;
+    const xb = x(iEnd) + barPx * 0.35;
+    const yTop = yPrice(z.topPrice);
+    const yBottom = yPrice(z.bottomPrice);
+    const dead = z.status !== 'active';
+    return {
+      id: z.id || `z${zi}`,
+      x: Math.min(xa, xb), y: Math.min(yTop, yBottom),
+      w: Math.max(2, Math.abs(xb - xa)), h: Math.max(1, Math.abs(yBottom - yTop)),
+      dir: z.direction === 'bearish' ? 'bearish' : 'bullish',
+      dead,
+      label: z.kind === 'ob' ? 'OB' : 'FVG',
+    };
+  }).filter(Boolean);
+  const zoneFill = Math.max(0.06, Number(result?.meta?.fillOpacity ?? 0.15));
 
   return (
     <div className="ind-preview-chart-wrap">
       <svg className="ind-preview-chart" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="Indicator preview chart">
         {/* price close line */}
-        <path d={closeArea} fill="rgba(139,124,255,0.07)" />
+        <path d={closeArea} fill="rgba(43, 127, 255, 0.07)" />
         <path d={closeSegments[0]} fill="none" stroke="var(--ind-chart-close, rgba(214,216,230,0.55))" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
         {isSubPane && <line x1={padL} x2={W - padR} y1={indArea.top - 12} y2={indArea.top - 12} stroke="var(--ind-chart-grid, rgba(255,255,255,0.08))" />}
+
+        {zoneRects.map((r) => {
+          const stroke = r.dir === 'bullish' ? '#22c55e' : '#f43f5e';
+          return (
+            <g key={`zone-${r.id}`} opacity={r.dead ? 0.42 : 1}>
+              <rect
+                x={r.x} y={r.y} width={r.w} height={r.h} rx="1"
+                fill={stroke} fillOpacity={zoneFill}
+                stroke={stroke} strokeOpacity="0.75" strokeWidth="1"
+                strokeDasharray={r.dead ? '3 3' : undefined}
+                vectorEffect="non-scaling-stroke"
+              />
+              {r.w > 22 && r.h > 11 && (
+                <text x={r.x + 4} y={r.y + 10} className="ind-svg-axis" fill={stroke} style={{ fontWeight: 700 }}>
+                  {r.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
 
         {!isSubPane && result?.band && (
           <>
@@ -523,15 +650,16 @@ export default function IndicatorBuilder() {
   const [icon, setIcon] = useState('');
   const [steps, setSteps] = useState([]);
   const [expandedStepId, setExpandedStepId] = useState(null);
-  const [libCategory, setLibCategory] = useState('ALL');
-  const [blockSearch, setBlockSearch] = useState('');
-  const [collapsedCats, setCollapsedCats] = useState(() => new Set());
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
+  const [pickerCategory, setPickerCategory] = useState('ALL');
   const [dragStepId, setDragStepId] = useState(null);
   const [dragOverIndex, setDragOverIndex] = useState(null);
+  const { activeMode, loading: authLoading } = useAuth();
+  const isForex = activeMode === 'forex';
   const [previewOpen, setPreviewOpen] = useState(true);
   const [previewSymbol, setPreviewSymbol] = useState('BTCUSDT');
+  const [sampleSymbols, setSampleSymbols] = useState(SAMPLE_SYMBOLS);
   const [previewTf, setPreviewTf] = useState('15m');
   const [candles, setCandles] = useState([]);
   const [candleSource, setCandleSource] = useState('');
@@ -542,6 +670,33 @@ export default function IndicatorBuilder() {
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
   const deepLinkRef = useRef(false);
+  const pickerRef = useRef(null);
+  const pineRef = useRef(null);
+
+  // Modal focus management: trap Tab inside the open dialog, close on Escape and
+  // hand focus back to the trigger (Add Step / Pine) when it closes.
+  useFocusTrap(pickerRef, pickerOpen);
+  useFocusTrap(pineRef, pineOpen);
+  useEffect(() => {
+    if (!pickerOpen && !pineOpen) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (pickerOpen) setPickerOpen(false);
+      if (pineOpen) setPineOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [pickerOpen, pineOpen]);
+  useEffect(() => {
+    // Move focus into whichever dialog just opened. Done here (not with autoFocus)
+    // so the trap has already recorded the trigger button as the opener.
+    if (!pickerOpen && !pineOpen) return undefined;
+    const timer = window.setTimeout(() => {
+      if (pineOpen) pineRef.current?.focus();
+      else pickerRef.current?.querySelector('.ind-picker-body input')?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [pickerOpen, pineOpen]);
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -594,18 +749,56 @@ export default function IndicatorBuilder() {
     return () => { cancelled = true; };
   }, [applyLoadedIndicator]);
 
-  // Sample candles for preview
+  // Preview universe follows the active market mode: FX pairs in forex mode,
+  // crypto pairs in crypto mode. Wait for the session/mode to resolve first, and
+  // drop the crypto defaults before the FX instrument list arrives, so a forex
+  // page never requests forex candles for BTCUSDT or flashes crypto fallback data.
   useEffect(() => {
     let cancelled = false;
+    if (authLoading) return () => { cancelled = true; };
+    if (!isForex) {
+      setSampleSymbols(SAMPLE_SYMBOLS);
+      setPreviewSymbol((s) => (SAMPLE_SYMBOLS.includes(s) ? s : 'BTCUSDT'));
+      return () => { cancelled = true; };
+    }
+    setSampleSymbols((cur) => (cur === SAMPLE_SYMBOLS ? [] : cur));
+    api.get('/api/instruments?assetClass=forex').then((d) => {
+      if (cancelled) return;
+      const list = (d?.instruments || []).map((i) => i.symbol).filter(Boolean);
+      const symbols = list.length ? list : ['EUR_USD', 'GBP_USD', 'USD_JPY', 'AUD_USD', 'XAU_USD'];
+      setSampleSymbols(symbols);
+      setPreviewSymbol((s) => (symbols.includes(s) ? s : 'EUR_USD'));
+    }).catch(() => {
+      if (cancelled) return;
+      setSampleSymbols(['EUR_USD', 'GBP_USD', 'USD_JPY', 'XAU_USD']);
+      setPreviewSymbol((s) => (s.includes('_') ? s : 'EUR_USD'));
+    });
+    return () => { cancelled = true; };
+  }, [isForex, authLoading]);
+
+  // Sample candles for preview — only for a symbol that belongs to the active mode's universe
+  useEffect(() => {
+    let cancelled = false;
+    // FX pairs are always SYMBOL_QUOTE (EUR_USD…); the underscore check keeps the
+    // commit where the mode flips (crypto list still in state) from firing a forex
+    // request for BTCUSDT before the instrument list arrives.
+    const validSymbol = isForex
+      ? String(previewSymbol).includes('_') && sampleSymbols.includes(previewSymbol)
+      : SAMPLE_SYMBOLS.includes(previewSymbol);
+    if (authLoading || !previewSymbol || !validSymbol) {
+      setCandles([]);
+      setCandleLoading(true);
+      return () => { cancelled = true; };
+    }
     setCandleLoading(true);
-    loadSampleCandles(previewSymbol, previewTf).then(({ list, source }) => {
+    loadSampleCandles(previewSymbol, previewTf, isForex).then(({ list, source }) => {
       if (cancelled) return;
       setCandles(list);
       setCandleSource(source);
       setCandleLoading(false);
     });
     return () => { cancelled = true; };
-  }, [previewSymbol, previewTf]);
+  }, [previewSymbol, previewTf, isForex, sampleSymbols, authLoading]);
 
   const blocks = meta?.blocks || null;
   const limits = meta?.limits || {};
@@ -646,39 +839,22 @@ export default function IndicatorBuilder() {
 
   const categories = meta?.categories || [];
   const libCategories = ['ALL', ...categories];
+  // Searching the palette also matches block keys and the built-in indicator names,
+  // so "rsi" or "macd" finds the Built-in Indicator block instead of nothing.
+  const builtinNames = useMemo(() => meta?.builtins || [], [meta]);
 
-  const blocksByCategory = useMemo(() => {
-    if (!blocks) return {};
-    const map = {};
-    categories.forEach((cat) => {
-      map[cat] = Object.entries(blocks).filter(([, def]) => def.category === cat);
-    });
-    return map;
-  }, [blocks, categories]);
-
-  const visibleLibrary = useMemo(() => {
-    if (!blocks) return [];
-    const q = blockSearch.trim().toLowerCase();
-    return categories
-      .filter((cat) => libCategory === 'ALL' || cat === libCategory)
-      .map((cat) => ({
-        cat,
-        items: (blocksByCategory[cat] || []).filter(([, def]) => {
-          if (!q) return true;
-          return def.label.toLowerCase().includes(q) || cat.toLowerCase().includes(q);
-        }),
-      }))
-      .filter((group) => group.items.length > 0);
-  }, [blocks, blocksByCategory, blockSearch, libCategory, categories]);
-
+  // Add Step picker: search matches block keys and the built-in indicator names,
+  // so "rsi" or "macd" finds the Built-in Indicator block instead of nothing;
+  // the category pills filter the list the same way.
   const pickerBlocks = useMemo(() => {
     if (!blocks) return [];
     const q = pickerSearch.trim().toLowerCase();
-    return Object.entries(blocks).filter(([, def]) => {
+    return Object.entries(blocks).filter(([type, def]) => {
+      if (pickerCategory !== 'ALL' && def.category !== pickerCategory) return false;
       if (!q) return true;
-      return def.label.toLowerCase().includes(q) || def.category.toLowerCase().includes(q);
+      return `${def.label} ${def.category} ${catLabel(def.category)} ${type} ${type === 'BUILTIN' ? builtinNames.join(' ') : ''}`.toLowerCase().includes(q);
     });
-  }, [blocks, pickerSearch]);
+  }, [blocks, pickerSearch, pickerCategory, builtinNames]);
 
   // ── Step mutations ──────────────────────────────────────────────────
   const updateStep = useCallback((id, updater) => {
@@ -769,7 +945,13 @@ export default function IndicatorBuilder() {
   const setParam = useCallback((id, key, value) => {
     setSteps((prev) => prev.map((step, idx) => {
       if (step.id !== id) return step;
-      const params = { ...(step.params || {}), [key]: value };
+      const def = blocks?.[step.type];
+      let params = { ...(step.params || {}), [key]: value };
+      // Changing a built-in indicator or the output render style hides some
+      // fields — reset those to defaults so they cannot hold a stale invalid value.
+      if ((step.type === 'OUTPUT' && key === 'style') || (step.type === 'BUILTIN' && key === 'indicator')) {
+        params = pruneHiddenParams(def, params);
+      }
       let inputs = { ...(step.inputs || {}) };
       if (step.type === 'OUTPUT' && key === 'style') {
         const prior = prev.slice(0, idx).filter((s) => s.type !== 'OUTPUT');
@@ -784,7 +966,7 @@ export default function IndicatorBuilder() {
       }
       return { ...step, params, inputs };
     }));
-  }, []);
+  }, [blocks]);
 
   const setInput = useCallback((id, key, ref) => {
     updateStep(id, (step) => ({ ...step, inputs: { ...(step.inputs || {}), [key]: ref } }));
@@ -1038,9 +1220,17 @@ export default function IndicatorBuilder() {
   const latestValue = result?.values?.length
     ? [...result.values].reverse().find((v) => v != null)
     : null;
+  const plottedCount = result
+    ? (result.style === 'zone'
+      ? (result.zones?.length || 0)
+      : (result.band
+        ? (result.band.upper?.series?.length || 0) + (result.band.lower?.series?.length || 0)
+        : (result.series?.length || 0)))
+    : 0;
 
   return (
     <div className="strat-page ind-page">
+      <h1 className="visually-hidden">Indicator Builder - build custom indicators visually</h1>
       {/* Toolbar */}
       <div className="strat-toolbar">
         <div className="strat-name-wrap">
@@ -1049,6 +1239,7 @@ export default function IndicatorBuilder() {
             <input
               className="strat-name-input"
               type="text"
+              aria-label="Indicator name"
               placeholder="Untitled Indicator"
               maxLength={80}
               value={name}
@@ -1099,84 +1290,6 @@ export default function IndicatorBuilder() {
 
       {/* 3-column builder */}
       <div className="strat-builder ind-builder">
-        {/* LEFT palette */}
-        <aside className="strat-lib-outer ind-lib">
-          <div className="strat-lib-heading">
-            <div>
-              <span className="strat-eyebrow">STEP PALETTE</span>
-              <h2>Pipeline blocks</h2>
-            </div>
-            <span className="strat-lib-count">{Object.keys(blocks).length}</span>
-          </div>
-          <div className="strat-search">
-            <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
-            <input
-              type="search"
-              placeholder="Search blocks…"
-              aria-label="Search blocks"
-              value={blockSearch}
-              onChange={(e) => setBlockSearch(e.target.value)}
-            />
-          </div>
-          <div className="strat-cat-filter">
-            {libCategories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                className={`strat-cat-pill${libCategory === cat ? ' active' : ''}`}
-                onClick={() => setLibCategory(cat)}
-              >
-                {cat === 'ALL' ? 'All' : cat}
-              </button>
-            ))}
-          </div>
-          <div className="strat-library">
-            {visibleLibrary.length === 0 && (
-              <div className="strat-lib-empty">No blocks match "{blockSearch}".</div>
-            )}
-            {visibleLibrary.map(({ cat, items }) => {
-              const collapsed = collapsedCats.has(cat) && !blockSearch.trim();
-              return (
-                <div key={cat}>
-                  <div className={`strat-lib-cat${collapsed ? ' collapsed' : ''}`} onClick={() => {
-                    setCollapsedCats((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(cat)) next.delete(cat); else next.add(cat);
-                      return next;
-                    });
-                  }}>
-                    {cat}<span className="cat-arrow">▾</span>
-                  </div>
-                  {!collapsed && items.map(([type, def]) => (
-                    <div
-                      key={type}
-                      className="strat-lib-block"
-                      draggable
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`Add ${def.label} block`}
-                      title="Click to add a step, or drag onto the pipeline"
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData('ind-block-type', type);
-                        e.dataTransfer.effectAllowed = 'copy';
-                      }}
-                      onClick={() => addFromPalette(type)}
-                      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); addFromPalette(type); } }}
-                    >
-                      <span className="blk-icon"><i className={def.icon} /></span>
-                      <span className="blk-label">{def.label}</span>
-                    </div>
-                  ))}
-                </div>
-              );
-            })}
-          </div>
-          <div className="strat-lib-foot">
-            <i className="fa-regular fa-lightbulb" aria-hidden="true" />
-            <span>Click or drag a block into the pipeline. Each step can reference any earlier step.</span>
-          </div>
-        </aside>
-
         {/* CENTER pipeline */}
         <section className="strat-canvas-panel ind-canvas-panel">
           <div className="strat-canvas-toolbar">
@@ -1255,7 +1368,7 @@ export default function IndicatorBuilder() {
                             onChange={(e) => changeStepType(step.id, e.target.value)}
                           >
                             {categories.map((cat) => (
-                              <optgroup key={cat} label={cat}>
+                              <optgroup key={cat} label={catLabel(cat)}>
                                 {Object.entries(blocks).filter(([, d]) => d.category === cat).map(([type, d]) => (
                                   <option key={type} value={type}>{d.label}</option>
                                 ))}
@@ -1265,7 +1378,21 @@ export default function IndicatorBuilder() {
                           <span className="ind-step-summary">{stepSummary(step, blocks)}</span>
                         </>
                       ) : (
-                        <div className="ind-collapsed-summary">
+                        <div
+                          className="ind-collapsed-summary"
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`Edit step ${index + 1}: ${def?.label || step.type}`}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              const card = e.currentTarget.closest('.ind-step-card');
+                              setExpandedStepId(step.id);
+                              // The summary is replaced by the editor controls — keep keyboard focus in the step.
+                              window.setTimeout(() => card?.querySelector('.ind-type-select')?.focus(), 60);
+                            }
+                          }}
+                        >
                           <span className="ind-collapsed-name">{def?.label || step.type}</span>
                           {summaryParts.map((part, pi) => (
                             <span key={pi} className="ind-sum-part">
@@ -1327,8 +1454,8 @@ export default function IndicatorBuilder() {
                                   value={refValue}
                                   onChange={(e) => setInput(step.id, key, e.target.value)}
                                 >
-                                  <option value="">Select step…</option>
-                                  {priorSteps.map((cand, ci) => (
+                                  <option value="">{refPlaceholder(step.type, step.params || {}, key, blocks)}</option>
+                                  {compatiblePriorSteps(step.type, step.params || {}, key, priorSteps, blocks).map((cand) => (
                                     <option key={cand.id} value={cand.id}>
                                       Step {steps.indexOf(cand) + 1} · {stepSummary(cand, blocks)}
                                     </option>
@@ -1359,8 +1486,8 @@ export default function IndicatorBuilder() {
                                   </select>
                                 ) : p.type === 'color' ? (
                                   <span className="ind-color-wrap">
-                                    <input type="color" value={raw || '#8b7cff'} onChange={(e) => setParam(step.id, p.key, e.target.value)} />
-                                    <code>{raw || '#8b7cff'}</code>
+                                    <input type="color" value={raw || '#2b7fff'} onChange={(e) => setParam(step.id, p.key, e.target.value)} />
+                                    <code>{raw || '#2b7fff'}</code>
                                   </span>
                                 ) : (
                                   <input
@@ -1408,7 +1535,7 @@ export default function IndicatorBuilder() {
 
             {/* Floating "+ Add Step" */}
             <div className="ind-add-step-wrap">
-              <button type="button" className="strat-btn primary ind-add-step" onClick={() => { setPickerSearch(''); setPickerOpen(true); }}>
+              <button type="button" className="strat-btn primary ind-add-step" onClick={() => { setPickerSearch(''); setPickerCategory('ALL'); setPickerOpen(true); }}>
                 <i className="fa-solid fa-plus" /> Add Step
               </button>
             </div>
@@ -1419,7 +1546,7 @@ export default function IndicatorBuilder() {
               <i className={`fa-solid ${validation.ok ? 'fa-circle-check' : 'fa-circle-exclamation'}`} style={!validation.ok ? { color: 'var(--s-red)' } : undefined} />
               <strong>{validation.ok ? 'Indicator valid' : `${validation.errors.length} issue${validation.errors.length === 1 ? '' : 's'} to fix`}</strong>
             </span>
-            <span><i className="fa-solid fa-keyboard" /> Click palette to add · drag ⋮⋮ to reorder</span>
+            <span><i className="fa-solid fa-keyboard" /> Add Step to insert · drag ⋮⋮ to reorder</span>
           </div>
         </section>
 
@@ -1437,7 +1564,7 @@ export default function IndicatorBuilder() {
               <>
                 <div className="ind-preview-controls">
                   <select value={previewSymbol} onChange={(e) => setPreviewSymbol(e.target.value)} aria-label="Sample symbol">
-                    {SAMPLE_SYMBOLS.map((s) => <option key={s} value={s}>{s}</option>)}
+                    {sampleSymbols.map((s) => <option key={s} value={s}>{isForex ? s.replace('_', '/') : s}</option>)}
                   </select>
                   <select value={previewTf} onChange={(e) => setPreviewTf(e.target.value)} aria-label="Sample timeframe">
                     {SAMPLE_TFS.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
@@ -1450,13 +1577,18 @@ export default function IndicatorBuilder() {
                 ) : result ? (
                   <>
                     <div className="ind-preview-legend">
-                      <span className="ind-legend-dot" style={{ background: result.meta?.color || '#8b7cff' }} />
+                      <span className="ind-legend-dot" style={{ background: result.meta?.color || '#2b7fff' }} />
                       <strong>{result.meta?.label || name || 'Indicator'}</strong>
-                      <span className="ind-legend-style">{result.style}{result.autoPane ? ' · own pane' : ''}</span>
+                      <span className="ind-legend-style">{result.style}{result.autoPane ? ' · own pane' : ''}{result.style === 'zone' ? ` · ${(result.zones || []).length} zones` : ''}</span>
                       {latestValue != null && (
                         <code>{Number(latestValue).toLocaleString('en-US', { maximumFractionDigits: 4 })}</code>
                       )}
                     </div>
+                    {plottedCount === 0 && (
+                      <div className="ind-preview-note" role="status">
+                        <i className="fa-solid fa-circle-info" aria-hidden="true" /> No plotted values on this {candles.length}-candle sample — the period may be longer than the sample. Try a shorter period.
+                      </div>
+                    )}
                     <PreviewChart candles={candles} result={result} />
                   </>
                 ) : (
@@ -1545,7 +1677,7 @@ export default function IndicatorBuilder() {
       {/* Add Step picker modal */}
       {pickerOpen && (
         <div className="strat-modal-bg open" onClick={(e) => { if (e.target === e.currentTarget) setPickerOpen(false); }}>
-          <div className="strat-modal ind-picker-modal" role="dialog" aria-modal="true" aria-labelledby="indPickerTitle">
+          <div className="strat-modal ind-picker-modal" ref={pickerRef} role="dialog" aria-modal="true" aria-labelledby="indPickerTitle">
             <header className="strat-modal-head">
               <div className="strat-modal-title">
                 <span className="strat-modal-icon tone-blue"><i className="fa-solid fa-plus" /></span>
@@ -1561,9 +1693,27 @@ export default function IndicatorBuilder() {
             <div className="strat-modal-body ind-picker-body">
               <div className="strat-search">
                 <i className="fa-solid fa-magnifying-glass" />
-                <input type="search" placeholder="Search blocks…" value={pickerSearch} autoFocus onChange={(e) => setPickerSearch(e.target.value)} />
+                <input type="search" placeholder="Search blocks…" aria-label="Search blocks" value={pickerSearch} onChange={(e) => setPickerSearch(e.target.value)} />
+              </div>
+              <div className="ind-picker-cats" role="group" aria-label="Block category">
+                {libCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={`strat-cat-pill${pickerCategory === cat ? ' active' : ''}`}
+                    aria-pressed={pickerCategory === cat}
+                    onClick={() => setPickerCategory(cat)}
+                  >
+                    {cat === 'ALL' ? 'All' : catLabel(cat)}
+                  </button>
+                ))}
               </div>
               <div className="ind-picker-grid">
+                {pickerBlocks.length === 0 && (
+                  <div className="ind-picker-empty">
+                    No blocks match{pickerSearch.trim() ? ` “${pickerSearch.trim()}”` : ''} in this category.
+                  </div>
+                )}
                 {pickerBlocks.map(([type, def]) => (
                   <button
                     key={type}
@@ -1574,7 +1724,7 @@ export default function IndicatorBuilder() {
                     <span className="ind-picker-ic"><i className={def.icon} /></span>
                     <span>
                       <strong>{def.label}</strong>
-                      <small>{def.category}</small>
+                      <small>{catLabel(def.category)}</small>
                     </span>
                   </button>
                 ))}
@@ -1587,12 +1737,12 @@ export default function IndicatorBuilder() {
       {/* Pine modal */}
       {pineOpen && (
         <div className="strat-modal-bg open" id="indPineModal" onClick={(e) => { if (e.target === e.currentTarget) setPineOpen(false); }}>
-          <div className="strat-modal ind-pine-modal">
+          <div className="strat-modal ind-pine-modal" ref={pineRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="indPineTitle">
             <div className="pine-modal-hdr">
-              <span><i className="fa-solid fa-code" /> Pine Script Export</span>
-              <button type="button" onClick={() => setPineOpen(false)} title="Close"><i className="fa-solid fa-xmark" /></button>
+              <span><i className="fa-solid fa-code" aria-hidden="true" /> <span id="indPineTitle">Pine Script Export</span></span>
+              <button type="button" onClick={() => setPineOpen(false)} title="Close" aria-label="Close Pine Script export"><i className="fa-solid fa-xmark" /></button>
             </div>
-            <pre className="strat-pine-out">{preview.pineScript || '// Fix validation errors to generate Pine Script.'}</pre>
+            <pre className="strat-pine-out" tabIndex={0}>{preview.pineScript || '// Fix validation errors to generate Pine Script.'}</pre>
             <div className="pine-modal-ftr">
               <button type="button" className="strat-btn" onClick={copyPine}>Copy</button>
               <button type="button" className="strat-btn" onClick={() => window.open('https://www.tradingview.com/chart/', '_blank')}>TradingView ↗</button>

@@ -1,21 +1,22 @@
 .adm-root {
-  --bg: #0d0f14; --surface: #161922; --surface2: #1a1f2e;
-  --border: #252a36; --accent: #4e8ef7; --text: #e0e4ef;
+  --bg: #0d0f14; --surface: #161922; --surface2: #14171f;
+  --border: #252a36; --accent: #2b7fff; --text: #e0e4ef;
   --muted: #7a8199; --danger: #f03e3e; --success: #2ecc71; --warn: #f59e0b;
   background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; min-height: 100vh;
 }
 
 .adm-hdr { display: flex; align-items: center; justify-content: space-between; padding: 0 24px; height: 56px; background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 100; }
-.adm-hdr-logo { font-size: 20px; font-weight: 800; }
-.adm-hdr-logo span { color: var(--accent-500); }
+.adm-hdr-logo { display: inline-flex; align-items: baseline; gap: 10px; }
+.adm-hdr-logo .brand-lockup { font-size: 21px; color: var(--text, #f4f7fc); }
+.adm-hdr-tag { font-size: 13px; color: var(--muted); font-weight: 600; }
 .adm-hdr-right { display: flex; align-items: center; gap: 14px; }
 .adm-hdr-link { color: var(--muted); text-decoration: none; font-size: 13px; font-weight: 600; }
 .adm-hdr-link:hover { color: var(--text); }
 .adm-logout-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 8px; padding: 6px 14px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; transition: all .15s; }
 .adm-logout-btn:hover { border-color: var(--danger); color: var(--danger); }
 
-.adm-tabs { display: flex; gap: 4px; padding: 20px 24px 0; border-bottom: 1px solid var(--border); }
-.adm-tab { padding: 10px 20px; border-radius: 8px 8px 0 0; font-size: 13px; font-weight: 700; cursor: pointer; color: var(--muted); border: 1px solid transparent; border-bottom: none; transition: all .15s; background: none; font-family: inherit; }
+.adm-tabs { display: flex; gap: 4px; padding: 20px 24px 0; border-bottom: 1px solid var(--border); overflow-x: auto; overflow-y: hidden; max-width: 100%; -webkit-overflow-scrolling: touch; scrollbar-width: thin; }
+.adm-tab { flex: 0 0 auto; white-space: nowrap; padding: 10px 20px; border-radius: 8px 8px 0 0; font-size: 13px; font-weight: 700; cursor: pointer; color: var(--muted); border: 1px solid transparent; border-bottom: none; transition: all .15s; background: none; font-family: inherit; }
 .adm-tab.active { color: var(--text); background: var(--surface); border-color: var(--border); border-bottom-color: var(--surface); margin-bottom: -1px; }
 .adm-tab:hover:not(.active) { color: var(--text); }
 .adm-tab-badge { display: inline-block; background: #ef4444; color: #fff; font-size: 10px; padding: 1px 6px; border-radius: 10px; margin-left: 4px; }
@@ -23,7 +24,10 @@
 .adm-content { padding: 28px 24px; max-width: 1400px; }
 
 .adm-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 20px; }
-.adm-card-title { font-size: 15px; font-weight: 700; margin-bottom: 16px; }
+.adm-card-title { font-size: 15px; font-weight: 700; margin: 0 0 16px; }
+/* Hold the loaded pipeline card's height while its status request is in
+   flight, so the events cards below never jump when the data arrives. */
+.adm-pipeline-card.is-loading { min-height: 244px; }
 
 .adm-stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
 .adm-stat-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }
@@ -43,7 +47,7 @@
 
 .adm-badge { display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 11px; font-weight: 700; }
 .adm-badge-active { background: #052e1633; color: var(--success); border: 1px solid #166534; }
-.adm-badge-inactive { background: #1a1f2e; color: var(--muted); border: 1px solid var(--border); }
+.adm-badge-inactive { background: #14171f; color: var(--muted); border: 1px solid var(--border); }
 .adm-badge-suspended { background: #3a151544; color: var(--danger); border: 1px solid #7f1d1d; }
 .adm-badge-warn { background: #43280044; color: var(--warn); border: 1px solid #92400e; }
 
@@ -51,12 +55,10 @@
 .adm-act-btn:hover { opacity: .78; }
 .adm-act-btn.suspend { background: #3a151533; color: var(--danger); border-color: #7f1d1d; }
 .adm-act-btn.reactivate { background: #052e1633; color: var(--success); border-color: #166534; }
-.adm-act-btn.delete { background: #1a1f2e; color: var(--muted); border-color: var(--border); }
+.adm-act-btn.delete { background: #14171f; color: var(--muted); border-color: var(--border); }
 .adm-act-btn.delete:hover { color: var(--danger); border-color: var(--danger); }
-.adm-act-btn.info { background: #0d2244; color: var(--accent-500); border-color: #1e3a6e; }
+.adm-act-btn.info { background: #14171f; color: var(--accent-500); border-color: #1657c4; }
 .adm-act-btn.transfer { background: #1a1a0a; color: var(--warn); border-color: #92400e; }
-.adm-act-btn.tier { background: #052e1633; color: var(--success); border-color: #166534; }
-.adm-act-btn.reset { background: #2a1f0a; color: #f0b90b; border-color: #7c5a12; }
 .adm-acts { display: flex; gap: 6px; flex-wrap: wrap; }
 
 .adm-top-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
@@ -115,12 +117,14 @@
 .adm-hist-table td { padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .adm-hist-table tr:last-child td { border-bottom: none; }
 
-.adm-tier-modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.7); z-index: 500; display: flex; align-items: center; justify-content: center; padding: 24px; }
-.adm-tier-modal { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 30px; width: 100%; max-width: 460px; }
-.adm-tier-btn { flex: 1; background: #1a1f2e; border: 1.5px solid var(--border); color: var(--text); border-radius: 10px; padding: 12px; font-size: 13px; font-weight: 700; cursor: pointer; font-family: inherit; }
-.adm-tier-btn.premium { background: #052e1633; border-color: #166534; color: var(--success); }
 .adm-toast { position: fixed; bottom: 1.5rem; right: 1.5rem; background: #1a2a1a; color: #29ffb8; border: 1px solid #29ffb8; border-radius: 8px; padding: 0.6rem 1.2rem; font-size: 0.85rem; font-weight: 700; z-index: 99999; }
 
 @media (max-width: 720px) {
   .adm-modal-row2 { grid-template-columns: 1fr; }
+  .adm-hdr { padding: 0 14px; }
+  .adm-tabs { padding: 14px 14px 0; }
+  .adm-content { padding: 18px 14px; }
+  /* Reserve the loaded pipeline card's height while status loads, so the
+     cards below don't jump down (mobile stacks the three pipeline boxes). */
+  .adm-pipeline-card.is-loading { min-height: 563px; }
 }

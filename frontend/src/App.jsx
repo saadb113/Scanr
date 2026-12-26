@@ -17,6 +17,7 @@ const Login = lazy(() => import('./pages/Login'));
 const Register = lazy(() => import('./pages/Register'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const ChallengeList = lazy(() => import('./pages/ChallengeList'));
+const ChallengeSummary = lazy(() => import('./pages/ChallengeSummary'));
 const ChallengeDetail = lazy(() => import('./pages/ChallengeDetail'));
 const LicenseActivate = lazy(() => import('./pages/LicenseActivate'));
 const Suspended = lazy(() => import('./pages/Suspended'));
@@ -35,11 +36,14 @@ const EconomicCalendar = lazy(() => import('./pages/EconomicCalendar'));
 const Strategies = lazy(() => import('./pages/Strategies'));
 const Bots = lazy(() => import('./pages/Bots'));
 const Journal = lazy(() => import('./pages/Journal'));
+const Notifications = lazy(() => import('./pages/Notifications'));
 const StrategyAI = lazy(() => import('./pages/StrategyAI'));
 const Backtest = lazy(() => import('./pages/Backtest'));
 const Terminal = lazy(() => import('./pages/Terminal'));
 const CoinDetail = lazy(() => import('./pages/CoinDetail'));
 const Scanner = lazy(() => import('./pages/Scanner'));
+const Referrals = lazy(() => import('./pages/Referrals'));
+const Chat = lazy(() => import('./pages/Chat'));
 
 function RouteFallback() {
   return (
@@ -76,6 +80,14 @@ export default function App() {
           />
           <Route
             path="/challenge/:id"
+            element={
+              <ProtectedRoute>
+                <ChallengeSummary />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/challenge/:id/chart"
             element={
               <ProtectedRoute>
                 <ChallengeDetail />
@@ -134,6 +146,14 @@ export default function App() {
             element={
               <ProtectedRoute>
                 <Bots />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/notifications"
+            element={
+              <ProtectedRoute>
+                <Notifications />
               </ProtectedRoute>
             }
           />
@@ -222,6 +242,22 @@ export default function App() {
             element={
               <ProtectedRoute>
                 <Scanner />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/referrals"
+            element={
+              <ProtectedRoute>
+                <Referrals />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/chat"
+            element={
+              <ProtectedRoute>
+                <Chat />
               </ProtectedRoute>
             }
           />

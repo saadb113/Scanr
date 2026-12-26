@@ -22,8 +22,16 @@ const COLORS = {
 };
 const GLYPHS = { BTC: '₿', ETH: 'Ξ', SOL: '◎', DOGE: 'Ð', XRP: 'X', BNB: 'B' };
 
+export function isForexSymbol(symbol) {
+  return /_/.test(String(symbol || ''));
+}
+
 export function coinBase(symbol) {
-  return String(symbol || '').replace(/USDT$/i, '').replace(/^1000/, '').toUpperCase();
+  const raw = String(symbol || '').toUpperCase();
+  // OANDA pairs use BASE_QUOTE (EUR_USD, XAU_USD): keep both legs and show
+  // them as a currency pair instead of stripping a USDT suffix.
+  if (raw.includes('_')) return raw.replace('_', '/');
+  return raw.replace(/USDT$/i, '').replace(/^1000/, '');
 }
 
 export default function CoinIcon({ symbol, size = 24, className = '' }) {
@@ -33,7 +41,14 @@ export default function CoinIcon({ symbol, size = 24, className = '' }) {
   useEffect(() => { setSourceIndex(0); }, [base]);
 
   if (!base) return null;
-  const color = COLORS[base] || '#8B7CFF';
+  if (isForexSymbol(symbol)) {
+    return (
+      <span className={`coin-logo coin-logo-fx ${className}`.trim()} style={{ width: size, height: size }} aria-hidden="true">
+        <span className="coin-logo-fallback" style={{ background: '#1c7c63', color: '#eafff7', fontSize: Math.max(7, Math.round(size * 0.34)), fontWeight: 800, letterSpacing: '.02em' }}>FX</span>
+      </span>
+    );
+  }
+  const color = COLORS[base] || '#2B7FFF';
   const glyph = GLYPHS[base] || base.slice(0, 1);
   const source = ICON_SOURCES[sourceIndex];
 

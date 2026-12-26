@@ -83,13 +83,14 @@ function localTimezoneLabel() {
 }
 
 export default function EconomicCalendar() {
-  const { user } = useAuth();
+  const { activeMode } = useAuth();
+  const isForex = activeMode === 'forex';
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [activeTab, setActiveTab] = useState(() => {
     const param = new URLSearchParams(window.location.search).get('tab');
-    return param === 'news' ? 'news' : 'calendar';
+    return param === 'news' && !isForex ? 'news' : 'calendar';
   });
   const [selectedDay, setSelectedDay] = useState(() => {
     const param = new URLSearchParams(window.location.search).get('date');
@@ -110,7 +111,7 @@ export default function EconomicCalendar() {
   const loadData = useCallback(async () => {
     try {
       const [ev, alerts] = await Promise.all([
-        api.get('/api/calendar/events'),
+        api.get(`/api/calendar/events${isForex ? '?type=macro' : ''}`),
         api.get('/api/calendar/alert-settings').catch(() => null),
       ]);
       setEvents(ev?.events || []);
@@ -121,13 +122,17 @@ export default function EconomicCalendar() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isForex]);
 
   useEffect(() => {
     loadData();
     const t = setInterval(loadData, 60000);
     return () => clearInterval(t);
   }, [loadData]);
+
+  useEffect(() => {
+    if (isForex && activeTab === 'news') setActiveTab('calendar');
+  }, [isForex, activeTab]);
 
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 60000);
@@ -253,48 +258,53 @@ export default function EconomicCalendar() {
       <div className="page-head ec-head">
         <div>
           <div className="eyebrow"><i className="fa-solid fa-calendar-days" /> Market Calendar · {timezone}</div>
-          <h1 className="page-title">Crypto <em>Economic Calendar.</em></h1>
+          <h1 className="page-title">{isForex ? 'Forex' : 'Crypto'} <em>Economic Calendar.</em></h1>
           <div className="page-sub">
-            <span>Token unlocks, macro releases, listings, upgrades, ETF deadlines, expiries &amp; governance</span>
+            <span>{isForex
+              ? 'Macro releases & central-bank decisions for the FX sessions — synced automatically'
+              : 'Macro releases, central-bank decisions & token unlocks — synced automatically'}</span>
             <span className="dot" />
             <span>Times shown in your local timezone ({timezone})</span>
           </div>
         </div>
-        <div className="page-actions ec-head-actions">
-          <button type="button" className="btn" onClick={() => { setLoading(true); loadData(); }} title="Refresh events">
-            <i className="fa-solid fa-rotate" /> Refresh
-          </button>
-          {user?.role === 'admin' && (
-            <Link className="btn btn-primary" to="/admin?tab=calendar">
-              <i className="fa-solid fa-plus" /> Manage Events
-            </Link>
-          )}
-        </div>
       </div>
 
       <div className="ec-tabs-row">
-        <div className="seg ec-tabs" role="tablist" aria-label="Market awareness">
+        <div className="ec-tabs-left">
+          <div className="seg ec-tabs" role="tablist" aria-label="Market awareness">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'calendar'}
+              className={activeTab === 'calendar' ? 'active' : ''}
+              onClick={() => setActiveTab('calendar')}
+            >
+              <i className="fa-regular fa-calendar" /> Calendar
+            </button>
+            {!isForex && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'news'}
+                className={activeTab === 'news' ? 'active' : ''}
+                onClick={() => setActiveTab('news')}
+              >
+                <i className="fa-regular fa-newspaper" /> News
+              </button>
+            )}
+          </div>
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === 'calendar'}
-            className={activeTab === 'calendar' ? 'active' : ''}
-            onClick={() => setActiveTab('calendar')}
+            className="btn ec-refresh-btn"
+            onClick={() => { setLoading(true); loadData(); }}
+            title="Refresh events"
+            aria-label="Refresh events"
           >
-            <i className="fa-regular fa-calendar" /> Calendar
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'news'}
-            className={activeTab === 'news' ? 'active' : ''}
-            onClick={() => setActiveTab('news')}
-          >
-            <i className="fa-regular fa-newspaper" /> News
+            <i className="fa-solid fa-rotate" aria-hidden="true" />
           </button>
         </div>
         <span className="ec-tabs-note">
-          {activeTab === 'calendar' ? 'Scheduled market-moving events' : 'Crypto & macro headlines'}
+          {isForex ? 'Forex mode · macro releases only' : (activeTab === 'calendar' ? 'Scheduled market-moving events' : 'Crypto & macro headlines')}
         </span>
       </div>
 
@@ -426,7 +436,7 @@ export default function EconomicCalendar() {
             <div className="ec-drawer-section">
               <span className="ec-drawer-label">Event Type</span>
               <div className="scn-filters ec-chips">
-                {EVENT_TYPES.map((f) => (
+                {EVENT_TYPES.filter((f) => !isForex || f.id === 'all' || f.id === 'macro').map((f) => (
                   <button
                     key={f.id}
                     type="button"
@@ -499,15 +509,25 @@ export default function EconomicCalendar() {
                               <span className="ec-event-meta">
                                 <span className={`ec-type-tag type-${ev.type}`}>{TYPE_LABELS[ev.type] || ev.type}</span>
                                 {coinList.length ? coinList.map((coin) => (
-                                  <Link
-                                    key={coin}
-                                    to={`/terminal?symbol=${encodeURIComponent(`${coin}USDT`)}`}
-                                    className="ec-coin-chip"
-                                    onClick={(e) => e.stopPropagation()}
-                                    title={`Open ${coin} in Terminal`}
-                                  >
-                                    {coin}
-                                  </Link>
+                                  isForex ? (
+                                    <span
+                                      key={coin}
+                                      className="ec-coin-chip"
+                                      title={`${coin} macro event`}
+                                    >
+                                      {coin}
+                                    </span>
+                                  ) : (
+                                    <Link
+                                      key={coin}
+                                      to={`/terminal?symbol=${encodeURIComponent(`${coin}USDT`)}`}
+                                      className="ec-coin-chip"
+                                      onClick={(e) => e.stopPropagation()}
+                                      title={`Open ${coin} in Terminal`}
+                                    >
+                                      {coin}
+                                    </Link>
+                                  )
                                 )) : (
                                   <span className="ec-coin-chip market" title="Broad market event">Market-wide</span>
                                 )}
@@ -521,6 +541,14 @@ export default function EconomicCalendar() {
                             <div className="ec-event-collapse-inner">
                               <div className="ec-event-details">
                                 {ev.description && <p className="ec-event-desc">{ev.description}</p>}
+                                {ev.type === 'macro' && (details.forecast || details.previous || details.actual) && (
+                                  <div className="ec-unlock-grid">
+                                    {details.country && <div><span>Economy</span><strong>{details.country}{details.currency ? ` · ${details.currency}` : ''}</strong></div>}
+                                    <div><span>Forecast</span><strong>{details.forecast || '—'}</strong></div>
+                                    <div><span>Previous</span><strong>{details.previous || '—'}</strong></div>
+                                    {details.actual && details.actual !== '—' && <div><span>Actual</span><strong>{details.actual}</strong></div>}
+                                  </div>
+                                )}
                                 {ev.type === 'token_unlock' && (details.project || details.unlockAmount || details.percentOfCirculating || exchanges) && (
                                   <div className="ec-unlock-grid">
                                     {details.project && <div><span>Project</span><strong>{details.project}</strong></div>}
@@ -617,9 +645,6 @@ export default function EconomicCalendar() {
               <span><i className="ec-impact-dot impact-medium" /> Medium — elevated volatility</span>
               <span><i className="ec-impact-dot impact-low" /> Low — informational</span>
             </div>
-            <p className="ec-side-note">
-              Macro events are curated in Admin and DefiLlama token unlocks sync automatically. The same structured event API feeds alerts and the future bot blackout auto-pause check (<code>/api/calendar/blackout-check</code>).
-            </p>
           </section>
         </aside>
       </div>

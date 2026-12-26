@@ -43,7 +43,24 @@ function getTrackedUnlockSlugs() {
 
 const UNLOCK_SYNC_INTERVAL_MS = envNumber('UNLOCK_SYNC_INTERVAL_MS', 8 * 60 * 60 * 1000); // 8h
 const NEWS_SYNC_INTERVAL_MS = envNumber('NEWS_SYNC_INTERVAL_MS', 10 * 60 * 1000); // 10m
+const MACRO_SYNC_INTERVAL_MS = envNumber('MACRO_SYNC_INTERVAL_MS', 30 * 60 * 1000); // 30m
 const CACHE_TTL_MS = envNumber('CALENDAR_CACHE_TTL_MS', 5 * 60 * 1000); // 5m
+
+// Automatic macro-economic calendar feed (no API key required).
+const MACRO_API_BASE = process.env.MACRO_CALENDAR_API_BASE || 'https://economic-calendar.tradingview.com/events';
+const DEFAULT_MACRO_COUNTRIES = ['US', 'EU', 'DE', 'GB', 'JP', 'CA', 'AU', 'NZ', 'CN', 'CH'];
+function getMacroCountries() {
+    const raw = String(process.env.MACRO_CALENDAR_COUNTRIES || '').trim();
+    if (!raw) return DEFAULT_MACRO_COUNTRIES.slice();
+    const list = raw.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+    return list.length ? [...new Set(list)] : DEFAULT_MACRO_COUNTRIES.slice();
+}
+// Rolling window: covers the date strip's recent days + a three-week lookahead.
+const MACRO_PAST_DAYS = envNumber('MACRO_SYNC_PAST_DAYS', 15);
+const MACRO_FUTURE_DAYS = envNumber('MACRO_SYNC_FUTURE_DAYS', 21);
+// Keep the calendar focused on market-moving releases (Medium + High impact).
+// Set MACRO_INCLUDE_LOW=true to also store low-impact items such as speeches/surveys.
+const MACRO_INCLUDE_LOW = String(process.env.MACRO_INCLUDE_LOW || '').toLowerCase() === 'true';
 
 const DEFILLAMA_DATASETS_BASE = process.env.DEFILLAMA_DATASETS_BASE || 'https://defillama-datasets.llama.fi';
 const DEFILLAMA_PRICE_BASE = process.env.DEFILLAMA_PRICE_BASE || 'https://coins.llama.fi';
@@ -63,6 +80,12 @@ module.exports = {
     getTrackedUnlockSlugs,
     UNLOCK_SYNC_INTERVAL_MS,
     NEWS_SYNC_INTERVAL_MS,
+    MACRO_SYNC_INTERVAL_MS,
+    MACRO_API_BASE,
+    getMacroCountries,
+    MACRO_PAST_DAYS,
+    MACRO_FUTURE_DAYS,
+    MACRO_INCLUDE_LOW,
     CACHE_TTL_MS,
     DEFILLAMA_DATASETS_BASE,
     DEFILLAMA_PRICE_BASE,

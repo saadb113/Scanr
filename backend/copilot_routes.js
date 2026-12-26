@@ -21,6 +21,7 @@ function cleanMessages(list) {
             error: m.error ? String(m.error).slice(0, 500) : null,
             retry: typeof m.retry === 'string' ? m.retry.slice(0, 4000) : null,
             editTargetId: m.editTargetId ? String(m.editTargetId).slice(0, 80) : null,
+            editTargetKind: m.editTargetKind === 'indicator' || m.editTargetKind === 'strategy' ? m.editTargetKind : null,
         };
         return out;
     }).filter(Boolean);
@@ -43,8 +44,10 @@ function payloadTooBig(messages) {
 // GET /api/copilot/chats — recent conversations (summaries only)
 router.get('/chats', async (req, res) => {
     try {
+        // Pinned conversations stay on top (most recently pinned first); the
+        // rest are newest-first by last update.
         const docs = await CopilotChat.find({ userId: req.session.userId })
-            .sort({ updatedAt: -1 }).limit(60).lean();
+            .sort({ pinned: -1, pinnedAt: -1, updatedAt: -1 }).limit(60).lean();
         const chats = docs.map((d) => {
             const msgs = Array.isArray(d.messages) ? d.messages : [];
             const firstUser = msgs.find((m) => m && m.role === 'user' && m.text);
@@ -55,6 +58,8 @@ router.get('/chats', async (req, res) => {
                 preview: last ? String(last.text).replace(/\s+/g, ' ').trim().slice(0, 120) : '',
                 createdAt: d.createdAt,
                 updatedAt: d.updatedAt,
+                pinned: Boolean(d.pinned),
+                pinnedAt: d.pinnedAt || null,
                 messageCount: msgs.length,
                 firstQuestion: firstUser ? String(firstUser.text).slice(0, 140) : '',
             };
@@ -79,6 +84,8 @@ router.get('/chats/:id', async (req, res) => {
                 title: doc.title,
                 messages: Array.isArray(doc.messages) ? doc.messages : [],
                 editingStrategyId: doc.editingStrategyId || '',
+                editingIndicatorId: doc.editingIndicatorId || '',
+                pinned: Boolean(doc.pinned),
                 createdAt: doc.createdAt,
                 updatedAt: doc.updatedAt,
             },
@@ -99,6 +106,7 @@ router.post('/chats', async (req, res) => {
             title: cleanTitle(body.title, messages),
             messages,
             editingStrategyId: String(body.editingStrategyId || '').slice(0, 80),
+            editingIndicatorId: String(body.editingIndicatorId || '').slice(0, 80),
         });
         res.json({ ok: true, chat: { _id: String(doc._id), title: doc.title, updatedAt: doc.updatedAt } });
     } catch (e) {
@@ -121,8 +129,16 @@ router.put('/chats/:id', async (req, res) => {
         }
         if (body.title !== undefined) doc.title = cleanTitle(body.title, doc.messages);
         if (body.editingStrategyId !== undefined) doc.editingStrategyId = String(body.editingStrategyId || '').slice(0, 80);
-        await doc.save();
-        res.json({ ok: true, chat: { _id: String(doc._id), title: doc.title, updatedAt: doc.updatedAt } });
+        if (body.editingIndicatorId !== undefined) doc.editingIndicatorId = String(body.editingIndicatorId || '').slice(0, 80);
+        if (body.pinned !== undefined) {
+            const nextPinned = body.pinned === true;
+            if (nextPinned !== Boolean(doc.pinned)) doc.pinnedAt = nextPinned ? new Date() : null;
+            doc.pinned = nextPinned;
+        }
+        // A rename / pin toggle should not reshuffle "recently updated" order.
+        const touchOnlyPinnedOrTitle = body.messages === undefined && body.editingStrategyId === undefined && body.editingIndicatorId === undefined;
+        await doc.save({ timestamps: !touchOnlyPinnedOrTitle });
+        res.json({ ok: true, chat: { _id: String(doc._id), title: doc.title, pinned: Boolean(doc.pinned), updatedAt: doc.updatedAt } });
     } catch (e) {
         res.status(500).json({ ok: false, error: 'Could not save conversation.' });
     }

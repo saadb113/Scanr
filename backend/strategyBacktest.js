@@ -36,6 +36,9 @@ const {
 const bot = require('./strategyBot');
 const { StrategyBacktest, CustomIndicator } = require('./models');
 const customEngine = require('./utils/customIndicators');
+const forexData = require('./forexData');
+const instruments = require('./instruments');
+const forexMath = require('./utils/forexMath');
 
 const {
     evaluateConditionBlocks,
@@ -73,6 +76,10 @@ const MAX_CURVE_POINTS = 800;
 const RUN_TIMEOUT_MS = 120000;
 
 const jobs = new Map();
+// Cap simultaneous CPU-heavy simulations; extra runs wait in FIFO order.
+const MAX_CONCURRENT_RUNS = Math.max(1, Math.min(16, Number(process.env.MAX_CONCURRENT_BACKTESTS) || 2));
+const runQueue = [];
+let activeRuns = 0;
 
 const round = (v, d = 2) => (Number.isFinite(Number(v)) ? Math.round(Number(v) * (10 ** d)) / (10 ** d) : null);
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
@@ -406,6 +413,14 @@ async function prepareData(strategy, config) {
     const primaryMs = tfMs(primaryTf);
     const symbol = String(config.symbol || '').toUpperCase();
     if (!symbol) throw new Error('Choose a symbol to backtest.');
+    const isForex = config.assetClass === 'forex' || config.venue === 'oanda'
+        || strategy.assetClass === 'forex' || strategy.venue === 'oanda';
+    const instrument = isForex ? await instruments.getInstrument(symbol) : null;
+    if (isForex && (!instrument || instrument.assetClass !== 'forex')) {
+        throw new Error(`Unknown forex pair ${symbol}.`);
+    }
+    const accountCurrency = config.accountCurrency || (isForex ? 'USD' : 'USDT');
+    const quoteToAccountRate = Number(config.quoteToAccountRate) > 0 ? Number(config.quoteToAccountRate) : 1;
 
     const requestedFrom = new Date(config.from).getTime();
     const requestedToRaw = new Date(config.to).getTime();
@@ -475,18 +490,50 @@ async function prepareData(strategy, config) {
         }
     }
     if (allActions.some((a) => a.type === 'ENTER_POSITION'
-        && a.params?.stopMode !== 'atr'
-        && Number(a.params?.slPnl) <= 0 && Number(a.params?.tpPnl) <= 0)) {
-        warnings.push('An Enter Position block has no SL/TP PnL target; those positions only close on exit rules or at the end of the data.');
+        && (a.params?.stopMode || 'pnl') === 'pnl'
+        && a.params?.sizeType !== 'risk_pct'
+        && (!a.params?.tpMode || a.params.tpMode === 'pnl')
+        && Number(a.params?.slPnl) <= 0 && Number(a.params?.tpPnl) <= 0
+        && !(Number(a.params?.timeExitBars) > 0))) {
+        warnings.push('An Enter Position block has no SL/TP target; those positions only close on exit rules or at the end of the data.');
     }
 
     // Fetch all required timeframes in parallel. Each one gets its own warmup.
-    const fetched = await Promise.all(timeframes.map(async (tf) => {
+    // Settle every fetch before reporting a failure: with Promise.all the first
+    // rejection won, so a 1h run on a bad symbol reported "no 4h futures
+    // candles" (the 4h context series simply answered first). Prefer the
+    // primary timeframe's error — that is the one the user actually asked for.
+    const fetchResults = await Promise.allSettled(timeframes.map(async (tf) => {
         const ms = tfMs(tf);
         const warmupStart = requestedFrom - WARMUP_BARS * ms;
-        const candles = await fetchKlinesRange(symbol, tf, warmupStart, effectiveTo, fetchLimit);
+        let candles;
+        if (isForex) {
+            const lookback = forexData.lookbackDays(tf);
+            if (lookback) {
+                const earliest = Date.now() - lookback * 86400000;
+                const wantedStart = requestedFrom - WARMUP_BARS * ms;
+                if (wantedStart < earliest) {
+                    warnings.push(`Free forex ${tf} data only goes back about ${lookback} days; this run starts at the earliest available candle.`);
+                }
+            }
+            try {
+                candles = await forexData.getCandlesRange(symbol, tf, warmupStart, effectiveTo, { maxBars: fetchLimit });
+            } catch (e) {
+                throw new Error(`Forex historical ${symbol} ${tf} candles could not be loaded: ${e.message}`);
+            }
+        } else {
+            candles = await fetchKlinesRange(symbol, tf, warmupStart, effectiveTo, fetchLimit);
+        }
         return [tf, { tf, ms, candles, snapshots: new Map() }];
     }));
+    const failedFetches = fetchResults
+        .map((result, index) => (result.status === 'rejected' ? { tf: timeframes[index], reason: result.reason } : null))
+        .filter(Boolean);
+    if (failedFetches.length) {
+        const primaryFailure = failedFetches.find((failure) => failure.tf === primaryTf);
+        throw (primaryFailure || failedFetches[0]).reason;
+    }
+    const fetched = fetchResults.map((result) => result.value);
 
     const data = new Map(fetched);
     const primary = data.get(primaryTf);
@@ -586,6 +633,10 @@ async function prepareData(strategy, config) {
         indicatorParams,
         warnings,
         candleCount: Math.max(0, primary.candles.length - startIndex),
+        isForex,
+        instrument,
+        accountCurrency,
+        quoteToAccountRate,
     };
 }
 
@@ -615,11 +666,19 @@ function applyExitSlippage(price, side, slippageRate) {
     return side === 'LONG' ? price * (1 - slippageRate) : price * (1 + slippageRate);
 }
 
-function sizePosition({ equity, entryPrice, sl, actions, riskPct }) {
+function sizePosition({ equity, entryPrice, sl, actions, riskPct, atr = 0, fx = null }) {
     if (!(entryPrice > 0) || !(equity > 0)) return 0;
     const entryBlock = getEntryBlock(actions);
+    if (fx) {
+        if (entryBlock?.type !== 'ENTER_POSITION') return 0;
+        const sized = forexMath.calculateForexPositionSize({
+            entryBlock, price: entryPrice, atr, balance: equity,
+            instrument: fx.instrument, accountCurrency: fx.accountCurrency, quoteToAccountRate: fx.quoteToAccountRate,
+        });
+        return sized.units > 0 ? sized.units : 0;
+    }
     if (entryBlock?.type === 'ENTER_POSITION') {
-        return calculateEntryQuantity(entryBlock, entryPrice, equity);
+        return calculateEntryQuantity(entryBlock, entryPrice, equity, atr);
     }
 
     const sizeBlock = (actions || []).find((b) => b.type === 'POSITION_SIZE');
@@ -682,12 +741,18 @@ async function simulate(prepared, strategy, config, hooks = {}) {
     const {
         filters, ifBlocks, exitConditions, primary, primaryMs, trendSeries,
         signalTimeframes, emaPeriods, smaPeriods, indicatorParams,
+        isForex = false, instrument = null, accountCurrency = 'USDT', quoteToAccountRate = 1,
     } = prepared;
 
     const startBalance = Number(config.startBalance) > 0 ? Number(config.startBalance) : 10000;
     const riskPct = clamp(Number(config.riskPct) || 1, 0.01, 100);
     const feeRate = clamp(Number(config.feeRate) || 0, 0, 0.02);
     const slippageRate = clamp(Number(config.slippageRate) || 0, 0, 0.02);
+    const fxRate = Number(quoteToAccountRate) > 0 ? Number(quoteToAccountRate) : 1;
+    const fx = isForex ? { instrument, accountCurrency, quoteToAccountRate: fxRate } : null;
+    const fxLeverage = isForex && instrument ? Math.max(1, Math.round(1 / forexMath.marginRateFor(instrument))) : 1;
+    const spreadPips = isForex ? clamp(Number(config.spreadPips) || 0, 0, 1000) : 0;
+    const halfSpread = isForex ? (spreadPips * forexMath.pipSizeFor(instrument)) / 2 : 0;
     const bothPolicy = ['worst', 'best', 'nearest'].includes(config.bothPolicy) ? config.bothPolicy : 'worst';
     const skipEntryCandleStops = config.skipEntryCandleStops === true;
     const maxTradesPerDay = Number(config.maxTradesPerDay) > 0
@@ -704,6 +769,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
     const lastIndex = candles.length - 1;
     const ctx = { trendSeries, emaPeriods, smaPeriods, indicatorParams };
     const warnings = new Set(prepared.warnings || []);
+    if (isForex && spreadPips > 0) warnings.add(`Forex fills use a ${spreadPips.toFixed(2)} pip spread (${instrument?.symbol || 'pair'}): buys fill at ask, sells at bid.`);
     const trades = [];
     const equityCurve = [];
     const drawdownCurve = [];
@@ -733,10 +799,13 @@ async function simulate(prepared, strategy, config, hooks = {}) {
         drawdownCurve.push({ t: time, d: round(dd, 2) });
     }
 
-    function openPosition({ side, entryPrice, entryTime, entryBar, sl, tp, qty, leverage = 1 }) {
+    function openPosition({ side, entryPrice, entryTime, entryBar, sl, tp, qty, leverage = 1, timeExitBars = 0 }) {
         const notional = qty * entryPrice;
         const entryFee = notional * feeRate;
-        const initialRisk = sl != null ? Math.abs(entryPrice - sl) * qty : null;
+        const initialRisk = sl != null ? Math.abs(entryPrice - sl) * qty * (isForex ? fxRate : 1) : null;
+        const margin = isForex
+            ? forexMath.estimateForexMargin({ units: qty, price: entryPrice, instrument, accountCurrency, quoteToAccountRate: fxRate })
+            : (leverage > 0 ? notional / leverage : notional);
         return {
             side,
             entryPrice,
@@ -744,20 +813,23 @@ async function simulate(prepared, strategy, config, hooks = {}) {
             entryBar,
             size: qty,
             notional,
-            margin: leverage > 0 ? notional / leverage : notional,
+            margin,
             leverage,
             sl,
             tp,
             entryFee,
             initialRisk,
+            timeExitBars: Math.max(0, Math.round(Number(timeExitBars) || 0)),
         };
     }
 
     function closePosition(pos, rawExit, exitTime, exitBar, reason, meta = {}) {
-        const exitPrice = applyExitSlippage(rawExit, pos.side, slippageRate);
+        let exitPrice = applyExitSlippage(rawExit, pos.side, slippageRate);
+        // Forex exit: long closes at bid, short closes at ask (symmetric half-spread).
+        if (isForex && halfSpread > 0) exitPrice += pos.side === 'LONG' ? -halfSpread : halfSpread;
         const exitNotional = exitPrice * pos.size;
         const fees = pos.entryFee + exitNotional * feeRate;
-        const gross = (exitPrice - pos.entryPrice) * pos.size * (pos.side === 'LONG' ? 1 : -1);
+        const gross = (exitPrice - pos.entryPrice) * pos.size * (pos.side === 'LONG' ? 1 : -1) * (isForex ? fxRate : 1);
         const pnl = gross - fees;
         equity += pnl;
         ensureDay(exitTime);
@@ -809,7 +881,10 @@ async function simulate(prepared, strategy, config, hooks = {}) {
 
         if (position) {
             let exit = null;
-            if (!(skipEntryCandleStops && position.entryBar === i)) {
+            const timeExit = position.timeExitBars > 0 && (i - position.entryBar) >= position.timeExitBars;
+            if (timeExit) {
+                exit = { price: bar.open, reason: 'time-exit' };
+            } else if (!(skipEntryCandleStops && position.entryBar === i)) {
                 exit = checkProtection(position, bar, { bothPolicy });
             }
             let exitPrice = exit?.price;
@@ -880,16 +955,23 @@ async function simulate(prepared, strategy, config, hooks = {}) {
                             const direction = entryDir === 'bearish' ? 'SHORT' : 'LONG';
                             const leverage = getEntryLeverage(entryBlock);
                             const branchInd = matched.frame || ind;
-                            const entryPrice = applyEntrySlippage(next.open, direction, slippageRate);
+                            const spreadEntry = isForex && halfSpread > 0 ? (direction === 'LONG' ? halfSpread : -halfSpread) : 0;
+                            const entryPrice = applyEntrySlippage(next.open + spreadEntry, direction, slippageRate);
                             const atr = Number(branchInd.atr) || Number(ind.atr) || 0;
 
                             let sl = null;
                             let tp = null;
                             let qty = 0;
                             if (entryBlock.type === 'ENTER_POSITION') {
-                                qty = sizePosition({ equity, entryPrice, sl: null, actions, riskPct });
-                                ({ sl, tp } = resolveProtection(side, entryPrice, atr, actions, null, qty));
-                            } else {
+                                qty = sizePosition({ equity, entryPrice, sl: null, actions, riskPct, atr, fx });
+                                if (isForex) {
+                                    ({ sl, tp } = forexMath.resolveForexProtection({
+                                        side, price: entryPrice, atr, entryBlock, units: qty, quoteToAccountRate: fxRate,
+                                    }));
+                                } else {
+                                    ({ sl, tp } = resolveProtection(side, entryPrice, atr, actions, null, qty));
+                                }
+                            } else if (!isForex) {
                                 ({ sl, tp } = resolveProtection(side, entryPrice, atr, actions, null));
                                 qty = sizePosition({ equity, entryPrice, sl, actions, riskPct });
                             }
@@ -913,7 +995,8 @@ async function simulate(prepared, strategy, config, hooks = {}) {
                                     sl,
                                     tp,
                                     qty,
-                                    leverage,
+                                    leverage: isForex ? fxLeverage : leverage,
+                                    timeExitBars: Math.max(0, Math.round(Number(entryBlock.params?.timeExitBars) || 0)),
                                 });
                                 daily.trades += 1;
                             }
@@ -925,7 +1008,9 @@ async function simulate(prepared, strategy, config, hooks = {}) {
         }
 
         const activePosition = position && i >= position.entryBar;
-        const mark = equity + (activePosition ? (bar.close - position.entryPrice) * position.size * (position.side === 'LONG' ? 1 : -1) - position.entryFee : 0);
+        const mark = equity + (activePosition
+            ? (bar.close - position.entryPrice) * position.size * (position.side === 'LONG' ? 1 : -1) * (isForex ? fxRate : 1) - position.entryFee
+            : 0);
         peak = Math.max(peak, mark);
         const dd = peak > 0 ? ((peak - mark) / peak) * 100 : 0;
         maxDD = Math.max(maxDD, dd);
@@ -1099,17 +1184,40 @@ async function executeRun(runId, strategy, config) {
     }
 }
 
+function drainRunQueue() {
+    while (activeRuns < MAX_CONCURRENT_RUNS && runQueue.length) {
+        const item = runQueue.shift();
+        const job = jobs.get(item.runId);
+        if (!job) continue;
+        if (job.cancelled) {
+            jobs.delete(item.runId);
+            StrategyBacktest.updateOne({ _id: item.runId }, {
+                $set: { status: 'error', error: 'Backtest cancelled.', message: 'Cancelled', completedAt: new Date() },
+            }).catch(() => {});
+            continue;
+        }
+        job.message = 'Fetching historical candles…';
+        activeRuns += 1;
+        setImmediate(() => {
+            executeRun(item.runId, item.strategy, item.config)
+                .catch(() => {})
+                .finally(() => { activeRuns -= 1; drainRunQueue(); });
+        });
+    }
+}
+
 function startRun(runId, strategy, config) {
     jobs.set(runId, {
         runId,
         userId: strategy.userId,
         progress: 0,
-        message: 'Fetching historical candles…',
+        message: activeRuns >= MAX_CONCURRENT_RUNS ? 'Queued — waiting for a free backtest slot.' : 'Fetching historical candles…',
         cancelled: false,
         startedAt: Date.now(),
     });
     // Fire-and-forget; the route returns immediately and the UI polls progress.
-    setImmediate(() => { executeRun(runId, strategy, config); });
+    runQueue.push({ runId, strategy, config });
+    drainRunQueue();
 }
 
 function getJob(runId) {

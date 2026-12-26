@@ -21,6 +21,10 @@ const SettingsSchema = new mongoose.Schema({
     cellSize:       Number,
     symbols:        [String],
     scannerCards:   { type: [ScannerCardSchema], default: [] },
+    // Forex mode has its own scanner board so switching modes never overwrites
+    // the crypto board. `activeMode` only changes which market the UI targets.
+    activeMode:     { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+    forexScannerCards: { type: [ScannerCardSchema], default: [] },
     activeSort:     String,
     colors:         mongoose.Schema.Types.Mixed,
     visibility:     mongoose.Schema.Types.Mixed,
@@ -63,12 +67,26 @@ const SettingsSchema = new mongoose.Schema({
         claudeApiKey: { type: String, default: '' },
     },
     defaultExchange: { type: String, default: 'binance' },
+    // Which trading account the user last picked: '' = automatic (real
+    // exchange when connected, otherwise the Scanr demo account),
+    // 'binance:mainnet' | 'oanda:live' | 'demo:paper'.
+    activeAccount: { type: String, default: '' },
     // Crypto Economic Calendar alert subscription (uses the Discord/Telegram
     // channels configured above).
     calendarAlerts: {
         enabled:     { type: Boolean, default: false },
         windowHours: { type: Number, default: 24 },
         impacts:     { type: [String], default: ['high'] },
+    },
+    // In-app notification centre preferences (per type; default all on).
+    // Also used by the notification service to decide whether to create a
+    // notification for the user. Keys: trade, price_alert, news, announcement, calendar.
+    notifications: {
+        trade:        { type: Boolean, default: true },
+        price_alert:  { type: Boolean, default: true },
+        news:         { type: Boolean, default: true },
+        announcement: { type: Boolean, default: true },
+        calendar:     { type: Boolean, default: true },
     },
 }, { timestamps: true });
 SettingsSchema.index({ userId: 1 }, { unique: true });
@@ -84,6 +102,8 @@ const PriceAlertSchema = new mongoose.Schema({
     triggeredAt:         { type: Date, default: null },
     createdAt:           { type: Date, default: Date.now },
 });
+PriceAlertSchema.index({ userId: 1, triggered: 1, createdAt: -1 });
+PriceAlertSchema.index({ triggered: 1, symbol: 1 });
 
 // ── Watchlist ──
 const WatchlistSchema = new mongoose.Schema({
@@ -151,7 +171,9 @@ const BinanceStoreSchema = new mongoose.Schema({
     apiSecret:   { type: String, default: '' },
     apiKeyMasked:{ type: String, default: '' },
     scope:       { type: String, enum: ['spot_futures', 'spot', 'futures'], default: 'futures' },
-    testnet:     { type: Boolean, default: true },
+    // Binance Demo Trading / testnet was removed. Kept for old documents only;
+    // Scanr always talks to the live Binance API now.
+    testnet:     { type: Boolean, default: false },
     connected:   { type: Boolean, default: false },
     lastTestedAt:{ type: Date, default: null },
     lastTestOk:  { type: Boolean, default: null },
@@ -190,17 +212,6 @@ const AiProviderSchema = new mongoose.Schema({
 }, { timestamps: true });
 AiProviderSchema.index({ userId: 1, updatedAt: -1 });
 
-// Daily free-AI usage counters — one document per user per UTC day. This
-// gives every account its own independent daily cap; nothing is shared
-// between users. The TTL index cleans old counters up automatically.
-const AiUsageSchema = new mongoose.Schema({
-    userId: { type: String, required: true },
-    day:    { type: String, required: true }, // YYYY-MM-DD (UTC)
-    count:  { type: Number, default: 0 },
-}, { timestamps: true });
-AiUsageSchema.index({ userId: 1, day: 1 }, { unique: true });
-AiUsageSchema.index({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 45 });
-
 // ── Visual Strategy Builder ──
 const StrategySchema = new mongoose.Schema({
     userId:          { type: String, required: true },
@@ -232,6 +243,11 @@ const StrategySchema = new mongoose.Schema({
     // "binance:mainnet". Empty keeps the legacy behaviour (active Bybit env /
     // the single Binance store) for strategies saved before account selection.
     exchangeAccount:  { type: String, default: '' },
+    // Asset-class routing. Crypto strategies keep venue 'binance' and every
+    // existing field; forex strategies use canonical OANDA symbols (EUR_USD)
+    // and execute through the OANDA adapter.
+    assetClass:       { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+    venue:            { type: String, default: 'binance' },
 }, { timestamps: true });
 
 const BotTradeSchema = new mongoose.Schema({
@@ -245,6 +261,9 @@ const BotTradeSchema = new mongoose.Schema({
     sl:            { type: Number, default: null },
     tp:            { type: Number, default: null },
     quantity:      { type: Number, default: 0 },
+    // Forex trades are sized in OANDA units; crypto keeps using `quantity`.
+    units:         { type: Number, default: 0 },
+    assetClass:    { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
     leverage:      { type: Number, default: 1 },
     pnl:           { type: Number, default: 0 },
     status:        { type: String, default: 'open' },
@@ -252,6 +271,11 @@ const BotTradeSchema = new mongoose.Schema({
     openedAt:      { type: Date, default: Date.now },
     closedAt:      { type: Date, default: null },
 }, { timestamps: true });
+StrategySchema.index({ userId: 1, updatedAt: -1 });
+StrategySchema.index({ userId: 1, isActive: 1 });
+StrategySchema.index({ isActive: 1 });
+BotTradeSchema.index({ userId: 1, openedAt: -1 });
+BotTradeSchema.index({ userId: 1, strategyId: 1, status: 1, openedAt: -1 });
 
 // ── Agent settings (user config) ──
 const AgentSettingsSchema = new mongoose.Schema({
@@ -297,6 +321,7 @@ const AgentSessionSchema = new mongoose.Schema({
     endedAt:           String,
     endReason:         String,
 }, { timestamps: true });
+AgentSessionSchema.index({ userId: 1, date: 1 });
 
 // ── Agent individual trades ──
 const AgentTradeSchema = new mongoose.Schema({
@@ -317,6 +342,8 @@ const AgentTradeSchema = new mongoose.Schema({
     openedAt:      String,
     closedAt:      String,
 }, { timestamps: true });
+AgentTradeSchema.index({ userId: 1, closedAt: -1 });
+AgentTradeSchema.index({ userId: 1, sessionId: 1 });
 
 // ── Agent runtime state (for resume on boot) ──
 const AgentStateSchema = new mongoose.Schema({
@@ -366,6 +393,8 @@ const BacktestSessionSchema = new mongoose.Schema({
     startDate:     { type: Date, required: true },
     startBalance:  { type: Number, default: 10000 },
     currentEquity: { type: Number, default: 10000 },
+    assetClass:    { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+    venue:         { type: String, default: 'binance' },
     cursorIndex:   { type: Number, default: 0 }, // how many candles have been revealed — lets a session resume where it left off
     cursorTime:    { type: Number, default: null }, // close time (unix seconds) of the last revealed candle - the timeframe-independent replay position, so switching timeframes keeps you at the same point in time
     viewFrom:      { type: Number, default: null }, // first visible chart time (unix seconds) - restores the user's last pan/zoom
@@ -388,6 +417,8 @@ const StrategyBacktestTradeSchema = new mongoose.Schema({
     exitPrice:    { type: Number, required: true },
     size:         { type: Number, required: true },
     notional:     { type: Number, default: 0 },
+    margin:       { type: Number, default: 0 },
+    leverage:     { type: Number, default: 1 },
     sl:           { type: Number, default: null },
     tp:           { type: Number, default: null },
     pnl:          { type: Number, default: 0 },
@@ -435,11 +466,14 @@ const UserSchema = new mongoose.Schema({
     password:            { type: String, required: true },
     phone:               { type: String, default: '' },
     role:                { type: String, enum: ['user', 'admin'], default: 'user' },
-    accountTier:         { type: String, enum: ['free', 'premium'], default: 'free' },
     licenseKey:          { type: String, default: null },
     licenseStatus:       { type: String, enum: ['inactive', 'active', 'suspended'], default: 'inactive' },
     licenseActivatedAt:  { type: Date, default: null },
     licenseExpiresAt:    { type: Date, default: null },
+    // Referrals: the userId of the person whose referral link brought this
+    // user in (null when they signed up without one). Detailed attribution,
+    // discount and reward state lives in the ReferralSignup collection.
+    referredBy:          { type: String, default: null, index: true },
     deviceFingerprint:   { type: String, default: null },
     lastIp:              { type: String, default: null },
     lastLogin:           { type: Date, default: null },
@@ -450,6 +484,24 @@ const UserSchema = new mongoose.Schema({
     loginHistory:        { type: [{ ip: String, userAgent: String, timestamp: Date, fingerprint: String, fingerprintMatch: Boolean }], default: [] },
     blockedAttempts:     { type: [{ timestamp: Date, ip: String, fingerprint: String }], default: [] },
     suspiciousActivity:  { type: Boolean, default: false },
+    // Post-signup onboarding wizard. `required` is only set for accounts
+    // created after the wizard shipped, so existing users are never interrupted.
+    onboarding: {
+        required:      { type: Boolean, default: false },
+        completed:     { type: Boolean, default: true },
+        source:        { type: String, default: '' },   // How did you hear about us?
+        sourceOther:   { type: String, default: '' },
+        tradingFocus:  { type: String, default: '' },   // Crypto | Forex | Crypto & Forex
+        experience:    { type: String, default: '' },   // Beginner | Some experience | Experienced
+        goal:          { type: String, default: '' },   // Learn & practice | Automate with bots | ...
+        accountChoice: { type: String, default: '' },   // Binance live | OANDA live | Scanr demo
+        completedAt:   { type: Date, default: null },
+        // Post-onboarding guided tour on the Dashboard (new accounts only).
+        tourRequired:  { type: Boolean, default: false },
+        tourCompleted: { type: Boolean, default: true },
+        tourSkipped:   { type: Boolean, default: false },
+        tourCompletedAt: { type: Date, default: null },
+    },
 }, { timestamps: true });
 UserSchema.index({ email: 1 }, { unique: true });
 
@@ -474,6 +526,64 @@ const LicenseSchema = new mongoose.Schema({
     transferHistory:     { type: [{ date: Date, adminId: mongoose.Schema.Types.ObjectId, oldFingerprint: String }], default: [] },
 }, { timestamps: true });
 LicenseSchema.index({ licenseKey: 1 }, { unique: true });
+
+// ── Referrals (user affiliate programme) ──────────────────────────────
+// One Referral per user who creates a referral link. `code` is the public
+// identifier that travels in the share link (/register?ref=CODE).
+const ReferralSchema = new mongoose.Schema({
+    userId:          { type: String, required: true, unique: true, index: true },
+    code:            { type: String, required: true, unique: true, uppercase: true, trim: true },
+    clicks:          { type: Number, default: 0 },
+    signups:         { type: Number, default: 0 },
+    paidConversions: { type: Number, default: 0 },
+    rewardsEarned:   { type: Number, default: 0 },
+}, { timestamps: true });
+
+// Attribution record: one per user who registered with someone's referral
+// code. Holds the referred user's 20%-off-first-purchase discount and the
+// details of the purchase that converted the referral.
+const ReferralSignupSchema = new mongoose.Schema({
+    referralId:     { type: mongoose.Schema.Types.ObjectId, ref: 'Referral', required: true, index: true },
+    referrerUserId: { type: String, required: true, index: true },
+    referredUserId: { type: String, required: true, unique: true },
+    code:           { type: String, required: true, uppercase: true },
+    status:         { type: String, enum: ['signed_up', 'paid'], default: 'signed_up', index: true },
+    // Referred user's welcome discount: 20% off their first purchase, any plan.
+    discountPct:    { type: Number, default: 20 },
+    discountUsed:   { type: Boolean, default: false },
+    signedUpAt:     { type: Date, default: Date.now },
+    firstPurchase: {
+        plan:           { type: String, default: '' },
+        originalAmount: { type: Number, default: 0 },
+        discountAmount: { type: Number, default: 0 },
+        chargedAmount:  { type: Number, default: 0 },
+        currency:       { type: String, default: 'USD' },
+        orderId:        { type: String, default: '' },
+        purchasedAt:    { type: Date, default: null },
+    },
+    convertedAt:    { type: Date, default: null },
+    rewardId:       { type: mongoose.Schema.Types.ObjectId, ref: 'ReferralReward', default: null },
+}, { timestamps: true });
+ReferralSignupSchema.index({ referrerUserId: 1, signedUpAt: -1 });
+
+// The referrer's reward for one paid referral: 1 month free on a paid plan.
+// `earned` = banked and waiting for the paid-plan system to apply it
+// (applyReward marks it `applied` once granted).
+const ReferralRewardSchema = new mongoose.Schema({
+    userId:         { type: String, required: true, index: true },
+    signupId:       { type: mongoose.Schema.Types.ObjectId, ref: 'ReferralSignup', required: true, unique: true },
+    referredUserId: { type: String, required: true },
+    type:           { type: String, enum: ['free_month'], default: 'free_month' },
+    title:          { type: String, default: '1 month free paid plan' },
+    months:         { type: Number, default: 1 },
+    status:         { type: String, enum: ['earned', 'applied', 'void'], default: 'earned', index: true },
+    orderId:        { type: String, default: '' },
+    earnedAt:       { type: Date, default: Date.now },
+    appliedAt:      { type: Date, default: null },
+    appliedPlan:    { type: String, default: '' },
+    note:           { type: String, default: '' },
+}, { timestamps: true });
+ReferralRewardSchema.index({ userId: 1, earnedAt: -1 });
 
 // ── Auth: Admin app-level settings (key/value store) ──
 const AppSettingsSchema = new mongoose.Schema({
@@ -505,22 +615,24 @@ const FundedChallengeSchema = new mongoose.Schema({
     status:              { type: String, default: 'active' }, // 'active' | 'passed' | 'failed'
     totalPnl:            { type: Number, default: 0 },
     dailyPnl:            { type: Number, default: 0 },
-    dailyDate:           String,           // date string for dailyPnl reset
-    dailyDrawdown:       { type: Number, default: 0 }, // worst daily loss (negative)
+    dailyDate:           String,           // UTC date string for dailyPnl/dailyDrawdown
+    dailyDrawdown:       { type: Number, default: 0 }, // today's realized loss (negative, resets daily)
     totalDrawdown:       { type: Number, default: 0 }, // worst total drawdown from peak (negative)
     peakPnl:             { type: Number, default: 0 },
     tradesCount:         { type: Number, default: 0 },
     wins:                { type: Number, default: 0 },
     losses:              { type: Number, default: 0 },
 }, { timestamps: true });
+FundedChallengeSchema.index({ userId: 1, createdAt: -1 });
 
 const ChallengeTradeSchema = new mongoose.Schema({
     userId:      { type: String, required: true },
     challengeId: { type: String, required: true },
     symbol:      { type: String, required: true },
     side:        { type: String, required: true }, // 'long' | 'short'
-    orderType:   { type: String, default: 'market' },
+    orderType:   { type: String, default: 'market' }, // 'market' | 'limit'
     entryPrice:  { type: Number, required: true },
+    limitPrice:  { type: Number, default: null },
     exitPrice:   { type: Number, default: null },
     quantity:    { type: Number, required: true },
     leverage:    { type: Number, default: 1 },
@@ -528,10 +640,13 @@ const ChallengeTradeSchema = new mongoose.Schema({
     tp:          { type: Number, default: null },
     pnl:         { type: Number, default: 0 },
     rrAchieved:  { type: Number, default: null },
-    status:      { type: String, default: 'open' }, // 'open' | 'closed'
+    status:      { type: String, default: 'open' }, // 'pending' | 'open' | 'closed'
     openedAt:    { type: Date, default: Date.now },
+    filledAt:    { type: Date, default: null },
     closedAt:    { type: Date, default: null },
 }, { timestamps: true });
+ChallengeTradeSchema.index({ challengeId: 1, userId: 1, status: 1, openedAt: -1 });
+ChallengeTradeSchema.index({ userId: 1, challengeId: 1 });
 
 // ── TradingView webhook signals ───────────────────────────────
 // External TradingView alerts can call a per-user webhook URL. This lets a
@@ -581,6 +696,91 @@ ExternalSignalSchema.index({ receivedAt: -1 });
 // Housekeeping: old signals do not need to stay around forever.
 ExternalSignalSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 86400 });
 
+// ── Scanr Demo (paper) account ──────────────────────────────────────────────
+// One virtual account per user, separate from every other user's. Orders are
+// filled against live public market prices; positions, pending limit orders
+// and closed trades are tracked per user so the Terminal, Bots, Dashboard and
+// Journal work exactly as they do with a connected live exchange.
+const DemoAccountSchema = new mongoose.Schema({
+    userId:          { type: String, required: true, unique: true, index: true },
+    balance:         { type: Number, default: 10000 },   // realized cash balance
+    startingBalance: { type: Number, default: 10000 },
+    currency:        { type: String, default: 'USD' },
+    orderSeq:        { type: Number, default: 0 },
+    resetAt:         { type: Date, default: null },
+}, { timestamps: true });
+
+const DemoPositionSchema = new mongoose.Schema({
+    userId:              { type: String, required: true, index: true },
+    orderId:             { type: String, default: '' },
+    symbol:              { type: String, required: true, uppercase: true, trim: true },
+    assetClass:          { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+    market:              { type: String, default: 'futures' },  // futures | spot | forex
+    side:                { type: String, enum: ['Buy', 'Sell'], required: true },
+    qty:                 { type: Number, required: true },      // contracts / units
+    entryPrice:          { type: Number, required: true },
+    leverage:            { type: Number, default: 1 },
+    margin:              { type: Number, default: 0 },          // reserved margin in account currency
+    marginRate:          { type: Number, default: 0 },
+    quoteToAccountRate:  { type: Number, default: 1 },
+    sl:                  { type: Number, default: 0 },
+    tp:                  { type: Number, default: 0 },
+    source:              { type: String, default: 'terminal' }, // terminal | bot | limit
+    strategyId:          { type: String, default: '' },
+    botTradeId:          { type: String, default: '' },
+    openedAt:            { type: Date, default: Date.now },
+}, { timestamps: true });
+DemoPositionSchema.index({ userId: 1, symbol: 1, openedAt: -1 });
+
+const DemoOrderSchema = new mongoose.Schema({
+    userId:      { type: String, required: true, index: true },
+    orderId:     { type: String, required: true },
+    symbol:      { type: String, required: true, uppercase: true, trim: true },
+    assetClass:  { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+    market:      { type: String, default: 'futures' },
+    side:        { type: String, enum: ['Buy', 'Sell'], required: true },
+    orderType:   { type: String, default: 'Limit' },
+    price:       { type: Number, required: true },
+    qty:         { type: Number, required: true },
+    leverage:    { type: Number, default: 1 },
+    marginMode:  { type: String, default: 'ISOLATED' },
+    sl:          { type: Number, default: 0 },
+    tp:          { type: Number, default: 0 },
+    source:      { type: String, default: 'terminal' },
+    strategyId:  { type: String, default: '' },
+    status:      { type: String, default: 'open' },
+    createdAt:   { type: Date, default: Date.now },
+}, { timestamps: true });
+DemoOrderSchema.index({ userId: 1, orderId: 1 }, { unique: true });
+DemoOrderSchema.index({ userId: 1, status: 1, createdAt: -1 });
+
+const DemoTradeSchema = new mongoose.Schema({
+    userId:             { type: String, required: true, index: true },
+    tradeId:            { type: String, required: true },
+    orderId:            { type: String, default: '' },   // reference to the opening order
+    symbol:             { type: String, required: true, uppercase: true, trim: true },
+    assetClass:         { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+    market:             { type: String, default: 'futures' },
+    side:               { type: String, enum: ['Buy', 'Sell'], required: true },
+    exitSide:           { type: String, default: '' },
+    qty:                { type: Number, required: true },
+    entryPrice:         { type: Number, required: true },
+    exitPrice:          { type: Number, required: true },
+    pnl:                { type: Number, default: 0 },
+    fee:                { type: Number, default: 0 },
+    leverage:           { type: Number, default: 1 },
+    quoteToAccountRate: { type: Number, default: 1 },
+    closeReason:        { type: String, default: 'manual' }, // manual | sl | tp | limit
+    source:             { type: String, default: 'terminal' },
+    strategyId:         { type: String, default: '' },
+    botTradeId:         { type: String, default: '' },
+    openedAt:           { type: Date, default: Date.now },
+    closedAt:           { type: Date, default: Date.now },
+}, { timestamps: true });
+DemoTradeSchema.index({ userId: 1, closedAt: -1 });
+DemoTradeSchema.index({ userId: 1, orderId: 1 });
+DemoTradeSchema.index({ userId: 1, tradeId: 1 }, { unique: true });
+
 module.exports = {
     Settings:       mongoose.model('Settings',       SettingsSchema),
     Watchlist:      mongoose.model('Watchlist',      WatchlistSchema),
@@ -591,6 +791,47 @@ module.exports = {
     KimiCache:      mongoose.model('KimiCache',      KimiCacheSchema),
     BybitStore:     mongoose.model('BybitStore',     BybitStoreSchema),
     BinanceStore:   mongoose.model('BinanceStore',   BinanceStoreSchema),
+    DemoAccount:    mongoose.model('DemoAccount',    DemoAccountSchema),
+    DemoPosition:   mongoose.model('DemoPosition',   DemoPositionSchema),
+    DemoOrder:      mongoose.model('DemoOrder',      DemoOrderSchema),
+    DemoTrade:      mongoose.model('DemoTrade',      DemoTradeSchema),
+    OandaStore: mongoose.model('OandaStore', new mongoose.Schema({
+        userId:      { type: String, required: true, unique: true, index: true },
+        accountId:   { type: String, default: '' },
+        // Encrypted at rest with the same AES-256-GCM helper as Binance keys.
+        apiToken:    { type: String, default: '' },
+        // OANDA Practice was removed; only live OANDA accounts are supported.
+        // Kept for old documents only.
+        practice:    { type: Boolean, default: false },
+        connected:   { type: Boolean, default: false },
+        currency:    { type: String, default: 'USD' },
+        lastBalance: { type: Number, default: 0 },
+        lastEquity:  { type: Number, default: 0 },
+        lastTestedAt:{ type: Date, default: null },
+        lastTestOk:  { type: Boolean, default: null },
+        lastTestMessage: { type: String, default: '' },
+    }, { timestamps: true })),
+    Instrument: mongoose.model('Instrument', new mongoose.Schema({
+        symbol:          { type: String, required: true, unique: true, index: true },
+        assetClass:      { type: String, enum: ['crypto', 'forex'], required: true, index: true },
+        venue:           { type: String, required: true }, // binance | oanda
+        displaySymbol:   { type: String, default: '' },
+        base:            { type: String, default: '' },
+        quote:           { type: String, default: '' },
+        pipSize:         { type: Number, default: null },   // forex only
+        tickSize:        { type: Number, default: 0.01 },
+        lotStep:         { type: Number, default: 0.001 },
+        minSize:         { type: Number, default: 0 },
+        contractSize:    { type: Number, default: 1 },      // informational; OANDA trades in units
+        maxLeverage:     { type: Number, default: 125 },
+        marginRate:      { type: Number, default: null },   // OANDA margin rate (e.g. 0.05)
+        spreadPips:      { type: Number, default: null },   // backtest spread assumption; synced/editable
+        displayPrecision:{ type: Number, default: 2 },
+        marketType:      { type: String, default: '' },     // CURRENCY / METAL / CFD from OANDA
+        tradingSessions: { type: mongoose.Schema.Types.Mixed, default: null },
+        source:          { type: String, default: 'seed' }, // seed | binance | oanda
+        active:          { type: Boolean, default: true, index: true },
+    }, { timestamps: true }).index({ assetClass: 1, active: 1 })),
     AutopilotState: mongoose.model('AutopilotState', AutopilotStateSchema),
     AgentSettings:  mongoose.model('AgentSettings', AgentSettingsSchema),
     AgentSession:   mongoose.model('AgentSession',  AgentSessionSchema),
@@ -604,7 +845,6 @@ module.exports = {
     ChallengeTrade:   mongoose.model('ChallengeTrade',   ChallengeTradeSchema),
     Strategy:         mongoose.model('Strategy',         StrategySchema),
     AiProvider:       mongoose.model('AiProvider',       AiProviderSchema),
-    AiUsage:          mongoose.model('AiUsage',          AiUsageSchema),
     BotTrade:         mongoose.model('BotTrade',         BotTradeSchema),
     BotLog:           mongoose.model('BotLog',           new mongoose.Schema({
         userId:     { type: String, required: true, index: true },
@@ -630,8 +870,11 @@ module.exports = {
         orderType:   { type: String, default: '' },          // Market | Limit
         // pending = a limit order still waiting for its entry fill
         status:      { type: String, enum: ['pending', 'open', 'closed', 'cancelled'], default: 'open' },
-        exchange:    { type: String, default: '' },          // binance | bybit
-        venue:       { type: String, default: '' },          // demo | live
+        exchange:    { type: String, default: '' },          // binance | oanda (legacy: bybit)
+        venue:       { type: String, default: '' },          // demo | live | practice
+        assetClass:  { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+        accountCurrency: { type: String, default: '' },      // USD for OANDA; blank/USDT-style for crypto
+        tradeId:     { type: String, default: '' },          // OANDA trade id for forex auto-sync
         timeframe:   { type: String, default: '5m' },        // chart timeframe at entry
         closeReason: { type: String, default: '' },          // SL | TP | manual | liquidation | canceled | other
         closeOrderId:{ type: String, default: '' },
@@ -766,6 +1009,7 @@ module.exports = {
         source_title:    { type: String, default: '' },
         source_domain:   { type: String, default: '' },
         source_url:      { type: String, default: '' },
+        image_url:       { type: String, default: '' },
         coins:           { type: [String], default: [], index: true },
         sentiment_votes: { type: mongoose.Schema.Types.Mixed, default: {} },
         published_at:    { type: Date, required: true, index: true },
@@ -792,5 +1036,77 @@ module.exports = {
         title:             { type: String, default: 'New conversation' },
         messages:          { type: mongoose.Schema.Types.Mixed, default: [] },
         editingStrategyId: { type: String, default: '' },
+        editingIndicatorId: { type: String, default: '' },
+        pinned:            { type: Boolean, default: false },
+        pinnedAt:          { type: Date, default: null },
     }, { timestamps: true }).index({ userId: 1, updatedAt: -1 })),
+    // Daily Copilot message counter for the server-managed (free) AI pool.
+    CopilotUsage: mongoose.model('CopilotUsage', new mongoose.Schema({
+        userId: { type: String, required: true, index: true },
+        day:    { type: String, required: true }, // YYYY-MM-DD (UTC)
+        count:  { type: Number, default: 0 },
+    }, { timestamps: true }).index({ userId: 1, day: 1 }, { unique: true })),
+
+    // In-app notifications: one document per user per notification.
+    // type: trade | price_alert | news | announcement | calendar
+    Notification: mongoose.model('Notification', new mongoose.Schema({
+        userId:         { type: String, required: true, index: true },
+        type:           { type: String, enum: ['trade', 'price_alert', 'news', 'announcement', 'calendar'], required: true },
+        title:          { type: String, required: true, maxlength: 220 },
+        body:           { type: String, default: '', maxlength: 1200 },
+        link:           { type: String, default: '', maxlength: 400 },
+        data:           { type: mongoose.Schema.Types.Mixed, default: null },
+        readAt:         { type: Date, default: null },
+        announcementId: { type: String, default: null },
+    }, { timestamps: true })
+        .index({ userId: 1, createdAt: -1 })
+        .index({ userId: 1, readAt: 1 })
+        .index({ userId: 1, type: 1, createdAt: -1 })
+        .index({ announcementId: 1 })),
+
+    // Admin-sent announcements (broadcast fan-out stored as Notification docs
+    // with type 'announcement' and announcementId pointing here).
+    Announcement: mongoose.model('Announcement', new mongoose.Schema({
+        title:      { type: String, required: true, maxlength: 120 },
+        body:       { type: String, required: true, maxlength: 1000 },
+        link:       { type: String, default: '', maxlength: 400 },
+        sentBy:     { type: String, default: '' },
+        recipients: { type: Number, default: 0 },
+    }, { timestamps: true })),
+
+    // User affiliate / referral programme.
+    Referral:       mongoose.model('Referral',       ReferralSchema),
+    ReferralSignup: mongoose.model('ReferralSignup', ReferralSignupSchema),
+    ReferralReward: mongoose.model('ReferralReward', ReferralRewardSchema),
+
+    // Community chat. Public channel messages have supportUserId = null; the
+    // private support thread uses channel 'support' + supportUserId = the user
+    // whose conversation it is (admins reply into the same thread).
+    ChatMessage: mongoose.model('ChatMessage', new mongoose.Schema({
+        channel:       { type: String, required: true, index: true },
+        supportUserId: { type: String, default: null },
+        userId:        { type: String, required: true },       // author (or 'system' for seeded team posts)
+        authorName:    { type: String, default: '' },          // snapshot; hydrated on read
+        authorRole:    { type: String, enum: ['user', 'admin'], default: 'user' },
+        body:          { type: String, default: '', maxlength: 2000 },
+        kind:          { type: String, enum: ['text', 'pnl', 'trade'], default: 'text' },
+        pnl:           { type: mongoose.Schema.Types.Mixed, default: null }, // { period, closed, wins, losses, winRate, netPnl, bestTrade, worstTrade, unit }
+        trade:         { type: mongoose.Schema.Types.Mixed, default: null }, // shared trade P&L card payload
+        parentId:      { type: String, default: null },        // root message id when this is a thread reply
+        images:        [{ id: String, url: String, name: String, width: Number, height: Number, size: Number, mime: String }],
+        reactions:     [{ key: String, userId: String }],
+        deletedAt:     { type: Date, default: null },
+        deletedBy:     { type: String, default: null },
+    }, { timestamps: true })
+        .index({ channel: 1, supportUserId: 1, createdAt: -1 })
+        .index({ supportUserId: 1, createdAt: -1 })
+        .index({ parentId: 1, createdAt: 1 })),
+
+    // Last-read marker per user per conversation scope (channel id, 'support'
+    // for the user's own support thread, or 'support:<userId>' for an admin).
+    ChatRead: mongoose.model('ChatRead', new mongoose.Schema({
+        userId:     { type: String, required: true },
+        scope:      { type: String, required: true },
+        lastReadAt: { type: Date, default: Date.now },
+    }, { timestamps: true }).index({ userId: 1, scope: 1 }, { unique: true })),
 };

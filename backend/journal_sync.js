@@ -12,13 +12,17 @@
 // the exit screenshot.
 
 const crypto = require('crypto');
-const { JournalTrade, BinanceStore, BybitStore } = require('./models');
+const { JournalTrade, BinanceStore, BybitStore, DemoPosition, DemoOrder, DemoTrade } = require('./models');
 const credentials = require('./utils/credentials');
 const binanceApi = require('./binance');
+const oanda = require('./oanda');
+const { getOandaStore } = require('./utils/oandaStore');
 const charts = require('./journal_charts');
 
 const running = new Set();
-const SYMBOL_RE = /^[A-Z0-9]{2,20}$/;
+let syncingAll = false;
+const SYNC_CONCURRENCY = Math.max(1, Math.min(16, Number(process.env.JOURNAL_SYNC_CONCURRENCY) || 4));
+const SYMBOL_RE = /^[A-Z0-9_]{2,24}$/;
 
 function round(n, digits = 8) {
     const num = Number(n);
@@ -40,7 +44,7 @@ async function binanceCredsFor(userId) {
         const apiKey = credentials.decrypt(doc.apiKey);
         const apiSecret = credentials.decrypt(doc.apiSecret);
         if (!apiKey || !apiSecret) return null;
-        return { apiKey, apiSecret, testnet: doc.testnet !== false };
+        return { apiKey, apiSecret, testnet: false };
     } catch (_) {
         return null;
     }
@@ -59,7 +63,7 @@ function bnRequest(store, method, path, params = {}, market = 'futures') {
     return binanceApi.signedRequest({
         apiKey: store.apiKey,
         apiSecret: store.apiSecret,
-        testnet: store.testnet !== false,
+        testnet: false,
         market,
         method,
         path,
@@ -800,7 +804,174 @@ async function syncBybitSpotTrade(trade, ctx) {
     return false;
 }
 
+// ── OANDA forex auto-journal sync ───────────────────────────────────────
+// Resolves a pending limit order via ORDER_FILL transactions, then follows
+// the OANDA trade until it closes (SL/TP/manual) and writes the real exit
+// price, realized P/L, close reason and chart snapshot into the journal.
+async function syncOandaTrade(trade, { store }) {
+    if (!store) return false;
+    let changed = false;
+    // Pending limit order: find its fill transaction and trade id.
+    if (!trade.tradeId) {
+        if (!trade.orderId) return false;
+        let fillTx = null;
+        try {
+            const txs = await oanda.getTransactionsRange(store, { days: 30, type: 'ORDER_FILL' });
+            fillTx = [...txs].reverse().find((tx) => String(tx.orderID || '') === String(trade.orderId));
+        } catch (_) { /* keep pending */ }
+        if (!fillTx) {
+            try {
+                const ord = await oanda.getOrder(store, trade.orderId);
+                if (ord && ['CANCELLED', 'REJECTED'].includes(String(ord.state || '').toUpperCase())) {
+                    trade.status = 'cancelled';
+                    trade.closeReason = 'canceled';
+                    trade.closedAt = new Date();
+                    trade.syncedAt = new Date();
+                    await trade.save();
+                    return true;
+                }
+            } catch (_) { /* order may have filled and no longer be pending */ }
+            return false;
+        }
+        const opened = fillTx.tradeOpened || null;
+        const closed = Array.isArray(fillTx.tradesClosed) ? fillTx.tradesClosed[0] : null;
+        const tid = opened?.tradeID || closed?.tradeID || null;
+        trade.quantity = Math.abs(Number(opened?.units || fillTx.units || trade.quantity)) || trade.quantity;
+        trade.entryPrice = Number(fillTx.price) || trade.entryPrice;
+        trade.fees = Math.abs(Number(fillTx.commission) || 0);
+        const filledAt = fillTx.time ? new Date(fillTx.time) : new Date();
+        trade.filledAt = filledAt;
+        trade.openedAt = trade.openedAt || filledAt;
+        trade.status = 'open';
+        if (tid) trade.tradeId = String(tid);
+        trade.syncedAt = new Date();
+        changed = true;
+        if (!tid) {
+            if (changed) await trade.save();
+            return changed;
+        }
+    }
+
+    const t = await oanda.getTrade(store, trade.tradeId);
+    if (t.symbol) trade.symbol = t.symbol;
+    if (t.stopLoss > 0) trade.stopLoss = t.stopLoss;
+    if (t.takeProfit > 0) trade.takeProfit = t.takeProfit;
+    if (t.state === 'CLOSED') {
+        const exitPrice = Number(t.averageClosePrice) || trade.exitPrice || Number(t.price) || trade.entryPrice;
+        trade.exitPrice = exitPrice;
+        trade.pnl = round((Number(t.realizedPL) || 0) + (Number(t.financing) || 0), 2);
+        trade.closedAt = t.closeTime ? new Date(t.closeTime) : new Date();
+        trade.status = 'closed';
+        const sl = Number(trade.stopLoss) || 0;
+        const tp = Number(trade.takeProfit) || 0;
+        const isLong = String(trade.side).toUpperCase() === 'LONG';
+        if (sl > 0 && (isLong ? exitPrice <= sl * 1.0002 : exitPrice >= sl * 0.9998)) trade.closeReason = 'SL';
+        else if (tp > 0 && (isLong ? exitPrice >= tp * 0.9998 : exitPrice <= tp * 1.0002)) trade.closeReason = 'TP';
+        else trade.closeReason = trade.closeReason || 'manual';
+        changed = true;
+        try { await charts.ensureChart(trade, 'exit'); } catch (_) {}
+    } else if (t.state === 'OPEN') {
+        trade.entryPrice = Number(t.price) || trade.entryPrice;
+        if (t.initialUnits > 0) trade.quantity = t.initialUnits;
+        trade.status = 'open';
+        changed = true;
+    }
+    if (changed) {
+        trade.syncedAt = new Date();
+        await trade.save();
+    }
+    return changed;
+}
+
 // ── Public API ─────────────────────────────────────────────────────────────
+
+// ── Scanr demo terminal trades ────────────────────────────────────────────────
+function demoCloseReason(reason) {
+    const r = String(reason || '').toLowerCase();
+    if (r === 'sl') return 'sl_hit';
+    if (r === 'tp') return 'tp_hit';
+    return 'manual';
+}
+
+async function syncDemoTrade(trade, { userId }) {
+    const orderId = String(trade.orderId || '');
+    if (!orderId) return false;
+    if (trade.status === 'pending') {
+        const [pos, closed, order] = await Promise.all([
+            DemoPosition.findOne({ userId, orderId }).lean(),
+            DemoTrade.findOne({ userId, orderId }).sort({ closedAt: -1 }).lean(),
+            DemoOrder.findOne({ userId, orderId }).lean(),
+        ]);
+        if (pos) {
+            await JournalTrade.updateOne({ _id: trade._id }, {
+                $set: {
+                    status: 'open',
+                    entryPrice: Number(pos.entryPrice) || Number(trade.entryPrice) || 0,
+                    quantity: Number(pos.qty) || Number(trade.quantity) || 0,
+                    filledAt: pos.openedAt || new Date(),
+                    stopLoss: Number(pos.sl) || Number(trade.stopLoss) || 0,
+                    takeProfit: Number(pos.tp) || Number(trade.takeProfit) || 0,
+                    syncedAt: new Date(),
+                },
+            });
+            return true;
+        }
+        if (closed) {
+            await JournalTrade.updateOne({ _id: trade._id }, {
+                $set: {
+                    status: 'closed',
+                    entryPrice: Number(closed.entryPrice) || Number(trade.entryPrice) || 0,
+                    exitPrice: Number(closed.exitPrice) || 0,
+                    quantity: Number(closed.qty) || Number(trade.quantity) || 0,
+                    pnl: Number(closed.pnl) || 0,
+                    fees: Number(closed.fee) || 0,
+                    closedAt: closed.closedAt || new Date(),
+                    filledAt: closed.openedAt || closed.createdAt || new Date(),
+                    closeReason: demoCloseReason(closed.closeReason),
+                    syncedAt: new Date(),
+                },
+            });
+            return true;
+        }
+        if (!order) {
+            await JournalTrade.updateOne({ _id: trade._id, status: 'pending' }, {
+                $set: { status: 'cancelled', closedAt: new Date(), closeReason: 'canceled', syncedAt: new Date() },
+            }).catch(() => {});
+            return true;
+        }
+        return false;
+    }
+    if (trade.status === 'open') {
+        const closed = await DemoTrade.findOne({ userId, orderId }).sort({ closedAt: -1 }).lean();
+        if (closed) {
+            await JournalTrade.updateOne({ _id: trade._id }, {
+                $set: {
+                    status: 'closed',
+                    exitPrice: Number(closed.exitPrice) || 0,
+                    pnl: Number(closed.pnl) || 0,
+                    fees: Number(closed.fee) || 0,
+                    closedAt: closed.closedAt || new Date(),
+                    closeReason: demoCloseReason(closed.closeReason),
+                    syncedAt: new Date(),
+                },
+            });
+            return true;
+        }
+        const pos = await DemoPosition.findOne({ userId, orderId }).lean();
+        if (pos) {
+            const patch = {};
+            if (Number(pos.entryPrice) && Math.abs(Number(pos.entryPrice) - (Number(trade.entryPrice) || 0)) > 1e-9) patch.entryPrice = Number(pos.entryPrice);
+            if (Number(pos.sl) && Number(pos.sl) !== Number(trade.stopLoss)) patch.stopLoss = Number(pos.sl);
+            if (Number(pos.tp) && Number(pos.tp) !== Number(trade.takeProfit)) patch.takeProfit = Number(pos.tp);
+            if (Object.keys(patch).length) {
+                patch.syncedAt = new Date();
+                await JournalTrade.updateOne({ _id: trade._id }, { $set: patch });
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 async function syncUserJournal(userId, { symbol = '' } = {}) {
     if (!userId) return { updated: [], skipped: true };
@@ -821,7 +992,24 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
 
         const updated = [];
 
-        const bnTrades = trades.filter((t) => t.exchange === 'binance' && t.market !== 'spot' && t.orderId);
+        const demoTrades = trades.filter((t) => t.venue === 'demo' || t.exchange === 'demo');
+        if (demoTrades.length) {
+            for (const trade of demoTrades) {
+                try {
+                    if (!trade.exchange || trade.exchange === 'demo') {
+                        trade.exchange = trade.assetClass === 'forex' ? 'oanda' : 'binance';
+                        await JournalTrade.updateOne({ _id: trade._id }, { $set: { exchange: trade.exchange } }).catch(() => {});
+                    }
+                    if (await syncDemoTrade(trade, { userId })) updated.push(trade.symbol);
+                    else if (trade.status === 'open' && !trade.entryChart) { try { await charts.ensureChart(trade, 'entry'); } catch (_) {} }
+                } catch (error) {
+                    console.warn(`[journal-sync] demo ${trade.symbol}: ${error.message}`);
+                }
+            }
+        }
+
+        const liveTrades = trades.filter((t) => t.venue !== 'demo' && t.exchange !== 'demo');
+        const bnTrades = liveTrades.filter((t) => t.exchange === 'binance' && t.market !== 'spot' && t.orderId);
         if (bnTrades.length) {
             const store = await binanceCredsFor(userId);
             if (store) {
@@ -845,7 +1033,7 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
             }
         }
 
-        const bnSpot = trades.filter((t) => t.exchange === 'binance' && t.market === 'spot' && t.orderId && t.status === 'pending');
+        const bnSpot = liveTrades.filter((t) => t.exchange === 'binance' && t.market === 'spot' && t.orderId && t.status === 'pending');
         if (bnSpot.length) {
             const store = await binanceCredsFor(userId);
             if (store) {
@@ -859,7 +1047,21 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
             }
         }
 
-        const bySpot = trades.filter((t) => t.exchange === 'bybit' && t.market === 'spot' && t.orderId && t.status === 'pending');
+        const fxTrades = liveTrades.filter((t) => t.exchange === 'oanda' || t.assetClass === 'forex');
+        if (fxTrades.length) {
+            const store = await getOandaStore(userId);
+            if (store) {
+                for (const trade of fxTrades) {
+                    try {
+                        if (await syncOandaTrade(trade, { store })) updated.push(trade.symbol);
+                    } catch (error) {
+                        console.warn(`[journal-sync] oanda ${trade.symbol}: ${error.message}`);
+                    }
+                }
+            }
+        }
+
+        const bySpot = liveTrades.filter((t) => t.exchange === 'bybit' && t.market === 'spot' && t.orderId && t.status === 'pending');
         if (bySpot.length) {
             const creds = await bybitCredsFor(userId);
             if (creds) {
@@ -873,7 +1075,7 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
             }
         }
 
-        const byTrades = trades.filter((t) => t.exchange === 'bybit' && t.market !== 'spot');
+        const byTrades = liveTrades.filter((t) => t.exchange === 'bybit' && t.market !== 'spot');
         if (byTrades.length) {
             const creds = await bybitCredsFor(userId);
             if (creds) {
@@ -915,14 +1117,28 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
 }
 
 async function syncAllUsers() {
-    let userIds = [];
+    if (syncingAll) return; // previous pass still running — don't stack scans
+    syncingAll = true;
     try {
-        userIds = await JournalTrade.distinct('userId', { status: { $in: ['open', 'pending'] }, source: 'terminal' });
-    } catch (_) {
-        return;
-    }
-    for (const userId of userIds) {
-        try { await syncUserJournal(userId); } catch (_) { /* try again next tick */ }
+        let userIds = [];
+        try {
+            userIds = await JournalTrade.distinct('userId', { status: { $in: ['open', 'pending'] }, source: 'terminal' });
+        } catch (_) {
+            return;
+        }
+        if (!userIds.length) return;
+        // Bounded worker pool: a single slow exchange account must not delay
+        // every other user's journal sync, while capping concurrent Binance calls.
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < userIds.length) {
+                const userId = userIds[cursor++];
+                try { await syncUserJournal(userId); } catch (_) { /* try again next tick */ }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(SYNC_CONCURRENCY, userIds.length) }, () => worker()));
+    } finally {
+        syncingAll = false;
     }
 }
 

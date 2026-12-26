@@ -43,7 +43,7 @@ export function drawModalPrice(canvas, data, colors, drawObjs) {
 
   const ema9 = ema(closes, 9), ema21 = ema(closes, 21);
   const ema9off = n - ema9.length, ema21off = n - ema21.length;
-  [[ema9, ema9off, '#f6ad55'], [ema21, ema21off, '#a78bfa']].forEach(([arr, off, col]) => {
+  [[ema9, ema9off, '#f6ad55'], [ema21, ema21off, '#5598ff']].forEach(([arr, off, col]) => {
     if (!arr.length) return;
     ctx.beginPath(); ctx.strokeStyle = col; ctx.lineWidth = 1.2; ctx.lineJoin = 'round'; ctx.globalAlpha = 0.8;
     for (let i = 0; i < arr.length; i++) {
@@ -78,7 +78,7 @@ export function drawModalPrice(canvas, data, colors, drawObjs) {
   ctx.fillStyle = '#1b1f2a'; ctx.fillText(prLabel, mL + cW + 6, priceY + 4);
 
   ctx.font = '10px Inter,sans-serif'; ctx.textAlign = 'left';
-  [[ema9, '#f6ad55', 'EMA 9'], [ema21, '#a78bfa', 'EMA 21']].forEach(([arr, col, lbl], idx) => {
+  [[ema9, '#f6ad55', 'EMA 9'], [ema21, '#5598ff', 'EMA 21']].forEach(([arr, col, lbl], idx) => {
     if (!arr.length) return;
     const lx = mL + 4 + idx * 70, ly = mT + cH + mB - 6;
     ctx.fillStyle = col; ctx.fillRect(lx, ly - 5, 14, 2);

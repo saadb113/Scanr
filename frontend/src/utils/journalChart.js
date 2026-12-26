@@ -55,7 +55,7 @@ export function captureLiveTerminalChartPng() {
         out.width = Math.round(rect.width * scale * fit);
         out.height = Math.round(rect.height * scale * fit);
         const ctx = out.getContext('2d');
-        ctx.fillStyle = '#07080b';
+        ctx.fillStyle = '#08090d';
         ctx.fillRect(0, 0, out.width, out.height);
         const k = scale * fit;
         for (const canvas of canvases) {
@@ -188,7 +188,7 @@ export function renderChartSnapshotPng(chart) {
         const mono = '"IBM Plex Mono", "Consolas", monospace';
 
         // Background
-        ctx.fillStyle = '#07080b';
+        ctx.fillStyle = '#08090d';
         ctx.fillRect(0, 0, W, H);
 
         const kind = chart.kind === 'exit' ? 'exit' : 'entry';
@@ -203,7 +203,7 @@ export function renderChartSnapshotPng(chart) {
         const reason = REASON_LABEL[chart.reason] || chart.reason || '';
         const venue = venueLabel(chart.exchange, chart.venue);
         const tf = chart.timeframe || '5m';
-        const accent = isExit ? (pnl >= 0 ? '#22c585' : '#f4495f') : '#a855f7';
+        const accent = isExit ? (pnl >= 0 ? '#22c585' : '#f4495f') : '#2b7fff';
 
         // Header
         ctx.textBaseline = 'alphabetic';
@@ -228,13 +228,13 @@ export function renderChartSnapshotPng(chart) {
         ctx.font = `700 12px ${font}`;
         const badgeW = Math.max(150, ctx.measureText(badgeText).width + 28);
         const badgeX = W - 24 - badgeW;
-        ctx.fillStyle = isExit ? (pnl >= 0 ? 'rgba(34,197,133,0.16)' : 'rgba(244,73,95,0.16)') : 'rgba(168,85,247,0.18)';
+        ctx.fillStyle = isExit ? (pnl >= 0 ? 'rgba(34,197,133,0.16)' : 'rgba(244,73,95,0.16)') : 'rgba(43, 127, 255, 0.18)';
         roundRect(ctx, badgeX, 14, badgeW, 26, 13);
         ctx.fill();
-        ctx.strokeStyle = isExit ? (pnl >= 0 ? 'rgba(34,197,133,0.55)' : 'rgba(244,73,95,0.55)') : 'rgba(168,85,247,0.6)';
+        ctx.strokeStyle = isExit ? (pnl >= 0 ? 'rgba(34,197,133,0.55)' : 'rgba(244,73,95,0.55)') : 'rgba(43, 127, 255, 0.6)';
         ctx.lineWidth = 1;
         ctx.stroke();
-        ctx.fillStyle = isExit ? (pnl >= 0 ? '#4ade80' : '#fb7185') : '#c4b5fd';
+        ctx.fillStyle = isExit ? (pnl >= 0 ? '#4ade80' : '#fb7185') : '#aacaff';
         ctx.textAlign = 'center';
         ctx.fillText(badgeText, badgeX + badgeW / 2, 31);
         if (isExit) {
@@ -281,7 +281,7 @@ export function renderChartSnapshotPng(chart) {
         // Price levels: entry, exit, SL, TP. Pills on the right axis are laid
         // out first so the regular price tick labels can step around them.
         const levels = [];
-        if (entryPrice > 0) levels.push({ key: 'ENTRY', price: entryPrice, color: '#a855f7', dashed: [5, 4] });
+        if (entryPrice > 0) levels.push({ key: 'ENTRY', price: entryPrice, color: '#2b7fff', dashed: [5, 4] });
         if (exitPrice > 0) levels.push({ key: 'EXIT', price: exitPrice, color: '#f0b90b', dashed: [5, 4] });
         if (stopLoss > 0 && stopLoss >= lo && stopLoss <= hi) levels.push({ key: 'SL', price: stopLoss, color: '#f4495f', dashed: [3, 4] });
         if (takeProfit > 0 && takeProfit >= lo && takeProfit <= hi) levels.push({ key: 'TP', price: takeProfit, color: '#22c585', dashed: [3, 4] });
@@ -353,8 +353,8 @@ export function renderChartSnapshotPng(chart) {
         // EMA 20 / 50
         const closes = candles.map((c) => c.close);
         const emas = [
-            { values: calcEma(closes, 20), color: 'rgba(99,230,255,0.9)' },
-            { values: calcEma(closes, 50), color: 'rgba(168,85,247,0.85)' },
+            { values: calcEma(closes, 20), color: 'rgba(43, 127, 255, 0.9)' },
+            { values: calcEma(closes, 50), color: 'rgba(43, 127, 255, 0.85)' },
         ];
         for (const { values, color } of emas) {
             ctx.strokeStyle = color;
@@ -411,7 +411,7 @@ export function renderChartSnapshotPng(chart) {
             ctx.fillStyle = p.color;
             roundRect(ctx, px, py - pillH / 2, pillW, pillH, 4);
             ctx.fill();
-            ctx.fillStyle = '#07080b';
+            ctx.fillStyle = '#08090d';
             ctx.font = `700 10px ${mono}`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
@@ -460,7 +460,7 @@ export function renderChartSnapshotPng(chart) {
                 ctx.fillText(label, Math.min(Math.max(x, plotLeft + tagW / 2 + 2), plotRight - tagW / 2 - 2), y + 17);
             }
         };
-        drawMarker(indexNear(chart.entryTime), 'ENTRY', '#c4b5fd', false);
+        drawMarker(indexNear(chart.entryTime), 'ENTRY', '#aacaff', false);
         if (isExit) drawMarker(indexNear(chart.exitTime), 'EXIT', accent, true);
 
         // Footer legend + watermark
@@ -468,8 +468,8 @@ export function renderChartSnapshotPng(chart) {
         ctx.textAlign = 'left';
         ctx.font = `500 11px ${font}`;
         const legend = [
-            { label: 'EMA 20', color: '#63e6ff' },
-            { label: 'EMA 50', color: '#a855f7' },
+            { label: 'EMA 20', color: '#5598ff' },
+            { label: 'EMA 50', color: '#2b7fff' },
             { label: 'Volume', color: '#8a94a6' },
         ];
         let lx = plotLeft;

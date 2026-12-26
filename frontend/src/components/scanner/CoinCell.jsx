@@ -4,8 +4,15 @@ import CoinIcon from '../CoinIcon';
 import { drawCell, drawPlaceholder } from './cellCanvas';
 import { SCAN_CANDLE_STEPS, clampCandles } from './zoom';
 
-function formatPrice(value) {
+function formatPrice(value, isForex = false, symbol = '') {
   if (!Number.isFinite(value)) return '—';
+  if (isForex) {
+    const sym = String(symbol || '').toUpperCase();
+    // FX quotes need pip precision; metals (XAU/XAG) and JPY crosses have their own conventions.
+    if (sym.startsWith('XAU') || sym.startsWith('XAG')) return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (sym.includes('JPY')) return value.toLocaleString(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+    return value.toFixed(5);
+  }
   if (value >= 1000) return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
   if (value >= 1) return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return value.toFixed(5);
@@ -14,11 +21,15 @@ function formatPrice(value) {
 // Scanner grid card — design-v2 `.coin-cell`: symbol/timeframe, change,
 // price, price + volume canvas, and hover actions. No indicator UI.
 export default function CoinCell({
-  cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred, candles, calendarEvent,
+  cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred, candles, calendarEvent, instrument = null,
   onOpen, onToggleWatchlist, onTimeframeChange, onRemove, onOpenTerminal, onZoom,
   onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState,
 }) {
   const navigate = useNavigate();
+  const isForex = instrument?.assetClass === 'forex';
+  const fxBase = instrument?.base || String(sym).split('_')[0] || sym;
+  const fxQuote = instrument?.quote || String(sym).split('_')[1] || '';
+  const displayName = instrument?.displaySymbol || (isForex ? `${fxBase}/${fxQuote}` : sym.replace('USDT', ''));
   const canvasRef = useRef(null);
   const visibleCandles = clampCandles(candles);
   const atZoomIn = visibleCandles <= SCAN_CANDLE_STEPS[0];
@@ -35,9 +46,13 @@ export default function CoinCell({
   const closes = data?.ohlc?.map((candle) => candle[3]) || [];
   const price = liveQuote?.price ?? data?.price ?? closes[closes.length - 1] ?? null;
   const prev = closes.length > 1 ? closes[closes.length - 2] : null;
-  const pct = Number.isFinite(liveQuote?.change24h)
-    ? liveQuote.change24h
-    : (price != null && prev ? ((price - prev) / prev) * 100 : null);
+// forex displaySymbol is handled by the caller; for crypto the % change uses
+// the 24h ticker or the last two visible closes.
+  const pct = isForex && Number.isFinite(liveQuote?.changePct)
+    ? liveQuote.changePct
+    : (Number.isFinite(liveQuote?.change24h)
+      ? liveQuote.change24h
+      : (price != null && prev ? ((price - prev) / prev) * 100 : null));
 
   const isDragSrc = dragState?.src === cardId;
   const isDragOver = dragState?.over === cardId;
@@ -75,7 +90,7 @@ export default function CoinCell({
       data-card-id={cardId}
       role="button"
       tabIndex={0}
-      aria-label={`${sym.replace('USDT', '')} ${timeframe} chart`}
+      aria-label={`${displayName} ${timeframe} chart`}
       draggable
       onClick={openCard}
       onKeyDown={(event) => {
@@ -90,13 +105,21 @@ export default function CoinCell({
     >
       <div className="cell-head">
         <span className="cell-sym">
-          <CoinIcon symbol={sym} size={17} />
-          {sym.replace('USDT', '')}<small>USDT</small>
+          {isForex ? (
+            <span className="cell-fx-mark" aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 17, height: 17, borderRadius: 5, background: 'rgba(43,182,115,.18)', color: 'var(--bull-500, #22c585)', fontSize: 9, fontWeight: 800 }}>
+              FX
+            </span>
+          ) : <CoinIcon symbol={sym} size={17} />}
+          {isForex ? (
+            <span>{fxBase}<small>/{fxQuote}</small></span>
+          ) : (
+            <span>{sym.replace('USDT', '')}<small>USDT</small></span>
+          )}
           <select
             className="cell-tf"
             value={timeframe}
             title="Chart timeframe"
-            aria-label={`${sym.replace('USDT', '')} timeframe`}
+            aria-label={`${displayName} timeframe`}
             draggable={false}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={(event) => event.stopPropagation()}
@@ -129,12 +152,12 @@ export default function CoinCell({
       </div>
 
       <div className="cell-price-row">
-        <span className="cell-price mono">{formatPrice(price)}</span>
+        <span className="cell-price mono">{formatPrice(price, isForex, sym)}</span>
       </div>
 
       <canvas ref={canvasRef} data-symbol={sym} data-card-id={cardId} />
 
-      <div className="cell-actions" aria-label={`${sym.replace('USDT', '')} actions`} onDragStart={(event) => event.stopPropagation()}>
+      <div className="cell-actions" aria-label={`${displayName} actions`} onDragStart={(event) => event.stopPropagation()}>
         <button
           type="button"
           className="cell-action zoom"

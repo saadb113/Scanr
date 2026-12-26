@@ -4,14 +4,22 @@ const express = require('express');
 const router = express.Router();
 const {
     EconomicEvent, CalendarAlertSent, Settings, User,
-    TokenUnlock, NewsItem, CalendarJobStatus, AppSettings,
+    TokenUnlock, NewsItem, CalendarJobStatus,
 } = require('./models');
 const { sendDiscordAlert } = require('./discordNotifier');
 const { sendTelegramMessage } = require('./telegramNotifier');
+const notifications = require('./notifications');
 const config = require('./utils/calendarConfig');
 const unlockSync = require('./unlockSync');
 const newsSync = require('./newsSync');
-const macroSchedule = require('./macroSchedule');
+const macroSync = require('./macroSync');
+
+// When a scheduled/startup macro sync finishes, drop any cached calendar
+// payload and warm it again with the fresh events.
+macroSync.setOnSynced(() => {
+    clearResponseCache();
+    warmEventsCache().catch(() => {});
+});
 
 const EVENT_TYPES = ['token_unlock', 'macro', 'exchange', 'network_upgrade', 'etf_regulatory', 'expiry', 'governance'];
 const IMPACTS = ['low', 'medium', 'high'];
@@ -52,65 +60,6 @@ function eventAffectsSymbol(event, symbol) {
 function parseDate(value) {
     const d = new Date(value);
     return Number.isNaN(d.getTime()) ? null : d;
-}
-
-function normalizeEventBody(body = {}, { partial = false } = {}) {
-    const out = {};
-    const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
-
-    if (has('title') || !partial) {
-        const title = String(body.title || '').trim();
-        if (!title) return { error: 'Event title is required.' };
-        if (title.length > 180) return { error: 'Event title is too long (180 characters max).' };
-        out.title = title;
-    }
-    if (has('type') || !partial) {
-        const type = String(body.type || '').trim();
-        if (!EVENT_TYPES.includes(type)) return { error: `Event type must be one of: ${EVENT_TYPES.join(', ')}.` };
-        out.type = type;
-    }
-    if (has('impact') || !partial) {
-        const impact = String(body.impact || 'medium').trim().toLowerCase();
-        if (!IMPACTS.includes(impact)) return { error: 'Impact must be low, medium or high.' };
-        out.impact = impact;
-    }
-    if (has('startsAt') || !partial) {
-        const startsAt = parseDate(body.startsAt);
-        if (!startsAt) return { error: 'A valid start date/time is required.' };
-        out.startsAt = startsAt;
-    }
-    if (has('endsAt')) {
-        if (body.endsAt === null || body.endsAt === '') out.endsAt = null;
-        else {
-            const endsAt = parseDate(body.endsAt);
-            if (!endsAt) return { error: 'End date/time is invalid.' };
-            out.endsAt = endsAt;
-        }
-    }
-    if (has('allDay')) out.allDay = Boolean(body.allDay);
-    if (has('coins')) out.coins = normalizeCoins(body.coins);
-    if (has('description')) out.description = String(body.description || '').trim().slice(0, 2000);
-    if (has('volatilityNote')) out.volatilityNote = String(body.volatilityNote || '').trim().slice(0, 500);
-    if (has('details')) {
-        const details = body.details && typeof body.details === 'object' && !Array.isArray(body.details) ? body.details : {};
-        const cleaned = {};
-        for (const [k, v] of Object.entries(details)) {
-            if (v === undefined || v === null || v === '') continue;
-            if (Array.isArray(v)) {
-                const arr = v.map((x) => String(x || '').trim()).filter(Boolean);
-                if (arr.length) cleaned[k] = arr;
-            } else if (typeof v === 'object') {
-                cleaned[k] = v;
-            } else {
-                cleaned[k] = String(v).trim();
-            }
-        }
-        out.details = cleaned;
-    }
-    if (has('source')) out.source = String(body.source || 'manual').trim().slice(0, 80) || 'manual';
-    if (has('sourceUrl')) out.sourceUrl = String(body.sourceUrl || '').trim().slice(0, 500);
-    if (has('isActive')) out.isActive = Boolean(body.isActive);
-    return { data: out };
 }
 
 function publicEvent(doc) {
@@ -155,22 +104,31 @@ async function requireAdmin(req, res, next) {
 
 // ── Shared in-memory response cache (default 5 min) ────────────────────
 const responseCache = new Map();
+const pendingCacheLoads = new Map();
 const NEWS_PAGE_SIZE = 20;
 
 function clearResponseCache() {
     responseCache.clear();
+    pendingCacheLoads.clear();
 }
 
 async function cachedQuery(key, loader, ttlMs = config.CACHE_TTL_MS) {
     const hit = responseCache.get(key);
     if (hit && Date.now() - hit.at < ttlMs) return { data: hit.data, hit: true };
-    const data = await loader();
-    responseCache.set(key, { at: Date.now(), data });
-    if (responseCache.size > 300) {
-        const oldest = responseCache.keys().next().value;
-        responseCache.delete(oldest);
-    }
-    return { data, hit: false };
+    // Collapse concurrent cold-cache requests into one loader call so 100
+    // users opening the calendar together don't trigger 100 Atlas queries.
+    if (pendingCacheLoads.has(key)) return pendingCacheLoads.get(key);
+    const pending = (async () => {
+        const data = await loader();
+        responseCache.set(key, { at: Date.now(), data });
+        if (responseCache.size > 300) {
+            const oldest = responseCache.keys().next().value;
+            responseCache.delete(oldest);
+        }
+        return { data, hit: false };
+    })().finally(() => pendingCacheLoads.delete(key));
+    pendingCacheLoads.set(key, pending);
+    return pending;
 }
 
 function sendCacheHeaders(res, hit, maxAge = 300) {
@@ -244,7 +202,6 @@ function tokenUnlockToEvent(doc) {
             percentOfCirculating: u.pctOfSupply,
             exchanges: [],
             unlockType: u.unlockType,
-            allocationBreakdown: u.allocationBreakdown,
         },
         source: u.source,
         sourceUrl: u.sourceUrl || (u.protocolSlug ? `https://defillama.com/unlocks/${u.protocolSlug}` : ''),
@@ -266,7 +223,11 @@ async function queryUnlockEvents(from, to) {
         if (from) query.unlock_date.$gte = from;
         if (to) query.unlock_date.$lte = to;
     }
-    const docs = await TokenUnlock.find(query).sort({ unlock_date: 1 }).limit(1000).lean();
+    const docs = await TokenUnlock.find(query)
+        .sort({ unlock_date: 1 })
+        .limit(1000)
+        .select('_id external_id protocol_slug symbol name unlock_date amount_tokens usd_value pct_of_supply unlock_type source source_url fetched_at createdAt updatedAt')
+        .lean();
     return docs.map(tokenUnlockToEvent);
 }
 
@@ -275,45 +236,81 @@ async function queryUnlockEvents(from, to) {
 // GET /api/calendar/events?from=&to=&type=&impact=&symbol=
 // Merges manually/admin-curated EconomicEvent rows with normalized DefiLlama
 // token unlock rows (read from our own DB only).
+async function buildEventsPayload(q = {}) {
+    const now = Date.now();
+    let from = parseDate(q.from);
+    let to = parseDate(q.to);
+    if (!from && !to) {
+        from = new Date(now - 180 * 86400000);
+        to = new Date(now + 365 * 86400000);
+    }
+    const query = { isActive: true };
+    if (from || to) {
+        query.startsAt = {};
+        if (from) query.startsAt.$gte = from;
+        if (to) query.startsAt.$lte = to;
+    }
+    if (q.type && EVENT_TYPES.includes(String(q.type))) query.type = String(q.type);
+    if (q.impact && IMPACTS.includes(String(q.impact))) query.impact = String(q.impact);
+    const docs = await EconomicEvent.find(query).sort({ startsAt: 1 }).limit(4000).lean();
+    let events = docs.map(publicEvent);
+    const includeUnlocks = !q.type || q.type === 'token_unlock';
+    if (includeUnlocks) {
+        let unlockEvents = await queryUnlockEvents(from, to);
+        if (q.impact && IMPACTS.includes(String(q.impact))) {
+            unlockEvents = unlockEvents.filter((ev) => ev.impact === q.impact);
+        }
+        events = events.concat(unlockEvents);
+    }
+    if (q.symbol) {
+        const base = baseCoin(q.symbol);
+        events = events.filter((ev) => !ev.coins?.length || ev.coins.some((c) => baseCoin(c) === base));
+    }
+    events.sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
+    return {
+        ok: true,
+        events: events.slice(0, 4000),
+        types: EVENT_TYPES,
+        impacts: IMPACTS,
+        thresholds: config.UNLOCK_IMPACT_THRESHOLDS,
+    };
+}
+
+function eventsCacheKey(q = {}) {
+    return `events:${q.from || ''}:${q.to || ''}:${q.type || ''}:${q.impact || ''}:${q.symbol || ''}`;
+}
+
 router.get('/events', async (req, res) => {
     try {
-        const now = Date.now();
-        let from = parseDate(req.query.from);
-        let to = parseDate(req.query.to);
-        if (!from && !to) {
-            from = new Date(now - 180 * 86400000);
-            to = new Date(now + 365 * 86400000);
-        }
-        const query = { isActive: true };
-        if (from || to) {
-            query.startsAt = {};
-            if (from) query.startsAt.$gte = from;
-            if (to) query.startsAt.$lte = to;
-        }
-        if (req.query.type && EVENT_TYPES.includes(String(req.query.type))) query.type = String(req.query.type);
-        if (req.query.impact && IMPACTS.includes(String(req.query.impact))) query.impact = String(req.query.impact);
-        const docs = await EconomicEvent.find(query).sort({ startsAt: 1 }).limit(1000).lean();
-        let events = docs.map(publicEvent);
-        const includeUnlocks = !req.query.type || req.query.type === 'token_unlock';
-        if (includeUnlocks) {
-            let unlockEvents = await queryUnlockEvents(from, to);
-            if (req.query.impact && IMPACTS.includes(String(req.query.impact))) {
-                unlockEvents = unlockEvents.filter((ev) => ev.impact === req.query.impact);
-            }
-            events = events.concat(unlockEvents);
-        }
-        if (req.query.symbol) {
-            const base = baseCoin(req.query.symbol);
-            events = events.filter((ev) => !ev.coins?.length || ev.coins.some((c) => baseCoin(c) === base));
-        }
-        events.sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
-        res.json({
-            ok: true,
-            events: events.slice(0, 2000),
-            types: EVENT_TYPES,
-            impacts: IMPACTS,
-            thresholds: config.UNLOCK_IMPACT_THRESHOLDS,
+        const q = req.query || {};
+        // Normalize to the validated filter vocabulary only, so every cached
+        // variant comes from a small fixed key space (invalid type/impact fall
+        // back to "all", an invalid date behaves as absent, symbols are base
+        // coins) and arbitrary strings never reach the cache map or Mongo.
+        const from = parseDate(q.from);
+        const to = parseDate(q.to);
+        const type = EVENT_TYPES.includes(String(q.type || '')) ? String(q.type) : '';
+        const impact = IMPACTS.includes(String(q.impact || '')) ? String(q.impact) : '';
+        const symbol = q.symbol ? baseCoin(q.symbol) : '';
+        const cacheKey = eventsCacheKey({
+            from: from ? from.getTime() : '',
+            to: to ? to.getTime() : '',
+            type,
+            impact,
+            symbol,
         });
+        // The calendar payload is shared market data (never user-specific), so
+        // filtered views such as ?type=macro or a fixed day range are cached in
+        // memory too (capped at 300 keys, cleared after each sync).
+        const { data } = await cachedQuery(cacheKey, () => buildEventsPayload({
+            from: from ? from.toISOString() : '',
+            to: to ? to.toISOString() : '',
+            type,
+            impact,
+            symbol,
+        }));
+        res.set('Cache-Control', 'no-store');
+        res.json(data);
     } catch (e) {
         res.status(500).json({ ok: false, error: e.message });
     }
@@ -331,11 +328,11 @@ router.get('/upcoming', async (req, res) => {
             .split(',')
             .map(baseCoin)
             .filter(Boolean);
-        const docs = await EconomicEvent.find({
-            isActive: true,
-            startsAt: { $gte: from, $lte: to },
-        }).sort({ startsAt: 1 }).limit(500).lean();
-        const unlockEvents = await TokenUnlock.find({
+        const forexScope = String(req.query.assetClass || '').toLowerCase() === 'forex';
+        const eventQuery = { isActive: true, startsAt: { $gte: from, $lte: to } };
+        if (forexScope) eventQuery.type = 'macro';
+        const docs = await EconomicEvent.find(eventQuery).sort({ startsAt: 1 }).limit(500).lean();
+        const unlockEvents = forexScope ? [] : await TokenUnlock.find({
             unlock_date: { $gte: from, $lte: to },
         }).sort({ unlock_date: 1 }).limit(500).lean();
         const events = [...docs.map(publicEvent), ...unlockEvents.map(tokenUnlockToEvent)]
@@ -425,6 +422,41 @@ router.get('/unlocks', async (req, res) => {
     }
 });
 
+// One cached, normalized copy of the feed. Every filter / coin / page view is
+// sliced in memory from it, so switching tabs or paging never repeats the
+// (slow) row scan + dedupe per query key.
+async function buildNewsFeed({ maxItems = 2000 } = {}) {
+    const docs = await NewsItem.find({})
+        .sort({ published_at: -1 })
+        .limit(maxItems)
+        .select('external_id headline source_title source_domain source_url image_url coins sentiment_votes category_filter published_at')
+        .lean();
+    const seen = new Set();
+    const items = [];
+    const allCoins = new Set();
+    for (const doc of docs) {
+        const coins = Array.isArray(doc.coins) ? doc.coins : [];
+        coins.forEach((c) => { const u = String(c || '').toUpperCase(); if (u) allCoins.add(u); });
+        if (seen.has(doc.external_id)) continue;
+        seen.add(doc.external_id);
+        items.push({
+            id: `${doc.external_id}:${doc.category_filter}`,
+            external_id: doc.external_id,
+            headline: doc.headline,
+            source_title: doc.source_title,
+            source_domain: doc.source_domain,
+            source_url: doc.source_url,
+            image_url: doc.image_url || '',
+            coins,
+            sentiment_votes: doc.sentiment_votes || {},
+            sentiment: newsSync.deriveSentiment(doc.sentiment_votes),
+            published_at: doc.published_at,
+            category_filter: doc.category_filter,
+        });
+    }
+    return { items, availableCoins: [...allCoins].sort() };
+}
+
 // GET /api/calendar/news?filter=&coin=&page=
 // Reads ONLY our normalized NewsItem collection (never CryptoPanic directly).
 router.get('/news', async (req, res) => {
@@ -434,48 +466,25 @@ router.get('/news', async (req, res) => {
         const coin = baseCoin(req.query.coin);
         const page = Math.max(1, Math.min(500, Number(req.query.page) || 1));
         const pageSize = Math.max(1, Math.min(50, Number(req.query.pageSize) || NEWS_PAGE_SIZE));
-        const cacheKey = `news:${filter}:${coin}:${page}:${pageSize}`;
-        const { data, hit } = await cachedQuery(cacheKey, async () => {
-            const query = {};
-            if (filter !== 'latest') query.category_filter = filter;
-            if (coin) query.coins = coin;
-            const docs = await NewsItem.find(query).sort({ published_at: -1 }).limit(1200).lean();
-            const seen = new Set();
-            const uniqueItems = [];
-            for (const doc of docs) {
-                if (seen.has(doc.external_id)) continue;
-                seen.add(doc.external_id);
-                uniqueItems.push({
-                    id: `${doc.external_id}:${doc.category_filter}`,
-                    external_id: doc.external_id,
-                    headline: doc.headline,
-                    source_title: doc.source_title,
-                    source_domain: doc.source_domain,
-                    source_url: doc.source_url,
-                    coins: doc.coins || [],
-                    sentiment_votes: doc.sentiment_votes || {},
-                    sentiment: newsSync.deriveSentiment(doc.sentiment_votes),
-                    published_at: doc.published_at,
-                    category_filter: doc.category_filter,
-                });
-            }
-            const allCoins = await NewsItem.distinct('coins');
-            const availableCoins = [...new Set(allCoins.map((c) => String(c).toUpperCase()).filter(Boolean))].sort();
-            const total = uniqueItems.length;
-            const offset = (page - 1) * pageSize;
-            return {
-                items: uniqueItems.slice(offset, offset + pageSize),
-                total,
-                page,
-                pageSize,
-                hasMore: offset + pageSize < total,
-                availableCoins,
-            };
+        const { data: feed, hit } = await cachedQuery('news:feed', () => buildNewsFeed());
+        const scoped = feed.items.filter((item) => {
+            if (filter !== 'latest' && item.category_filter !== filter) return false;
+            if (coin && !(item.coins || []).some((c) => String(c || '').toUpperCase() === coin)) return false;
+            return true;
         });
+        const total = scoped.length;
+        const offset = (page - 1) * pageSize;
+        const items = scoped.slice(offset, offset + pageSize);
+        const hasMore = offset + pageSize < total;
         sendCacheHeaders(res, hit);
         res.json({
             ok: true,
-            ...data,
+            items,
+            total,
+            page,
+            pageSize,
+            hasMore,
+            availableCoins: feed.availableCoins,
             filter,
             coin: coin || '',
             configured: Boolean(newsSync.getApiKey()),
@@ -537,89 +546,54 @@ router.post('/alert-settings', async (req, res) => {
     }
 });
 
-// ── Admin endpoints (manual curation until automated feeds are added) ──
+// ── Admin endpoints: read-only view of auto-synced calendar events ─────
 
 router.get('/admin/events', requireAdmin, async (req, res) => {
     try {
-        const docs = await EconomicEvent.find({}).sort({ startsAt: -1 }).limit(1000).lean();
-        res.json({ ok: true, events: docs.map(publicEvent) });
+        // Same shared calendar rows as the user view; cache the payload (and
+        // collapse concurrent admin loads) so refreshing the monitor doesn't
+        // re-fetch every event over the network each time. Any sync clears it.
+        const { data } = await cachedQuery('admin:events', async () => {
+            const docs = await EconomicEvent.find({}).sort({ startsAt: -1 }).limit(4000).lean();
+            return { ok: true, events: docs.map(publicEvent) };
+        }, 10 * 60 * 1000);
+        res.set('Cache-Control', 'no-store');
+        res.json(data);
     } catch (e) {
         res.status(500).json({ ok: false, error: e.message });
     }
 });
 
-router.post('/admin/events', requireAdmin, async (req, res) => {
-    try {
-        const { data, error } = normalizeEventBody(req.body || {}, { partial: false });
-        if (error) return res.status(400).json({ ok: false, error });
-        if (data.startsAt && data.endsAt && data.endsAt < data.startsAt) {
-            return res.status(400).json({ ok: false, error: 'End time must be after the start time.' });
-        }
-        const doc = await EconomicEvent.create({
-            ...data,
-            coins: data.coins || [],
-            source: data.source || 'manual',
-            createdBy: String(req.session.userId || ''),
-        });
-        res.json({ ok: true, event: publicEvent(doc) });
-    } catch (e) {
-        res.status(500).json({ ok: false, error: e.message });
-    }
-});
-
-router.put('/admin/events/:id', requireAdmin, async (req, res) => {
-    try {
-        const doc = await EconomicEvent.findById(req.params.id);
-        if (!doc) return res.status(404).json({ ok: false, error: 'Event not found.' });
-        const { data, error } = normalizeEventBody(req.body || {}, { partial: true });
-        if (error) return res.status(400).json({ ok: false, error });
-        Object.assign(doc, data);
-        if (doc.startsAt && doc.endsAt && doc.endsAt < doc.startsAt) {
-            return res.status(400).json({ ok: false, error: 'End time must be after the start time.' });
-        }
-        await doc.save();
-        res.json({ ok: true, event: publicEvent(doc) });
-    } catch (e) {
-        res.status(500).json({ ok: false, error: e.message });
-    }
-});
-
-router.delete('/admin/events/:id', requireAdmin, async (req, res) => {
-    try {
-        const removed = await EconomicEvent.findByIdAndDelete(req.params.id);
-        if (!removed) return res.status(404).json({ ok: false, error: 'Event not found.' });
-        res.json({ ok: true });
-    } catch (e) {
-        res.status(500).json({ ok: false, error: e.message });
-    }
-});
-
-// ── Admin job status + manual triggers ─────────────────────────────────
+// ── Admin job status + manual sync triggers ────────────────────────────
 
 router.get('/admin/sync-status', requireAdmin, async (req, res) => {
     try {
-        const [unlocksStatus, newsStatus, unlockCount, newsCount, latestUnlock, macroFlag] = await Promise.all([
+        const [unlocksStatus, newsStatus, macroStatus, unlockCount, newsCount, macroCount, latestUnlock] = await Promise.all([
             CalendarJobStatus.findOne({ key: 'unlocks' }).lean(),
             CalendarJobStatus.findOne({ key: 'news' }).lean(),
+            CalendarJobStatus.findOne({ key: 'macro' }).lean(),
             TokenUnlock.estimatedDocumentCount(),
             NewsItem.estimatedDocumentCount(),
+            EconomicEvent.countDocuments({ source: 'tradingview' }),
             TokenUnlock.findOne({}).sort({ fetched_at: -1 }).select('fetched_at').lean(),
-            AppSettings.findOne({ key: 'macroScheduleSeedVersion' }).lean(),
         ]);
         res.json({
             ok: true,
             unlocks: unlocksStatus || null,
             news: newsStatus || null,
-            counts: { unlocks: unlockCount, news: newsCount },
+            macro: macroStatus || null,
+            counts: { unlocks: unlockCount, news: newsCount, macro: macroCount },
             latestUnlockFetchedAt: latestUnlock?.fetched_at || null,
             cryptopanConfigured: Boolean(newsSync.getApiKey()),
-            macroSeedVersion: macroFlag?.value || '',
             config: {
                 thresholds: config.UNLOCK_IMPACT_THRESHOLDS,
                 trackedSlugs: config.getTrackedUnlockSlugs(),
+                macroCountries: config.getMacroCountries(),
+                macroSource: config.MACRO_API_BASE,
                 intervals: {
                     unlocksMs: config.UNLOCK_SYNC_INTERVAL_MS,
                     newsMs: config.NEWS_SYNC_INTERVAL_MS,
+                    macroMs: config.MACRO_SYNC_INTERVAL_MS,
                 },
             },
         });
@@ -648,9 +622,9 @@ router.post('/admin/sync/news', requireAdmin, async (req, res) => {
     }
 });
 
-router.post('/admin/seed-macro', requireAdmin, async (req, res) => {
+router.post('/admin/sync/macro', requireAdmin, async (req, res) => {
     try {
-        const result = await macroSchedule.seedMacroSchedule({ force: Boolean(req.body?.force) });
+        const result = await macroSync.runMacroSync();
         clearResponseCache();
         res.json({ ok: Boolean(result.ok), result });
     } catch (e) {
@@ -680,6 +654,11 @@ const IMPACT_COLORS = { high: 0xff6b8a, medium: 0xffc76b, low: 0x3ddfa4 };
 
 async function checkCalendarAlerts() {
     const now = Date.now();
+    // Check subscribers first: if nobody enabled calendar alerts, skip the
+    // heavy event queries entirely (runs every minute).
+    const settingsList = await Settings.find({ 'calendarAlerts.enabled': true }).lean();
+    if (!settingsList.length) return { sent: 0 };
+
     const windowFrom = new Date(now - 15 * 60000);
     const windowTo = new Date(now + 168 * 3600000);
     const docs = await EconomicEvent.find({
@@ -698,9 +677,6 @@ async function checkCalendarAlerts() {
     ].sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
     if (!combinedDocs.length) return { sent: 0 };
 
-    const settingsList = await Settings.find({ 'calendarAlerts.enabled': true }).lean();
-    if (!settingsList.length) return { sent: 0 };
-
     let sent = 0;
     for (const settings of settingsList) {
         const ca = settings.calendarAlerts || {};
@@ -708,13 +684,16 @@ async function checkCalendarAlerts() {
         const impacts = Array.isArray(ca.impacts) && ca.impacts.length ? ca.impacts : ['high'];
         const discordUrl = settings.discord?.webhookUrl || '';
         const telegramChat = settings.telegram?.chatId || '';
-        if (!discordUrl && !telegramChat) continue;
+        const inAppNotify = settings.notifications?.calendar !== false;
+        if (!discordUrl && !telegramChat && !inAppNotify) continue;
 
         for (const event of combinedDocs) {
             const startMs = new Date(event.startsAt).getTime();
             const msUntil = startMs - now;
             if (msUntil < -15 * 60000 || msUntil > windowMs) continue;
             if (!impacts.includes(event.impact)) continue;
+            // Forex-mode subscribers receive macro events only.
+            if (settings.activeMode === 'forex' && event.type !== 'macro') continue;
             const coins = Array.isArray(event.coins) ? event.coins : [];
             const eventId = String(event._id);
             try {
@@ -768,14 +747,35 @@ async function checkCalendarAlerts() {
                     await sendTelegramMessage(settings.telegram?.botToken || '', telegramChat, lines.join('\n'));
                 } catch (_) { /* notifier already logs */ }
             }
+            if (inAppNotify) {
+                try {
+                    await notifications.createNotification(settings.userId, {
+                        type: 'calendar',
+                        title: `${impactLabel} impact · ${event.title}`,
+                        body: `When: ${when} · Affected: ${coinLabel}${event.type === 'token_unlock' ? ' · Token unlock' : ''}`,
+                        link: '/economic-calendar',
+                        data: { eventId, type: event.type, impact: event.impact, coins, startsAt: event.startsAt },
+                        ignorePrefs: true,
+                    });
+                } catch (_) { /* in-app is best effort */ }
+            }
             sent += 1;
         }
     }
     return { sent };
 }
 
+async function warmEventsCache() {
+    try {
+        return await cachedQuery(eventsCacheKey({}), () => buildEventsPayload({}));
+    } catch (e) {
+        return null;
+    }
+}
+
 module.exports = router;
 module.exports.checkCalendarAlerts = checkCalendarAlerts;
+module.exports.warmEventsCache = warmEventsCache;
 module.exports.EVENT_TYPES = EVENT_TYPES;
 module.exports.normalizeCoins = normalizeCoins;
 module.exports.publicEvent = publicEvent;

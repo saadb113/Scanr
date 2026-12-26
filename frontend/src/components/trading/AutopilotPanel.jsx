@@ -122,7 +122,7 @@ export default function AutopilotPanel({ autopilot, creds, clockOffset }) {
   return (
     <div style={{ maxWidth: 700 }}>
       <div className="trd-summary" style={{ padding: '1rem' }}>
-        <div style={{ fontSize: 11, fontWeight: 700, color: '#a855f7', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: '0.75rem' }}>SL Mode — Trade Rules</div>
+        <div style={{ fontSize: 11, fontWeight: 700, color: '#2b7fff', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: '0.75rem' }}>SL Mode — Trade Rules</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginBottom: '0.85rem' }}>
           <div style={{ background: 'var(--bg-input)', borderRadius: 4, padding: '0.5rem 0.7rem', borderLeft: '3px solid var(--accent-bull)', fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.7 }}>
             <span style={{ color: 'var(--accent-bull)', fontWeight: 700 }}>↑ TP Direction:</span> Price reaches <strong>50%</strong> toward TP → SL moves to <strong>half initial risk</strong> · Price reaches <strong>60%</strong> toward TP → SL moves to <strong style={{ color: 'var(--accent-amber)' }}>entry (breakeven)</strong>

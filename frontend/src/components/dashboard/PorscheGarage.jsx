@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+﻿import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -7,12 +7,12 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { api } from '../../api/client';
 import './PorscheGarage.css';
 
-const CAR_PRICE = 164500; // 2026 Porsche 911 Carrera 4S Coupe — US MSRP (excl. $2,350 delivery)
+const CAR_PRICE = 164500; // 2026 Porsche 911 Carrera 4S Coupe â€” US MSRP (excl. $2,350 delivery)
 const SAMPLE_PNL = 41250;
 const CAR_MODEL = '/models/porsche-911-carrera-4s.glb?v=2';
 const PAINTS = [
   { name: 'GT Silver', hex: '#b7bcc4' },
-  { name: 'Gentian Blue', hex: '#1e4385' },
+  { name: 'Gentian Blue', hex: '#1657c4' },
   { name: 'Carmine Red', hex: '#b0172a' },
   { name: 'Racing Yellow', hex: '#f2c232' },
   { name: 'Jet Black', hex: '#171a21' },
@@ -59,14 +59,14 @@ export default function PorscheGarage() {
     return () => { cancelled = true; clearInterval(id); };
   }, []);
 
-  // ── 3D car ────────────────────────────────────────────────────────────
+  // â”€â”€ 3D car â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return undefined;
 
     const canvas = document.createElement('canvas');
     canvas.className = 'dash-garage-canvas';
-    canvas.setAttribute('aria-label', 'Interactive 3D Porsche 911 Carrera 4S — drag to rotate');
+    canvas.setAttribute('aria-label', 'Interactive 3D Porsche 911 Carrera 4S â€” drag to rotate');
     stage.appendChild(canvas);
 
     let disposed = false;
@@ -101,7 +101,7 @@ export default function PorscheGarage() {
       renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.95;
+      renderer.toneMappingExposure = 1.368; // 0.95 * 1.2 * 1.2 — lighting +20% twice
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -129,11 +129,11 @@ export default function PorscheGarage() {
       key.shadow.radius = 3;
       scene.add(key);
 
-      const rimViolet = new THREE.DirectionalLight(0x8b7cff, 2.1);
+      const rimViolet = new THREE.DirectionalLight(0x2b7fff, 2.1);
       rimViolet.position.set(-7, 3, -6);
       scene.add(rimViolet);
 
-      const rimCyan = new THREE.DirectionalLight(0x54d6ff, 1.4);
+      const rimCyan = new THREE.DirectionalLight(0x5598ff, 1.4);
       rimCyan.position.set(7, 1.5, -6.5);
       scene.add(rimCyan);
 
@@ -323,11 +323,11 @@ export default function PorscheGarage() {
             loaderBarRef.current.classList.remove('indeterminate');
             const pct = Math.min(99, Math.round((xhr.loaded / xhr.total) * 100));
             loaderBarRef.current.style.width = `${pct}%`;
-            if (loaderPctRef.current) loaderPctRef.current.textContent = `Loading model · ${pct}%`;
+            if (loaderPctRef.current) loaderPctRef.current.textContent = `Loading model Â· ${pct}%`;
           }
         } else if (xhr && xhr.loaded) {
           if (loaderBarRef.current) loaderBarRef.current.classList.add('indeterminate');
-          if (loaderPctRef.current) loaderPctRef.current.textContent = `Loading model · ${(xhr.loaded / 1048576).toFixed(1)} MB`;
+          if (loaderPctRef.current) loaderPctRef.current.textContent = `Loading model Â· ${(xhr.loaded / 1048576).toFixed(1)} MB`;
         }
       }, (err) => {
         console.error('Porsche model failed to load', err);
@@ -380,7 +380,7 @@ export default function PorscheGarage() {
     if (paintApiRef.current) paintApiRef.current.applyPaint(hex);
   };
 
-  // ── Progress maths ────────────────────────────────────────────────────
+  // â”€â”€ Progress maths â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const hasPnl = pnl != null;
   const useSample = sample && hasReal;
   const activePnl = useSample ? SAMPLE_PNL : (hasPnl ? pnl : 0);
@@ -391,18 +391,18 @@ export default function PorscheGarage() {
 
   let headline;
   if (activePnl >= CAR_PRICE) {
-    headline = <>You&apos;ve made it — <em>the keys are yours.</em></>;
+    headline = <>You&apos;ve made it â€” <em>the keys are yours.</em></>;
   } else if (activePnl <= 0) {
     headline = <>You need <em>{money(CAR_PRICE)}</em> to get this 911. Let&apos;s get back to green.</>;
   } else {
     headline = <>You&apos;re <em>{money(remaining)}</em> away from the keys.</>;
   }
 
-  const scopeLabel = useSample ? 'Sample preview' : (hasReal ? 'Your P&L' : (hasPnl ? 'No closed trades yet' : 'Loading P&L…'));
+  const scopeLabel = useSample ? 'Sample preview' : (hasReal ? 'Your P&L' : (hasPnl ? 'No closed trades yet' : 'Loading P&Lâ€¦'));
   const scopeClass = useSample ? 'info' : (hasReal ? (red ? 'down' : 'up') : 'info');
 
   return (
-    <section className="card dash-garage" aria-label="Trader's Garage — Porsche 911 progress">
+    <section className="card dash-garage" aria-label="Trader's Garage â€” Porsche 911 progress">
       <div className="card-head">
         <div>
           <div className="card-title">Trader&apos;s Garage</div>
@@ -452,15 +452,15 @@ export default function PorscheGarage() {
           <div className="dash-garage-hint"><i className="fa-solid fa-arrows-rotate" />Drag to rotate</div>
           <div className="dash-garage-loader" ref={loaderRef}>
             <span className="dash-garage-loader-icon"><i className="fa-solid fa-car-side" /></span>
-            <strong>Warming up the 911…</strong>
-            <small ref={loaderPctRef}>Loading model · 0%</small>
+            <strong>Warming up the 911â€¦</strong>
+            <small ref={loaderPctRef}>Loading model Â· 0%</small>
             <div className="dash-garage-loader-bar"><i ref={loaderBarRef} /></div>
           </div>
         </div>
 
         <div className="dash-garage-progress">
           <span className="dash-garage-eyebrow">2026 Porsche 911 Carrera 4S</span>
-          <h3 className="dash-garage-headline">{hasPnl ? headline : 'Calculating your P&L…'}</h3>
+          <h3 className="dash-garage-headline">{hasPnl ? headline : 'Calculating your P&Lâ€¦'}</h3>
 
           <div
             className="dash-garage-bar"
@@ -473,14 +473,14 @@ export default function PorscheGarage() {
             <i style={{ width: `${pct.toFixed(2)}%` }} />
           </div>
           <div className="dash-garage-meta">
-            <span>Realized profit toward the car · <b>{pct.toFixed(1)}%</b></span>
-            <span>Goal · <b>$164,500</b></span>
+            <span>Realized profit toward the car Â· <b>{pct.toFixed(1)}%</b></span>
+            <span>Goal Â· <b>$164,500</b></span>
           </div>
 
           <div className="dash-garage-stats">
             <div>
               <span>Realized P&amp;L</span>
-              <strong className={red ? 'down' : 'up'}>{hasPnl ? signedMoney(activePnl) : '—'}</strong>
+              <strong className={red ? 'down' : 'up'}>{hasPnl ? signedMoney(activePnl) : 'â€”'}</strong>
             </div>
             <div>
               <span>911 Carrera 4S</span>
@@ -488,15 +488,15 @@ export default function PorscheGarage() {
             </div>
             <div>
               <span>Still needed</span>
-              <strong className="iris">{hasPnl ? money(remaining) : '—'}</strong>
+              <strong className="iris">{hasPnl ? money(remaining) : 'â€”'}</strong>
             </div>
           </div>
 
           <p className="dash-garage-note">
             {useSample
-              ? 'Sample preview — '
+              ? 'Sample preview â€” '
               : 'Net realized P&L across closed bot trades, fees included. '}
-            2026 Porsche 911 Carrera 4S Coupe · US MSRP before taxes, options and delivery.
+            2026 Porsche 911 Carrera 4S Coupe Â· US MSRP before taxes, options and delivery.
           </p>
         </div>
       </div>

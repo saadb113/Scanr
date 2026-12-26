@@ -47,7 +47,7 @@ export const FILTER_TOGGLES = [
   { id: 'fOB', label: 'RSI Overbought', color: '#f56565' },
   { id: 'fOS', label: 'RSI Oversold', color: '#48bb78' },
   { id: 'fRDiv', label: 'RSI Divergence', color: '#f6ad55' },
-  { id: 'fMDiv', label: 'MACD Divergence', color: '#63b3ed' },
+  { id: 'fMDiv', label: 'MACD Divergence', color: '#2b7fff' },
   { id: 'fMXBull', label: 'MACD Bull Cross', color: '#29ffb8' },
   { id: 'fMXBear', label: 'MACD Bear Cross', color: '#fc8181' },
   { id: 'fRsiGolden', label: 'RSI Golden Cross', color: '#ffd700' },

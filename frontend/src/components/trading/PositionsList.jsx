@@ -3,6 +3,7 @@ import { api } from '../../api/client';
 import CoinIcon from '../CoinIcon';
 import { useConfirm } from '../ConfirmDialog';
 import { bybitRequest } from '../../utils/bybit';
+import { buildPositionTrade } from '../../utils/tradeShare';
 
 // Renders live Bybit futures positions (or, in spot category, wallet coin
 // holdings) and the modify/close/autopilot actions on each card. Ported from
@@ -15,6 +16,8 @@ import { bybitRequest } from '../../utils/bybit';
 export default function PositionsList({
   creds,
   exchange = 'bybit',
+  demo = false,
+  demoClass = '',
   clockOffset,
   category,
   showAutopilotButton = false,
@@ -25,11 +28,23 @@ export default function PositionsList({
   onCountChange,
   onClosed,
   onBeforeClose,
+  onShareTrade,
 }) {
   const { confirm } = useConfirm();
   const [state, setState] = useState({ loading: true, error: null, positions: [], spotCoins: [] });
 
   const load = useCallback(async () => {
+    if (demo) {
+      try {
+        const data = await api.get(`/api/demo/terminal/positions${demoClass ? `?assetClass=${demoClass}` : ''}`);
+        const positions = data?.positions || [];
+        setState({ loading: false, error: null, positions, spotCoins: [] });
+        onCountChange?.(positions.length);
+      } catch (e) {
+        setState({ loading: false, error: e.message, positions: [], spotCoins: [] });
+      }
+      return;
+    }
     if (category === 'spot') {
       setState({ loading: false, error: null, positions: [], spotCoins: [] });
       onCountChange?.(0);
@@ -61,7 +76,7 @@ export default function PositionsList({
       setState({ loading: false, error: e.message, positions: [], spotCoins: [] });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset, exchange]);
+  }, [creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset, exchange, demo, demoClass]);
 
   useEffect(() => {
     load();
@@ -72,7 +87,7 @@ export default function PositionsList({
   async function closePosition(sym, side, qty, label) {
     const ok = await confirm({
       title: `Close ${label === 'all' ? 'the entire' : '50% of the'} ${sym} position?`,
-      message: 'A market order is sent to the exchange and the position is reduced right away.',
+      message: demo ? 'A market order closes the demo position at the current price.' : 'A market order is sent to the exchange and the position is reduced right away.',
       confirmLabel: label === 'all' ? 'Close position' : 'Close 50%',
       tone: 'danger',
     });
@@ -80,9 +95,9 @@ export default function PositionsList({
     // Let the terminal grab the chart for the journal's exit screenshot while
     // the position is still on screen.
     try { onBeforeClose?.({ symbol: sym, side, qty, label }); } catch { /* journaling is best-effort */ }
-    if (exchange === 'binance') {
+    if (exchange === 'binance' || demo) {
       try {
-        const res = await api.post('/api/binance/terminal/close', { symbol: sym });
+        const res = await api.post(demo ? '/api/demo/terminal/close' : '/api/binance/terminal/close', label === 'half' ? { symbol: sym, side, units: Math.max(0, qty / 2) } : { symbol: sym });
         if (res?.ok) { onClosed?.('Close order placed'); setTimeout(load, 1200); }
         else onClosed?.(res?.error || 'Close failed', true);
       } catch (e) { onClosed?.(e.message, true); }
@@ -98,11 +113,11 @@ export default function PositionsList({
     } catch (e) { onClosed?.(e.message, true); }
   }
 
-  if (exchange !== 'binance' && !creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
+  if (exchange !== 'binance' && !demo && !creds?.apiKey) return <div className="trd-empty">No API credentials — add them in Settings → Bybit.</div>;
   if (state.loading) return <div className="trd-empty">Loading…</div>;
   if (state.error) return <div className="trd-empty trd-error">✗ {state.error}</div>;
 
-  if (category === 'spot') {
+  if (category === 'spot' && !demo) {
     return <div className="trd-empty">No open positions — spot holdings are in the Assets tab.</div>;
   }
 
@@ -120,7 +135,7 @@ export default function PositionsList({
         const isLong = p.side === 'Buy';
         const underAutopilot = showAutopilotButton && autopilotActiveSymbol === p.symbol;
         return (
-          <div key={p.symbol + p.side} className={`trd-pos-card ${isLong ? 'long-pos' : 'short-pos'}`}>
+          <div key={p.id || `${p.symbol}-${p.side}-${p.entryPrice}`} className={`trd-pos-card ${isLong ? 'long-pos' : 'short-pos'}`}>
             {underAutopilot && <span className="trd-ap-badge">Autopilot Active</span>}
             <div className="trd-pos-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -142,6 +157,19 @@ export default function PositionsList({
               <div className="trd-pos-item"><div className="trd-pos-label">Take Profit</div><div className="trd-pos-val" style={{ color: 'var(--accent-bull)' }}>{parseFloat(p.takeProfit) > 0 ? parseFloat(p.takeProfit).toFixed(2) : '—'}</div></div>
             </div>
             <div className="trd-pos-actions">
+              {onShareTrade && (
+                <button
+                  type="button"
+                  className="trd-act-btn share"
+                  title="Create a shareable P&L card"
+                  onClick={() => {
+                    const card = buildPositionTrade(p, { market: demo ? 'Scanr Demo Futures' : 'Binance Futures', currency: 'USDT' });
+                    if (card) onShareTrade(card);
+                  }}
+                >
+                  <i className="fa-solid fa-share-nodes" aria-hidden="true" /> Share P&amp;L
+                </button>
+              )}
               <button type="button" className="trd-act-btn modify" onClick={() => onModify?.(p)}>Modify SL/TP</button>
               {showAutopilotButton && exchange === 'bybit' && (
                 underAutopilot ? (
@@ -160,7 +188,7 @@ export default function PositionsList({
                   </button>
                 )
               )}
-              {exchange !== 'binance' && (
+              {(exchange !== 'binance' || demo) && (
                 <button type="button" className="trd-act-btn half" onClick={() => closePosition(p.symbol, p.side, size / 2, 'half')}>Close 50%</button>
               )}
               <button type="button" className="trd-act-btn close" onClick={() => closePosition(p.symbol, p.side, size, 'all')}>Close All</button>

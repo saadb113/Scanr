@@ -46,7 +46,7 @@ export default function FiltersTab() {
           )}
           {customIndicators.map((ind) => {
             const id = `ci_${ind._id}`;
-            const color = ind.output?.color || '#8b7cff';
+            const color = ind.output?.color || '#2b7fff';
             return (
               <div className="filter-toggle-row" key={id}>
                 <span className="filter-toggle-label">

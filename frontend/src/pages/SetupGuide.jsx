@@ -52,7 +52,7 @@ export default function SetupGuide() {
         <FadeIn className="step-card">
           <div className="step-num-wrap"><div className="step-num">2</div></div>
           <div className="step-body">
-            <div className="step-title">Connect Binance</div>
+            <div className="step-title">Connect Binance Live</div>
             <p className="step-desc">Connect your Binance account to start trading.</p>
             <div className="step-intro">Go to Settings → Integrations → Binance</div>
             <ul className="step-list">
@@ -60,7 +60,7 @@ export default function SetupGuide() {
               <li>Enable permissions: <strong>Read</strong> and <strong>Futures Trading</strong> (or Spot &amp; Margin for spot)</li>
               <li>Copy your API Key and Secret</li>
               <li>Paste in Settings → Integrations → Binance</li>
-              <li>Keep Testnet <strong>ON</strong> for Demo trading, or turn it <strong>OFF</strong> for Live</li>
+              <li>Live keys only. Want to practise risk-free? Create the $10,000 <strong>Scanr Demo</strong> account from Settings instead of using keys.</li>
               <li>Click Save → Test Connection</li>
             </ul>
           </div>

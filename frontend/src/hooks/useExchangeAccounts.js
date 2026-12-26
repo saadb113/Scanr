@@ -1,53 +1,57 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 
-// Scanr now trades only on Binance. This hook loads the single Binance store
-// and keeps the legacy return shape (exchange/accounts/bybitCreds…) so the
-// Terminal and related trading components can stay unchanged.
-export function useExchangeAccounts() {
-  const [binance, setBinance] = useState({});
-  const [loaded, setLoaded] = useState(false);
+// Loads the trading accounts available to this user for one market mode:
+// the connected live exchange (Binance Live or OANDA Live) and/or the user's
+// own Scanr Demo (paper) account. The active account is stored per user in
+// Settings.activeAccount, so the Terminal and Bots page share the same choice.
+export function useExchangeAccounts(mode = 'crypto') {
+  const [state, setState] = useState({ loading: true, active: '', accounts: [], connections: {} });
 
   const load = useCallback(async () => {
     try {
-      const n = await api.get('/api/binance-store').catch(() => ({}));
-      setBinance(n && typeof n === 'object' ? n : {});
-    } finally {
-      setLoaded(true);
+      const d = await api.get(`/api/trading-accounts?mode=${mode === 'forex' ? 'forex' : 'crypto'}`);
+      setState({
+        loading: false,
+        active: d?.active || '',
+        accounts: Array.isArray(d?.accounts) ? d.accounts : [],
+        connections: d?.connections || {},
+      });
+    } catch {
+      setState((prev) => ({ ...prev, loading: false }));
     }
-  }, []);
+  }, [mode]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+    const id = setInterval(() => { if (!document.hidden) load(); }, 20000);
+    return () => clearInterval(id);
+  }, [load]);
 
-  const binanceConnected = Boolean(binance.connected);
-  const binanceTestnet = binance.testnet !== false;
+  const selectAccount = useCallback(async (id) => {
+    if (!id) return;
+    setState((prev) => ({ ...prev, active: id }));
+    await api.post('/api/settings', { activeAccount: id }).catch(() => {});
+    await load();
+  }, [load]);
 
-  const accounts = binanceConnected ? [{
-    id: `binance:${binanceTestnet ? 'testnet' : 'mainnet'}`,
-    exchange: 'binance',
-    env: binanceTestnet ? 'testnet' : 'mainnet',
-    label: `Binance · ${binanceTestnet ? 'Demo' : 'Live'}`,
-  }] : [];
-  const selectedAccountId = accounts[0]?.id || '';
-
-  const selectAccount = useCallback(async () => {
-    api.post('/api/settings', { defaultExchange: 'binance' }).catch(() => {});
-  }, []);
+  const activeAccount = state.accounts.find((account) => account.id === state.active) || null;
 
   return {
-    loaded,
-    bybit: {},
-    binance,
-    exchange: 'binance',
-    accounts,
-    selectedAccountId,
+    loaded: !state.loading,
+    accounts: state.accounts,
+    selectedAccountId: state.active,
+    activeAccount,
+    connections: state.connections,
     selectAccount,
-    bybitEnv: 'mainnet',
+    refresh: load,
+    // Legacy shape kept for components that still read these fields.
+    exchange: mode === 'forex' ? 'oanda' : 'binance',
+    bybit: {},
     bybitCreds: { apiKey: '', apiSecret: '', env: 'mainnet' },
     hasBybit: false,
-    binanceConnected,
-    binanceTestnet,
+    binanceConnected: Boolean(state.connections.binance),
+    binanceTestnet: false,
     clockOffset: 0,
-    refresh: load,
   };
 }
