@@ -559,6 +559,34 @@ test('BOT-03: Binance close is the recorded quantity (not the whole symbol) and 
     }
 });
 
+test('DASH-07: a partial Binance close is reported and leaves the recorded protection in place', async () => {
+    const originalSigned = binance.signedRequest;
+    const calls = [];
+    binance.signedRequest = async ({ method, path, params }) => {
+        calls.push({ method, path, params });
+        if (path === '/fapi/v1/positionSide/dual') return { ok: true, data: { dualSidePosition: false } };
+        if (path === '/fapi/v1/positionRisk' || path === '/fapi/v2/positionRisk') return { ok: true, data: [{ symbol: 'BTCUSDT', positionAmt: '2.5', entryPrice: '100', positionSide: 'BOTH' }] };
+        if (path === '/fapi/v1/order' && method === 'POST') return { ok: true, data: { orderId: 71, status: 'PARTIALLY_FILLED', executedQty: '0.4' } };
+        if (path === '/fapi/v1/order' && method === 'GET') return { ok: true, data: { orderId: 71, status: 'EXPIRED', executedQty: '0.4', avgPrice: '105' } };
+        if (path === '/fapi/v1/algoOrder' && method === 'DELETE') return { ok: true, data: {} };
+        throw new Error(`Unexpected Binance call ${method} ${path}`);
+    };
+    try {
+        const result = await __test.closeExternalPosition('u1', 'BTCUSDT', binanceStore('partial'), {
+            _id: 't-partial', symbol: 'BTCUSDT', side: 'LONG', quantity: 1, exchange: 'binance',
+            conditionsMet: { protectionIds: { slAlgoId: '91' } },
+        });
+        assert.equal(result.closed, false, 'not fully closed');
+        assert.equal(result.partial, true);
+        assert.equal(result.qty, 0.4, 'executed quantity reported');
+        assert.equal(result.requestedQty, 1);
+        assert.equal(calls.some((c) => c.path === '/fapi/v1/algoOrder' && c.method === 'DELETE'), false,
+            'protection must NOT be cancelled while the remainder of the position is still open');
+    } finally {
+        binance.signedRequest = originalSigned;
+    }
+});
+
 test('BOT-03: OANDA close targets the recorded trade id (never a side-wide position close)', async () => {
     const orig = { closeTrade: oanda.closeTrade, closePosition: oanda.closePosition };
     const calls = [];

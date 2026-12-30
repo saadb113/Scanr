@@ -2069,10 +2069,17 @@ async function closeBinanceOwnQuantity(store, symbol, { side, qty, dual = null, 
     else params.reduceOnly = 'true';
     const order = await binanceSigned(store, 'POST', '/fapi/v1/order', params);
     const detail = await binanceSigned(store, 'GET', '/fapi/v1/order', { symbol, orderId: order.orderId }).catch(() => order);
+    // DASH-07/TERM-04: verify the executed quantity. A MARKET order with fewer fills
+    // than requested is a PARTIAL close: report it and leave protection in place.
+    const executedRaw = Number(detail.executedQty ?? order.executedQty);
+    const executed = Number.isFinite(executedRaw) && executedRaw > 0 ? Math.min(executedRaw, closeQty) : closeQty;
+    const fullyClosed = executed >= closeQty - Math.max(1e-12, closeQty * 1e-9);
     return {
-        closed: true,
+        closed: fullyClosed,
+        partial: !fullyClosed,
         orderId: order.orderId || null,
-        qty: closeQty,
+        qty: executed,
+        requestedQty: closeQty,
         price: Number(detail.avgPrice) || Number(order.avgPrice) || await getLastPrice(symbol, store),
     };
 }
@@ -2801,7 +2808,9 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit', 
             qty: Number(openPos.quantity) || 0,
             positionSide: String(openPos.side).toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
         });
-        if (close.closed) {
+        // Protection is cancelled only after the FULL recorded quantity is proven closed;
+        // a partial or failed close leaves the remaining position protected.
+        if (close.closed && !close.partial) {
             await cancelBinanceProtectionIds(store, symbol, openPos.conditionsMet?.protectionIds).catch(() => {});
         }
         return close;
@@ -3348,7 +3357,12 @@ async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, a
         // BOT-03: close only this trade's recorded quantity/trade/leg, never a
         // symbol-wide flatten that would take manual or other bots' positions too.
         const result = await closeExternalPosition(userId, symbol, store, openPos);
-        if (!result.closed) throw new Error('No matching exchange position found.');
+        if (!result.closed) {
+            if (result.partial) {
+                throw new Error(`Only part of the position was closed (${result.qty} of ${result.requestedQty}); remaining quantity stays open with its protection — the next scan retries the rest.`);
+            }
+            throw new Error('No matching exchange position found.');
+        }
 
         // Read the real fill so the recorded exit/PnL is not the last tick.
         let actual = null;
@@ -4327,6 +4341,11 @@ async function closeTradeManually(userId, tradeId, { markOnly = false } = {}) {
 
     if (store) {
         closeResult = await closeExternalPosition(userId, trade.symbol, store, trade);
+        if (closeResult.partial) {
+            // DASH-07: only part of the recorded quantity closed — the trade stays open
+            // (protection intact for the remainder) instead of being recorded as closed.
+            throw new Error(`Only part of the position was closed (${closeResult.qty} of ${closeResult.requestedQty}). The remaining quantity is still open with its protection — try closing again.`);
+        }
         if (!closeResult.closed) {
             // The exchange TP/SL (or a manual exchange close) already closed
             // this position. Reconcile the record instead of failing, otherwise
