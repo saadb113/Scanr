@@ -499,34 +499,34 @@ AI-21 | TODO | Medium | AI JSON parsing fragile/inconsistent; quota consumed on 
 AI-22 | TODO | High | AI trade levels unvalidated before order form
 AI-23 | TODO | High | AI result not bound to symbol/timeframe/time; stale levels apply
 AI-24 | TODO | Medium | Indicator maths/context fed to AI wrong
-CHART-01 | TODO | High | Older-history/range race merges old-symbol candles into new chart
-CHART-02 | TODO | High | Poll merges new symbol into old candles; overlapping polls overwrite newer data
-CHART-03 | TODO | High | Prefs/drawings load failure overwrites server state (silent data loss)
-CHART-04 | TODO | High | Multiple chart instances share prefs, keyboard handlers, polling, drawing saves
-CHART-05 | TODO | High | Drawing backend unvalidated, race-prone, keyed without exchange/category
-CHART-06 | TODO | High | Old-format drawings dropped, then permanently overwritten
-CHART-07 | TODO | High | Spot chart silently shows futures data; Bybit category ignored
-CHART-08 | TODO | High | Chart-type switch loses ENTRY/SL/TP lines; series recreation can strand dead refs
-CHART-09 | TODO | High | Custom-indicator and built-in recompute cost per tick
-CHART-10 | TODO | High | `forcedTimeframe` is not forced
-CHART-11 | TODO | Medium | Candle-change signature misses OHLCV-only updates
-CHART-12 | TODO | Medium | Weak candle validation; no fetch abort/timeout
-CHART-13 | TODO | Medium | Indicator maths caveats and overstated "matches bot" claim
-CHART-14 | TODO | Medium | Heikin Ashi / Baseline / Columns misleading semantics
-CHART-15 | TODO | Medium | Screenshot excludes drawings/overlays; filename slash
-CHART-16 | TODO | Medium | Drawing interaction: magnet, pan blocking, move distortion, gap time conversion, delete-all
-CHART-17 | TODO | Medium | Drawing save reliability and arbitrary image URLs
-CHART-18 | TODO | Medium | Forecast / anchored VWAP / regression / position / price-range tool logic
-CHART-19 | TODO | Medium | Prefs quirks: dead field, whole-object replace, null coercion, colour regex, timezone, precision
-CHART-20 | TODO | Medium | Range presets calendar-based; ALL loads 20k in 26 sequential pages, no cancel
-CHART-21 | TODO | Medium | TradeShare creates public link without warning/revoke; blank popup and fallback flaws
-CHART-22 | TODO | Medium | Dead/disabled controls and keyboard accessibility
-CHART-23 | TODO | Low/Likely | Indicator pane lifecycle and stale custom indicators
-CHART-24 | TODO | Low/Likely | Legend values and forex volume indicators
-CHART-25 | TODO | Low/Likely | Drawing hit-test staleness and fixed-pixel annotations
-CHART-26 | TODO | Low/Likely | TradeShare linkRef not reset when trade prop changes
-CHART-27 | TODO | Low | Continuous rAF/clock/SVG rebuild cost per instance
-CHART-28 | TODO | Medium | Strategy-block spec duplicated three ways (AI 37/51, backend third copy)
+CHART-01 | DONE | High | Older-history/range race merges old-symbol candles into new chart
+CHART-02 | DONE | High | Poll merges new symbol into old candles; overlapping polls overwrite newer data
+CHART-03 | DONE | High | Prefs/drawings load failure overwrites server state (silent data loss)
+CHART-04 | DONE | High | Multiple chart instances share prefs, keyboard handlers, polling, drawing saves
+CHART-05 | DONE | High | Drawing backend unvalidated, race-prone, keyed without exchange/category
+CHART-06 | DONE | High | Old-format drawings dropped, then permanently overwritten
+CHART-07 | DONE | High | Spot chart silently shows futures data; Bybit category ignored
+CHART-08 | DONE | High | Chart-type switch loses ENTRY/SL/TP lines; series recreation can strand dead refs
+CHART-09 | DONE | High | Custom-indicator and built-in recompute cost per tick
+CHART-10 | DONE | High | `forcedTimeframe` is not forced
+CHART-11 | DONE | Medium | Candle-change signature misses OHLCV-only updates
+CHART-12 | DONE | Medium | Weak candle validation; no fetch abort/timeout
+CHART-13 | DONE | Medium | Indicator maths caveats and overstated "matches bot" claim
+CHART-14 | DONE | Medium | Heikin Ashi / Baseline / Columns misleading semantics
+CHART-15 | DONE | Medium | Screenshot excludes drawings/overlays; filename slash
+CHART-16 | DONE | Medium | Drawing interaction: magnet, pan blocking, move distortion, gap time conversion, delete-all
+CHART-17 | DONE | Medium | Drawing save reliability and arbitrary image URLs
+CHART-18 | DONE | Medium | Forecast / anchored VWAP / regression / position / price-range tool logic
+CHART-19 | DONE | Medium | Prefs quirks: dead field, whole-object replace, null coercion, colour regex, timezone, precision
+CHART-20 | DONE | Medium | Range presets calendar-based; ALL loads 20k in 26 sequential pages, no cancel
+CHART-21 | DONE | Medium | TradeShare creates public link without warning/revoke; blank popup and fallback flaws
+CHART-22 | DONE | Medium | Dead/disabled controls and keyboard accessibility
+CHART-23 | DONE | Low/Likely | Indicator pane lifecycle and stale custom indicators
+CHART-24 | DONE | Low/Likely | Legend values and forex volume indicators
+CHART-25 | DONE | Low/Likely | Drawing hit-test staleness and fixed-pixel annotations
+CHART-26 | DONE | Low/Likely | TradeShare linkRef not reset when trade prop changes
+CHART-27 | DONE | Low | Continuous rAF/clock/SVG rebuild cost per instance
+CHART-28 | DONE | Medium | Strategy-block spec duplicated three ways (AI 37/51, backend third copy)
 AFF-01 | TODO | High | Self-referral trivial; link attribution has no self-check
 AFF-02 | TODO | High | Attribution stolen/reset indefinitely; stale localStorage promo hijacks
 AFF-03 | TODO | High | `recordPayment` converts attribution before validating amounts
