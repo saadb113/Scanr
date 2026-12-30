@@ -249,10 +249,13 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
     const minNotional = num(filters.minNotional, 0);
     if (!(qty > 0) || qty < minQty || (minNotional > 0 && qty * price < minNotional)) {
         deal.pendingSafety = null;
-        // Remember the level so the self-heal pass does not retry (and log) it every poll.
-        deal.safetySkippedLevel = level;
-        await addLog(bot, 'warn', `Safety order ${level} skipped: size ${target.size} USDT is below the exchange minimum (${minNotional} USDT / qty ${minQty}).`);
-        return null;
+        // DCA-12: skip ONLY this level. Remember it (highest skipped level) so the
+        // self-heal pass does not retry/log it every poll, and let the NEXT level of
+        // the ladder arm instead of blocking the rest of the ladder forever.
+        deal.safetySkippedLevel = Math.max(Number(deal.safetySkippedLevel) || 0, level);
+        const moreLevels = level < (Number(bot.maxSafetyOrders) || 0);
+        await addLog(bot, 'warn', `Safety order ${level} skipped: size ${target.size} USDT is below the exchange minimum (${minNotional} USDT / qty ${minQty})${moreLevels ? ' — trying the next safety level' : ''}.`);
+        return { skipped: true, level };
     }
     deal.safetyAttempt = num(deal.safetyAttempt, 0) + 1;
     const clientId = `dca-${String(deal._id)}-s${level}-${deal.safetyAttempt}`.slice(0, 36);
@@ -863,13 +866,30 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                 }
             }
             const maxSafety = Math.max(0, Math.round(num(bot.maxSafetyOrders, 0)));
-            if (running && !deal.pendingSafety && !(deal.safetySkippedLevel > 0) && (Number(deal.safetyOrdersFilled) || 0) < maxSafety) {
-                const nextLevel = (Number(deal.safetyOrdersFilled) || 0) + 1;
-                try {
-                    if (await placeSafetyOrder(bot, deal, broker, filters, nextLevel, nowMs)) healed = true;
-                } catch (e) {
-                    patch.lastError = `Safety order ${nextLevel} could not be placed: ${String(e.message || e).slice(0, 300)}`;
-                    await logOnce('error', `Engine error: ${patch.lastError}`);
+            // DCA-12: the next candidate level is the first level above both the filled
+            // and the already-skipped levels. A level skipped for being below the exchange
+            // minimum does not block the remaining ladder — later levels (bigger size /
+            // lower trigger price) are tried in the same pass.
+            let nextLevel = Math.max(Number(deal.safetyOrdersFilled) || 0, Number(deal.safetySkippedLevel) || 0) + 1;
+            if (running && !deal.pendingSafety && nextLevel <= maxSafety) {
+                let attempts = 0;
+                while (nextLevel <= maxSafety && attempts < maxSafety) {
+                    attempts += 1;
+                    let placed = null;
+                    try {
+                        placed = await placeSafetyOrder(bot, deal, broker, filters, nextLevel, nowMs);
+                    } catch (e) {
+                        patch.lastError = `Safety order ${nextLevel} could not be placed: ${String(e.message || e).slice(0, 300)}`;
+                        await logOnce('error', `Engine error: ${patch.lastError}`);
+                        break;
+                    }
+                    if (placed && placed.orderId) { healed = true; break; }
+                    if (placed && placed.skipped) {
+                        healed = true; // skipped level persisted on the deal
+                        nextLevel += 1; // try the next rung of the ladder
+                        continue;
+                    }
+                    break; // no target / nothing more to arm
                 }
             } else if (safetyChanged && !deal.pendingSafety && (Number(deal.safetyOrdersFilled) || 0) >= maxSafety && (Number(bot.maxSafetyOrders) || 0) > 0) {
                 await logOnce('info', `All ${bot.maxSafetyOrders} safety orders filled — waiting for take-profit or stop-loss.`);

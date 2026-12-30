@@ -625,10 +625,19 @@ async function cancelOrder(store, orderId) {
     return { ok: true, orderId: String(orderId) };
 }
 
+// TERM-15: OANDA replace-order (amend). The replacement is a full order spec, so
+// every carry-over field of the existing order is preserved (clientExtensions,
+// priceBound, timeInForce/gtdTime, triggerCondition, attached SL/TP…), and any
+// new price is formatted to the instrument's precision (not sent raw). A
+// successful replace returns orderCancelTransaction(reason REPLACED) +
+// orderCreateTransaction — that is success, not a cancel error; only a reject
+// transaction / error payload is a failure.
 async function amendOrder(store, orderId, { price, units } = {}) {
     const existingData = await request(store, 'GET', accountPath(store, `/orders/${encodeURIComponent(orderId)}`));
     const existing = existingData.order;
     if (!existing) throw new Error('OANDA order not found.');
+    const inst = await require('./instruments').getInstrument(existing.instrument);
+
     const next = {
         type: existing.type,
         instrument: existing.instrument,
@@ -636,19 +645,49 @@ async function amendOrder(store, orderId, { price, units } = {}) {
         timeInForce: existing.timeInForce || 'GTC',
         positionFill: existing.positionFill && existing.positionFill !== 'POSITION_DEFAULT' ? existing.positionFill : 'DEFAULT',
     };
-    if (existing.price != null) next.price = existing.price;
-    if (existing.triggerCondition) next.triggerCondition = existing.triggerCondition;
-    if (existing.stopLossOnFill) next.stopLossOnFill = existing.stopLossOnFill;
-    if (existing.takeProfitOnFill) next.takeProfitOnFill = existing.takeProfitOnFill;
-    if (price != null && Number(price) > 0) next.price = String(price);
-    if (units != null && Number(units) > 0) {
-        const sign = Number(existing.units) < 0 ? -1 : 1;
-        next.units = String(sign * Math.abs(Number(units)));
+    const CARRY_FIELDS = [
+        'priceBound', 'triggerCondition', 'gtdTime', 'clientExtensions', 'tradeID',
+        'stopLossOnFill', 'takeProfitOnFill', 'trailingStopLossOnFill', 'guaranteedStopLossOnFill',
+        'price', 'distance',
+    ];
+    for (const key of CARRY_FIELDS) {
+        if (existing[key] !== undefined && existing[key] !== null) next[key] = existing[key];
     }
-    if (!next.price && String(existing.type).includes('LIMIT')) throw new Error('A limit price is required.');
+    if (existing.price != null && inst) next.price = formatPrice(existing.price, inst);
+
+    if (price !== undefined && price !== null && price !== '') {
+        const px = Number(price);
+        if (!Number.isFinite(px) || px <= 0) throw new Error('Order price must be a positive number.');
+        next.price = inst ? formatPrice(px, inst) : String(px);
+    }
+    if (units !== undefined && units !== null && units !== '') {
+        const u = Number(units);
+        if (!Number.isFinite(u) || u <= 0 || !Number.isInteger(u)) throw new Error('Order units must be a whole number greater than zero.');
+        const sign = Number(existing.units) < 0 ? -1 : 1;
+        next.units = String(sign * Math.abs(Math.round(u)));
+    }
+    if (!next.price && (String(existing.type).includes('LIMIT') || String(existing.type).includes('STOP'))) {
+        throw new Error('A limit/stop price is required.');
+    }
+
     const data = await request(store, 'PUT', accountPath(store, `/orders/${encodeURIComponent(orderId)}`), { body: { order: next } });
-    orderFillError(data);
-    return { ok: true, orderId: data?.orderFillTransaction?.orderID || data?.orderCreateTransaction?.id || orderId };
+    // A replace is successful when the replacement order was created. A cancel
+    // transaction with reason REPLACED is the old order being taken off the book.
+    if (data?.orderRejectTransaction) {
+        throw oandaError({ errorMessage: data.orderRejectTransaction.rejectReason || 'OANDA rejected the order replacement.' }, 400);
+    }
+    if (data?.errorMessage || Array.isArray(data?.errorList)) throw oandaError(data, 400);
+    const created = data?.orderCreateTransaction || null;
+    if (!created && data?.orderCancelTransaction) {
+        throw oandaError({ errorMessage: data.orderCancelTransaction.reason || 'OANDA cancelled the order.' }, 400);
+    }
+    return {
+        ok: true,
+        orderId: String(created?.id || created?.orderID || data?.orderCreateTransaction?.orderID || data?.orderFillTransaction?.orderID || orderId),
+        replaced: Boolean(data?.orderCancelTransaction),
+        units: next.units,
+        price: next.price != null ? Number(next.price) : null,
+    };
 }
 
 async function closeTrade(store, tradeId, units = 'ALL') {
