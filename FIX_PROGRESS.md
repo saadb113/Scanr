@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d, d5e5784, fcf8fa7, 9d854b2, cbbf222, 78af5bd, ff6dd93, 3419567, f98a96a, 954d9ac, 3882010, 90b50b0, 8d2d3fc, 2256fd3, 115161b, 3da5070, 96bacc5, ce23328, 2dee9d5.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d, d5e5784, fcf8fa7, 9d854b2, cbbf222, 78af5bd, ff6dd93, 3419567, f98a96a, 954d9ac, 3882010, 90b50b0, 8d2d3fc, 2256fd3, 115161b, 3da5070, 96bacc5, ce23328, 2dee9d5, bdc460d.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 78 DONE, 477 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 79 DONE, 476 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -31,7 +31,7 @@ BOT-23 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day-agent demo monitor unre
 BOT-24 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day-agent force-close unreachable. | Day Agent force-close assumes success; imports unrelated closed-PnL record
 BOT-25 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day-agent entry path unreachable. | Day Agent order-fill/DB-create gap orphans position
 BOT-26 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Strategy save validation is shallow
-BOT-27 | BLOCKED | - | partial: botRouteUtils.normalizeAccount strict; strategy_routes account normalizer not yet audited/changed. | Account normalization silently clears/coerces invalid account instead of failing closed
+BOT-27 | DONE | commit bdc460d | backend/test/strategy-account-validation.test.js | strategy_routes normalizers now fail closed: normalizeTradingAccount/normalizeExchangeAccount throw for unknown venues, cross-venue picks, removed testnet/demo ids, OANDA practice and malformed ids instead of returning '' (which used to fall back to legacy routing). POST /api/strategy and PUT /api/strategy/:id return 400 with the reason and never call create/update. Empty still means no explicit account; valid ids canonicalise (binance/binance:live -> binance:mainnet, oanda -> oanda:live, demo -> demo:paper). Tests cover 7 invalid and 7 valid create payloads plus invalid/valid updates. | 
 BOT-28 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Filters/exits evaluated in branch timeframe, not documented timeframe
 BOT-29 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Time exit uses strategy timeframe + wall-clock, not bars held
 BOT-30 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | ATR period collision across blocks
