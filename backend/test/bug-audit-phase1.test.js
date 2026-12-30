@@ -255,6 +255,57 @@ test('BOT-45/DCA-04/BOT-44: demo reduce-only cannot open/flip, and concurrent wa
     }
 });
 
+test('BOT-56/DCA-05: OANDA fill lookup has no 30-minute cliff, walks every page, and never calls an unknown order "missing"', async () => {
+    const originalFetch = global.fetch;
+    const originalRaw = oanda.getRawInstruments;
+    oanda.getRawInstruments = async () => ([{ name: 'EUR_USD', displayPrecision: 5, minimumTradeSize: '1', tradeUnitsPrecision: 0 }]);
+    const urls = [];
+    global.fetch = async (url) => {
+        const u = String(url); urls.push(u);
+        const json = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
+        if (u.includes('/orders/555')) return json(404, { errorMessage: 'The order does not exist' });
+        if (u.includes('/orders/777')) return json(404, { errorMessage: 'The order does not exist' });
+        if (u.includes('/orders/888')) return json(404, { errorMessage: 'The order does not exist' });
+        if (u.includes('page=2')) {
+            // The fill lives on the SECOND page, hours later — first page has rows too.
+            return json(200, { transactions: [{ type: 'ORDER_FILL', orderID: '555', units: '1000', price: '1.08000', time: '2026-12-30T08:00:00Z' }] });
+        }
+        if (u.includes('type=ORDER_FILL')) return json(200, { transactions: [{ type: 'ORDER_FILL', orderID: '999', units: '10', price: '1.07', time: '2026-12-30T07:00:00Z' }], pages: ['https://api-fxtrade.oanda.com/v3/accounts/a/transactions?page=2'] });
+        if (u.includes('type=ORDER_CANCEL')) return json(200, { transactions: [{ type: 'ORDER_CANCEL', orderID: '777', reason: 'CANCELLED', time: '2026-12-30T08:00:00Z' }] });
+        return json(200, { transactions: [] });
+    };
+    const store = { practice: false, apiToken: 'test-token-not-real', accountId: '001-001-0000000-001' };
+    try {
+        const broker = brokerLib.__test.makeOandaBroker(store);
+        const filled = await broker.getOrder('EUR_USD', '555');
+        assert.equal(filled.status, 'FILLED');
+        assert.equal(filled.executedQty, 1000);
+        assert.equal(filled.avgPrice, 1.08);
+        // No 30-minute lower bound: the window starts from 2010 (full history).
+        const firstTx = urls.find((u) => u.includes('/transactions'));
+        assert.ok(firstTx && /from=2010-01-01/.test(decodeURIComponent(firstTx)), `expected full-history from date, got ${firstTx}`);
+        assert.ok(urls.some((u) => u.includes('page=2')), 'second/next transaction page must be read even when page 1 has rows');
+
+        const cancelled = await broker.getOrder('EUR_USD', '777');
+        assert.equal(cancelled.status, 'CANCELED');
+        assert.equal(cancelled.executedQty, 0);
+
+        // Flat-out unknown: neither pending, filled nor cancelled anywhere. Must NOT look like "order not found".
+        await assert.rejects(() => broker.getOrder('EUR_USD', '888'), (err) => {
+            assert.match(err.message, /could not confirm/i);
+            assert.equal(binanceMissing(err), false);
+            return true;
+        });
+    } finally { global.fetch = originalFetch; oanda.getRawInstruments = originalRaw; }
+    function binanceMissing(error) {
+        const msg = String(error?.message || error || '');
+        const code = Number(error?.code);
+        if (code === -2013) return true;
+        if (Number(error?.status) === 404) return true;
+        return /order (was )?not found|order does not exist|unknown order|no such order|does not exist/i.test(msg);
+    }
+});
+
 test('BOT-46: demo spot fill vs cancel settles the wallet exactly once', async () => {
     const fake = installFakeDemoModels();
     const originalPrice = demoBroker.getPrice;

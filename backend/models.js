@@ -345,6 +345,15 @@ const DcaDealSchema = new mongoose.Schema({
     safetySkippedLevel:  { type: Number, default: 0 }, // set when a safety level is below the exchange minimum (self-heal must not retry it)
     averageEntryPrice:   { type: Number, default: 0 },
     totalQty:            { type: Number, default: 0 },
+    // Partial-exit ledger: totalQty is the gross opened quantity; closedQty is what
+    // has actually been exited (TP / SL / manual), possibly across several fills.
+    closedQty:           { type: Number, default: 0 },
+    realizedGross:       { type: Number, default: 0 },
+    partialExits:        { type: [mongoose.Schema.Types.Mixed], default: [] },
+    tpRecordedQty:       { type: Number, default: 0 },
+    tpRecordedCommission:{ type: Number, default: 0 },
+    slRecordedQty:       { type: Number, default: 0 },
+    slRecordedCommission:{ type: Number, default: 0 },
     takeProfitPrice:     { type: Number, default: 0 },
     stopLossPrice:       { type: Number, default: 0 },
     tpOrderId:           { type: String, default: '' },

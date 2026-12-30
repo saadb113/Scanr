@@ -534,23 +534,48 @@ async function getOrder(store, orderId) {
     throw missing;
 }
 
-// OANDA stops returning a filled order from GET /orders/{id} shortly after it fills.
-// Look the fill up in recent transactions so bots can still confirm executed price/units.
-async function findOrderFill(store, orderId, { minutes = 30 } = {}) {
+// OANDA stops returning a filled/cancelled order from GET /orders/{id} shortly after it
+// completes. Scan transaction history — by default with NO age window, and through
+// every page — so an order that filled while the bot was down for hours is still found.
+// Returns a typed outcome so callers never mistake "could not tell" for "never existed":
+//   { outcome: 'filled', fill } | { outcome: 'cancelled', transaction } | { outcome: 'unknown', truncated }
+async function findOrderOutcome(store, orderId, { minutes = null, maxPages = 40 } = {}) {
+    const id = String(orderId || '');
+    if (!id) return { outcome: 'unknown', truncated: false };
     const to = new Date();
-    const from = new Date(to.getTime() - Math.max(1, Math.min(180, Number(minutes) || 30)) * 60000);
-    const data = await request(store, 'GET', accountPath(store, '/transactions'), {
-        query: { from: iso(from.getTime()), to: iso(to.getTime()), type: 'ORDER_FILL', pageSize: 1000 },
-    });
-    let rows = Array.isArray(data.transactions) ? data.transactions : [];
-    const pages = Array.isArray(data.pages) ? data.pages : [];
-    if (!rows.length && pages.length) {
-        for (const pageUrl of pages.slice(0, 6)) {
+    // Full history by default. OANDA retains transactions for years; a bounded
+    // window here is exactly what used to re-arm already-filled safety orders.
+    const from = minutes != null
+        ? new Date(to.getTime() - Math.max(1, Math.min(10 * 365 * 24 * 60, Number(minutes) || 30)) * 60000)
+        : new Date(Date.UTC(2010, 0, 1));
+    const loadType = async (type) => {
+        const data = await request(store, 'GET', accountPath(store, '/transactions'), {
+            query: { from: iso(from.getTime()), to: iso(to.getTime()), type, pageSize: 1000 },
+        });
+        let rows = Array.isArray(data.transactions) ? data.transactions : [];
+        const pages = Array.isArray(data.pages) ? data.pages : [];
+        let walked = 0;
+        for (const pageUrl of pages) {
+            if (walked >= maxPages) break;
+            walked += 1;
             const page = await request(store, 'GET', '', { rawUrl: pageUrl });
             if (Array.isArray(page.transactions)) rows = rows.concat(page.transactions);
         }
-    }
-    return rows.find((t) => t && t.type === 'ORDER_FILL' && String(t.orderID || '') === String(orderId)) || null;
+        return { rows, truncated: pages.length > maxPages };
+    };
+    const fills = await loadType('ORDER_FILL');
+    const fill = fills.rows.find((t) => t && t.type === 'ORDER_FILL' && String(t.orderID || '') === id);
+    if (fill) return { outcome: 'filled', fill, truncated: false };
+    const cancels = await loadType('ORDER_CANCEL');
+    const cancel = cancels.rows.find((t) => t && t.type === 'ORDER_CANCEL' && String(t.orderID || '') === id);
+    if (cancel) return { outcome: 'cancelled', transaction: cancel, truncated: false };
+    return { outcome: 'unknown', truncated: Boolean(fills.truncated || cancels.truncated) };
+}
+
+// Backwards-compatible helper: the fill transaction, or null if none was found.
+async function findOrderFill(store, orderId, opts = {}) {
+    const result = await findOrderOutcome(store, orderId, opts);
+    return result.outcome === 'filled' ? result.fill : null;
 }
 
 async function cancelOrder(store, orderId) {
@@ -838,6 +863,7 @@ module.exports = {
     getOpenOrders,
     placeOrder,
     getOrder,
+    findOrderOutcome,
     findOrderFill,
     cancelOrder,
     amendOrder,

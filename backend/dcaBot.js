@@ -137,6 +137,12 @@ function recalcDeal(deal, bot) {
     return deal;
 }
 
+// Quantity still open for this deal (gross opened minus everything already exited).
+function remainingQty(deal) {
+    return Math.max(0, num(deal?.totalQty, 0) - num(deal?.closedQty, 0));
+}
+const QTY_EPS = 1e-9;
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 const entrySide = (dir) => (dir === 'short' ? 'sell' : 'buy');
 const exitSide = (dir) => (dir === 'short' ? 'buy' : 'sell');
@@ -227,8 +233,10 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
 
 async function placeTpOrder(bot, deal, broker, filters) {
     if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; }
+    deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
     const price = roundPrice(deal.takeProfitPrice, filters);
-    const qty = roundQty(deal.totalQty, filters);
+    // Only the quantity still open after any partial exits is protected/sold.
+    const qty = roundQty(remainingQty(deal), filters);
     if (!(price > 0) || !(qty > 0)) return null;
     const res = await broker.placeLimit({ symbol: bot.symbol, side: exitSide(bot.direction), price, quantity: qty, reduceOnly: true });
     deal.tpOrderId = String(res.orderId);
@@ -240,8 +248,9 @@ async function placeTpOrder(bot, deal, broker, filters) {
 async function placeSlOrder(bot, deal, broker, filters, { quiet = false } = {}) {
     if (!(Number(bot.stopLossPct) > 0)) return null;
     if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; }
+    deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
     const price = roundPrice(deal.stopLossPrice, filters);
-    const qty = roundQty(deal.totalQty, filters);
+    const qty = roundQty(remainingQty(deal), filters);
     if (!(price > 0) || !(qty > 0)) return null;
     try {
         const res = await broker.placeStopMarket({ symbol: bot.symbol, side: exitSide(bot.direction), stopPrice: price, quantity: qty });
@@ -295,25 +304,44 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
     return deal;
 }
 
-async function closeDealInternal(bot, deal, broker, { reason, exitPrice, exitQty, commission = 0, nowMs = Date.now() }) {
-    // cancel any resting orders still attached to this deal
+// Record one exit fill (full or partial) against the deal's quantity ledger.
+// averageEntryPrice and totalQty (gross opened) are unchanged; closedQty grows,
+// so the remaining position stays tracked and protected [DCA-01, DCA-02, DCA-16].
+function recordExitFill(deal, { reason, exitPrice, exitQty, commission = 0, orderId = '', nowMs = Date.now() }) {
+    const remainingBefore = remainingQty(deal);
+    const requested = num(exitQty, 0);
+    const qty = Math.min(requested > 0 ? requested : remainingBefore, remainingBefore);
+    if (!(qty > QTY_EPS)) return { qty: 0, remaining: remainingBefore, gross: 0, fee: 0 };
+    const avg = num(deal.averageEntryPrice, 0);
+    const price = num(exitPrice, 0);
+    const gross = (deal.direction === 'short' ? avg - price : price - avg) * qty;
+    const fee = Math.max(0, num(commission, 0));
+    deal.realizedGross = num(deal.realizedGross, 0) + gross;
+    deal.fees = num(deal.fees, 0) + fee;
+    deal.closedQty = num(deal.closedQty, 0) + qty;
+    deal.partialExits = [...(deal.partialExits || []), { qty, price, commission: fee, reason, orderId: String(orderId || ''), at: new Date(nowMs) }];
+    deal.exitPrice = price;
+    return { qty, remaining: Math.max(0, remainingBefore - qty), gross, fee };
+}
+
+// Only call when nothing of the deal remains open. Cancels every resting order
+// that belonged to this deal, computes the net PnL from the full fill ledger,
+// updates bot stats/cooldown and journals-visible deal fields.
+async function finalizeDeal(bot, deal, broker, { reason, exitPrice, nowMs = Date.now() }) {
     if (deal.pendingSafety?.orderId) await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId);
     deal.pendingSafety = null;
-    if (deal.tpOrderId && reason !== 'TP') await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
-    if (deal.slOrderId && reason !== 'SL') await cancelQuiet(broker, bot.symbol, deal.slOrderId);
-    const qty = num(exitQty, 0) || deal.totalQty;
-    const gross = deal.direction === 'short'
-        ? (deal.averageEntryPrice - exitPrice) * qty
-        : (exitPrice - deal.averageEntryPrice) * qty;
-    const fees = num(deal.fees, 0) + num(commission, 0);
-    const pnl = Number((gross - fees).toFixed(8));
+    if (deal.tpOrderId) await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
+    if (deal.slOrderId) await cancelQuiet(broker, bot.symbol, deal.slOrderId);
+    deal.tpOrderId = ''; deal.slOrderId = '';
+    deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0; deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
+    const fees = num(deal.fees, 0);
+    const pnl = Number((num(deal.realizedGross, 0) - fees).toFixed(8));
     deal.status = 'completed';
-    deal.exitPrice = exitPrice;
+    deal.exitPrice = num(exitPrice, 0) || num(deal.exitPrice, 0);
     deal.realizedPnl = pnl;
     deal.fees = fees;
-    deal.closeReason = reason;
+    deal.closeReason = reason || deal.closeReason || 'TP';
     deal.closedAt = new Date(nowMs);
-    deal.tpOrderId = ''; deal.slOrderId = '';
     await saveDeal(deal);
     const cooldownMs = Math.max(0, num(bot.cooldownAfterCloseMinutes, 0)) * 60000;
     const botPatch = {
@@ -325,7 +353,18 @@ async function closeDealInternal(bot, deal, broker, { reason, exitPrice, exitQty
     };
     Object.assign(bot, botPatch);
     await saveBot(bot, botPatch);
-    await addLog(bot, 'trade', `Deal closed (${reason}): ${deal.direction.toUpperCase()} ${qty} ${bot.symbol} @ ${exitPrice} vs avg ${deal.averageEntryPrice} → P&L ${pnl} (fees ${fees}).${bot.status === 'running' ? ` Next deal after ${num(bot.cooldownAfterCloseMinutes, 0)} min cooldown.` : ''}`);
+    await addLog(bot, 'trade', `Deal closed (${deal.closeReason}): ${deal.direction.toUpperCase()} ${round8(deal.totalQty)} ${bot.symbol} @ exit ${deal.exitPrice} vs avg ${deal.averageEntryPrice} → P&L ${pnl} (fees ${fees}).${bot.status === 'running' ? ` Next deal after ${num(bot.cooldownAfterCloseMinutes, 0)} min cooldown.` : ''}`);
+    return deal;
+}
+const round8 = (v) => Number(Number(v || 0).toFixed(8));
+
+// Direct whole-deal close helper (kept for callers/tests): records the exit and
+// finalizes only when the ledger shows nothing left open.
+async function closeDealInternal(bot, deal, broker, opts) {
+    const { reason, exitPrice, exitQty, commission = 0, nowMs = Date.now(), orderId = '' } = opts;
+    recordExitFill(deal, { reason, exitPrice, exitQty, commission, orderId, nowMs });
+    if (remainingQty(deal) <= QTY_EPS) return finalizeDeal(bot, deal, broker, { reason, exitPrice, nowMs });
+    await saveDeal(deal);
     return deal;
 }
 
@@ -446,124 +485,149 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
         }
         const filters = await broker.getFilters(bot.symbol);
 
-        // 1) pending safety order fill?
+        // ── Phase 1: collect the state of every resting order BEFORE mutating ──
+        // Safety, TP and SL can all fill inside one poll interval. Reading them
+        // first and then applying every fill in exchange-timestamp order keeps the
+        // deal quantity ledger exact [DCA-01, DCA-02, DCA-16].
+        const events = [];
         if (deal.pendingSafety && deal.pendingSafety.orderId) {
             const { order: o, missing } = await readOrder(broker, bot.symbol, deal.pendingSafety.orderId);
-            if (missing) {
-                const lvl = deal.pendingSafety.level;
+            const level = deal.pendingSafety.level;
+            const orderId = String(deal.pendingSafety.orderId);
+            if (missing) events.push({ kind: 'safetyDead', level, orderId, status: 'MISSING' });
+            else {
+                const executed = num(o.executedQty, 0);
+                const commission = num(o.commission, 0);
+                const recQ = num(deal.pendingSafety.recordedQty, 0);
+                const recC = num(deal.pendingSafety.recordedCommission, 0);
+                const terminal = brokerLib.isTerminalStatus(o.status);
+                const origQty = num(o.origQty, 0) || num(deal.pendingSafety.qty, 0);
+                let inc = Math.max(0, executed - recQ);
+                if (!(inc > QTY_EPS) && terminal && o.status === 'FILLED' && executed <= 0) inc = Math.max(0, origQty - recQ);
+                if (inc > QTY_EPS) {
+                    events.push({
+                        kind: 'safetyFill', level, orderId, qty: inc,
+                        price: num(o.avgPrice, 0) || num(o.price, 0) || deal.pendingSafety.price,
+                        commission: Math.max(0, commission - recC), terminal, origQty, executedTotal: recQ + inc,
+                        ts: num(o.updateTime, nowMs) || nowMs,
+                    });
+                } else if (terminal) events.push({ kind: 'safetyDead', level, orderId, status: o.status });
+            }
+        }
+        const collectExitOrder = async (reason, orderId, recQtyKey, recCommKey, priceFallback) => {
+            if (!orderId) return;
+            const { order: o, missing } = await readOrder(broker, bot.symbol, orderId);
+            const id = String(orderId);
+            if (missing) { events.push({ kind: 'exitDead', reason, orderId: id, status: 'MISSING' }); return; }
+            const executed = num(o.executedQty, 0);
+            const commission = num(o.commission, 0);
+            const recQ = num(deal[recQtyKey], 0);
+            const recC = num(deal[recCommKey], 0);
+            const terminal = brokerLib.isTerminalStatus(o.status);
+            let inc = Math.max(0, executed - recQ);
+            if (!(inc > QTY_EPS) && terminal && o.status === 'FILLED' && executed <= 0) inc = Math.max(0, (num(o.origQty, 0) || remainingQty(deal)) - recQ);
+            if (inc > QTY_EPS) {
+                events.push({
+                    kind: 'exit', reason, orderId: id, qty: inc,
+                    price: num(o.avgPrice, 0) || num(priceFallback, 0) || deal.averageEntryPrice,
+                    commission: Math.max(0, commission - recC), terminal,
+                    ts: num(o.updateTime, nowMs) || nowMs,
+                });
+            } else if (terminal) events.push({ kind: 'exitDead', reason, orderId: id, status: o.status });
+        };
+        await collectExitOrder('TP', deal.tpOrderId, 'tpRecordedQty', 'tpRecordedCommission', deal.tpOrderPrice || deal.takeProfitPrice);
+        await collectExitOrder('SL', deal.slOrderId, 'slRecordedQty', 'slRecordedCommission', deal.slOrderPrice || deal.stopLossPrice);
+
+        // ── Phase 2: apply fills in exchange timestamp order to one quantity ledger ──
+        const fills = events.filter((e) => e.kind === 'safetyFill' || e.kind === 'exit')
+            .sort((a, b) => (a.ts - b.ts) || ((a.kind === 'safetyFill' ? 0 : 1) - (b.kind === 'safetyFill' ? 0 : 1)));
+        let rearmExits = false;
+        let safetyChanged = false;
+        let lastExitReason = '';
+        let lastExitPrice = 0;
+        for (const ev of fills) {
+            if (ev.kind === 'safetyFill') {
+                deal.safetyOrders.push({ orderId: ev.orderId, price: ev.price, qty: ev.qty, filledAt: new Date(ev.ts), level: ev.level, commission: ev.commission });
+                deal.fees = num(deal.fees, 0) + ev.commission;
+                recalcDeal(deal, bot);
+                safetyChanged = true; rearmExits = true;
+                if (ev.terminal) {
+                    deal.safetyOrdersFilled = Math.max(num(deal.safetyOrdersFilled, 0), ev.level);
+                    deal.pendingSafety = null;
+                    const leftover = Math.max(0, num(ev.origQty, 0) - num(ev.executedTotal, 0));
+                    if (leftover > QTY_EPS) await addLog(bot, 'warn', `Safety order ${ev.level} filled ${round8(ev.executedTotal)} of ${ev.origQty}; the unfilled remainder ${round8(leftover)} was abandoned by the exchange.`);
+                } else if (deal.pendingSafety) {
+                    deal.pendingSafety = { ...deal.pendingSafety, recordedQty: ev.executedTotal, recordedCommission: num(deal.pendingSafety.recordedCommission, 0) + ev.commission };
+                }
+                await addLog(bot, 'trade', `Safety order ${ev.level}/${bot.maxSafetyOrders} filled ${round8(ev.qty)} @ ${ev.price} (total on level ${round8(ev.executedTotal)}). New average entry ${deal.averageEntryPrice} · TP ${deal.takeProfitPrice}.`);
+            } else if (ev.kind === 'exit') {
+                const r = recordExitFill(deal, { reason: ev.reason, exitPrice: ev.price, exitQty: ev.qty, commission: ev.commission, orderId: ev.orderId, nowMs: ev.ts });
+                if (r.qty > QTY_EPS) {
+                    if (ev.reason === 'TP') { deal.tpRecordedQty = num(deal.tpRecordedQty, 0) + ev.qty; deal.tpRecordedCommission = num(deal.tpRecordedCommission, 0) + ev.commission; }
+                    else { deal.slRecordedQty = num(deal.slRecordedQty, 0) + ev.qty; deal.slRecordedCommission = num(deal.slRecordedCommission, 0) + ev.commission; }
+                    rearmExits = true; lastExitReason = ev.reason; lastExitPrice = ev.price;
+                    if (r.remaining > QTY_EPS) await addLog(bot, 'trade', `${ev.reason} partially filled ${round8(r.qty)} ${bot.symbol} @ ${ev.price}; ${round8(r.remaining)} still open and will be re-protected at avg ${deal.averageEntryPrice}.`);
+                }
+            }
+        }
+
+        // Everything filled? Only now may a deal be marked completed.
+        let remaining = remainingQty(deal);
+        if (remaining <= QTY_EPS && num(deal.closedQty, 0) > 0) {
+            await finalizeDeal(bot, deal, broker, { reason: lastExitReason || 'TP', exitPrice: lastExitPrice || deal.exitPrice, nowMs });
+            return { ok: true, closed: lastExitReason || 'TP' };
+        }
+        // Persist fills before touching any resting order: a crash below self-heals.
+        if (fills.length) await saveDeal(deal);
+
+        // ── Phase 3: handle orders that ended without (more) fills ──
+        for (const ev of events) {
+            if (ev.kind === 'safetyDead') {
                 deal.pendingSafety = null;
                 await saveDeal(deal);
-                if (running) {
-                    await addLog(bot, 'warn', `Safety order ${lvl} was no longer resting on the exchange; re-arming it.`);
-                    await placeSafetyOrder(bot, deal, broker, filters, lvl, nowMs);
-                } else {
-                    await addLog(bot, 'warn', `Safety order ${lvl} was no longer resting on the exchange; the bot is not running, so it was not re-armed.`);
-                }
-                await saveDeal(deal);
-            } else {
-                const terminal = brokerLib.isTerminalStatus(o.status);
-                const filledQty = num(o.executedQty, 0);
-                if (o.status === 'FILLED' || (terminal && filledQty > 0)) {
-                    const fillPrice = num(o.avgPrice, 0) || num(o.price, 0) || deal.pendingSafety.price;
-                    const fillQ = filledQty > 0 ? filledQty : deal.pendingSafety.qty;
-                    const lvl = deal.pendingSafety.level;
-                    deal.safetyOrders.push({ orderId: String(deal.pendingSafety.orderId), price: fillPrice, qty: fillQ, filledAt: new Date(nowMs), level: lvl, commission: num(o.commission, 0) });
-                    deal.fees = num(deal.fees, 0) + num(o.commission, 0);
-                    deal.safetyOrdersFilled = deal.safetyOrders.length;
-                    deal.pendingSafety = null;
-                    recalcDeal(deal, bot);
-                    // Persist the fill before touching any resting order: if a cancel or
-                    // re-place fails below, the next pass self-heals the missing orders
-                    // instead of losing the fill.
+                await addLog(bot, 'warn', running
+                    ? `Safety order ${ev.level} was no longer resting on the exchange (${ev.status}); re-arming it.`
+                    : `Safety order ${ev.level} was no longer resting on the exchange; the bot is not running, so it was not re-armed.`);
+            } else if (ev.kind === 'exitDead') {
+                const idKey = ev.reason === 'TP' ? 'tpOrderId' : 'slOrderId';
+                if (String(deal[idKey] || '') === ev.orderId) {
+                    deal[idKey] = '';
+                    if (ev.reason === 'TP') { deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0; }
+                    else { deal.slRecordedQty = 0; deal.slRecordedCommission = 0; }
                     await saveDeal(deal);
-                    await addLog(bot, 'trade', `Safety order ${lvl}/${bot.maxSafetyOrders} filled @ ${fillPrice} (qty ${fillQ}). New average entry ${deal.averageEntryPrice.toFixed(6)} · TP ${deal.takeProfitPrice.toFixed(6)}.`);
-                    // Re-arm TP + SL on the new blended average. Each one is independent:
-                    // if the take-profit cannot be re-placed, the stop-loss must still be
-                    // replaced with the new total quantity (and vice versa); the self-heal
-                    // pass finishes whatever failed on the next poll.
-                    try { await placeTpOrder(bot, deal, broker, filters); } catch (e) {
-                        await addLog(bot, 'warn', `Take-profit could not be re-placed after safety ${lvl} (${e.message}); retrying on the next poll.`);
-                    }
-                    try { await placeSlOrder(bot, deal, broker, filters); } catch (e) {
-                        await addLog(bot, 'warn', `Stop-loss could not be re-placed after safety ${lvl} (${e.message}); retrying on the next poll.`);
-                    }
-                    if (deal.safetyOrdersFilled < (Number(bot.maxSafetyOrders) || 0)) {
-                        if (running) {
-                            try { await placeSafetyOrder(bot, deal, broker, filters, deal.safetyOrdersFilled + 1, nowMs); } catch (e) {
-                                await addLog(bot, 'warn', `Safety order ${deal.safetyOrdersFilled + 1} could not be placed yet (${e.message}); retrying on the next poll.`);
-                            }
-                        }
-                    } else {
-                        await addLog(bot, 'info', `All ${bot.maxSafetyOrders} safety orders filled — waiting for take-profit or stop-loss.`);
-                    }
-                    await saveDeal(deal);
-                } else if (terminal) {
-                    const lvl = deal.pendingSafety.level;
-                    deal.pendingSafety = null;
-                    await saveDeal(deal);
-                    await addLog(bot, 'warn', `Safety order ${lvl} ended ${o.status} without filling; re-arming.`);
-                    if (running) { await placeSafetyOrder(bot, deal, broker, filters, lvl, nowMs); await saveDeal(deal); }
+                    await addLog(bot, 'warn', `${ev.reason === 'TP' ? 'Take-profit' : 'Stop-loss'} order was no longer resting (${ev.status}); re-placing it at the current average.`);
                 }
             }
         }
 
-        // 2) take-profit fill?
-        if (deal.status === 'active' && deal.tpOrderId) {
-            const { order: o, missing } = await readOrder(broker, bot.symbol, deal.tpOrderId);
-            if (missing) {
-                deal.tpOrderId = '';
-                await saveDeal(deal);
-                await addLog(bot, 'warn', 'Take-profit order was no longer resting; re-placing at the current average.');
-            } else {
-                const terminal = brokerLib.isTerminalStatus(o.status);
-                const filledQty = num(o.executedQty, 0);
-                if (o.status === 'FILLED' || (terminal && filledQty > 0)) {
-                    const exitPrice = num(o.avgPrice, 0) || deal.tpOrderPrice || deal.takeProfitPrice;
-                    await closeDealInternal(bot, deal, broker, { reason: 'TP', exitPrice, exitQty: filledQty || deal.totalQty, commission: num(o.commission, 0), nowMs });
-                    return { ok: true, closed: 'TP' };
-                }
-                if (terminal) {
-                    deal.tpOrderId = '';
-                    await saveDeal(deal);
-                    await addLog(bot, 'warn', 'Take-profit order was no longer resting; re-placing at the current average.');
-                    try { await placeTpOrder(bot, deal, broker, filters); await saveDeal(deal); } catch (e) { await addLog(bot, 'error', `Could not re-place take-profit: ${e.message}`); }
-                }
+        // ── Phase 4: re-arm one TP/SL pair sized to the exact remaining quantity ──
+        if (rearmExits && remaining > QTY_EPS) {
+            if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; }
+            deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
+            if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; }
+            deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
+            await saveDeal(deal);
+            try {
+                if (await placeTpOrder(bot, deal, broker, filters)) await addLog(bot, 'info', `Take-profit armed at ${deal.tpOrderPrice} for ${roundQty(remaining, filters)} ${bot.symbol}.`);
+            } catch (e) {
+                patch.lastError = `Take-profit could not be placed: ${String(e.message || e).slice(0, 300)}`;
+                await logOnce('error', `Engine error: ${patch.lastError}`);
             }
+            try { await placeSlOrder(bot, deal, broker, filters); } catch (e) {
+                patch.lastError = `Stop-loss could not be placed: ${String(e.message || e).slice(0, 300)}`;
+                await logOnce('error', `Engine error: ${patch.lastError}`);
+            }
+            await saveDeal(deal);
         }
 
-        // 3) stop-loss fill?
-        if (deal.status === 'active' && deal.slOrderId) {
-            const { order: o, missing } = await readOrder(broker, bot.symbol, deal.slOrderId);
-            if (missing) {
-                deal.slOrderId = '';
-                await saveDeal(deal);
-                await addLog(bot, 'warn', 'Stop-loss order was no longer resting; re-arming it.');
-            } else {
-                const terminal = brokerLib.isTerminalStatus(o.status);
-                const filledQty = num(o.executedQty, 0);
-                if (o.status === 'FILLED' || (terminal && filledQty > 0)) {
-                    const exitPrice = num(o.avgPrice, 0) || deal.slOrderPrice || deal.stopLossPrice || exitPriceFallback(deal);
-                    await closeDealInternal(bot, deal, broker, { reason: 'SL', exitPrice, exitQty: filledQty || deal.totalQty, commission: num(o.commission, 0), nowMs });
-                    return { ok: true, closed: 'SL' };
-                }
-                if (terminal) {
-                    deal.slOrderId = '';
-                    await saveDeal(deal);
-                    if (Number(bot.stopLossPct) > 0) { await placeSlOrder(bot, deal, broker, filters); await saveDeal(deal); }
-                }
-            }
-        }
-
-        // 4) self-heal: an active deal must keep its exits resting, and a running bot
-        // must keep its next safety order armed. Recovers from a failed order call, a
-        // cancel made by hand on the exchange, or a restart in the middle of placing.
-        if (deal.status === 'active') {
+        // ── Phase 5: self-heal missing protection / next safety for the remainder ──
+        if (deal.status === 'active' && remaining > QTY_EPS) {
             let healed = false;
             if (!deal.tpOrderId) {
                 try {
                     if (await placeTpOrder(bot, deal, broker, filters)) {
                         healed = true;
-                        await addLog(bot, 'info', `Take-profit armed at ${deal.tpOrderPrice} for ${roundQty(deal.totalQty, filters)} ${bot.symbol}.`);
+                        await addLog(bot, 'info', `Take-profit armed at ${deal.tpOrderPrice} for ${roundQty(remaining, filters)} ${bot.symbol}.`);
                     }
                 } catch (e) {
                     patch.lastError = `Take-profit could not be placed: ${String(e.message || e).slice(0, 300)}`;
@@ -574,9 +638,9 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                 const slId = await placeSlOrder(bot, deal, broker, filters, { quiet: true });
                 if (slId) {
                     healed = true;
-                    await addLog(bot, 'info', `Stop-loss armed at ${deal.slOrderPrice} for ${roundQty(deal.totalQty, filters)} ${bot.symbol}.`);
+                    await addLog(bot, 'info', `Stop-loss armed at ${deal.slOrderPrice} for ${roundQty(remaining, filters)} ${bot.symbol}.`);
                 } else {
-                    const message = `Stop-loss could not be placed at ${deal.slOrderPrice}; the deal is protected by take-profit only until it can be armed.`;
+                    const message = `Stop-loss could not be placed at ${deal.stopLossPrice}; the deal is protected by take-profit only until it can be armed.`;
                     await logOnce('warn', message);
                     if (!patch.lastError) patch.lastError = message;
                 }
@@ -590,6 +654,8 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                     patch.lastError = `Safety order ${nextLevel} could not be placed: ${String(e.message || e).slice(0, 300)}`;
                     await logOnce('error', `Engine error: ${patch.lastError}`);
                 }
+            } else if (safetyChanged && !deal.pendingSafety && (Number(deal.safetyOrdersFilled) || 0) >= maxSafety && (Number(bot.maxSafetyOrders) || 0) > 0) {
+                await logOnce('info', `All ${bot.maxSafetyOrders} safety orders filled — waiting for take-profit or stop-loss.`);
             }
             if (healed) await saveDeal(deal);
         }
@@ -723,41 +789,61 @@ async function closeDealNowUnlocked(userId, botId) {
     const deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' });
     if (!deal) throw new Error('No active deal to close.');
     const broker = await resolveBroker(bot);
-    // Pull the resting orders first so nothing refills after the market exit. The
-    // deal stays active with no attached orders; the next poll self-heals them if
-    // the close below cannot be completed.
-    if (deal.pendingSafety?.orderId) await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId);
-    deal.pendingSafety = null;
-    if (deal.tpOrderId) await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
-    deal.tpOrderId = '';
-    if (deal.slOrderId) await cancelQuiet(broker, bot.symbol, deal.slOrderId);
-    deal.slOrderId = '';
-    await saveDeal(deal);
+    let remaining = remainingQty(deal);
+    if (!(remaining > QTY_EPS)) {
+        await finalizeDeal(bot, deal, broker, { reason: 'manual', exitPrice: deal.exitPrice, nowMs: Date.now() });
+        return { ok: true, deal: await DcaDeal.findById(deal._id).lean() };
+    }
     let pos;
     try { pos = await broker.getPosition(bot.symbol); } catch (e) {
-        throw new Error(`Could not read the open position: ${e.message}. The deal is still open.`);
+        throw new Error(`Could not read the open position: ${e.message}. The deal is still open and its protection was not touched.`);
     }
     if (pos && Math.abs(num(pos.size, 0)) > 0) {
-        const dealQty = num(deal.totalQty, 0) || Math.abs(num(pos.size, 0));
-        const exitQty = Math.min(Math.abs(num(pos.size, 0)), dealQty);
+        // Close FIRST, while the deal's TP/SL/safety orders are still resting. If
+        // the exchange rejects the market close, protection stays in place [DCA-17].
+        const posQty = Math.abs(num(pos.size, 0));
+        const exitQty = Math.min(posQty, remaining);
         let res;
         try {
             res = await broker.placeMarket({ symbol: bot.symbol, side: exitSide(bot.direction), quantity: exitQty, reduceOnly: true });
         } catch (e) {
-            await addLog(bot, 'error', `Market close failed (${e.message}); the deal stays open.`);
+            await addLog(bot, 'error', `Market close failed (${e.message}); the deal stays open with its protection intact.`);
             throw new Error(`Could not close the deal at market: ${e.message}`);
         }
         if (!(res && (res.status === 'FILLED' || num(res.executedQty, 0) > 0))) {
-            await addLog(bot, 'error', 'Market close order was not filled; the deal stays open.');
+            await addLog(bot, 'error', 'Market close order was not filled; the deal stays open with its protection intact.');
             throw new Error('The market close order was not filled — the deal is still open.');
         }
         const exitPrice = num(res.avgPrice, 0) || num(res.price, 0) || await broker.getPrice(bot.symbol);
-        const filledQty = num(res.executedQty, 0) || exitQty;
-        await closeDealInternal(bot, deal, broker, { reason: 'manual', exitPrice, exitQty: filledQty, commission: num(res.commission, 0), nowMs: Date.now() });
-        return { ok: true, deal: await DcaDeal.findById(deal._id).lean() };
+        const filledQty = Math.min(num(res.executedQty, 0) || exitQty, remaining);
+        const r = recordExitFill(deal, { reason: 'manual', exitPrice, exitQty: filledQty, commission: num(res.commission, 0), orderId: res.orderId || '', nowMs: Date.now() });
+        remaining = r.remaining;
+        if (remaining <= QTY_EPS) {
+            await finalizeDeal(bot, deal, broker, { reason: 'manual', exitPrice, nowMs: Date.now() });
+            return { ok: true, deal: await DcaDeal.findById(deal._id).lean() };
+        }
+        // Partial manual close: the deal stays active for the remainder. Persist
+        // the exit, then re-size TP/SL to protect exactly what is still open.
+        await saveDeal(deal);
+        const filters = await broker.getFilters(bot.symbol);
+        if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; }
+        deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
+        if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; }
+        deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
+        await saveDeal(deal);
+        try { await placeTpOrder(bot, deal, broker, filters); } catch (e) { await addLog(bot, 'warn', `Take-profit could not be re-placed after partial close (${e.message}); retrying on the next poll.`); }
+        try { await placeSlOrder(bot, deal, broker, filters); } catch (e) { await addLog(bot, 'warn', `Stop-loss could not be re-placed after partial close (${e.message}); retrying on the next poll.`); }
+        await saveDeal(deal);
+        await addLog(bot, 'trade', `Manual close filled ${round8(r.qty)} ${bot.symbol} @ ${exitPrice}; ${round8(remaining)} still open and re-protected at avg ${deal.averageEntryPrice}.`);
+        return { ok: true, partial: true, deal: await DcaDeal.findById(deal._id).lean(), warning: `Only ${round8(r.qty)} ${bot.symbol} could be closed; ${round8(remaining)} is still open and protected.` };
     }
-    // Nothing is open on the exchange for this deal (closed or liquidated elsewhere):
-    // record it as cancelled instead of leaving it active forever.
+    // Nothing is open on the exchange for this deal (closed or liquidated elsewhere).
+    // Cancel any orders that belonged to the deal before marking it cancelled.
+    if (deal.pendingSafety?.orderId) await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId);
+    deal.pendingSafety = null;
+    if (deal.tpOrderId) await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
+    if (deal.slOrderId) await cancelQuiet(broker, bot.symbol, deal.slOrderId);
+    deal.tpOrderId = ''; deal.slOrderId = '';
     deal.status = 'cancelled'; deal.closeReason = 'manual'; deal.closedAt = new Date();
     await saveDeal(deal);
     await addLog(bot, 'trade', 'Active deal cancelled manually — no open position was found on the exchange.');

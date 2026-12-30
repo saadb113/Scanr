@@ -465,13 +465,14 @@ function makeOandaBroker(store) {
                 row = null;
             }
             if (row) return mapOrder(row);
-            // Filled/cancelled orders leave the open-orders endpoint quickly; confirm a fill from transactions.
-            let fill = null;
-            try { fill = await oanda.findOrderFill(store, orderId, { minutes: 30 }); } catch (error) {
-                if (!Number(error?.status)) throw error;
-                fill = null;
-            }
-            if (fill) {
+            // Filled/cancelled orders leave the open-orders endpoint quickly. Scan the
+            // full transaction history (no 30-minute window) and only report a terminal
+            // state when the venue actually proves it. Any lookup failure or unknown
+            // outcome is thrown as a non-"missing" error, so engines re-check on the
+            // next poll instead of re-arming or duplicating an order.
+            const outcome = await oanda.findOrderOutcome(store, orderId);
+            if (outcome?.outcome === 'filled' && outcome.fill) {
+                const fill = outcome.fill;
                 const units = Number(fill.units) || 0;
                 return {
                     orderId: String(orderId), status: 'FILLED', price: Number(fill.price) || 0, avgPrice: Number(fill.price) || 0,
@@ -479,9 +480,28 @@ function makeOandaBroker(store) {
                     commission: Math.abs(Number(fill.commission) || 0), type: String(fill.type || 'ORDER_FILL'), updateTime: fill.time ? Date.parse(fill.time) : Date.now(),
                 };
             }
-            throw new Error(`Order not found ${orderId}`);
+            if (outcome?.outcome === 'cancelled' && outcome.transaction) {
+                const t = outcome.transaction;
+                return {
+                    orderId: String(orderId), status: 'CANCELED', price: 0, avgPrice: 0, origQty: 0, executedQty: 0,
+                    side: 'buy', commission: 0, type: 'ORDER_CANCEL', cancelReason: String(t.reason || ''),
+                    updateTime: t.time ? Date.parse(t.time) : Date.now(),
+                };
+            }
+            const error = new Error(`OANDA could not confirm the state of order ${orderId} (it may have filled or been cancelled while disconnected); re-checking next poll.`);
+            error.outcomeUnknown = true;
+            throw error;
         },
-        async cancelOrder(symbol, orderId) { await oanda.cancelOrder(store, orderId); return { ok: true, orderId }; },
+        async cancelOrder(symbol, orderId) {
+            try { await oanda.cancelOrder(store, orderId); return { ok: true, orderId: String(orderId) }; } catch (error) {
+                // Cancel of an order that already filled/cancelled/expired is a typed
+                // terminal result, not a transient failure. Network/auth errors still throw.
+                const msg = String(error?.message || '');
+                const bad = /order.*(already|no longer)|already.*(filled|cancell|expired)|order.*(not found|does not exist|cannot be cancelled)|ORDER_DOESNT_EXIST|NO_SUCH_ORDER/i.test(msg);
+                if (bad || error?.orderMissing || Number(error?.status) === 404) return { ok: false, gone: true, alreadyTerminal: true, orderId: String(orderId) };
+                throw error;
+            }
+        },
         async getOpenOrders(symbol) {
             const rows = await oanda.getOpenOrders(store);
             return (rows || []).filter((o) => !symbol || o.symbol === symbol).map((o) => ({
