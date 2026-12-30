@@ -988,6 +988,7 @@ function TerminalContent({ isForex = false }) {
       />
       {shareTrade && (
         <TradeShareModal
+          key={shareTrade.id || shareTrade.symbol || 'share'}
           trade={shareTrade}
           onClose={() => setShareTrade(null)}
           onToast={(text, isErr) => showToast((isErr ? '✗ ' : '✓ ') + text)}

@@ -321,7 +321,7 @@ export default function SpotGridDetail({ id }) {
         <div className="sgd-chart-card">
           <div className="sgd-chart-card-head"><h3>Chart</h3><div className="sgd-toggles"><button type="button" className="sgd-text-toggle" onClick={() => setHideGrids((v) => !v)}>{hideGrids ? 'Show grids' : 'Hide grids'}</button><button type="button" className="sgd-text-toggle" onClick={() => setHideTrades((v) => !v)}>{hideTrades ? 'Show trades' : 'Hide trades'}</button></div></div>
           <div className="sgd-term-chart">
-            <ScanrChart symbol={bot.symbol} exchange="binance" category="spot" testnet={false} forcedTimeframe="1h"
+            <ScanrChart symbol={bot.symbol} exchange="binance" category="spot" testnet={false} forcedTimeframe="1h" scope="spot-detail-b" scope="spot-detail-a"
               gridOverlay={gridOverlayFor(form.takeProfitEnabled ? form.takeProfitPrice : 0, form.stopLossEnabled ? form.stopLossPrice : 0, form.upperPrice, form.lowerPrice)} />
           </div>
         </div>

@@ -217,7 +217,7 @@ const DEFS = [
   t('balloon', 'Balloon', 2, 'annotations', 'Text & Notes', { editable: true, defaultText: 'Balloon' }),
   t('pin', 'Pin', 1, 'annotations', 'Text & Notes', { editable: true, defaultText: 'Pin' }),
   t('table', 'Table', 2, 'annotations', 'Text & Notes', { editable: true, defaultText: 'Title|Value|A|B' }),
-  t('image', 'Image', 1, 'annotations', 'Content', { editable: true, defaultText: '', hint: 'Image · click to place, then paste an image URL' }),
+  t('image', 'Image', 1, 'annotations', 'Content', { editable: true, defaultText: '', hint: 'Image · click to place, then paste a same-origin path or data image (external URLs blocked)' }),
 ];
 
 export const TOOL_SPECS = {
@@ -455,8 +455,11 @@ function renderOne(g, d, ctx) {
     badge(pw - 1, p.y, label, { col: color, bg: color, textCol: '#fff', minW: 56 });
   } else if (type === 'table') {
     const p = A[0]; if (!ok(p)) return;
-    const cells = String(d.text || 'Title|Value|A|B').split('|').map((s) => s.trim());
-    const cols = 2; const rows = Math.max(1, Math.ceil(cells.length / cols));
+    let cells = String(d.text || 'Title|Value|A|B').split('|').map((s) => s.trim());
+    let cols = 2;
+    const cm = /^cols:(\d+)$/i.exec(cells[0] || '');
+    if (cm) { cols = Math.max(1, Math.min(8, Number(cm[1]))); cells = cells.slice(1); }
+    const rows = Math.max(1, Math.ceil(cells.length / cols));
     const cw = 78; const ch = 24; const w = cw * cols; const h = ch * rows;
     rect(p.x, p.y, w, h, { fill: 'rgba(24,24,27,0.92)', stroke: color, sw: 1, rx: 4 });
     for (let r = 0; r < rows; r += 1) {
@@ -471,8 +474,11 @@ function renderOne(g, d, ctx) {
   } else if (type === 'image') {
     const p = A[0]; if (!ok(p)) return;
     const url = String(d.text || '').trim();
-    const w = 160; const h = 100;
-    if (/^https?:\/\//i.test(url) || /^data:image\//i.test(url)) {
+    const scale = ctx.annotationScale || 1;
+    const w = 160 * scale; const h = 100 * scale;
+    const allowed = (url.startsWith('/') && !url.startsWith('//'))
+      || (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(url) && url.length <= 256 * 1024);
+    if (allowed) {
       const img = mk('image', { href: url, x: p.x - w / 2, y: p.y - h / 2, width: w, height: h, preserveAspectRatio: 'xMidYMid meet', opacity: preview ? 0.85 : 1 });
       g.appendChild(img);
       touchRec(rec, 'boxes', [p.x - w / 2, p.y - h / 2, w, h]);
@@ -480,7 +486,7 @@ function renderOne(g, d, ctx) {
     } else {
       rect(p.x - w / 2, p.y - h / 2, w, h, { fill: 'rgba(24,24,27,0.85)', stroke: color, sw: 1, rx: 4 });
       tag(p.x, p.y - 8, 'Image', { align: 'center', col: color });
-      tag(p.x, p.y + 8, 'double-click to set URL', { align: 'center', col: '#a2a2aa', size: 8.5 });
+      tag(p.x, p.y + 8, url ? 'external image blocked' : 'double-click to set image', { align: 'center', col: '#a2a2aa', size: 8.5 });
       touchRec(rec, 'boxes', [p.x - w / 2, p.y - h / 2, w, h]);
     }
   } else if (type.startsWith('emoji')) {
@@ -509,8 +515,12 @@ function renderOne(g, d, ctx) {
     const p = A[0]; if (!ok(p)) return;
     const candles = ctx.candles || [];
     if (!candles.length) return;
-    let idx = candles.findIndex((c) => c.time >= d.points[0].time);
-    if (idx < 0) idx = candles.length - 1;
+    const idx = candles.findIndex((c) => c.time >= d.points[0].time);
+    if (idx < 0) { if (!preview) tag(p.x, p.y - 10, 'Anchored VWAP unavailable: anchor in future', { align: 'left', col: '#f59e0b', size: 10 }); return; }
+    if (!candles.slice(idx).some((c) => Number(c.volume) > 0)) {
+      if (!preview) tag(p.x, p.y - 10, 'Anchored VWAP unavailable: no volume', { align: 'left', col: '#f59e0b', size: 10 });
+      return;
+    }
     let c1 = 0; let c2 = 0; let c3 = 0; let lastVw = 0;
     const vwapPts = []; const upPts = []; const loPts = [];
     for (let i = idx; i < candles.length; i += 1) {
@@ -600,15 +610,15 @@ function renderOne(g, d, ctx) {
       const lines = [(chg >= 0 ? '+' : '-') + nf(Math.abs(chg), digits) + ' (' + Math.abs(pct).toFixed(2) + '%) in ' + durTxt((p1.time - p0.time) * 1000), nf(p1.price, digits) + ' ' + dt(p1.time)];
       const tb = pill(R.x, R.y + (up ? -8 : 8), lines, { bg: BLUE, col: '#ffffff', align: 'center', size: 11.5, padX: 6, padY: 3, valign: up ? 'bottom' : 'top', border: BLUE });
       const candles = ctx.candles || [];
+      // Deadline first; only candles at/after creation count [CHART-18].
+      const createdAt = Number(d.createdAt) || p0.time;
       let hit = false; let passed = false;
-      const i0 = candles.findIndex((c) => c.time >= p0.time);
-      if (i0 >= 0) {
-        for (let i = i0; i < candles.length; i += 1) {
-          const c = candles[i];
-          if (up ? c.high >= p1.price : c.low <= p1.price) { hit = true; break; }
-          if (c.time > p1.time) { passed = true; break; }
-        }
+      for (const c of candles) {
+        if (c.time < createdAt) continue;
+        if (c.time > p1.time) { passed = true; break; }
+        if (up ? c.high >= p1.price : c.low <= p1.price) { hit = true; break; }
       }
+      if (!hit && candles.length && candles[candles.length - 1].time > p1.time) passed = true;
       if (hit) pill(R.x, up ? tb.by - 4 : tb.by + tb.h + 4, ['✓ SUCCESS'], { bg: '#4caf50', col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 2, valign: up ? 'bottom' : 'top', weight: 700 });
       else if (passed) pill(R.x, up ? tb.by - 4 : tb.by + tb.h + 4, ['✕ FAILURE'], { bg: '#F23645', col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 2, valign: up ? 'bottom' : 'top', weight: 700 });
     }
@@ -1287,8 +1297,9 @@ function renderOne(g, d, ctx) {
     if (p.length < 3) return;
     const entry = Number(p[0].price); const p1 = Number(p[1].price); const p2 = Number(p[2].price);
     if (![entry, p1, p2].every(Number.isFinite)) return;
-    const target = long ? Math.max(p1, p2) : Math.min(p1, p2);
-    const stop = long ? Math.min(p1, p2) : Math.max(p1, p2);
+    // Click order: first level = target, second = stop [CHART-18].
+    const target = p1; const stop = p2;
+    const sidesValid = long ? (target > entry && stop < entry) : (target < entry && stop > entry);
     const yT = ctx.yForPrice(target); const yS = ctx.yForPrice(stop); const yE = a.y;
     if (![yT, yS, yE].every(Number.isFinite)) return;
     const xL = Math.min(a.x, b.x, c.x);
@@ -1306,6 +1317,7 @@ function renderOne(g, d, ctx) {
       const rr = Math.abs(target - entry) / Math.max(1e-9, Math.abs(stop - entry));
       pill(xR - 6, yT + (yT <= yE ? 5 : -5), [(pPct >= 0 ? '+' : '') + pPct.toFixed(2) + '%  +' + fmt(Math.abs(target - entry))], { bg: 'rgba(8, 153, 129, 0.95)', col: '#ffffff', align: 'right', size: 11.5, padX: 7, padY: 3, valign: yT <= yE ? 'top' : 'bottom' });
       pill(xR - 6, yS + (yS >= yE ? -5 : 5), [sPct.toFixed(2) + '%  ' + (sPct >= 0 ? '+' : '-') + fmt(Math.abs(stop - entry))], { bg: 'rgba(242, 54, 69, 0.95)', col: '#ffffff', align: 'right', size: 11.5, padX: 7, padY: 3, valign: yS >= yE ? 'bottom' : 'top' });
+      if (!sidesValid) pill(xL + 5, yE + 18, ['Target/stop on wrong side for ' + (long ? 'long' : 'short')], { bg: '#b45309', col: '#ffffff', align: 'left', size: 11, padX: 7, padY: 3, valign: 'top' });
       pill(xL + 5, yE - 5, ['Risk/Reward 1:' + rr.toFixed(2)], { bg: 'rgba(44, 47, 56, 0.95)', col: '#f4f4f5', align: 'left', size: 11.5, padX: 7, padY: 3, valign: 'bottom' });
     }
   } else if (type === 'barsPattern') {
@@ -1481,14 +1493,15 @@ function renderOne(g, d, ctx) {
       const pDec = (v) => { const t = String(fmt(v)).replace(/[^0-9.]/g, ''); return (t.split('.')[1] || '').length; };
       const dec = Math.max(2, Math.min(6, Math.max(pDec(p0.price), pDec(p1.price))));
       const diff = p1.price - p0.price; const pct = p0.price ? (diff / p0.price) * 100 : 0;
-      const tick = diff * Math.pow(10, dec);
       const nf = (v, dd) => Number(v).toLocaleString('en-US', { minimumFractionDigits: dd, maximumFractionDigits: dd });
-      const priceTxt = (diff >= 0 ? '+' : '-') + nf(Math.abs(diff), dec) + ' (' + Math.abs(pct).toFixed(2) + '%) ' + nf(Math.abs(tick), 0);
+      const tickSize = Number(ctx.tickSize) || 0;
+      const tickTxt = tickSize > 0 ? ' ' + nf(Math.abs(diff) / tickSize, 0) + ' ticks' : '';
+      const priceTxt = (diff >= 0 ? '+' : '-') + nf(Math.abs(diff), dec) + ' (' + Math.abs(pct).toFixed(2) + '%)' + tickTxt;
       const secs = Math.round(Math.abs(p1.time - p0.time));
       const durTxt = (ms) => { const t = Math.floor(Math.abs(ms) / 1000); const parts = [[Math.floor(t / 86400), 'd'], [Math.floor(t / 3600) % 24, 'h'], [Math.floor(t / 60) % 60, 'm'], [t % 60, 's']].filter(([v]) => v !== 0); return parts.length === 0 ? '0s' : parts.slice(0, 2).map(([v, u]) => v + u).join(' '); };
       let vol = 0; const cds = ctx.candles || []; const bt0 = Math.min(p0.time, p1.time); const bt1 = Math.max(p0.time, p1.time);
       cds.forEach((c) => { if (c.time >= bt0 && c.time <= bt1) vol += Number(c.volume) || 0; });
-      const bars = Math.round(secs / Math.max(1, ctx.barSec()));
+      const bars = cds.filter((c) => c.time >= bt0 && c.time <= bt1).length; // candle count, not elapsed [CHART-16]
       const volTxt = (v) => (v >= 1e9 ? Number((v / 1e9).toFixed(3)) + ' B' : v >= 1e6 ? Number((v / 1e6).toFixed(3)) + ' M' : v >= 1e3 ? Number((v / 1e3).toFixed(3)) + ' K' : String(Number(v.toFixed(3))));
       const dateLines = [bars + ' bars, ' + durTxt(secs * 1000)];
       if (vol > 0) dateLines.push('Vol ' + volTxt(vol));

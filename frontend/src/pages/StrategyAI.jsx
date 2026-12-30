@@ -3,6 +3,10 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
+import {
+  buildBlockSpec, buildBlockParams, BLOCK_LABELS,
+  FILTER_ONLY_BLOCKS, CONDITION_ONLY_BLOCKS, ACTION_ONLY_BLOCKS,
+} from '../utils/strategyBlocks';
 import './StrategyAI.css';
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -15,50 +19,8 @@ import './StrategyAI.css';
 //  in a mock-up.
 // ═══════════════════════════════════════════════════════════════════════
 
-// The exact block vocabulary of the visual builder (pages/Strategy.jsx).
-// Anything the model invents outside this list is dropped before saving.
-const BLOCK_SPEC = `
-FILTER / CONDITION blocks (zone: filters and/or conditions)
-  RSI                 { period 2-500, condition "<"|">"|"="|"<="|">=", value 0-100 }
-  RSI_CROSS           { period, level 0-100, direction "cross_above"|"cross_below" }   // conditions only
-  MACD_CROSS          { direction "bullish"|"bearish" }                                 // conditions only
-  MACD_HIST           { condition "above"|"below" }
-  EMA_CROSS           { maType "EMA"|"SMA", fastPeriod, slowPeriod, direction "above"|"below" } // conditions only
-  PRICE_EMA           { maType "EMA"|"SMA", period 1-500, direction "above"|"below" }
-  BB                  { period 2-200, condition "above_upper"|"below_lower" }            // conditions only
-  DONCHIAN            { period 2-300, condition "breakout_high"|"breakout_low" }
-  VOLUME_SPIKE        { multiplier 1-20 }
-  ATR                 { period 1-100, condition ">"|"<"|">="|"<=", value }
-  STOCHASTIC          { kPeriod 2-200, dPeriod 1-50, condition "k_cross_above_d"|"k_cross_below_d"|"k_below"|"k_above"|"kd_both_below"|"kd_both_above", value 0-100 }
-  ADX                 { period 2-200, condition ">"|"<"|">="|"<=", value 0-100 }
-  DMI                 { period 2-200, direction "bullish"|"bearish" }
-  SUPERTREND          { period 1-100, multiplier 0.5-10, condition "bullish"|"bearish"|"flip_bullish"|"flip_bearish" }
-  ICHIMOKU            { tenkan 2-100, kijun 2-100, senkouB 2-200, condition "above_cloud"|"below_cloud"|"in_cloud"|"tk_cross_above"|"tk_cross_below" }
-  VWAP                { period 2-500, condition "above"|"below"|"cross_above"|"cross_below" }
-  STOCH_RSI           { rsiPeriod 2-100, stochPeriod 2-100, kPeriod 1-50, dPeriod 1-50, condition "k_cross_above_d"|"k_cross_below_d"|"k_below"|"k_above"|"kd_both_below"|"kd_both_above", value 0-100 }
-  CCI                 { period 2-200, condition "above"|"below"|"cross_above"|"cross_below", value -500..500 }
-  WILLIAMS_R          { period 2-200, condition "above"|"below", value -100..0 }
-  MFI                 { period 2-200, condition "above"|"below", value 0-100 }
-  OBV                 { emaPeriod 2-200, condition "above_ema"|"below_ema"|"rising"|"falling" }
-  PSAR                { step 0.001-1, max 0.01-2, condition "bullish"|"bearish"|"flip_bullish"|"flip_bearish" }
-  CANDLE_PATTERN      { pattern "hammer"|"shooting_star"|"doji"|"bullish_engulfing"|"bearish_engulfing"|"morning_star"|"evening_star"|"pinbar" } // conditions only
-  NEAR_SUPPORT        { pct 0.1-20 }                                                     // conditions only
-  NEAR_RESISTANCE     { pct 0.1-20 }                                                     // conditions only
-  HIGHER_HIGH         { }                                                                // conditions only
-  LOWER_LOW           { }                                                                // conditions only
-  TREND_4H            { direction "bullish"|"bearish"|"neutral" }
-  TREND_1H            { direction "bullish"|"bearish"|"neutral" }
-  TREND_MTF           { timeframe "15m"|"30m"|"1h"|"2h"|"4h"|"1D"|"1W", direction "bullish"|"bearish"|"any" }
-  TREND_ALIGN         { tfA, tfB, alignment "full"|"partial" }
-  TRADING_HOURS       { timezone "Asia/Karachi", startHour 0-23, endHour 0-23 }           // filters only
-  DAY_OF_WEEK         { days "Mon,Tue,Wed,Thu,Fri" }                                     // filters only
-  TRADINGVIEW_SIGNAL  { signal "alert-name", direction "buy"|"sell"|"close"|"any", maxAge 1-10 } // fed by the TradingView webhook
-
-ACTION / RISK blocks (zone: actions only)
-  ENTER_POSITION      { direction "long"|"short", sizeType "pct_capital"|"fixed_usdt"|"risk_pct", sizeValue 0.01-10000000, leverage 1-125, stopMode "pnl"|"atr"|"percent", slPnl, slPct 0.01-50, atrPeriod 1-100, atrMult 0.1-10, tpMode "pnl"|"rr"|"atr", tpPnl, tpRr 0.1-100, tpAtrMult 0.1-20, timeExitBars 0-10000 }
-  EXIT_POSITION       { }
-  ALERT_ONLY          { }
-`;
+// Generated from the single block catalog (51/51 incl. SMC + logic) [CHART-28].
+const BLOCK_SPEC = buildBlockSpec();
 
 const INDICATOR_SPEC = `
 CUSTOM INDICATOR BUILDER vocabulary (vertical chain of max 20 steps, last step MUST be OUTPUT).
@@ -200,213 +162,13 @@ function suggestionsFor(isForex) {
 }
 
 // ── Block sanitising ──────────────────────────────────────────────────
-// Mirrors Strategy.jsx: which params exist, and which zones accept a type.
-const numRule = (def, min, max) => ({ kind: 'number', def, min, max });
-const enumRule = (def, options) => ({ kind: 'enum', def, options });
-const textRule = (def, maxLength = 200) => ({ kind: 'string', def, maxLength });
-const TF_OPTIONS = ['15m', '30m', '1h', '2h', '4h', '1D', '1W'];
-const PATTERN_OPTIONS = [
-  'hammer', 'shooting_star', 'doji', 'bullish_engulfing', 'bearish_engulfing',
-  'morning_star', 'evening_star', 'pinbar',
-];
+// Derived from strategyBlocks.js BLOCK_DEFS [CHART-28].
 
-// Defaults, ranges and allowed values mirror Strategy.jsx's BLOCK_DEFS, so a
-// value the model invents is clamped or replaced instead of stored broken.
-const BLOCK_PARAMS = {
-  RSI: {
-    period: numRule(14, 2, 500),
-    condition: enumRule('<', ['<', '>', '=', '<=', '>=']),
-    value: numRule(30, 0, 100),
-  },
-  RSI_CROSS: {
-    period: numRule(14, 2, 500),
-    level: numRule(50, 0, 100),
-    direction: enumRule('cross_above', ['cross_above', 'cross_below']),
-  },
-  MACD_CROSS: { direction: enumRule('bullish', ['bullish', 'bearish']) },
-  MACD_HIST: { condition: enumRule('above', ['above', 'below']) },
-  EMA_CROSS: {
-    maType: enumRule('EMA', ['EMA', 'SMA']),
-    fastPeriod: numRule(12, 1, 500),
-    slowPeriod: numRule(26, 1, 500),
-    direction: enumRule('above', ['above', 'below']),
-  },
-  PRICE_EMA: {
-    maType: enumRule('EMA', ['EMA', 'SMA']),
-    period: numRule(200, 1, 500),
-    direction: enumRule('above', ['above', 'below']),
-  },
-  BB: {
-    period: numRule(20, 2, 200),
-    condition: enumRule('below_lower', ['above_upper', 'below_lower']),
-  },
-  DONCHIAN: {
-    period: numRule(55, 2, 300),
-    condition: enumRule('breakout_high', ['breakout_high', 'breakout_low']),
-  },
-  VOLUME_SPIKE: { multiplier: numRule(2, 1, 20) },
-  ATR: {
-    period: numRule(14, 1, 100),
-    condition: enumRule('>', ['>', '<', '>=', '<=']),
-    value: numRule(0.5, 0, 9999999),
-  },
-  STOCHASTIC: {
-    kPeriod: numRule(14, 2, 200),
-    dPeriod: numRule(3, 1, 50),
-    condition: enumRule('k_below', ['k_cross_above_d', 'k_cross_below_d', 'k_below', 'k_above', 'kd_both_below', 'kd_both_above']),
-    value: numRule(20, 0, 100),
-  },
-  ADX: {
-    period: numRule(14, 2, 200),
-    condition: enumRule('>', ['>', '<', '>=', '<=']),
-    value: numRule(25, 0, 100),
-  },
-  DMI: {
-    period: numRule(14, 2, 200),
-    direction: enumRule('bullish', ['bullish', 'bearish']),
-  },
-  SUPERTREND: {
-    period: numRule(10, 1, 100),
-    multiplier: numRule(3, 0.5, 10),
-    condition: enumRule('bullish', ['bullish', 'bearish', 'flip_bullish', 'flip_bearish']),
-  },
-  ICHIMOKU: {
-    tenkan: numRule(9, 2, 100),
-    kijun: numRule(26, 2, 100),
-    senkouB: numRule(52, 2, 200),
-    condition: enumRule('above_cloud', ['above_cloud', 'below_cloud', 'in_cloud', 'tk_cross_above', 'tk_cross_below']),
-  },
-  VWAP: {
-    period: numRule(20, 2, 500),
-    condition: enumRule('above', ['above', 'below', 'cross_above', 'cross_below']),
-  },
-  STOCH_RSI: {
-    rsiPeriod: numRule(14, 2, 100),
-    stochPeriod: numRule(14, 2, 100),
-    kPeriod: numRule(3, 1, 50),
-    dPeriod: numRule(3, 1, 50),
-    condition: enumRule('k_below', ['k_cross_above_d', 'k_cross_below_d', 'k_below', 'k_above', 'kd_both_below', 'kd_both_above']),
-    value: numRule(20, 0, 100),
-  },
-  CCI: {
-    period: numRule(20, 2, 200),
-    condition: enumRule('above', ['above', 'below', 'cross_above', 'cross_below']),
-    value: numRule(100, -500, 500),
-  },
-  WILLIAMS_R: {
-    period: numRule(14, 2, 200),
-    condition: enumRule('below', ['above', 'below']),
-    value: numRule(-80, -100, 0),
-  },
-  MFI: {
-    period: numRule(14, 2, 200),
-    condition: enumRule('above', ['above', 'below']),
-    value: numRule(80, 0, 100),
-  },
-  OBV: {
-    emaPeriod: numRule(20, 2, 200),
-    condition: enumRule('above_ema', ['above_ema', 'below_ema', 'rising', 'falling']),
-  },
-  PSAR: {
-    step: numRule(0.02, 0.001, 1),
-    max: numRule(0.2, 0.01, 2),
-    condition: enumRule('bullish', ['bullish', 'bearish', 'flip_bullish', 'flip_bearish']),
-  },
-  CANDLE_PATTERN: { pattern: enumRule('hammer', PATTERN_OPTIONS) },
-  NEAR_SUPPORT: { pct: numRule(1.5, 0.1, 20) },
-  NEAR_RESISTANCE: { pct: numRule(1.5, 0.1, 20) },
-  HIGHER_HIGH: {},
-  LOWER_LOW: {},
-  TREND_4H: { direction: enumRule('bullish', ['bullish', 'bearish', 'neutral']) },
-  TREND_1H: { direction: enumRule('bullish', ['bullish', 'bearish', 'neutral']) },
-  TREND_MTF: {
-    timeframe: enumRule('4h', TF_OPTIONS),
-    direction: enumRule('bullish', ['bullish', 'bearish', 'any']),
-  },
-  TREND_ALIGN: {
-    tfA: enumRule('1h', TF_OPTIONS),
-    tfB: enumRule('4h', TF_OPTIONS),
-    alignment: enumRule('full', ['full', 'partial']),
-  },
-  TRADING_HOURS: {
-    timezone: textRule('Asia/Karachi', 64),
-    startHour: numRule(8, 0, 23),
-    endHour: numRule(18, 0, 23),
-  },
-  DAY_OF_WEEK: { days: textRule('Mon,Tue,Wed,Thu,Fri', 64) },
-  TRADINGVIEW_SIGNAL: {
-    signal: textRule('', 80),
-    direction: enumRule('buy', ['buy', 'sell', 'close', 'any']),
-    maxAge: numRule(10, 1, 10),
-  },
-  ENTER_POSITION: {
-    direction: enumRule('long', ['long', 'short']),
-    sizeType: enumRule('pct_capital', ['pct_capital', 'fixed_usdt', 'risk_pct']),
-    sizeValue: numRule(2, 0.01, 10000000),
-    leverage: numRule(1, 1, 125),
-    stopMode: enumRule('pnl', ['pnl', 'atr', 'percent']),
-    slPnl: numRule(50, 0, 10000000),
-    slPct: numRule(1, 0.01, 50),
-    atrPeriod: numRule(20, 1, 100),
-    atrMult: numRule(2, 0.1, 10),
-    tpMode: enumRule('pnl', ['pnl', 'rr', 'atr']),
-    tpPnl: numRule(100, 0, 10000000),
-    tpRr: numRule(2, 0.1, 100),
-    tpAtrMult: numRule(2, 0.1, 20),
-    timeExitBars: numRule(0, 0, 10000),
-  },
-  EXIT_POSITION: {},
-  ALERT_ONLY: {},
-};
-
-const BLOCK_LABELS = {
-  RSI: 'RSI',
-  RSI_CROSS: 'RSI cross',
-  MACD_CROSS: 'MACD cross',
-  MACD_HIST: 'MACD histogram',
-  EMA_CROSS: 'MA cross',
-  PRICE_EMA: 'Price vs MA',
-  BB: 'Bollinger Band',
-  DONCHIAN: 'Donchian breakout',
-  VOLUME_SPIKE: 'Volume spike',
-  ATR: 'ATR',
-  STOCHASTIC: 'Stochastic',
-  ADX: 'ADX',
-  DMI: 'DMI',
-  SUPERTREND: 'Supertrend',
-  ICHIMOKU: 'Ichimoku',
-  VWAP: 'VWAP',
-  STOCH_RSI: 'Stoch RSI',
-  CCI: 'CCI',
-  WILLIAMS_R: 'Williams %R',
-  MFI: 'MFI',
-  OBV: 'OBV',
-  PSAR: 'Parabolic SAR',
-  CANDLE_PATTERN: 'Candle pattern',
-  NEAR_SUPPORT: 'Near support',
-  NEAR_RESISTANCE: 'Near resistance',
-  HIGHER_HIGH: 'Higher high',
-  LOWER_LOW: 'Lower low',
-  TREND_4H: '4H trend',
-  TREND_1H: '1H trend',
-  TREND_MTF: 'Multi-timeframe trend',
-  TREND_ALIGN: 'Trend alignment',
-  TRADING_HOURS: 'Trading hours',
-  DAY_OF_WEEK: 'Day of week',
-  TRADINGVIEW_SIGNAL: 'TradingView signal',
-  ENTER_POSITION: 'Enter position',
-  EXIT_POSITION: 'Exit position',
-  ALERT_ONLY: 'Alert only',
-};
-
-const FILTER_ONLY = new Set(['TRADING_HOURS', 'DAY_OF_WEEK']);
-const CONDITION_ONLY = new Set([
-  'RSI_CROSS', 'MACD_CROSS', 'EMA_CROSS', 'BB', 'CANDLE_PATTERN',
-  'NEAR_SUPPORT', 'NEAR_RESISTANCE', 'HIGHER_HIGH', 'LOWER_LOW',
-]);
-const ACTION_ONLY = new Set([
-  'ENTER_POSITION', 'EXIT_POSITION', 'ALERT_ONLY',
-]);
+// Generated from BLOCK_DEFS [CHART-28]: defaults/ranges/options/zones cannot drift.
+const BLOCK_PARAMS = buildBlockParams();
+const FILTER_ONLY = FILTER_ONLY_BLOCKS;
+const CONDITION_ONLY = CONDITION_ONLY_BLOCKS;
+const ACTION_ONLY = ACTION_ONLY_BLOCKS;
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 

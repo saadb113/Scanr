@@ -1,11 +1,9 @@
 // Built-in chart indicator registry + series primitive helpers for Scanr Chart.
 //
-// Every indicator type available in the Strategy Builder's INDICATORS group is
-// represented here, computed with the exact same calculators the strategy
-// builder / backtester use (utils/indicators.js) so chart values match bot
-// decisions: RSI, MACD, MA cross, Bollinger Bands, Donchian, Volume Ratio,
-// ATR, Stochastic, ADX, DMI, Supertrend, Ichimoku, VWAP, Stochastic RSI, CCI,
-// Williams %R, MFI, OBV, Parabolic SAR (plus EMA/SMA overlays & Volume).
+// Built-in chart indicators with fixed display parameters (e.g. Donchian 20,
+// Volume Ratio guide 1.5). These are display defaults and may differ from a
+// strategy's parameters/window, so values are not claimed to match bot
+// decisions [CHART-13]. The forming candle is included in the last value.
 
 import {
   emaSeries, smaSeries, rsiSeries, macdSeries, atrSeries, bollingerSeries,
@@ -26,7 +24,7 @@ export const CHART_INDICATORS = [
   { id: 'sma50', label: 'SMA 50', short: 'SMA 50', group: 'Moving averages & overlays', color: '#a78bfa' },
   { id: 'bb', label: 'Bollinger Bands (20, 2)', short: 'BB 20 2', group: 'Moving averages & overlays', color: '#38bdf8' },
   { id: 'donchian', label: 'Donchian Channels (20)', short: 'DC 20', group: 'Moving averages & overlays', color: '#22d3ee' },
-  { id: 'vwap', label: 'VWAP (rolling 20)', short: 'VWAP 20', group: 'Moving averages & overlays', color: '#f0b90b' },
+  { id: 'vwap', label: 'Rolling VWAP (20)', short: 'Rolling VWAP 20', group: 'Moving averages & overlays', color: '#f0b90b' },
   { id: 'supertrend', label: 'Supertrend (10, 3)', short: 'Supertrend', group: 'Moving averages & overlays', color: '#26a69a' },
   { id: 'ichimoku', label: 'Ichimoku Cloud (9, 26, 52)', short: 'Ichimoku', group: 'Moving averages & overlays', color: '#ef5350' },
   { id: 'psar', label: 'Parabolic SAR (0.02, 0.2)', short: 'PSAR', group: 'Moving averages & overlays', color: '#26a69a' },
@@ -56,20 +54,23 @@ const solid = (color, extra = {}) => ({ color, lineWidth: 1, ...extra });
 const dash = (color, extra = {}) => ({ color, lineWidth: 1, lineStyle: 2, ...extra });
 
 function donchianValues(candles, period = 20) {
+  // O(n) sliding-window extrema with monotonic deques [CHART-09].
   const n = candles.length;
   const upper = new Array(n).fill(null);
   const lower = new Array(n).fill(null);
   const mid = new Array(n).fill(null);
-  for (let i = period - 1; i < n; i += 1) {
-    let hi = -Infinity;
-    let lo = Infinity;
-    for (let j = i - period + 1; j <= i; j += 1) {
-      if (candles[j].high > hi) hi = candles[j].high;
-      if (candles[j].low < lo) lo = candles[j].low;
+  const hiQ = []; const loQ = [];
+  for (let i = 0; i < n; i += 1) {
+    while (hiQ.length && candles[hiQ[hiQ.length - 1]].high <= candles[i].high) hiQ.pop();
+    while (loQ.length && candles[loQ[loQ.length - 1]].low >= candles[i].low) loQ.pop();
+    hiQ.push(i); loQ.push(i);
+    if (hiQ[0] <= i - period) hiQ.shift();
+    if (loQ[0] <= i - period) loQ.shift();
+    if (i >= period - 1) {
+      upper[i] = candles[hiQ[0]].high;
+      lower[i] = candles[loQ[0]].low;
+      mid[i] = (upper[i] + lower[i]) / 2;
     }
-    upper[i] = hi;
-    lower[i] = lo;
-    mid[i] = (hi + lo) / 2;
   }
   return { upper, mid, lower };
 }
@@ -131,6 +132,7 @@ export function buildChartIndicator(id, candles) {
           { kind: 'line', options: solid('#ef5350'), data: toLineData(candles, ic.kijun) },
           { kind: 'line', options: solid('rgba(38,166,154,0.65)'), data: toLineData(candles, ic.senkouA) },
           { kind: 'line', options: solid('rgba(239,83,80,0.65)'), data: toLineData(candles, ic.senkouB) },
+          { kind: 'line', options: solid('rgba(167,139,250,0.8)'), data: toLineData(candles, ic.chikou || []) },
         ],
       };
     }
@@ -149,7 +151,7 @@ export function buildChartIndicator(id, candles) {
       };
     case 'macd': {
       const m = macdSeries(closes, 12, 26, 9);
-      const hist = m.hist.map((v, i) => ({ time: candles[i].time, value: v, color: v >= 0 ? 'rgba(38,166,154,0.7)' : 'rgba(239,83,80,0.7)' }));
+      const hist = m.hist.map((v, i) => (v == null ? { time: candles[i].time } : { time: candles[i].time, value: v, color: v >= 0 ? 'rgba(38,166,154,0.7)' : 'rgba(239,83,80,0.7)' }));
       return {
         pane: true, margins: { top: 0.12, bottom: 0.12 }, guides: [0],
         series: [

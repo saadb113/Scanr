@@ -358,4 +358,17 @@ router.post('/trade', shareLimiter((req) => uid(req) || req.ip), async (req, res
     }
 });
 
+// Revoke a share link (owner only) [CHART-21].
+router.delete('/trade/:id', async (req, res) => {
+    try {
+        const owner = uid(req);
+        if (!owner) return res.status(401).json({ ok: false, error: 'Sign in to manage share links.' });
+        const id = String(req.params.id || '');
+        if (!ID_RE.test(id)) return res.status(404).json({ ok: false, error: 'Share link not found.' });
+        const deleted = await TradeShare.findOneAndDelete({ _id: id, userId: owner });
+        if (!deleted) return res.status(404).json({ ok: false, error: 'Share link not found.' });
+        return res.json({ ok: true, revoked: id });
+    } catch { return res.status(500).json({ ok: false, error: 'Could not revoke share link.' }); }
+});
+
 module.exports = { publicRouter, router, defaultCaption, cleanCaption, parsePngDataUrl, _internal: { fmtPct, fmtPrice, fmtDuration, fmtSignedMoney, socialLinks, sharePageHtml } };

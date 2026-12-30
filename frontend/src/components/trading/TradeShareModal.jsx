@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import TradeShareCard from './TradeShareCard';
-import { renderTradeShareBlob, shareFileName, tradeCaption } from '../../utils/tradeShare';
+import { renderTradeShareBlob, shareFileName, tradeCaption, socialTarget } from '../../utils/tradeShare';
+export { socialTarget };
 
 // Platforms offered in "Share on social media". X / Facebook / LinkedIn /
 // WhatsApp / Telegram / Reddit open a composer pointing at the public share
@@ -52,21 +53,6 @@ function triggerDownload(blob, filename) {
   setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 4000);
 }
 
-/** Compose URL for each platform. `url` is the public /s/:id share link (may be ''). */
-export function socialTarget(key, caption, url) {
-  const enc = encodeURIComponent;
-  const title = (String(caption || '').split('\n')[0] || 'My trade on Scanr').slice(0, 110);
-  const textWithLink = url ? `${caption}\n${url}` : caption;
-  switch (key) {
-    case 'x': return `https://twitter.com/intent/tweet?text=${enc(caption)}${url ? `&url=${enc(url)}` : ''}`;
-    case 'facebook': return url ? `https://www.facebook.com/sharer/sharer.php?u=${enc(url)}` : 'https://www.facebook.com/';
-    case 'linkedin': return url ? `https://www.linkedin.com/sharing/share-offsite/?url=${enc(url)}` : 'https://www.linkedin.com/feed/';
-    case 'whatsapp': return `https://wa.me/?text=${enc(textWithLink)}`;
-    case 'telegram': return `https://t.me/share/url?url=${enc(url || '')}&text=${enc(caption)}`;
-    case 'reddit': return url ? `https://www.reddit.com/submit?url=${enc(url)}&title=${enc(title)}` : 'https://www.reddit.com/';
-    default: return null;
-  }
-}
 
 /** Share one trade's P&L: preview card, post to community chat, download for socials. */
 export default function TradeShareModal({ trade, onClose, onToast }) {
@@ -80,6 +66,20 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
   const closeRef = useRef(null);
   const linkRef = useRef(null);
   const linkPromiseRef = useRef(null);
+  const [consented, setConsented] = useState(false);
+  const [shareLink, setShareLink] = useState(null);
+  const tradeKey = trade ? `${trade.id || trade.symbol || ''}|${trade.entryPrice || ''}|${trade.pnl || ''}|${trade.closedAt || trade.openedAt || ''}` : '';
+  const tradeKeyRef = useRef(tradeKey);
+  // Reset cached link when the trade changes while mounted [CHART-26].
+  useEffect(() => {
+    if (tradeKeyRef.current !== tradeKey) {
+      tradeKeyRef.current = tradeKey;
+      linkRef.current = null;
+      linkPromiseRef.current = null;
+      setShareLink(null);
+      setConsented(false);
+    }
+  }, [tradeKey]);
   const caption = useMemo(() => tradeCaption(trade), [trade]);
 
   useEffect(() => {
@@ -110,6 +110,7 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
         const res = await api.post('/api/share/trade', { trade, caption, image });
         const origin = window.location.origin;
         linkRef.current = { id: res.id, path: res.path, url: `${origin}${res.path}`, imageUrl: `${origin}${res.imagePath}` };
+        setShareLink(linkRef.current);
         return linkRef.current;
       })().catch((e) => {
         linkPromiseRef.current = null;
@@ -165,6 +166,11 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
 
   async function shareOn(key) {
     if (socialBusy) return;
+    // Explicit consent before any public link is created [CHART-21].
+    if (key !== 'instagram' && !linkRef.current && !consented) {
+      setMsg({ kind: 'err', text: 'Tick the public-link notice below first — sharing creates a public link anyone can view.' });
+      return;
+    }
     const plat = SOCIALS.find((s) => s.key === key);
     if (!plat) return;
     setSocialBusy(key); setMsg(null);
@@ -199,9 +205,11 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
       let link = null;
       try { link = await ensureShareLink(); } catch { link = null; }
       const target = socialTarget(key, caption, link?.url || '');
+      if (!target) { try { popup?.close(); } catch { /* ignore */ } }
       const opened = target ? go(target) : false;
 
-      if (LINK_PREVIEW_SOCIALS.has(key) && !link) {
+      if ((LINK_PREVIEW_SOCIALS.has(key) || key === 'telegram') && !link) {
+        try { popup?.close(); } catch { /* no orphan blank tab [CHART-21] */ }
         // No public link available: still hand the user the image + caption.
         try {
           const blob = await renderTradeShareBlob(trade);
@@ -227,6 +235,15 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
     } finally {
       setSocialBusy(null);
     }
+  }
+
+  async function revokeLink() {
+    if (!shareLink?.id) return;
+    try {
+      await api.del(`/api/share/trade/${encodeURIComponent(shareLink.id)}`);
+      linkRef.current = null; linkPromiseRef.current = null; setShareLink(null); setConsented(false);
+      setMsg({ kind: 'ok', text: 'Public share link revoked — it no longer opens.' });
+    } catch (e) { setMsg({ kind: 'err', text: e.message || 'Could not revoke the link.' }); }
   }
 
   return (
@@ -287,7 +304,16 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
                 ))}
               </div>
               <textarea className="tsm-caption" readOnly value={caption} onFocus={(e) => e.target.select()} aria-label="Social media caption" />
-              <p className="tsm-note" style={{ marginTop: 8 }}>Posts include a public link that previews your 1200×900 P&amp;L card on X, Facebook, LinkedIn, WhatsApp, Telegram and Reddit. Instagram gets the image downloaded and caption copied, ready to attach.</p>
+              <label className="tsm-note" style={{ marginTop: 8, display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                <input type="checkbox" checked={consented} onChange={(e) => setConsented(e.target.checked)} />
+                <span>Create a <strong>public link</strong> for this card: anyone with the link can view it without signing in. You can revoke it below at any time. Instagram only downloads the image (no link).</span>
+              </label>
+              {shareLink && (
+                <p className="tsm-note">
+                  Public link: <a href={shareLink.url} target="_blank" rel="noreferrer">{shareLink.url}</a>{' '}
+                  <button type="button" className="tsm-btn" onClick={revokeLink}>Revoke link</button>
+                </p>
+              )}
             </div>
 
             {msg && (
