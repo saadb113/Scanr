@@ -3609,13 +3609,16 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
         const signalTimeframes = getStrategyTimeframes(strategy);
         addLog(userId, 'info', `Signal timeframes: ${signalTimeframes.join(', ')} | check every ${strategy.scanInterval || 30}s`);
 
-        // Guardrail: max trades per day (counted from PKT midnight)
+        // Guardrail: max trades per day. BOT-20: the ledger is the BotTrade collection —
+        // entries are written BEFORE any order (BOT-01/02), so pending/open/failed
+        // attempts count, not only closed trades (forex entries included). Daily limits
+        // reset at 00:00 Pakistan Standard Time (UTC+5): getPKTDayStart().
         const dayStart    = getPKTDayStart();
-        const tradesToday = await BotTrade.countDocuments({
+        let tradesToday = await BotTrade.countDocuments({
             userId, strategyId: bot.strategyId, openedAt: { $gte: dayStart },
         });
-        addLog(userId, 'info', `Trades today (PKT): ${tradesToday}/${maxTPD}`);
-        const tradesLimitReached = tradesToday >= maxTPD;
+        addLog(userId, 'info', `Trades today (PKT, resets 00:00 UTC+5): ${tradesToday}/${maxTPD}`);
+        let tradesLimitReached = tradesToday >= maxTPD;
         if (tradesLimitReached) {
             if (!bot.warnedTradesLimit) {
                 addLog(userId, 'warn', `Max trades reached: ${tradesToday}/${maxTPD} — new entries paused; managing open positions`);
@@ -3623,45 +3626,6 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
             }
         } else {
             bot.warnedTradesLimit = false;
-        }
-
-        // Guardrail: max drawdown for the current deployment run (closed trades).
-        const maxDrawdownLimit = Number(strategy.maxDrawdownLimit) || 0;
-        if (maxDrawdownLimit > 0) {
-            const runStartedAt = strategy.runStartedAt ? new Date(strategy.runStartedAt) : new Date(0);
-            const closedTrades = await BotTrade.find({
-                userId, strategyId: bot.strategyId, status: { $ne: 'open' },
-                closedAt: { $gte: runStartedAt },
-            }).sort({ closedAt: 1 }).select('pnl').lean();
-            let equity = 0;
-            let peak = 0;
-            let drawdown = 0;
-            for (const trade of closedTrades) {
-                equity += Number(trade.pnl) || 0;
-                if (equity > peak) peak = equity;
-                const dd = peak - equity;
-                if (dd > drawdown) drawdown = dd;
-            }
-            if (drawdown >= maxDrawdownLimit) {
-                addLog(userId, 'warn', `Max drawdown reached for this deployment: $${drawdown.toFixed(2)} / $${maxDrawdownLimit} — stopping bot`);
-                await stopBot(userId);
-                return;
-            }
-        }
-
-        // Guardrail: daily drawdown (checked every scan, even when max trades
-        // are reached, so open positions cannot keep a losing day running).
-        const dailyDrawdownLimit = Number(strategy.dailyDrawdownLimit) || 0;
-        if (dailyDrawdownLimit > 0) {
-            const closedToday = await BotTrade.find({
-                userId, strategyId: bot.strategyId, closedAt: { $gte: dayStart }, status: 'closed',
-            }).select('pnl').lean();
-            const todayPnl = closedToday.reduce((sum, trade) => sum + (Number(trade.pnl) || 0), 0);
-            if (todayPnl < 0 && Math.abs(todayPnl) >= dailyDrawdownLimit) {
-                addLog(userId, 'warn', `Daily drawdown reached: -$${Math.abs(todayPnl).toFixed(2)} / $${dailyDrawdownLimit} — stopping bot`);
-                await stopBot(userId);
-                return;
-            }
         }
 
         const strategyExchange = (strategy.venue === 'oanda' || strategy.assetClass === 'forex' || strategy.exchange === 'oanda')
@@ -3783,6 +3747,56 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
             );
         }
 
+        // BOT-20: drawdown guards include the UNREALISED PnL of this strategy's open
+        // positions (live position lookup above) — not only closed trades. Profitable
+        // open positions never offset a breach (Math.min(0, ...)).
+        // Daily limits reset at 00:00 Pakistan Standard Time (UTC+5) — getPKTDayStart().
+        const unrealisedPnl = liveStrategyPositions.reduce(
+            (sum, p) => sum + (Number(p.unrealisedPnl ?? p.unrealizedPnl) || 0), 0,
+        );
+        const openPnlForDrawdown = Math.min(0, unrealisedPnl);
+        const maxDrawdownLimit = Number(strategy.maxDrawdownLimit) || 0;
+        if (maxDrawdownLimit > 0) {
+            const runStartedAt = strategy.runStartedAt ? new Date(strategy.runStartedAt) : new Date(0);
+            const closedTrades = await BotTrade.find({
+                userId, strategyId: bot.strategyId, status: { $ne: 'open' },
+                closedAt: { $gte: runStartedAt },
+            }).sort({ closedAt: 1 }).select('pnl').lean();
+            let equity = 0;
+            let peak = 0;
+            let drawdown = 0;
+            for (const trade of closedTrades) {
+                equity += Number(trade.pnl) || 0;
+                if (equity > peak) peak = equity;
+                const dd = peak - equity;
+                if (dd > drawdown) drawdown = dd;
+            }
+            // Include the open loss: equity now = realised equity + open PnL.
+            const drawdownNow = Math.max(drawdown, peak - (equity + openPnlForDrawdown));
+            if (drawdownNow >= maxDrawdownLimit) {
+                addLog(userId, 'warn', `Max drawdown reached for this deployment: $${drawdownNow.toFixed(2)} / $${maxDrawdownLimit}${unrealisedPnl < 0 ? ` (incl. $${Math.abs(unrealisedPnl).toFixed(2)} open loss)` : ''} — stopping bot`);
+                await stopBot(userId);
+                return;
+            }
+        }
+
+        // Guardrail: daily drawdown = closed PnL today + unrealised PnL of open positions
+        // (checked every scan, even when max trades are reached).
+        const dailyDrawdownLimit = Number(strategy.dailyDrawdownLimit) || 0;
+        let dailyRealisedToday = 0;
+        if (dailyDrawdownLimit > 0) {
+            const closedToday = await BotTrade.find({
+                userId, strategyId: bot.strategyId, closedAt: { $gte: dayStart }, status: 'closed',
+            }).select('pnl').lean();
+            dailyRealisedToday = closedToday.reduce((sum, trade) => sum + (Number(trade.pnl) || 0), 0);
+            const todayPnl = dailyRealisedToday + unrealisedPnl;
+            if (todayPnl < 0 && Math.abs(todayPnl) >= dailyDrawdownLimit) {
+                addLog(userId, 'warn', `Daily drawdown reached: -$${Math.abs(todayPnl).toFixed(2)} (realised $${dailyRealisedToday.toFixed(2)}, open $${unrealisedPnl.toFixed(2)}) / $${dailyDrawdownLimit} — stopping bot`);
+                await stopBot(userId);
+                return;
+            }
+        }
+
         let foundSignals = 0;
 
         // Fresh, unconsumed external signals for this strategy. Expired or
@@ -3882,10 +3896,31 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                 // Concurrency guard: one position per symbol, and no new entries
                 // once the configured number of positions is open.
                 if (posApiError) continue;
-                if (tradesLimitReached) continue;
                 if (positionsOpen >= maxConcurrent) continue;
                 if (liveStrategySymbols.has(String(sym).toUpperCase())) {
                     addLog(userId, 'info', `${sym} already has an exchange position — skipping entry`);
+                    continue;
+                }
+
+                // BOT-20: re-evaluate the daily guards BEFORE EVERY entry. The trade count
+                // comes from the durable ledger (BotTrade rows are written before any order
+                // — BOT-01/02), so entries taken earlier in this same scan are already
+                // counted, and any unrealised loss on open positions counts toward the
+                // daily drawdown limit (dailyDrawdownLimit, reset 00:00 PKT / UTC+5).
+                tradesToday = await BotTrade.countDocuments({
+                    userId, strategyId: bot.strategyId, openedAt: { $gte: dayStart },
+                });
+                if (tradesToday >= maxTPD) {
+                    tradesLimitReached = true;
+                    if (!bot.warnedTradesLimit) {
+                        addLog(userId, 'warn', `Max trades reached: ${tradesToday}/${maxTPD} — new entries paused; managing open positions`);
+                        bot.warnedTradesLimit = true;
+                    }
+                    continue;
+                }
+                if (dailyDrawdownLimit > 0 && (dailyRealisedToday + unrealisedPnl) < 0
+                    && Math.abs(dailyRealisedToday + unrealisedPnl) >= dailyDrawdownLimit) {
+                    addLog(userId, 'warn', `Daily drawdown limit reached before ${sym} entry: -$${Math.abs(dailyRealisedToday + unrealisedPnl).toFixed(2)} / $${dailyDrawdownLimit} — entry skipped`);
                     continue;
                 }
 
