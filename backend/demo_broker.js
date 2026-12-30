@@ -18,6 +18,47 @@ const STARTING_BALANCE = 10000;
 const CURRENCY = 'USD';
 const PRICE_TTL_MS = 1500;
 
+// ── TERM-21: liquidation model (isolated margin per position) ──────────────
+// Each demo position is isolated: its margin (`margin` = notional / leverage)
+// is all the account can lose on it. Maintenance margin is
+//   crypto: 0.5% of notional at the mark price (Binance BTC tier-1 style)
+//   forex : 50% of the required margin (mirrors OANDA's 50% margin closeout)
+// Liquidation price solves  margin + uPnL(mark) = maintenance(mark):
+//   long : entry × (1 − 1/L) / (1 − mmr)
+//   short: entry × (1 + 1/L) / (1 + mmr)          (L = leverage, forex uses 1/marginRate)
+// When the live mark crosses that price the position is closed at the
+// liquidation price with 0.1% adverse slippage, recorded as closeReason
+// 'liquidation', and the loss is capped at the posted margin so equity never
+// goes materially below zero.
+const CRYPTO_MAINTENANCE_MARGIN_RATE = 0.005;
+const LIQUIDATION_SLIPPAGE_RATE = 0.001;
+
+function _maintenanceMarginRate(pos) {
+    if (pos?.assetClass === 'forex') {
+        const marginRate = Number(pos.marginRate);
+        const rate = Number.isFinite(marginRate) && marginRate > 0 ? marginRate : 0.02;
+        return Math.max(0.0005, rate * 0.5);
+    }
+    return CRYPTO_MAINTENANCE_MARGIN_RATE;
+}
+
+function _liquidationPrice(pos) {
+    const entry = Number(pos?.entryPrice) || 0;
+    if (!(entry > 0)) return 0;
+    const isLong = pos.side === 'Buy';
+    const leverage = Math.max(1, Number(pos.leverage) || 1);
+    const marginRate = Number(pos.marginRate);
+    // Inverse leverage: forex positions carry the exact margin rate; crypto 1/L.
+    const invLev = (pos.assetClass === 'forex' && Number.isFinite(marginRate) && marginRate > 0)
+        ? Math.min(1, marginRate)
+        : 1 / leverage;
+    const mmr = _maintenanceMarginRate(pos);
+    const liq = isLong
+        ? (entry * (1 - invLev)) / (1 - mmr)
+        : (entry * (1 + invLev)) / (1 + mmr);
+    return Number.isFinite(liq) && liq > 0 ? liq : 0;
+}
+
 const _priceCache = new Map();
 const _locks = new Map();
 
@@ -208,7 +249,7 @@ function _positionView(pos, mark) {
         marginUsed: margin,
         stopLoss: Number(pos.sl) || 0,
         takeProfit: Number(pos.tp) || 0,
-        liquidationPrice: 0,
+        liquidationPrice: _liquidationPrice(pos),
         openedAt: pos.openedAt,
         source: pos.source || 'terminal',
         strategyId: pos.strategyId || '',
@@ -242,10 +283,29 @@ async function _processUnlocked(userId) {
         } else if (pos.tp > 0 && (pos.side === 'Buy' ? mark >= pos.tp : mark <= pos.tp)) {
             exitPrice = pos.tp; reason = 'tp';
         }
+        if (!reason) {
+            // TERM-21: maintenance-margin liquidation. A protective SL between the
+            // mark and the liquidation price above already wins; otherwise the
+            // position is closed at the liquidation price with adverse slippage.
+            const liq = _liquidationPrice(pos);
+            const through = liq > 0 && (pos.side === 'Buy' ? mark <= liq : mark >= liq);
+            if (through) {
+                exitPrice = pos.side === 'Buy'
+                    ? liq * (1 - LIQUIDATION_SLIPPAGE_RATE)
+                    : liq * (1 + LIQUIDATION_SLIPPAGE_RATE);
+                reason = 'liquidation';
+            }
+        }
         if (!reason) continue;
         const removed = await DemoPosition.findOneAndDelete({ _id: pos._id });
         if (!removed) continue;
-        const pnl = _unrealized(removed, exitPrice);
+        let pnl = _unrealized(removed, exitPrice);
+        if (reason === 'liquidation') {
+            // Isolated margin: the loss on a liquidated position is capped at its
+            // posted margin, so a gap through liquidation cannot drive equity negative.
+            const postedMargin = Math.max(0, Number(removed.margin) || 0);
+            if (postedMargin > 0) pnl = Math.max(pnl, -postedMargin);
+        }
         const tradeId = await _nextId(userId, 'DTR');
         await DemoTrade.create({
             userId, tradeId, orderId: removed.orderId || '',
@@ -259,6 +319,17 @@ async function _processUnlocked(userId) {
         });
         balanceDelta += pnl;
         openPositions = openPositions.filter((p) => String(p._id) !== String(pos._id));
+        if (reason === 'liquidation') {
+            // TERM-21: tell the user their demo position was liquidated.
+            try {
+                require('./notifications').notifyTrade(userId, {
+                    title: `Liquidated: ${removed.symbol} ${removed.side === 'Buy' ? 'LONG' : 'SHORT'} (demo)`,
+                    body: `Maintenance margin reached. Closed at ${exitPrice.toFixed(exitPrice < 10 ? 5 : 2)} · ${removed.leverage || 1}× · PnL ${pnl.toFixed(2)} USD`,
+                    link: '/terminal',
+                    data: { symbol: removed.symbol, side: removed.side, entryPrice: removed.entryPrice, exitPrice, pnl, leverage: removed.leverage || 1, event: 'demo_liquidation', venue: 'demo' },
+                }).catch(() => {});
+            } catch (_) { /* notification failure must never block the close */ }
+        }
     }
 
     // 2) Pending limit orders that the live price has crossed.
@@ -291,8 +362,11 @@ async function _processUnlocked(userId) {
         prices.set(priceKey(order.assetClass, order.symbol), mark);
     }
 
-    if (balanceDelta !== 0) await DemoAccount.updateOne({ userId }, { $inc: { balance: balanceDelta } });
-    const freshAccount = balanceDelta !== 0 ? await DemoAccount.findOne({ userId }).lean() : account;
+    // TERM-21: the account balance can never be driven below zero by a close.
+    const balanceBefore = Number(account.balance) || 0;
+    const appliedDelta = (balanceDelta < 0 && balanceBefore + balanceDelta < 0) ? -balanceBefore : balanceDelta;
+    if (appliedDelta !== 0) await DemoAccount.updateOne({ userId }, { $inc: { balance: appliedDelta } });
+    const freshAccount = appliedDelta !== 0 ? await DemoAccount.findOne({ userId }).lean() : account;
     const openOrders = await DemoOrder.find({ userId, status: 'open', source: { $ne: 'gridbot' } }).sort({ createdAt: 1 }).lean();
     return { account: freshAccount, positions: openPositions, orders: openOrders, prices };
 }
@@ -868,5 +942,9 @@ module.exports = {
     findBotPositionByClientId,
     processActiveAccounts,
     startEngine,
-    _internal: { _priceCache, _processUnlocked, priceKey },
+    _internal: {
+        _priceCache, _processUnlocked, priceKey,
+        liquidationPrice: _liquidationPrice, maintenanceMarginRate: _maintenanceMarginRate,
+        CRYPTO_MAINTENANCE_MARGIN_RATE, LIQUIDATION_SLIPPAGE_RATE,
+    },
 };

@@ -994,7 +994,7 @@ const DemoTradeSchema = new mongoose.Schema({
     fee:                { type: Number, default: 0 },
     leverage:           { type: Number, default: 1 },
     quoteToAccountRate: { type: Number, default: 1 },
-    closeReason:        { type: String, default: 'manual' }, // manual | sl | tp | limit
+    closeReason:        { type: String, default: 'manual' }, // manual | sl | tp | limit | liquidation
     source:             { type: String, default: 'terminal' },
     strategyId:         { type: String, default: '' },
     botTradeId:         { type: String, default: '' },
