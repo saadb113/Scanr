@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d, d5e5784, fcf8fa7, 9d854b2, cbbf222, 78af5bd, ff6dd93, 3419567, f98a96a, 954d9ac, 3882010, 90b50b0.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d, d5e5784, fcf8fa7, 9d854b2, cbbf222, 78af5bd, ff6dd93, 3419567, f98a96a, 954d9ac, 3882010, 90b50b0, 8d2d3fc.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 62 DONE, 493 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 63 DONE, 492 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -118,7 +118,7 @@ SYS-21 | DONE | commit d5e5784 | backend/test/frontend-client-contract.test.js (
 SYS-22 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Deployment drift and undocumented kill switches
 SYS-23 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Coming-soon Vercel/Neon backend defects
 SYS-24 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Coming-soon legacy backend and split subscriber stores
-SYS-25 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Pricing endpoint validation
+SYS-25 | DONE | commit 8d2d3fc | backend/test/pricing-settings.test.js | New utils/pricingSettings shared by admin save and public pricing endpoint. POST /api/admin/settings now validates the effective offer against currently stored values before saving: original must be a finite number > 0; a non-blank discounted price must be > 0 and strictly lower than the original (clear 400 messages otherwise); blank discounted = no discount; discount label must be plain text (no HTML/control chars), whitespace-collapsed, max 60 chars. GET /api/settings/pricing uses resolvePricing which never exposes an invalid legacy discount and sanitizes legacy labels. Admin Settings page already previews the offer. Tests cover valid/no-discount/patch cases, rejected combos, label rules, legacy invalid rows and route wiring. | Pricing endpoint validation
 SYS-26 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Contact form: no admin notification, weak spam defence, unpaginated admin list
 SYS-27 | BLOCKED | - | partial: dead Autopilot handlers after the 410 Gone routes and the retired Autopilot/Agent terminal UI are deleted (commit 9d854b2); route contract test guards against dead calls returning. STILL PENDING: docs/FEATURE_GUIDE.md refresh, prototype/3D assets in frontend/public (~33MB) relocation, stale design references grep/removal. | Stale references, dead handlers, prototype assets in production
 SYS-28 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Admin seeding accepts weak env password, no forced rotation
