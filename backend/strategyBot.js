@@ -1919,6 +1919,89 @@ function resolveProtection(side, price, atr, actions, signal = null, qty = null)
     return { sl, tp };
 }
 
+// BOT-18: validate the protection plan BEFORE the entry order is sent. Rejects
+// invalid settings (stop % outside 0–100, ATR unavailable, non-finite/negative
+// levels, SL/TP on the wrong side of the entry price) and, for leveraged entries
+// (crypto leverage > 1 or margin-traded forex), a missing stop-loss unless the
+// strategy explicitly opts out with `allowNoStop: true` on the Enter Position block.
+function assertProtectionPlan({ side, price, atr = 0, actions = [], signal = null, qty = null, leverage = 1, venue = 'crypto' }) {
+    const isBuy = String(side).toLowerCase() === 'buy';
+    const entryBlock = getEntryBlock(actions);
+    const p = entryBlock?.type === 'ENTER_POSITION' ? (entryBlock.params || {}) : {};
+    if (entryBlock?.type === 'ENTER_POSITION') {
+        const usesPercentStop = p.stopMode === 'percent' || p.sizeType === 'risk_pct';
+        if (usesPercentStop && p.slPct !== undefined && p.slPct !== null && p.slPct !== '') {
+            const slPct = Number(p.slPct);
+            if (!Number.isFinite(slPct) || slPct <= 0 || slPct >= 100) {
+                throw new Error(`Stop-loss ${p.slPct}% is invalid: it must be greater than 0% and below 100% of the entry price. Entry rejected.`);
+            }
+        }
+        if (p.stopMode === 'atr') {
+            if (!(Number(atr) > 0)) throw new Error('ATR is unavailable on this candle, so the ATR stop-loss cannot be placed. Entry rejected — use a percentage stop or try again.');
+            const mult = Number(p.atrMult);
+            if (p.atrMult !== undefined && p.atrMult !== null && p.atrMult !== '' && (!Number.isFinite(mult) || mult <= 0)) {
+                throw new Error('ATR stop-loss multiplier must be a positive number. Entry rejected.');
+            }
+        }
+        if (p.tpMode === 'atr') {
+            if (!(Number(atr) > 0)) throw new Error('ATR is unavailable on this candle, so the ATR take-profit cannot be placed. Entry rejected.');
+            const tpMult = Number(p.tpAtrMult);
+            if (p.tpAtrMult !== undefined && p.tpAtrMult !== null && p.tpAtrMult !== '' && (!Number.isFinite(tpMult) || tpMult <= 0)) {
+                throw new Error('ATR take-profit multiplier must be a positive number. Entry rejected.');
+            }
+        }
+        if (p.tpMode === 'rr') {
+            const rr = Number(p.tpRr);
+            if (p.tpRr !== undefined && p.tpRr !== null && p.tpRr !== '' && (!Number.isFinite(rr) || rr <= 0)) {
+                throw new Error('Risk:reward ratio must be a positive number. Entry rejected.');
+            }
+        }
+    }
+    const { sl, tp } = resolveProtection(side, price, atr, actions, signal, qty);
+    const check = (label, level, wantBelow) => {
+        if (level == null) return;
+        const n = Number(level);
+        if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} price ${level} is invalid (must be a positive number). Entry rejected.`);
+        if (wantBelow ? !(n < price) : !(n > price)) {
+            throw new Error(`${label} (${n}) is on the wrong side of the entry price (${price}). Entry rejected.`);
+        }
+    };
+    check('Stop-loss', sl, isBuy);
+    check('Take-profit', tp, !isBuy);
+    const leveraged = venue === 'forex' || (Number(leverage) || 1) > 1;
+    if (sl == null && leveraged && p.allowNoStop !== true) {
+        const how = venue === 'forex' ? 'Forex entries are margin-traded' : `Leveraged entries (${Number(leverage) || 1}x)`;
+        throw new Error(`${how} and require a stop-loss. Add a stop-loss, or explicitly enable "Allow entry without a stop-loss" on the Enter Position block. Entry rejected.`);
+    }
+    return { sl, tp };
+}
+
+// Forex (OANDA live + demo) counterpart: same validation on the forexMath plan.
+function assertForexProtectionPlan({ entryBlock, atr = 0, protection, side, entryPrice }) {
+    const p = entryBlock?.params || {};
+    const isBuy = String(side).toLowerCase() === 'buy';
+    if (p.stopMode === 'atr' && !(Number(atr) > 0)) throw new Error('ATR is unavailable on this candle, so the ATR stop-loss cannot be placed. Entry rejected.');
+    if (p.tpMode === 'atr' && !(Number(atr) > 0)) throw new Error('ATR is unavailable on this candle, so the ATR take-profit cannot be placed. Entry rejected.');
+    if ((p.stopMode === 'percent' || p.sizeType === 'risk_pct') && p.slPct !== undefined && p.slPct !== null && p.slPct !== '') {
+        const slPct = Number(p.slPct);
+        if (!Number.isFinite(slPct) || slPct <= 0 || slPct >= 100) {
+            throw new Error(`Stop-loss ${p.slPct}% is invalid: it must be greater than 0% and below 100% of the entry price. Entry rejected.`);
+        }
+    }
+    const sl = protection?.sl;
+    const tp = protection?.tp;
+    if (sl != null && !(Number.isFinite(Number(sl)) && Number(sl) > 0 && (isBuy ? Number(sl) < entryPrice : Number(sl) > entryPrice))) {
+        throw new Error('Stop-loss is invalid or on the wrong side of the entry price. Entry rejected.');
+    }
+    if (tp != null && !(Number.isFinite(Number(tp)) && Number(tp) > 0 && (isBuy ? Number(tp) > entryPrice : Number(tp) < entryPrice))) {
+        throw new Error('Take-profit is invalid or on the wrong side of the entry price. Entry rejected.');
+    }
+    if (sl == null && p.allowNoStop !== true) {
+        throw new Error('Forex entries are margin-traded and require a stop-loss. Add a stop-loss, or explicitly enable "Allow entry without a stop-loss" on the Enter Position block. Entry rejected.');
+    }
+    return { sl, tp };
+}
+
 // Position-size maths, kept pure for tests. `fixed_usdt` spends a fixed
 // notional; `pct_capital` spends a percentage of the supplied balance.
 function calculateQuantity(sizeBlock, price, balance = null) {
@@ -2158,7 +2241,8 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         );
     }
 
-    const { sl, tp } = resolveProtection(side, price, atr, actions, signal, qty);
+    // BOT-18: validate the protection plan BEFORE any order (or leverage change) is sent.
+    const { sl, tp } = assertProtectionPlan({ side, price, atr, actions, signal, qty, leverage, venue: 'crypto' });
     const slBlock = getSLBlock(actions);
     const tpBlock = getTPBlock(actions);
     const dual = await binancePositionMode(store);
@@ -2282,6 +2366,13 @@ async function placeOandaOrder(userId, symbol, side, price, atr, actions, store,
         && sizing.marginRequired > account.marginAvailable + 0.01) {
         throw new Error(`Insufficient OANDA margin: needs ${sizing.marginRequired.toFixed(2)} ${currency}, ${account.marginAvailable.toFixed(2)} ${currency} available.`);
     }
+    // BOT-18: validate the protection plan on the signal price BEFORE the market
+    // order (rejects invalid stop %/ATR settings and a missing stop on margin-traded forex).
+    const preProtection = forexMath.resolveForexProtection({
+        side, price, atr, entryBlock, units: sizing.units, quoteToAccountRate: quoteRate,
+    });
+    assertForexProtectionPlan({ entryBlock, atr, protection: preProtection, side, entryPrice: price });
+
     // BOT-32: send the market order WITHOUT attached protection first, then
     // anchor SL/TP distances to the price the order actually filled at.
     // stopLossOnFill/takeProfitOnFill computed from the stale signal price put
@@ -2372,6 +2463,8 @@ async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, 
         const protection = forexMath.resolveForexProtection({
             side, price: refPrice, atr, entryBlock, units: sizing.units, quoteToAccountRate: quoteRate,
         });
+        // BOT-18: margin-traded forex needs a valid stop before the demo position is opened.
+        assertForexProtectionPlan({ entryBlock, atr, protection, side, entryPrice: refPrice });
         const opened = await demoBroker.openBotPosition(userId, {
             symbol, assetClass: 'forex', side, qty: sizing.units, price: refPrice, leverage: 1,
             sl: protection.sl, tp: protection.tp, strategyId: store.strategyId || '',
@@ -2401,7 +2494,8 @@ async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, 
             `Demo order size is too small (qty ${qty}, min ${filters.minQty}, min notional ${filters.minNotional} USDT).`
         );
     }
-    const { sl, tp } = resolveProtection(side, price, atr, actions, signal, qty);
+    // BOT-18: validate the protection plan BEFORE any order is sent.
+    const { sl, tp } = assertProtectionPlan({ side, price, atr, actions, signal, qty, leverage, venue: 'crypto' });
     const livePrice = await demoBroker.getPrice('crypto', symbol).catch(() => price);
     const fillRef = livePrice > 0 ? livePrice : price;
     const slBlock = getSLBlock(actions);
@@ -2469,8 +2563,10 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
         throw new Error('Calculated order quantity is zero. Increase position size or check the current price.');
     }
 
+    // BOT-18: validate the protection plan BEFORE any order (or leverage change) is sent.
+    const { sl, tp } = assertProtectionPlan({ side, price, atr, actions, signal, qty, leverage, venue: 'crypto' });
+
     await setBybitLeverage(store, symbol, leverage);
-    const { sl, tp } = resolveProtection(side, price, atr, actions, signal, qty);
 
     const orderParams = {
         category: 'linear', symbol, side, orderType: 'Market',
@@ -4517,6 +4613,7 @@ module.exports = {
         placeOandaOrder, placeOrder, countClosedBarsSince,
         entryClientOrderId, lookupEntryOrderByClientId, reconcilePendingEntryTrade, reconcilePendingEntries,
         closeBinanceOwnQuantity, placeBinanceProtection, closeExternalPosition,
+        assertProtectionPlan, assertForexProtectionPlan, placeDemoOrder,
     },
 };
 
