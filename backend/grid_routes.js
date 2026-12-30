@@ -20,8 +20,13 @@ const BEHAVIORS = new Set(['convert_quote', 'convert_base', 'cancel']);
 function parseSpotConfig(body = {}) {
     const rawSymbol = String(body.symbol || '').trim().toUpperCase();
     if (!SPOT_SYMBOL_RE.test(rawSymbol)) throw new Error('Choose a valid Binance spot pair (e.g. SOLUSDT).');
-    const demoTarget = String(body.exchangeAccount || '').trim().toLowerCase() === 'demo:paper' || body.accountKind === 'demo';
-    const { venue } = normalizeAccount('binance', 'binance:mainnet');
+    const rawAcct = String(body.exchangeAccount || '').trim().toLowerCase();
+    if (rawAcct && rawAcct !== 'demo:paper' && rawAcct !== 'demo' && rawAcct !== 'binance:mainnet') {
+        throw new Error(`Account "${body.exchangeAccount}" is not a valid Binance Spot account for this bot.`);
+    }
+    if (!rawAcct && body.accountKind !== 'demo') throw new Error('Choose an execution account (Binance Spot live or Scanr Demo paper).');
+    const demoTarget = rawAcct === 'demo:paper' || rawAcct === 'demo' || body.accountKind === 'demo';
+    const venue = 'binance';
     const exchangeAccount = demoTarget ? 'demo:paper' : 'binance:mainnet';
     const lowerPrice = num(body.lowerPrice, 0);
     const upperPrice = num(body.upperPrice, 0);
@@ -64,8 +69,9 @@ function parseConfig(body = {}) {
     if (body.spotGrid === true || body.spotGrid === 'true') return parseSpotConfig(body);
     const rawSymbol = String(body.symbol || '').trim().toUpperCase();
     if (!SYMBOL_RE.test(rawSymbol)) throw new Error('Choose a valid symbol (e.g. BTCUSDT or EUR_USD).');
-    const { venue, exchangeAccount } = normalizeAccount(body.venue, 'binance:mainnet');
-    const direction = ['long', 'short', 'neutral'].includes(body.direction) ? body.direction : 'neutral';
+    const { venue, exchangeAccount } = normalizeAccount(body.venue, body.exchangeAccount, { defaultVenue: 'binance' });
+    if (!['long', 'short', 'neutral'].includes(body.direction)) throw new Error('Choose a grid direction: long, short or neutral.');
+    const direction = body.direction;
     const gridMode = body.gridMode === 'geometric' ? 'geometric' : 'arithmetic';
     const lowerPrice = num(body.lowerPrice, 0);
     const upperPrice = num(body.upperPrice, 0);
@@ -379,14 +385,13 @@ router.post('/', async (req, res) => {
         try { cfg = await applyForexDefaults(cfg); }
         catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
     }
-    // No live exchange connection for this market? Paper-trade on the Scanr Demo account
-    // (when one exists) instead of failing with "Connect OANDA" / "Connect Binance".
+    // Never silently trade paper money when live was chosen. A live request without
+    // a connected live account fails with a clear message; Scanr Demo is an explicit choice.
     if ((cfg.venue === 'oanda' && cfg.exchangeAccount === 'oanda:live') || (cfg.venue === 'binance' && cfg.exchangeAccount === 'binance:mainnet')) {
         const liveAccount = cfg.venue === 'oanda' ? 'oanda:live' : 'binance:mainnet';
         const liveStore = await strategyBot.getExecutionStore(req.session.userId, cfg.venue, liveAccount).catch(() => null);
         if (!liveStore || liveStore.demo) {
-            const hasDemo = await DemoAccount.exists({ userId: req.session.userId }).catch(() => null);
-            if (hasDemo) cfg.exchangeAccount = 'demo:paper';
+            return res.status(400).json({ ok: false, error: `Connect ${cfg.venue === 'oanda' ? 'OANDA Live' : 'Binance'} in Settings → Integrations, or choose Scanr Demo (paper) as the account to paper-trade this bot.` });
         }
     }
     let bot = null;
@@ -443,9 +448,9 @@ router.post('/:id/start', async (req, res) => {
         res.json(bot.spotGrid ? await spotGrid.startBot(req.session.userId, req.params.id) : await gridBot.startBot(req.session.userId, req.params.id));
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
+// Kill switches (pause / stop / close-all / delete) are never licence-gated.
 router.post('/:id/pause', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'Grid Bot'))) return;
     try {
         const bot = await findOwned(req, res); if (!bot) return;
         res.json(bot.spotGrid ? await spotGrid.pauseBot(req.session.userId, req.params.id) : await gridBot.pauseBot(req.session.userId, req.params.id));
@@ -461,7 +466,6 @@ router.post('/:id/resume', async (req, res) => {
 });
 router.post('/:id/stop', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'Grid Bot'))) return;
     try {
         const bot = await findOwned(req, res); if (!bot) return;
         if (bot.spotGrid) return res.json(await spotGrid.stopBot(req.session.userId, req.params.id, { closePosition: req.body?.closePosition === true }));
@@ -470,7 +474,6 @@ router.post('/:id/stop', async (req, res) => {
 });
 router.post('/:id/close-all', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'Grid Bot'))) return;
     try {
         const bot = await findOwned(req, res); if (!bot) return;
         if (bot.spotGrid) return res.json(await spotGrid.stopBot(req.session.userId, req.params.id, { closePosition: true }));
@@ -479,7 +482,6 @@ router.post('/:id/close-all', async (req, res) => {
 });
 router.delete('/:id', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'Grid Bot'))) return;
     try {
         const bot = await findOwned(req, res); if (!bot) return;
         res.json(bot.spotGrid ? await spotGrid.deleteBot(req.session.userId, req.params.id) : await gridBot.deleteBot(req.session.userId, req.params.id));

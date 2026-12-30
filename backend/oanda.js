@@ -150,7 +150,11 @@ function normalizeOandaInstrument(raw, existing = null) {
         tickSize: 10 ** -precision,
         lotStep,
         minSize: Number(raw?.minimumTradeSize) > 0 ? Number(raw.minimumTradeSize) : 1,
-        contractSize: 100000,
+        // Preserve the real contract size from the existing/seed instrument record
+        // (XAU=100, XAG=5000, FX pair=100000) instead of overwriting it on every sync.
+        contractSize: Number(existing?.contractSize) > 0
+            ? Number(existing.contractSize)
+            : (baseC === 'XAU' ? 100 : baseC === 'XAG' ? 5000 : 100000),
         maxLeverage: Math.max(1, Math.round(1 / marginRate)),
         marginRate,
         spreadPips: existing?.spreadPips != null ? Number(existing.spreadPips) : null,
@@ -487,17 +491,26 @@ function formatPrice(value, instrument) {
     return Number(value).toFixed(Math.max(0, Math.min(10, decimals)));
 }
 
-async function placeOrder(store, { symbol, side, type = 'MARKET', units, price = null, sl = null, tp = null, instrument = null }) {
-    const signed = (Number(side) < 0 || /sell|short/i.test(String(side)) ? -1 : 1) * Math.abs(Number(units) || 0);
+async function placeOrder(store, { symbol, side, type = 'MARKET', units, price = null, sl = null, tp = null, instrument = null, reduceOnly = false }) {
+    // Fail closed on unknown side/type: never coerce a typo into a BUY or MARKET order.
+    const rawSide = String(side == null ? '' : side).trim().toLowerCase();
+    const dir = rawSide === 'buy' || rawSide === 'long' ? 1 : rawSide === 'sell' || rawSide === 'short' ? -1 : 0;
+    if (!dir) throw new Error(`Unknown OANDA order side "${side}" — expected buy or sell.`);
+    const signed = dir * Math.abs(Number(units) || 0);
     if (!(Math.abs(signed) > 0)) throw new Error('OANDA order units must be greater than zero.');
-    const rawType = String(type).toUpperCase();
-    const orderType = rawType === 'LIMIT' ? 'LIMIT' : rawType === 'STOP' ? 'STOP' : 'MARKET';
+    const rawType = String(type == null ? '' : type).trim().toUpperCase();
+    if (rawType !== 'MARKET' && rawType !== 'LIMIT' && rawType !== 'STOP') {
+        throw new Error(`Unknown OANDA order type "${type}" — expected MARKET, LIMIT or STOP.`);
+    }
+    const orderType = rawType;
     const order = {
         type: orderType,
         instrument: symbol,
         units: String(signed),
         timeInForce: orderType === 'MARKET' ? 'FOK' : 'GTC',
-        positionFill: 'DEFAULT',
+        // REDUCE_ONLY exits can only close an existing opposite position; they can
+        // never open a new position or flip an existing one.
+        positionFill: reduceOnly ? 'REDUCE_ONLY' : 'DEFAULT',
     };
     if (orderType === 'LIMIT' || orderType === 'STOP') {
         if (!(Number(price) > 0)) throw new Error(orderType === 'STOP' ? 'Stop price is required.' : 'Limit price is required.');

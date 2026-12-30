@@ -823,6 +823,7 @@ module.exports = {
     setIO, setBrokerFactory, setTriggerCandlesFetcher, setTriggerEvaluator, evaluateEntryTrigger,
     startEngine, stopEngine, resumeActiveBots,
     startBot, pauseBot, resumeBot, stopBot, closeDealNow, deleteBot, pollBot, pollAll, openDeal, addLog, assertNoConflict,
+    withBotLock: withDcaLock,
     takeProfitPrice, stopLossPrice, weightedAverage, recalcDeal,
     __test: {
         computeSafetyPlan, previewDca, averageEntry: weightedAverage, takeProfitPrice, stopLossPrice, recalcDeal,

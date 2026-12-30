@@ -16,7 +16,7 @@ const {
     User, License, AppSettings,
     Settings, Watchlist, FilterVis, PosSettings,
     Drawings, KimiSettings, KimiCache, BybitStore, BinanceStore,
-    AgentSettings, AgentSession, AgentTrade, AgentState,
+    AgentSettings, AgentSession, AgentTrade, AgentState, AutopilotState,
     FundedChallenge, ChallengeTrade, Contact,
     Strategy, BotTrade, PriceAlert, AiProvider, CopilotUsage,
     OandaStore, DemoAccount, DemoPosition, DemoOrder, DemoTrade,
@@ -3243,8 +3243,19 @@ connectDB()
         // can disable them with DISABLE_TRADING_JOBS=1 while keeping the rest
         // of the app (scanner, terminal, backtesting, strategy builder) live.
         if (process.env.DISABLE_TRADING_JOBS !== '1') {
-            await autopilot.resumeOnBoot();
-            await dayAgent.resumeOnBoot();
+            // Legacy Bybit Autopilot and the AI day agent are retired: their exchange
+            // APIs and UIs no longer exist. Never resume them on boot — clear any stale
+            // running flag left in the database so a restart can never revive them.
+            try {
+                const [apRetired, agentRetired] = await Promise.all([
+                    AutopilotState.updateMany({ running: true }, { $set: { running: false } }),
+                    AgentState.updateMany({ running: true }, { $set: { running: false, status: 'stopped' } }),
+                ]);
+                const retired = (apRetired.modifiedCount || 0) + (agentRetired.modifiedCount || 0);
+                if (retired > 0) console.log(`[legacy-bots] Retired ${retired} stale Bybit Autopilot / day-agent session(s); they will not trade.`);
+            } catch (e) {
+                console.error('[legacy-bots] Could not clear retired session state:', e.message);
+            }
             await strategyBot.resumeActiveBots();
             // Dedicated DCA & Grid bot engines (fill-event driven, own 5s polling loop).
             await dcaBot.resumeActiveBots();

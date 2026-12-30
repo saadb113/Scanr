@@ -531,13 +531,13 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
   const dcaPrev = useMemo(() => dcaPreview(dca, dcaPrice), [dca, dcaPrice]);
   const dcaCapitalMultiple = n(dca.baseOrderSize) > 0 ? dcaPrev.totalCapital / n(dca.baseOrderSize) : 0;
   const dcaDemoAccount = accounts.find((a) => a.id === 'demo:paper') || null;
-  // Same rule for both markets: a connected live account wins; otherwise an existing
-  // Scanr Demo account paper-trades the bot (crypto on Binance-style, forex on OANDA-style).
-  const dcaExecAccount = dca.venue === 'oanda'
-    ? (connections.oanda ? { id: 'oanda:live', kind: 'live', label: 'OANDA Live' } : (connections.demo && dcaDemoAccount ? dcaDemoAccount : null))
-    : (connections.binance
-      ? (accounts.find((a) => a.id === 'binance:mainnet') || { id: 'binance:mainnet', kind: 'live', label: 'Binance Live' })
-      : (connections.demo && dcaDemoAccount ? dcaDemoAccount : null));
+  // Paper-testing is always the default when a Scanr Demo account exists; live is
+  // only chosen deliberately (never auto-selected just because live keys are saved).
+  const dcaExecAccount = (connections.demo && dcaDemoAccount)
+    ? dcaDemoAccount
+    : (dca.venue === 'oanda'
+      ? (connections.oanda ? { id: 'oanda:live', kind: 'live', label: 'OANDA Live' } : null)
+      : (connections.binance ? (accounts.find((a) => a.id === 'binance:mainnet') || { id: 'binance:mainnet', kind: 'live', label: 'Binance Live' }) : null));
   const gridPrev = useMemo(() => gridPreviewCalc(grid, gridPrice), [grid, gridPrice]);
   const gridVenueConnected = grid.venue === 'oanda' ? connections.oanda : connections.binance;
   const gridRangeInvalid = !(n(grid.lowerPrice) > 0) || !(n(grid.upperPrice) > n(grid.lowerPrice));

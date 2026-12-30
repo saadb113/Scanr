@@ -95,26 +95,41 @@ test('Broker helpers normalise sides and terminal order states', () => {
 });
 
 test('DCA route config parsing validates and clamps fields', () => {
-    const cfg = dcaRoutes.parseConfig({ symbol: 'btcusdt', direction: 'long', baseOrderSize: 100, safetyOrderSize: 50, maxSafetyOrders: 99, priceDeviationPct: 5, takeProfitPct: 2, cooldownAfterCloseMinutes: -5 });
+    const binance = { venue: 'binance', exchangeAccount: 'binance:mainnet', direction: 'long' };
+    const cfg = dcaRoutes.parseConfig({ ...binance, symbol: 'btcusdt', baseOrderSize: 100, safetyOrderSize: 50, maxSafetyOrders: 99, priceDeviationPct: 5, takeProfitPct: 2, cooldownAfterCloseMinutes: -5 });
     assert.equal(cfg.symbol, 'BTCUSDT');
     assert.equal(cfg.venue, 'binance');
     assert.equal(cfg.exchangeAccount, 'binance:mainnet');
     assert.equal(cfg.maxSafetyOrders, 20);
     assert.equal(cfg.cooldownAfterCloseMinutes, 0);
-    assert.throws(() => dcaRoutes.parseConfig({ symbol: 'BTCUSDT', baseOrderSize: 0, takeProfitPct: 2 }), /Base order size/);
-    assert.throws(() => dcaRoutes.parseConfig({ symbol: 'BTCUSDT', baseOrderSize: 10, maxSafetyOrders: 3, safetyOrderSize: 0, priceDeviationPct: 2, takeProfitPct: 2 }), /safety order size/);
-    const fx = dcaRoutes.parseConfig({ symbol: 'EUR_USD', venue: 'oanda', baseOrderSize: 1000, safetyOrderSize: 100, priceDeviationPct: 1, takeProfitPct: 0.5 });
+    assert.throws(() => dcaRoutes.parseConfig({ ...binance, symbol: 'BTCUSDT', baseOrderSize: 0, takeProfitPct: 2 }), /Base order size/);
+    assert.throws(() => dcaRoutes.parseConfig({ ...binance, symbol: 'BTCUSDT', baseOrderSize: 10, maxSafetyOrders: 3, safetyOrderSize: 0, priceDeviationPct: 2, takeProfitPct: 2 }), /safety order size/);
+    const fx = dcaRoutes.parseConfig({ symbol: 'EUR_USD', venue: 'oanda', exchangeAccount: 'oanda:live', direction: 'long', baseOrderSize: 1000, safetyOrderSize: 100, priceDeviationPct: 1, takeProfitPct: 0.5 });
     assert.equal(fx.venue, 'oanda');
     assert.equal(fx.exchangeAccount, 'oanda:live');
+    // Fail closed on missing / unknown / cross-venue account, venue or direction [DCA-19, BOT-47]
+    assert.throws(() => dcaRoutes.parseConfig({ symbol: 'BTCUSDT', direction: 'long', baseOrderSize: 100, takeProfitPct: 2 }), /valid venue|execution account/i);
+    assert.throws(() => dcaRoutes.parseConfig({ symbol: 'BTCUSDT', venue: 'binance', exchangeAccount: 'binance:testnet', direction: 'long', baseOrderSize: 100, takeProfitPct: 2 }), /not a valid Binance account/i);
+    assert.throws(() => dcaRoutes.parseConfig({ symbol: 'BTCUSDT', venue: 'binance', exchangeAccount: 'oanda:live', direction: 'long', baseOrderSize: 100, takeProfitPct: 2 }), /not a valid Binance account/i);
+    assert.throws(() => dcaRoutes.parseConfig({ symbol: 'BTCUSDT', venue: 'kraken', exchangeAccount: 'binance:mainnet', direction: 'long', baseOrderSize: 100, takeProfitPct: 2 }), /valid venue/i);
+    assert.throws(() => dcaRoutes.parseConfig({ symbol: 'BTCUSDT', venue: 'binance', exchangeAccount: 'binance:mainnet', direction: 'sideways', baseOrderSize: 100, takeProfitPct: 2 }), /direction/i);
+    // [DCA-13] Extreme-but-individually-accepted values that produce zero/negative ladder prices are rejected.
+    assert.throws(() => dcaRoutes.parseConfig({ ...binance, symbol: 'BTCUSDT', baseOrderSize: 100, safetyOrderSize: 10, maxSafetyOrders: 5, priceDeviationPct: 90, priceDeviationScale: 20, takeProfitPct: 2 }), /zero or negative/i);
+    assert.throws(() => dcaRoutes.parseConfig({ ...binance, direction: 'short', symbol: 'BTCUSDT', baseOrderSize: 100, safetyOrderSize: 10, priceDeviationPct: 1, takeProfitPct: 500 }), /Take profit %/i);
 });
 
 test('Grid route config parsing validates ranges and modes', () => {
-    const cfg = gridRoutes.parseConfig({ symbol: 'ETHUSDT', lowerPrice: 90, upperPrice: 110, gridCount: 500, investmentAmount: 500, gridMode: 'geometric', direction: 'short', leverage: 500 });
+    const binance = { venue: 'binance', exchangeAccount: 'binance:mainnet', direction: 'neutral' };
+    const cfg = gridRoutes.parseConfig({ ...binance, symbol: 'ETHUSDT', lowerPrice: 90, upperPrice: 110, gridCount: 500, investmentAmount: 500, gridMode: 'geometric', direction: 'short', leverage: 500 });
     assert.equal(cfg.gridCount, 200);
     assert.equal(cfg.gridMode, 'geometric');
     assert.equal(cfg.direction, 'short');
     assert.equal(cfg.leverage, 125);
     assert.equal(cfg.venue, 'binance');
-    assert.throws(() => gridRoutes.parseConfig({ symbol: 'ETHUSDT', lowerPrice: 110, upperPrice: 90, gridCount: 10, investmentAmount: 100 }), /invalid/i);
-    assert.throws(() => gridRoutes.parseConfig({ symbol: 'ETHUSDT', lowerPrice: 90, upperPrice: 110, gridCount: 10, investmentAmount: 0 }), /Investment/);
+    assert.throws(() => gridRoutes.parseConfig({ ...binance, symbol: 'ETHUSDT', lowerPrice: 110, upperPrice: 90, gridCount: 10, investmentAmount: 100 }), /invalid/i);
+    assert.throws(() => gridRoutes.parseConfig({ ...binance, symbol: 'ETHUSDT', lowerPrice: 90, upperPrice: 110, gridCount: 10, investmentAmount: 0 }), /Investment/);
+    // Fail closed: no implicit live account or guessed direction [BOT-47, DCA-19]
+    assert.throws(() => gridRoutes.parseConfig({ symbol: 'ETHUSDT', lowerPrice: 90, upperPrice: 110, gridCount: 10, investmentAmount: 100, direction: 'neutral' }), /execution account/i);
+    assert.throws(() => gridRoutes.parseConfig({ venue: 'binance', exchangeAccount: 'demo2', symbol: 'ETHUSDT', lowerPrice: 90, upperPrice: 110, gridCount: 10, investmentAmount: 100, direction: 'neutral' }), /not a valid Binance account/i);
+    assert.throws(() => gridRoutes.parseConfig({ ...binance, symbol: 'ETHUSDT', lowerPrice: 90, upperPrice: 110, gridCount: 10, investmentAmount: 100, direction: 'diagonal' }), /direction/i);
 });

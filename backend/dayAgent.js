@@ -683,21 +683,14 @@ function getStatus(userId) {
     return agent.getStatus();
 }
 
+// Retired: the AI day agent used the removed Bybit API. Boot never restarts it;
+// stale running flags are cleared instead of trading.
 async function resumeOnBoot() {
     try {
-        const states = await AgentState.find({ running: true }).lean();
-        for (const state of states) {
-            if (!state?.userId) continue;
-            if (state.date !== todayPST()) continue;
-            const settings = await AgentSettings.findOne({ userId: state.userId }).lean() || {};
-            const nowMins  = pstMinutes();
-            const endMins  = timeToMins(settings.endTime || '18:00');
-            if (nowMins >= endMins) continue;
-            console.log(`[Agent] Resuming session for user ${state.userId}…`);
-            await startAgent(state.userId);
-        }
+        const res = await AgentState.updateMany({ running: true }, { $set: { running: false, status: 'stopped' } });
+        if (res?.modifiedCount) console.log(`[Agent] Retired ${res.modifiedCount} stale session(s); the day agent is disabled.`);
     } catch (e) {
-        console.error('[Agent] Resume error:', e.message);
+        console.error('[Agent] Boot cleanup error:', e.message);
     }
 }
 

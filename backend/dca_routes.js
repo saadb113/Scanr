@@ -3,7 +3,7 @@
 const express = require('express');
 const router = express.Router();
 const dcaBot = require('./dcaBot');
-const { DcaBot, DcaDeal, BotLog, CustomIndicator, DemoAccount } = require('./models');
+const { DcaBot, DcaDeal, BotLog, CustomIndicator } = require('./models');
 const strategyBot = require('./strategyBot');
 const { normalizeEntryTriggerConfig, customIndicatorIdsFromConditions } = require('./utils/dcaTrigger');
 const { requireProAccess, num, clamp, isObjectId, normalizeAccount } = require('./botRouteUtils');
@@ -15,7 +15,8 @@ function parseConfig(body = {}) {
     const rawSymbol = String(body.symbol || '').trim().toUpperCase();
     if (!SYMBOL_RE.test(rawSymbol)) throw new Error('Choose a valid symbol (e.g. BTCUSDT or EUR_USD).');
     const { venue, exchangeAccount } = normalizeAccount(body.venue, body.exchangeAccount);
-    const direction = body.direction === 'short' ? 'short' : 'long';
+    if (body.direction !== 'long' && body.direction !== 'short') throw new Error('Choose a direction: long or short.');
+    const direction = body.direction;
     const cfg = {
         name: String(body.name || '').trim().slice(0, 80) || `${rawSymbol} DCA`,
         venue, exchangeAccount, symbol: rawSymbol, direction,
@@ -43,6 +44,16 @@ function parseConfig(body = {}) {
     if (body.maxActiveDeals !== undefined && body.maxActiveDeals !== null && body.maxActiveDeals !== '' && Number(body.maxActiveDeals) !== 1) throw new Error('DCA bots support one active deal at a time (max active deals must be 1).');
     if (venue === 'oanda' && !/^[A-Z]{3}_[A-Z]{3}$/.test(rawSymbol)) throw new Error('OANDA symbols look like EUR_USD.');
     if (venue === 'oanda' && !/_USD$/.test(rawSymbol)) throw new Error('OANDA bots support USD-quoted pairs like EUR_USD, GBP_USD or XAU_USD.');
+    // Cross-field ladder validation [DCA-13]: every computed safety trigger,
+    // take-profit and stop-loss must be a positive price. The maths is linear in
+    // the base price, so validating at a unit price (100) is exact for any price.
+    const plan = dcaBot.__test.previewDca(cfg, 100);
+    for (const s of plan.safetyOrders) {
+        if (!(s.triggerPrice > 0)) throw new Error(`Price deviation and scale push safety order ${s.level} to a zero or negative price. Lower the deviation/scale or the number of safety orders.`);
+        if (!(s.size > 0)) throw new Error(`Safety order ${s.level} size is zero.`);
+    }
+    if (!(plan.takeProfitAtBase > 0) || !(plan.takeProfitIfAllFilled > 0)) throw new Error('Take profit % is too large for this direction — it would set a zero or negative take-profit price.');
+    if (cfg.stopLossPct > 0 && (!(plan.stopLossAtBase > 0) || !(plan.stopLossIfAllFilled > 0))) throw new Error('Stop loss % is too large for this direction — it would set a zero or negative stop price.');
     return cfg;
 }
 
@@ -71,15 +82,14 @@ router.post('/', async (req, res) => {
     try { cfg = parseConfig(req.body); await assertCustomIndicators(req.session.userId, cfg); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
     let bot = null;
     try {
-        // No live exchange connection for this market? Paper-trade the DCA bot on the
-        // user's Scanr Demo account (when one exists) instead of failing with
-        // "Connect Binance" / "Connect OANDA" — same rule for crypto and forex.
+        // Never silently trade paper money when live was chosen (or live money when
+        // paper was chosen). A live request without a connected live account fails
+        // with a clear message; the UI offers Scanr Demo as an explicit choice.
         const liveAccount = cfg.venue === 'oanda' ? 'oanda:live' : 'binance:mainnet';
         if (cfg.exchangeAccount === liveAccount) {
             const liveStore = await strategyBot.getExecutionStore(req.session.userId, cfg.venue, liveAccount).catch(() => null);
             if (!liveStore || liveStore.demo) {
-                const hasDemo = await DemoAccount.exists({ userId: req.session.userId }).catch(() => null);
-                if (hasDemo) cfg.exchangeAccount = 'demo:paper';
+                return res.status(400).json({ ok: false, error: `Connect ${cfg.venue === 'oanda' ? 'OANDA Live' : 'Binance'} in Settings → Integrations, or choose Scanr Demo (paper) as the account to paper-trade this bot.` });
             }
         }
         await dcaBot.assertNoConflict(req.session.userId, cfg.symbol, cfg.venue, cfg.exchangeAccount);
@@ -106,19 +116,35 @@ router.put('/:id', async (req, res) => {
         const existing = await DcaBot.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!existing) return notFound(res);
         if (existing.status !== 'stopped') return res.status(400).json({ ok: false, error: 'Stop the bot before changing its settings.' });
+        // A stopped bot may still own an active deal with resting exchange orders.
+        // Those must be reconciled with the config that opened them, so while a deal
+        // is live only cosmetic fields (name) may change; close the deal first.
+        const activeDeal = await DcaDeal.exists({ dcaBotId: String(existing._id), status: 'active' });
+        if (activeDeal) {
+            const editable = ['name'];
+            const touchesConfig = Object.keys(req.body || {}).some((k) => !editable.includes(k));
+            if (touchesConfig) return res.status(409).json({ ok: false, error: 'This bot still has an active deal with resting orders. Close the deal before changing its trading settings (only the name can be edited now).' });
+        }
         let cfg;
         try { cfg = parseConfig({ ...existing, ...req.body }); await assertCustomIndicators(req.session.userId, cfg); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         try { await dcaBot.assertNoConflict(req.session.userId, cfg.symbol, cfg.venue, cfg.exchangeAccount, existing._id); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
-        // A changed trigger must start from a fresh baseline: the market may
-        // already match the new condition when the bot is next started.
-        await DcaBot.updateOne({ _id: existing._id }, { $set: { ...cfg, triggerState: null } });
-        res.json({ ok: true, bot: await DcaBot.findById(existing._id).lean() });
-    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+        // Editing and polling must not interleave. The engine exposes its per-bot lock.
+        const result = await dcaBot.withBotLock(String(existing._id), async () => {
+            const fresh = await DcaBot.findOne({ _id: existing._id, userId: req.session.userId }).lean();
+            if (!fresh) throw new Error('Bot not found.');
+            if (fresh.status !== 'stopped') throw new Error('Stop the bot before changing its settings.');
+            // A changed trigger must start from a fresh baseline: the market may
+            // already match the new condition when the bot is next started.
+            await DcaBot.updateOne({ _id: fresh._id }, { $set: { ...cfg, triggerState: null } });
+            return DcaBot.findById(fresh._id).lean();
+        });
+        res.json({ ok: true, bot: result });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
+// Kill switches (pause / stop / close-deal / delete) are never licence-gated.
 router.post('/:id/pause', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'DCA Bot'))) return;
     try { res.json(await dcaBot.pauseBot(req.session.userId, req.params.id)); } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 router.post('/:id/resume', async (req, res) => {
@@ -128,17 +154,14 @@ router.post('/:id/resume', async (req, res) => {
 });
 router.post('/:id/stop', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'DCA Bot'))) return;
     try { res.json(await dcaBot.stopBot(req.session.userId, req.params.id)); } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 router.post('/:id/close-deal', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'DCA Bot'))) return;
     try { res.json(await dcaBot.closeDealNow(req.session.userId, req.params.id)); } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 router.delete('/:id', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
-    if (!(await requireProAccess(req, res, 'DCA Bot'))) return;
     try { res.json(await dcaBot.deleteBot(req.session.userId, req.params.id)); } catch (e) { res.status(/not found/i.test(e.message) ? 404 : 400).json({ ok: false, error: e.message }); }
 });
 

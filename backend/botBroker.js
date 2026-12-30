@@ -21,13 +21,41 @@ const { DemoAccount, DemoOrder } = require('./models');
 
 const TERMINAL_ORDER_STATES = new Set(['FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH']);
 
+// Fail closed: an unknown side must never silently become a BUY.
 function normalizeSide(side) {
-    return /sell|short/i.test(String(side || '')) ? 'sell' : 'buy';
+    const s = String(side == null ? '' : side).trim().toLowerCase();
+    if (s === 'buy' || s === 'long') return 'buy';
+    if (s === 'sell' || s === 'short') return 'sell';
+    throw new Error(`Unknown order side "${side}" — expected buy or sell.`);
 }
 
 function isTerminalStatus(status) {
     return TERMINAL_ORDER_STATES.has(String(status || '').toUpperCase());
 }
+
+// Per-wallet async mutex for the Scanr Demo paper brokers. Every public broker
+// call that reads or mutates a paper wallet runs through this lock, so concurrent
+// bots, polls and cancel/fill calls serialize instead of overwriting each other.
+const walletLocks = new Map();
+function withWalletLock(key, fn) {
+    const k = String(key);
+    const prev = walletLocks.get(k) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    walletLocks.set(k, tail);
+    tail.finally(() => { if (walletLocks.get(k) === tail) walletLocks.delete(k); });
+    return run;
+}
+function lockBrokerMethods(api, lockKey, names) {
+    const wrapped = { ...api };
+    for (const name of names) {
+        if (typeof api[name] !== 'function') continue;
+        wrapped[name] = (...args) => withWalletLock(lockKey, () => api[name](...args));
+    }
+    return wrapped;
+}
+const DEMO_LEVERAGE_LOCKED = ['getBalance', 'getAvailableBalance', 'getQuoteBalance', 'getBaseBalance', 'getPosition', 'setLeverage', 'placeMarket', 'placeLimit', 'placeStopMarket', 'getOrder', 'cancelOrder', 'getOpenOrders'];
+const DEMO_SPOT_LOCKED = ['getSpotBalances', 'getBalance', 'getQuoteBalance', 'getBaseBalance', 'placeMarket', 'placeLimit', 'getOrder', 'cancelOrder', 'getOpenOrders'];
 
 function normalizeOrderStatus(status) {
     const s = String(status || '').toUpperCase();
@@ -163,23 +191,24 @@ function makeBinanceBroker(store) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const trigger = binanceApi.roundToTick(stopPrice, filters.tickSize);
+            // Position-scoped stop: always sized to the bot's own quantity. Never
+            // `closePosition=true`, which would flatten unrelated/manual positions.
+            const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
+            if (!(Number(qty) > 0)) throw new Error('Stop-loss quantity is required and must be above the exchange lot size.');
             const dual = await dualMode();
             const params = {
                 symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'STOP_MARKET',
-                stopPrice: trigger, workingType: 'MARK_PRICE',
+                stopPrice: trigger, workingType: 'MARK_PRICE', quantity: qty,
             };
             if (dual) {
-                // Hedge mode: closePosition is one-way only; close the matching side with a sized reduce-only stop.
-                const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
-                if (!(Number(qty) > 0)) throw new Error('Stop-loss quantity is too small after exchange lot-size rounding.');
+                // Hedge mode: positionSide selects the leg to close. Binance rejects
+                // reduceOnly in hedge mode; positionSide + the opposite side is already reduce-only.
                 params.positionSide = s === 'buy' ? 'SHORT' : 'LONG';
-                params.quantity = qty;
-                params.reduceOnly = 'true';
             } else {
-                params.closePosition = 'true';
+                params.reduceOnly = 'true';
             }
             const order = await signed('POST', '/fapi/v1/order', params);
-            return { orderId: String(order.orderId || ''), status: normalizeOrderStatus(order.status || 'NEW'), stopPrice: Number(trigger), side: s, type: 'STOP_MARKET' };
+            return { orderId: String(order.orderId || ''), status: normalizeOrderStatus(order.status || 'NEW'), stopPrice: Number(trigger), origQty: Number(order.origQty) || Number(qty), side: s, type: 'STOP_MARKET', reduceOnly: true };
         },
         async getOrder(symbol, orderId) {
             const order = await signed('GET', '/fapi/v1/order', { symbol, orderId });
@@ -329,19 +358,33 @@ function makeOandaBroker(store) {
     const instrumentCache = new Map();
     const instrumentFor = async (symbol) => {
         if (!instrumentCache.has(symbol)) {
+            let found = null;
             try {
+                // getRawInstruments returns the raw array of instrument objects.
                 const raw = await oanda.getRawInstruments(store);
-                const found = (raw?.instruments || []).find((i) => i.name === symbol) || null;
-                instrumentCache.set(symbol, found);
-            } catch (_) { instrumentCache.set(symbol, null); }
+                const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.instruments) ? raw.instruments : []);
+                found = list.find((i) => String(i?.name || '').toUpperCase() === String(symbol || '').toUpperCase()) || null;
+            } catch (_) { found = null; }
+            instrumentCache.set(symbol, found);
         }
         return instrumentCache.get(symbol);
     };
-    // Bot engines already size orders in base-currency units (quote size ÷ price),
-    // which is exactly how OANDA orders are denominated. Round to whole units.
+    // Bot engines size orders in base-currency units (quote size ÷ price), which is
+    // exactly how OANDA orders are denominated. Round DOWN to the instrument's own
+    // tradeUnitsPrecision step (whole units for EUR_USD, fractional for metals/crypto)
+    // and reject anything below minimumTradeSize — never round 1.6 units up to 2.
     const unitsFor = async (symbol, quantity) => {
-        const units = Math.round(Number(quantity) || 0);
-        if (!(units > 0)) throw new Error(`Order size for ${symbol} is below OANDA's minimum of 1 unit.`);
+        const raw = await instrumentFor(symbol);
+        const rawPrecision = Number(raw?.tradeUnitsPrecision);
+        const precision = Number.isInteger(rawPrecision) && rawPrecision >= 0 && rawPrecision <= 4 ? rawPrecision : 0;
+        const step = 10 ** -precision;
+        const minSize = Number(raw?.minimumTradeSize) > 0 ? Number(raw.minimumTradeSize) : Math.max(step, 1);
+        const q = Number(quantity) || 0;
+        if (!Number.isFinite(q) || !(q > 0)) throw new Error(`Order size for ${symbol} must be greater than zero.`);
+        let units = Math.floor((q + 1e-9) / step) * step;
+        units = Number(units.toFixed(precision));
+        if (!(units > 0)) throw new Error(`Order size ${q} ${symbol} rounds down to zero at this instrument's precision.`);
+        if (units + 1e-12 < minSize) throw new Error(`Order size ${units} is below OANDA's minimum trade size of ${minSize} for ${symbol}.`);
         return units;
     };
     const mapOrder = (row) => ({
@@ -391,22 +434,23 @@ function makeOandaBroker(store) {
             }
             return { size, side: size > 0 ? 'long' : size < 0 ? 'short' : 'flat', entryPrice: entry, unrealizedPnl: pnl };
         },
-        async placeMarket({ symbol, side, quantity }) {
+        async placeMarket({ symbol, side, quantity, reduceOnly = false }) {
             const s = normalizeSide(side);
             const units = await unitsFor(symbol, Number(quantity));
-            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'MARKET', units, instrument: await instrumentFor(symbol) });
-            return { orderId: String(res.orderId || res.tradeId || ''), status: normalizeOrderStatus(res.status || 'FILLED'), avgPrice: Number(res.price) || 0, executedQty: Number(res.units) || units, commission: Math.abs(Number(res.commission) || 0), side: s, type: 'MARKET' };
+            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'MARKET', units, instrument: await instrumentFor(symbol), reduceOnly: !!reduceOnly });
+            return { orderId: String(res.orderId || res.tradeId || ''), status: normalizeOrderStatus(res.status || 'FILLED'), avgPrice: Number(res.price) || 0, executedQty: Number(res.units) || units, commission: Math.abs(Number(res.commission) || 0), side: s, type: 'MARKET', reduceOnly: !!reduceOnly };
         },
-        async placeLimit({ symbol, side, price, quantity }) {
+        async placeLimit({ symbol, side, price, quantity, reduceOnly = false }) {
             const s = normalizeSide(side);
             const units = await unitsFor(symbol, Number(quantity));
-            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'LIMIT', units, price, instrument: await instrumentFor(symbol) });
-            return { orderId: String(res.orderId || ''), status: normalizeOrderStatus(res.status || 'PENDING'), price: Number(res.price) || Number(price), origQty: Number(res.units) || units, executedQty: 0, avgPrice: 0, side: s, type: 'LIMIT' };
+            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'LIMIT', units, price, instrument: await instrumentFor(symbol), reduceOnly: !!reduceOnly });
+            return { orderId: String(res.orderId || ''), status: normalizeOrderStatus(res.status || 'PENDING'), price: Number(res.price) || Number(price), origQty: Number(res.units) || units, executedQty: 0, avgPrice: 0, side: s, type: 'LIMIT', reduceOnly: !!reduceOnly };
         },
         async placeStopMarket({ symbol, side, stopPrice, quantity }) {
             const s = normalizeSide(side);
             const units = await unitsFor(symbol, Number(quantity));
-            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'STOP', units, price: stopPrice, instrument: await instrumentFor(symbol) });
+            // A bot stop is always an exit: REDUCE_ONLY means it can never open or flip a position.
+            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'STOP', units, price: stopPrice, instrument: await instrumentFor(symbol), reduceOnly: true });
             return { orderId: String(res.orderId || ''), status: normalizeOrderStatus(res.status || 'PENDING'), stopPrice: Number(stopPrice), price: Number(stopPrice), origQty: Number(res.units) || units, executedQty: 0, avgPrice: 0, side: s, type: 'STOP', reduceOnly: true };
         },
         async getOrder(symbol, orderId) {
@@ -511,12 +555,15 @@ function makeDemoSpotBroker(userId) {
         } else {
             w.lockedAssets[base] = clean(Math.max(0, (Number(w.lockedAssets[base]) || 0) - qty)); w.quote = clean(w.quote + px * qty * (1 - DEMO_SPOT_FEE));
         }
+        // Mark the order filled first; if that write fails the wallet is untouched and
+        // the still-open order can be settled on the next poll (exactly once).
+        const flipped = await DemoOrder.updateOne({ userId: uid, orderId: order.orderId, status: 'open' }, { $set: { status: 'filled', avgPrice: px } });
+        if (!flipped.modifiedCount) { order.status = 'filled'; order.avgPrice = px; return order; }
         await saveWallet(w);
-        await DemoOrder.updateOne({ userId: uid, orderId: order.orderId }, { $set: { status: 'filled', avgPrice: px } });
         order.status = 'filled'; order.avgPrice = px;
         return order;
     }
-    return {
+    const api = {
         venue: 'binance', spot: true, paper: true,
         async getPrice(symbol) { return spotPrice(symbol); },
         async getFilters(symbol) { return binanceApi.getExchangeFilters(symbol, false, 'spot'); },
@@ -540,9 +587,11 @@ function makeDemoSpotBroker(userId) {
                 if ((Number(w.assets[base]) || 0) + 1e-9 < qty) throw new Error(`Insufficient Scanr Demo ${base} balance.`);
                 w.assets[base] = clean((Number(w.assets[base]) || 0) - qty); w.quote = clean(w.quote + qty * fill * (1 - DEMO_SPOT_FEE));
             }
-            await saveWallet(w);
             const orderId = `DSP-${await nextSeq()}-${Math.random().toString(36).slice(2, 6)}`;
+            // Persist the executed order BEFORE moving the paper wallet, so a DB
+            // failure cannot leave funds moved with no order record.
             await DemoOrder.create({ userId: uid, orderId, symbol: sym, assetClass: 'crypto', market: 'spot', side: s === 'buy' ? 'Buy' : 'Sell', orderType: 'Market', price: fill, qty, leverage: 1, status: 'filled', source: 'gridbot', avgPrice: fill });
+            await saveWallet(w);
             return { orderId, status: 'FILLED', avgPrice: fill, price: fill, origQty: qty, executedQty: qty, commission: 0, side: s, type: 'MARKET' };
         },
         async placeLimit({ symbol, side, price, quantity }) {
@@ -559,9 +608,9 @@ function makeDemoSpotBroker(userId) {
                 if ((Number(w.assets[base]) || 0) + 1e-9 < qty) throw new Error(`Insufficient Scanr Demo ${base} balance for this sell order.`);
                 w.assets[base] = clean(w.assets[base] - qty); w.lockedAssets[base] = clean((Number(w.lockedAssets[base]) || 0) + qty);
             }
-            await saveWallet(w);
             const orderId = `DSL-${await nextSeq()}-${Math.random().toString(36).slice(2, 6)}`;
             await DemoOrder.create({ userId: uid, orderId, symbol: sym, assetClass: 'crypto', market: 'spot', side: s === 'buy' ? 'Buy' : 'Sell', orderType: 'Limit', price: px, qty, leverage: 1, status: 'open', source: 'gridbot' });
+            await saveWallet(w);
             return { orderId, status: 'NEW', price: px, origQty: qty, executedQty: 0, avgPrice: 0, side: s, type: 'LIMIT' };
         },
         async getOrder(symbol, orderId) {
@@ -577,8 +626,10 @@ function makeDemoSpotBroker(userId) {
             const w = await loadWallet(); const { base } = splitSpotSymbol(order.symbol); const qty = Number(order.qty) || 0; const px = Number(order.price) || 0;
             if (String(order.side).toLowerCase() === 'buy') { w.lockedQuote = clean(Math.max(0, w.lockedQuote - px * qty)); w.quote = clean(w.quote + px * qty); }
             else { w.lockedAssets[base] = clean(Math.max(0, (Number(w.lockedAssets[base]) || 0) - qty)); w.assets[base] = clean((Number(w.assets[base]) || 0) + qty); }
+            // Only the call that actually flips open→canceled touches the wallet.
+            const flipped = await DemoOrder.updateOne({ userId: uid, orderId: order.orderId, status: 'open' }, { $set: { status: 'canceled' } });
+            if (!flipped.modifiedCount) return { ok: false, alreadyTerminal: true, orderId: String(orderId) };
             await saveWallet(w);
-            await DemoOrder.updateOne({ userId: uid, orderId: order.orderId }, { $set: { status: 'canceled' } });
             return { ok: true, orderId: String(orderId) };
         },
         async getOpenOrders(symbol) {
@@ -586,6 +637,7 @@ function makeDemoSpotBroker(userId) {
             return rows.map(mapOrder);
         },
     };
+    return lockBrokerMethods(api, `spot:${uid}`, DEMO_SPOT_LOCKED);
 }
 
 // ── Scanr Demo: paper futures broker for DCA bots ────────────────────────────
@@ -745,7 +797,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
         applyFill(w, order, fillPrice, qty, feeRate);
         return true;
     }
-    return {
+    const api = {
         venue: fxPaper ? 'oanda' : 'binance', paper: true, assetClass: fxPaper ? 'forex' : 'crypto', currency: unit,
         async getPrice(symbol) { return markPrice(symbol); },
         async getFilters(symbol) { return getFilters(symbol); },
@@ -779,8 +831,11 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             const leverage = orderLeverage(w);
             if (reduceOnly) {
                 const pos = w.positions[sym];
-                if (!pos || !(Math.abs(Number(pos.qty)) > 0)) throw new Error(`No open Scanr Demo position for ${sym}.`);
-                qty = Math.min(qty, Math.abs(Number(pos.qty)));
+                const posQty = Number(pos?.qty) || 0;
+                if (!(Math.abs(posQty) > 0)) throw new Error(`No open Scanr Demo position for ${sym} to reduce.`);
+                const closesPosition = (s === 'sell' && posQty > 0) || (s === 'buy' && posQty < 0);
+                if (!closesPosition) throw new Error(`Reduce-only ${s} for ${sym} would increase or flip the Scanr Demo position — rejected.`);
+                qty = Math.min(qty, Math.abs(posQty));
             } else {
                 const required = (qty * mark) / leverage;
                 const free = availableMargin(w);
@@ -801,7 +856,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             const sym = String(symbol || '').toUpperCase();
             const s = normalizeSide(side);
             const filters = await getFilters(sym);
-            const qty = Number(binanceApi.roundDownToStep(Number(quantity) || 0, filters.stepSize));
+            let qty = Number(binanceApi.roundDownToStep(Number(quantity) || 0, filters.stepSize));
             const px = Number(binanceApi.roundToTick(Number(price) || 0, filters.tickSize));
             if (!(qty > 0) || !(px > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
             const w = await loadWallet();
@@ -810,6 +865,14 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
                 const required = (qty * px) / leverage;
                 const free = availableMargin(w);
                 if (required > free + 0.01) throw new Error(`Insufficient Scanr Demo balance: the ${s} order at ${px} needs ${required.toFixed(2)} ${unit} margin, ${Math.max(0, free).toFixed(2)} ${unit} is available.`);
+            } else {
+                // A reduce-only exit must already have an opposite position to close,
+                // and may never exceed it — otherwise it could open or flip a position.
+                const posQty = Number(w.positions[sym]?.qty) || 0;
+                if (!(Math.abs(posQty) > 0)) throw new Error(`No open Scanr Demo position for ${sym} to reduce.`);
+                const closesPosition = (s === 'sell' && posQty > 0) || (s === 'buy' && posQty < 0);
+                if (!closesPosition) throw new Error(`Reduce-only ${s} order for ${sym} would increase or flip the Scanr Demo position — rejected.`);
+                qty = Math.min(qty, Math.abs(posQty));
             }
             const order = {
                 orderId: nextOrderId(w), symbol: sym, side: s, type: 'limit', price: px, stopPrice: 0, qty,
@@ -824,10 +887,15 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             const sym = String(symbol || '').toUpperCase();
             const s = normalizeSide(side);
             const filters = await getFilters(sym);
-            const qty = Number(binanceApi.roundDownToStep(Number(quantity) || 0, filters.stepSize));
+            let qty = Number(binanceApi.roundDownToStep(Number(quantity) || 0, filters.stepSize));
             const sp = Number(binanceApi.roundToTick(Number(stopPrice) || 0, filters.tickSize));
             if (!(qty > 0) || !(sp > 0)) throw new Error('Stop order price / quantity is too small after exchange rounding.');
             const w = await loadWallet();
+            const posQty = Number(w.positions[sym]?.qty) || 0;
+            if (!(Math.abs(posQty) > 0)) throw new Error(`No open Scanr Demo position for ${sym} to protect with a stop.`);
+            const closesPosition = (s === 'sell' && posQty > 0) || (s === 'buy' && posQty < 0);
+            if (!closesPosition) throw new Error(`Stop ${s} for ${sym} would increase or flip the Scanr Demo position — rejected.`);
+            qty = Math.min(qty, Math.abs(posQty));
             const order = {
                 orderId: nextOrderId(w), symbol: sym, side: s, type: 'stop', price: sp, stopPrice: sp, qty,
                 leverage: orderLeverage(w), reduceOnly: true, status: 'NEW',
@@ -863,6 +931,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             return w.orders.filter((o) => o.status === 'NEW' && (!sym || o.symbol === sym)).map(mapOrder);
         },
     };
+    return lockBrokerMethods(api, `lev:${walletField}:${uid}`, DEMO_LEVERAGE_LOCKED);
 }
 
 // Backwards-compatible wrappers: crypto futures paper wallet / forex paper wallet.

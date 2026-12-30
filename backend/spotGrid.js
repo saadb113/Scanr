@@ -33,6 +33,18 @@ const brokerLib = require('./botBroker');
 let _io = null;
 let brokerOverride = null;
 const activeBots = new Set();
+// Per-bot async mutex: poll, start, pause, resume, stop and delete for the same
+// spot grid are serialized so a poll can never place orders after a stop/pause.
+const spotLocks = new Map();
+function withSpotLock(botId, fn) {
+    const key = String(botId || '');
+    const prev = spotLocks.get(key) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    spotLocks.set(key, tail);
+    tail.finally(() => { if (spotLocks.get(key) === tail) spotLocks.delete(key); });
+    return run;
+}
 
 function setIO(io) { _io = io; }
 function setBrokerFactory(fn) { brokerOverride = fn || null; }
@@ -709,7 +721,10 @@ async function maybeTrailSpot(bot, broker, filters, price, nowMs) {
 }
 
 // ── polling ──────────────────────────────────────────────────────────────────
-async function pollBot(bot, nowMs = Date.now()) {
+function pollBot(bot, nowMs = Date.now()) {
+    return withSpotLock(bot?._id, () => pollBotUnlocked(bot, nowMs));
+}
+async function pollBotUnlocked(bot, nowMs = Date.now()) {
     if (!bot || bot.status === 'stopped') return { ok: true, skipped: true };
     if (bot.status === 'paused') { await saveBot(bot, { lastPollAt: new Date(nowMs) }); return { ok: true, paused: true }; }
     let broker;
@@ -813,10 +828,11 @@ async function pollBot(bot, nowMs = Date.now()) {
 }
 
 // ── user actions ─────────────────────────────────────────────────────────────
-async function startBot(userId, botId) {
+function startBot(userId, botId) { return withSpotLock(botId, () => startBotUnlocked(userId, botId)); }
+async function startBotUnlocked(userId, botId) {
     const bot = await GridBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('Grid bot not found.');
-    if (bot.status === 'running' || bot.status === 'paused') throw new Error('This grid bot is already active. Stop it before starting a new run.');
+    if (bot.status !== 'stopped') throw new Error('This grid bot is already active. Stop it before starting a new run.');
     await assertNoConflict(userId, bot.symbol, bot.exchangeAccount || 'binance:mainnet', bot._id);
     const broker = await resolveBroker(bot);
     const filters = await broker.getFilters(bot.symbol);
@@ -826,6 +842,10 @@ async function startBot(userId, botId) {
     bot.lowerPrice = tickRound(bot.lowerPrice, filters); bot.upperPrice = tickRound(bot.upperPrice, filters);
     if (bot.takeProfitEnabled) bot.takeProfitPrice = tickRound(bot.takeProfitPrice, filters);
     if (bot.stopLossEnabled) bot.stopLossPrice = tickRound(bot.stopLossPrice, filters);
+    // Atomic stopped → starting claim: two concurrent starts can never both pass.
+    // Any failure below resets the claim to stopped.
+    const claim = await GridBot.findOneAndUpdate({ _id: bot._id, userId, status: 'stopped' }, { $set: { status: 'starting' } }, { new: true }).lean();
+    if (!claim) throw new Error('This grid bot is already active. Stop it before starting a new run.');
     const now = new Date();
     const patch = {
         status: 'running', startedAt: now, stoppedAt: null, closedAt: null, closeReason: '', lastError: '', initialPrice: price,
@@ -851,7 +871,8 @@ async function startBot(userId, botId) {
     return { ok: true, bot: await GridBot.findById(bot._id).lean(), levels: await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 }).lean() };
 }
 
-async function pauseBot(userId, botId) {
+function pauseBot(userId, botId) { return withSpotLock(botId, () => pauseBotUnlocked(userId, botId)); }
+async function pauseBotUnlocked(userId, botId) {
     const bot = await GridBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('Grid bot not found.');
     if (bot.status === 'stopped') throw new Error('Bot is stopped.');
@@ -864,7 +885,8 @@ async function pauseBot(userId, botId) {
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }
 
-async function resumeBot(userId, botId) {
+function resumeBot(userId, botId) { return withSpotLock(botId, () => resumeBotUnlocked(userId, botId)); }
+async function resumeBotUnlocked(userId, botId) {
     const bot = await GridBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('Grid bot not found.');
     if (bot.status !== 'paused') throw new Error('Bot is not paused.');
@@ -879,7 +901,8 @@ async function resumeBot(userId, botId) {
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }
 
-async function stopBot(userId, botId, { closePosition = false } = {}) {
+function stopBot(userId, botId, opts = {}) { return withSpotLock(botId, () => stopBotUnlocked(userId, botId, opts)); }
+async function stopBotUnlocked(userId, botId, { closePosition = false } = {}) {
     const bot = await GridBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('Grid bot not found.');
     if (bot.status === 'stopped') { return { ok: true, bot: await GridBot.findById(bot._id).lean() }; }
@@ -893,7 +916,8 @@ async function stopBot(userId, botId, { closePosition = false } = {}) {
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }
 
-async function deleteBot(userId, botId) {
+function deleteBot(userId, botId) { return withSpotLock(botId, () => deleteBotUnlocked(userId, botId)); }
+async function deleteBotUnlocked(userId, botId) {
     const bot = await GridBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('Grid bot not found.');
     if (bot.status !== 'stopped') throw new Error('Stop the bot before deleting it.');

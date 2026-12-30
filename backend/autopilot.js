@@ -401,18 +401,14 @@ async function getStatus(userId) {
     return doc || { running: false };
 }
 
-// Called once on server boot: resume any active session persisted in DB
+// Retired: Bybit Autopilot is no longer available. Boot never restarts a session;
+// any stale running flag is cleared so a restart can never place/modify an order.
 async function resumeOnBoot() {
     try {
-        const docs = await AutopilotState.find({ running: true }).lean();
-        for (const doc of docs) {
-            if (doc?.position && doc.userId) {
-                console.log(`[Autopilot] Resuming session for ${doc.position.sym} (user ${doc.userId})…`);
-                await apStart(doc.userId, doc.position);
-            }
-        }
+        const res = await AutopilotState.updateMany({ running: true }, { $set: { running: false } });
+        if (res?.modifiedCount) console.log(`[Autopilot] Retired ${res.modifiedCount} stale session(s); Autopilot is disabled.`);
     } catch (e) {
-        console.error('[Autopilot] Boot resume error:', e.message);
+        console.error('[Autopilot] Boot cleanup error:', e.message);
     }
 }
 

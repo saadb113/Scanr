@@ -570,6 +570,9 @@ function startBot(userId, botId) { return withBotLock(botId, () => startBotUnloc
 async function startBotUnlocked(userId, botId) {
     const bot = await GridBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('Grid bot not found.');
+    // Only a stopped bot can be started. A running/paused bot already owns a live
+    // ladder; re-starting would orphan it and wipe its accounting [GRID-01].
+    if (bot.status !== 'stopped') throw new Error('This grid bot is already active. Stop it before starting a new run.');
     const broker = await resolveBroker(bot);
     const filters = await broker.getFilters(bot.symbol);
     const price = await broker.getPrice(bot.symbol);
@@ -594,15 +597,25 @@ async function startBotUnlocked(userId, botId) {
     const tpPrice = bot.takeProfitEnabled && num(bot.takeProfitPrice, 0) > 0 ? roundPrice(num(bot.takeProfitPrice), filters) : num(bot.takeProfitPrice, 0);
     const slPrice = bot.stopLossEnabled && num(bot.stopLossPrice, 0) > 0 ? roundPrice(num(bot.stopLossPrice), filters) : num(bot.stopLossPrice, 0);
     const patch = {
-        status: 'running', startedAt: now, stoppedAt: null, closedAt: null, closeReason: '', lastError: '', initialPrice: price,
+        startedAt: now, stoppedAt: null, closedAt: null, closeReason: '', lastError: '', initialPrice: price,
         realizedProfit: 0, totalFees: 0, completedCycles: 0, gridShiftCount: 0, inventoryQty: 0, avgInventoryCost: 0,
         autoCloseAt, takeProfitPrice: tpPrice, stopLossPrice: slPrice,
     };
-    await GridBot.updateOne({ _id: bot._id }, { $set: patch });
-    Object.assign(bot, patch);
-    await GridLevel.deleteMany({ gridBotId: String(bot._id) });
-    await addLog(bot, 'info', `Grid bot started on ${bot.symbol} (${bot.direction}) — ${bot.gridCount} levels ${bot.lowerPrice}–${bot.upperPrice}, ${bot.investmentAmount} ${bot.venue === 'oanda' ? 'USD' : 'USDT'}, ${bot.venue === 'oanda' ? 'OANDA account leverage' : `${bot.leverage || 1}x`}, ${bot.gridMode}.`);
-    await initGrid(bot, broker, filters, price, now.getTime());
+    // Atomic stopped → starting claim: concurrent starts cannot both pass. Any
+    // failure resets the claim to stopped with the error surfaced.
+    const claim = await GridBot.findOneAndUpdate({ _id: bot._id, userId, status: 'stopped' }, { $set: { status: 'starting' } }, { new: true }).lean();
+    if (!claim) throw new Error('This grid bot is already active. Stop it before starting a new run.');
+    try {
+        await GridBot.updateOne({ _id: bot._id }, { $set: { ...patch, status: 'running' } });
+        Object.assign(bot, patch, { status: 'running' });
+        await GridLevel.deleteMany({ gridBotId: String(bot._id) });
+        await addLog(bot, 'info', `Grid bot started on ${bot.symbol} (${bot.direction}) — ${bot.gridCount} levels ${bot.lowerPrice}–${bot.upperPrice}, ${bot.investmentAmount} ${bot.venue === 'oanda' ? 'USD' : 'USDT'}, ${bot.venue === 'oanda' ? 'OANDA account leverage' : `${bot.leverage || 1}x`}, ${bot.gridMode}.`);
+        await initGrid(bot, broker, filters, price, now.getTime());
+    } catch (e) {
+        await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: String(e.message || e).slice(0, 500) } }).catch(() => {});
+        await addLog(bot, 'error', `Could not start grid: ${e.message}`).catch(() => {});
+        throw e;
+    }
     refreshInventory(bot, await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 }));
     await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles, gridShiftCount: bot.gridShiftCount });
     return { ok: true, bot: await GridBot.findById(bot._id).lean(), levels: await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 }).lean() };

@@ -155,7 +155,7 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
                 maxSafetyOrders: Math.round(n(f.maxSafetyOrders)), priceDeviationPct: n(f.priceDeviationPct), priceDeviationScale: n(f.priceDeviationScale),
                 takeProfitPct: n(f.takeProfitPct), stopLossPct: n(f.stopLossPct), cooldownAfterCloseMinutes: Math.round(n(f.cooldownAfterCloseMinutes)),
                 leverage: Math.round(n(f.leverage) || 1), maxActiveDeals: 1,
-                ...(useDemo ? { exchangeAccount: 'demo:paper' } : {}),
+                exchangeAccount: useDemo ? 'demo:paper' : (f.venue === 'oanda' ? 'oanda:live' : 'binance:mainnet'),
             };
             await api.post('/api/dca', payload);
             onDeployed(useDemo ? 'DCA bot deployed on Scanr Demo (paper) — base order filled and safety ladder armed.' : 'DCA bot deployed — base order sent and safety ladder armed.');
@@ -345,10 +345,11 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
                 lowerPrice: n(f.lowerPrice), upperPrice: n(f.upperPrice), gridCount: Math.round(n(f.gridCount)),
                 investmentAmount: n(f.investmentAmount), leverage: Math.round(n(f.leverage) || 1),
                 trailingUp: !!f.trailingUp, trailingDown: !!f.trailingDown,
-                ...(isForexVenue ? { exchangeAccount: 'oanda:live' } : {}),
+                exchangeAccount: isForexVenue ? 'oanda:live' : (connections?.binance ? 'binance:mainnet' : 'demo:paper'),
             };
             const res = await api.post('/api/grid', payload);
-            onDeployed(isForexVenue ? 'OANDA grid bot deployed — ladder orders placed.' : 'Grid bot deployed — ladder orders placed.', res?.bot?._id ? String(res.bot._id) : '');
+            const gridDemo = payload.exchangeAccount === 'demo:paper';
+            onDeployed(isForexVenue ? 'OANDA grid bot deployed — ladder orders placed.' : (gridDemo ? 'Grid bot deployed on Scanr Demo (paper) — ladder orders placed.' : 'Grid bot deployed — ladder orders placed.'), res?.bot?._id ? String(res.bot._id) : '');
         } catch (e) { setError(e.message || 'Could not deploy the grid bot.'); } finally { setBusy(false); }
     }
     const rangeInvalid = !(n(f.lowerPrice) > 0) || !(n(f.upperPrice) > n(f.lowerPrice));
