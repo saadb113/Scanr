@@ -1485,4 +1485,23 @@ module.exports = {
         market:    { type: String, default: '' },
         expiresAt: { type: Date, required: true },
     }, { timestamps: true }).index({ userId: 1, orderId: 1 }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 })),
+
+    // TERM-01: a resting Binance limit entry that still owes SL/TP for later fills.
+    // protectedQty = quantity already covered by protection orders; the reconciler
+    // tops up the difference as the order fills and closes the record when terminal.
+    PendingProtection: mongoose.model('PendingProtection', new mongoose.Schema({
+        userId:       { type: String, required: true, index: true },
+        orderId:      { type: String, required: true },
+        symbol:       { type: String, required: true, uppercase: true, trim: true },
+        side:         { type: String, enum: ['Buy', 'Sell'], required: true },   // entry side
+        positionSide: { type: String, default: '' },                            // LONG/SHORT hedge leg ('' = one-way)
+        sl:           { type: Number, default: 0 },
+        tp:           { type: Number, default: 0 },
+        orderedQty:   { type: Number, default: 0 },
+        protectedQty: { type: Number, default: 0 },
+        entryRef:     { type: Number, default: 0 },                             // limit price for first-fill validation
+        status:       { type: String, enum: ['open', 'done'], default: 'open', index: true },
+        lastError:    { type: String, default: '' },
+        completedAt:  { type: Date, default: null },
+    }, { timestamps: true }).index({ userId: 1, orderId: 1 }, { unique: true }).index({ status: 1, createdAt: 1 })),
 };

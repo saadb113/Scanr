@@ -34,6 +34,7 @@ const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
 const adminDtos = require('./utils/adminDtos');
 const orderReceipts = require('./utils/orderReceipts');
+const limitProtection = require('./utils/limitProtection');
 const { verifyProtectionAccount } = require('./utils/accountGuard');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
@@ -1726,9 +1727,23 @@ async function binanceReadCached(userId, key, ttlMs, loader) {
     return value;
 }
 
+// TERM-01: never let intent calculation fail an order that is already placed.
+function pendingIntentForLimitEntrySafe(input) {
+    try { return limitProtection.pendingIntentForLimitEntry(input); } catch (_) { return null; }
+}
+
+// TERM-01: top up SL/TP for later fills of resting limit entries before the
+// terminal reads positions/orders. Throttled per user; failures never block the read.
+async function binanceTerminalTopUpLimitProtection(userId, store) {
+    try {
+        return await limitProtection.reconcilePendingProtections(userId, store, binanceTerminalOpsCtx(store), { throttleMs: 2500 });
+    } catch (_) { return null; }
+}
+
 app.get('/api/binance/terminal/positions', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
+        await binanceTerminalTopUpLimitProtection(req.appUserId, store);
         const positions = await binanceReadCached(req.appUserId, 'terminal-positions', 3000, () => binanceTerminalPositions(store));
         res.json({ ok: true, positions });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
@@ -1737,6 +1752,7 @@ app.get('/api/binance/terminal/positions', async (req, res) => {
 app.get('/api/binance/terminal/orders', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
+        await binanceTerminalTopUpLimitProtection(req.appUserId, store);
         const orders = await binanceReadCached(req.appUserId, 'terminal-orders', 3000, async () => {
             const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/openOrders');
             return (Array.isArray(data) ? data : []).map((o) => ({
@@ -2168,6 +2184,20 @@ app.post('/api/binance/terminal/order', async (req, res) => {
                     });
                 }
             }
+        }
+
+        // TERM-01: a limit entry that is not fully filled still owes SL/TP for the
+        // quantity that fills later. Persist the intent (already-protected qty =
+        // what this request covered, 0 when the order is still resting unfilled);
+        // the reconciler tops up protection as fills arrive and closes the record.
+        const pendingProtectionIntent = pendingIntentForLimitEntrySafe({
+            userId: req.appUserId, orderId: entry.orderId, symbol,
+            side: side === 'BUY' ? 'Buy' : 'Sell', positionSide: positionSide || '',
+            sl, tp, orderedQty: finalQty, filledQty, status: entryStatus,
+            entryRef: Number(entryParams.price) || entryPrice,
+        });
+        if (pendingProtectionIntent) {
+            await limitProtection.recordPendingProtection(pendingProtectionIntent).catch(() => {});
         }
 
         // SYS-18: write a short-lived server-side receipt so order-summary notifications
@@ -3517,6 +3547,24 @@ connectDB()
             setInterval(reconcileBotTrades, 60000);
         }
         setInterval(checkPriceAlerts, 30000);
+        // TERM-01: background top-up of SL/TP for fills of resting limit entries
+        // (the workspace may be closed while a limit order fills on Binance).
+        const sweepLimitProtection = async () => {
+            if (sweepLimitProtection.busy) return;
+            sweepLimitProtection.busy = true;
+            try {
+                const userIds = await allModels.PendingProtection.distinct('userId', { status: 'open' });
+                for (const userId of userIds) {
+                    try {
+                        const store = await getBinanceTerminalStore(userId);
+                        await limitProtection.reconcilePendingProtections(userId, store, binanceTerminalOpsCtx(store), { throttleMs: 2500 });
+                    } catch (_) { /* user has no usable Binance account / transient */ }
+                }
+            } catch (_) { /* DB hiccup — next sweep retries */ } finally {
+                sweepLimitProtection.busy = false;
+            }
+        };
+        setInterval(sweepLimitProtection, 6000).unref?.();
         // Economic Calendar Discord/Telegram alerts for watchlisted coins.
         const runCalendarAlerts = () => calendarRoutes.checkCalendarAlerts()
             .catch((e) => console.error('[CalendarAlerts] checker error:', e.message));
