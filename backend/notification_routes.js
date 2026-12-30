@@ -4,6 +4,18 @@ const express = require('express');
 const crypto = require('crypto');
 const { Notification, User, AppSettings } = require('./models');
 const notifications = require('./notifications');
+const { createRateLimiter } = require('./utils/security');
+
+// SYS-15: broadcast rate limit per admin — only confirmed sends count against the quota
+// (opening the confirm dialog / cancelling never consumes it).
+const announcementSendLimit = createRateLimiter({
+    windowMs: 10 * 60 * 1000, max: 5,
+    message: 'Too many announcement broadcasts. Wait a few minutes before sending another.',
+})((req) => `announce:${req.session?.userId || req.appUserId || 'anon'}`);
+function limitConfirmedAnnouncements(req, res, next) {
+    if (req.body?.confirm !== true) return next();
+    return announcementSendLimit(req, res, next);
+}
 
 const router = express.Router();
 const adminRouter = express.Router();
@@ -190,7 +202,7 @@ adminRouter.get('/announcements', async (req, res) => {
 // SYS-15: a broadcast is never sent on the first tap. Without confirm:true the route
 // returns the exact recipient count so the admin UI can ask for explicit confirmation;
 // only confirm:true sends, and every send is audit-logged.
-adminRouter.post('/announcements', async (req, res) => {
+adminRouter.post('/announcements', limitConfirmedAnnouncements, async (req, res) => {
     try {
         const { title, body, message, link, confirm } = req.body || {};
         if (confirm !== true) {
@@ -206,12 +218,17 @@ adminRouter.post('/announcements', async (req, res) => {
             link,
             sentBy: req.session.userId,
         });
-        // Audit entry (never contains user secrets).
-        AppSettings.create({
-            key: `admin_audit_announcement_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-            value: JSON.stringify({ action: 'admin_announcement_sent', actorId: String(req.session.userId || ''), recipients: result.recipients ?? result.sent ?? null, title: String(title || '').slice(0, 120), at: new Date().toISOString() }),
-        }).catch(() => {});
-        res.json({ ok: true, ...result });
+        // SYS-15: every send is audit-logged before the response. If the audit write fails
+        // the broadcast already happened, so the failure is logged and reported honestly.
+        let auditLogged = false;
+        try {
+            await AppSettings.create({
+                key: `admin_audit_announcement_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+                value: JSON.stringify({ action: 'admin_announcement_sent', actorId: String(req.session.userId || ''), recipients: result.recipients ?? result.sent ?? null, title: String(title || '').slice(0, 120), at: new Date().toISOString() }),
+            });
+            auditLogged = true;
+        } catch (e) { console.error('[announcement] audit write failed:', e.message); }
+        res.json({ ok: true, auditLogged, ...result });
     } catch (e) {
         res.status(e.status || 500).json({ error: e.message });
     }
