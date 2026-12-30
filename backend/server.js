@@ -1174,6 +1174,8 @@ app.delete('/api/admin/contacts/:id', requireAdmin, async (req, res) => {
 // Public TradingView alert endpoint. The random token in the URL is the
 // credential; TradingView cannot send a session cookie.
 app.post('/api/webhook/tradingview/:token', tradingViewWebhook.handleAlert);
+// BOT-37: header-token variant keeps the secret out of URLs/logs.
+app.post('/api/webhook/tradingview', tradingViewWebhook.handleAlert);
 
 // ═══════════════════════════════════════════════════════════════
 //  ALL OTHER /api/* ROUTES REQUIRE ACTIVE AUTH
@@ -1698,6 +1700,10 @@ async function binanceTerminalRequest(store, method, path, params = {}, market =
 
 async function binanceTerminalDual(store) {
     const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/positionSide/dual');
+    // BOT-51: unknown position mode fails closed, never defaults to one-way.
+    if (typeof data?.dualSidePosition !== 'boolean') {
+        throw new Error('Could not verify the Binance position mode (hedge vs one-way) — no order was sent.');
+    }
     return data.dualSidePosition === true;
 }
 

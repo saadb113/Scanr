@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import { BLOCK_DEFS } from '../../utils/strategyBlocks';
+import { ALERT_ONLY_ID, buildAccounts, accountsForVenue, strategyAccountOptions, resolveDcaAccount, executionModeLabel } from '../../utils/wizardAccounts';
+import { validateDcaConfig, validateGridConfig } from '../../utils/wizardValidation';
 import { dcaPreview, gridPreviewCalc, fetchTickerPrice, fetchRecentKlines, GridSpark } from './DcaGridBots';
 import './DcaGridBots.css';
 import './DeployBotWizard.css';
@@ -213,24 +215,20 @@ function pairText(coins, isForex) {
   return `${list.slice(0, 2).join(' · ')} +${list.length - 2}`;
 }
 
-function buildAccounts(binance, oanda, demo) {
-  const list = [];
-  if (binance?.connected) list.push({ id: 'binance:mainnet', exchange: 'binance', kind: 'live', label: 'Binance Live', hint: 'Real funds · Binance USD-M futures' });
-  if (oanda?.connected) list.push({ id: 'oanda:live', exchange: 'oanda', kind: 'live', label: 'OANDA Live', hint: 'Real funds · OANDA forex & metals' });
-  if (demo?.connected) list.push({ id: 'demo:paper', exchange: 'demo', kind: 'demo', label: 'Scanr Demo', hint: 'Paper trading · virtual balance' });
-  return list;
-}
 function strategyAccountId(strategy, accounts) {
   if (!strategy) return '';
   const isFx = strategy.assetClass === 'forex' || strategy.venue === 'oanda' || strategy.exchange === 'oanda';
-  const venueAccounts = accounts.filter((a) => a.exchange === (isFx ? 'oanda' : 'binance') || a.exchange === 'demo');
-  const saved = String(strategy.exchangeAccount || '');
-  const isDemo = saved.toLowerCase().startsWith('demo:');
-  if (saved && (isDemo || saved.startsWith(isFx ? 'oanda:' : 'binance:'))) {
+  const venueAccounts = accountsForVenue(accounts, isFx ? 'oanda' : 'binance');
+  const saved = String(strategy.exchangeAccount || '').trim().toLowerCase();
+  if (saved === ALERT_ONLY_ID || saved === 'alert') return ALERT_ONLY_ID;
+  if (saved) {
     const found = venueAccounts.find((a) => a.id === saved);
-    return found ? found.id : '';
+    // BOT-48: a saved cross-venue/unknown account must never silently become
+    // a live deployment — surface it as alert-only so the user re-picks.
+    return found ? found.id : ALERT_ONLY_ID;
   }
-  return venueAccounts[0]?.id || '';
+  // No saved account: paper first, live only as a deliberate pick.
+  return venueAccounts.find((a) => a.kind === 'demo')?.id || venueAccounts[0]?.id || ALERT_ONLY_ID;
 }
 
 export default function DeployBotWizard({ initialKind = null, onClose, onDeployed, onGrid }) {
@@ -282,6 +280,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
     cooldownAfterCloseMinutes: 15, leverage: 1,
     entryTrigger: 'immediate', entryTimeframe: '15m', entryConditions: [],
   });
+  const [dcaAccountId, setDcaAccountId] = useState('');
   const [dcaPrice, setDcaPrice] = useState(0);
   const [dcaPriceLoading, setDcaPriceLoading] = useState(false);
   const dcaPriceTouchedRef = useRef(false);
@@ -297,6 +296,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
     lowerPrice: '', upperPrice: '', gridCount: 20, investmentAmount: 500,
     gridMode: 'arithmetic', leverage: 1, trailingUp: false, trailingDown: false,
   });
+  const [gridAccountId, setGridAccountId] = useState('');
   const [gridPrice, setGridPrice] = useState(0);
   const [gridCandles, setGridCandles] = useState([]);
   const [suggestBusy, setSuggestBusy] = useState(false);
@@ -342,7 +342,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
     setSMaxDd(String(strategy.maxDrawdownLimit ?? 0));
     setSMaxPositions(String(strategy.maxConcurrentPositions ?? 1));
     setSCoins(Array.isArray(strategy.coins) ? [...strategy.coins] : []);
-    setSAccountId(strategyAccountId(strategy, accs) || accs[0]?.id || '');
+    setSAccountId(strategyAccountId(strategy, accs) || ALERT_ONLY_ID);
     setSCoinQuery('');
     setSCoinOpen(false);
   }, []);
@@ -364,8 +364,9 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
       const binance = bRes.status === 'fulfilled' ? bRes.value : null;
       const oanda = oRes.status === 'fulfilled' ? oRes.value : null;
       const demo = dRes.status === 'fulfilled' ? dRes.value : null;
-      const accs = buildAccounts(binance, oanda, demo)
-        .filter((a) => a.exchange === (isForex ? 'oanda' : 'binance') || a.exchange === 'demo');
+      // BOT-48: keep every connected account; each flow filters by its own
+      // venue (strategy mode / DCA venue) so a cross-venue account is never offered.
+      const accs = buildAccounts(binance, oanda, demo);
       const st = stRes.status === 'fulfilled' ? (stRes.value || { running: false }) : { running: false };
       setStrategies(list);
       setBotStatus(st);
@@ -467,7 +468,9 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
   const runningStrategyObj = strategies.find((s) => String(s._id) === runningId) || null;
   const selectedIsRunning = Boolean(botStatus?.running) && Boolean(sId) && (runningId ? runningId === sId : Boolean(selectedStrategy?.isActive));
   const otherBotRunning = Boolean(botStatus?.running) && !selectedIsRunning;
-  const selectedAccount = accounts.find((a) => a.id === sAccountId) || null;
+  const strategyAccounts = strategyAccountOptions(accounts, isForex);
+  const selectedAccount = strategyAccounts.find((a) => a.id === sAccountId && a.kind !== 'alert') || null;
+  const strategyAlertOnly = !selectedAccount;
   const coinSuggestions = useMemo(() => {
     const selected = new Set(sCoins);
     const q = normalizeCoinInput(sCoinQuery, isForex);
@@ -530,16 +533,16 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
   // ── derived: DCA / Grid previews ────────────────────────────────────────
   const dcaPrev = useMemo(() => dcaPreview(dca, dcaPrice), [dca, dcaPrice]);
   const dcaCapitalMultiple = n(dca.baseOrderSize) > 0 ? dcaPrev.totalCapital / n(dca.baseOrderSize) : 0;
-  const dcaDemoAccount = accounts.find((a) => a.id === 'demo:paper') || null;
-  // Paper-testing is always the default when a Scanr Demo account exists; live is
-  // only chosen deliberately (never auto-selected just because live keys are saved).
-  const dcaExecAccount = (connections.demo && dcaDemoAccount)
-    ? dcaDemoAccount
-    : (dca.venue === 'oanda'
-      ? (connections.oanda ? { id: 'oanda:live', kind: 'live', label: 'OANDA Live' } : null)
-      : (connections.binance ? (accounts.find((a) => a.id === 'binance:mainnet') || { id: 'binance:mainnet', kind: 'live', label: 'Binance Live' }) : null));
+  // BOT-49: explicit DCA account picker, paper-first default. Live is only
+  // ever chosen deliberately; a stale/cross-venue pick falls back to paper.
+  const dcaAccounts = accountsForVenue(accounts, dca.venue);
+  const dcaExecAccount = resolveDcaAccount(accounts, dca.venue, dcaAccountId);
   const gridPrev = useMemo(() => gridPreviewCalc(grid, gridPrice), [grid, gridPrice]);
   const gridVenueConnected = grid.venue === 'oanda' ? connections.oanda : connections.binance;
+  // BOT-61: even the fallback wizard grid path carries an explicit,
+  // venue-matched, paper-first execution account — never a live default.
+  const gridAccounts = accountsForVenue(accounts, grid.venue);
+  const gridExecAccount = resolveDcaAccount(accounts, grid.venue, gridAccountId);
   const gridRangeInvalid = !(n(grid.lowerPrice) > 0) || !(n(grid.upperPrice) > n(grid.lowerPrice));
   const gridOutOfRange = !gridRangeInvalid && gridPrice > 0 && !gridPrev.inRange;
 
@@ -547,10 +550,13 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
   const changeDcaVenue = (venue) => {
     const v = venue === 'oanda' ? 'oanda' : 'binance';
     dcaPriceTouchedRef.current = false; dcaLastSymRef.current = '';
-    setDcaPrice(0); setError('');
+    setDcaPrice(0); setError(''); setDcaAccountId('');
     setDca((p) => ({ ...p, venue: v, symbol: v === 'oanda' ? 'EUR_USD' : 'BTCUSDT' }));
   };
-  const setGridField = (key) => (event) => setGrid((p) => ({ ...p, [key]: event.target.type === 'checkbox' ? event.target.checked : event.target.value }));
+  const setGridField = (key) => (event) => {
+    if (key === 'venue') setGridAccountId('');
+    setGrid((p) => ({ ...p, [key]: event.target.type === 'checkbox' ? event.target.checked : event.target.value }));
+  };
 
   // ── DCA entry trigger: indicator catalog + inline condition editor ──────
   const customConditionDefs = useMemo(() => customIndicators.map(customConditionDef), [customIndicators]);
@@ -654,16 +660,18 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
   const isLastStep = Boolean(botType) && step === steps.length - 1;
   const typeMeta = botType ? TYPE_META[botType] : null;
 
-  function validateCurrentStep() {
+  // BOT-61: validation is per-step for navigation and re-run for ALL steps
+  // at deploy, so tampered/stale step state cannot deploy an invalid bot.
+  function validateStep(stepId) {
     const errs = {};
     if (botType === 'strategy') {
-      if (!currentStep) return false;
-      if (currentStep.id === 'strategy') {
+      if (!stepId) return errs;
+      if (stepId === 'strategy') {
         if (!selectedStrategy) errs.strategy = 'Choose a strategy to continue.';
-      } else if (currentStep.id === 'account') {
+      } else if (stepId === 'account') {
         const invalid = sCoins.find((c) => !(isForex ? isValidForexCoin(c) : isValidCryptoCoin(c)));
         if (invalid) errs.coins = isForex ? `"${invalid}" is not an OANDA pair.` : `"${invalid}" is not a USDT pair.`;
-      } else if (currentStep.id === 'limits') {
+      } else if (stepId === 'limits') {
         const scan = parseScanInterval(sScan);
         const maxTrades = parseIntegerField(sMaxTrades, 1, 100, 'Max trades per day');
         const maxPositions = parseIntegerField(sMaxPositions, 1, 20, 'Max concurrent positions');
@@ -676,55 +684,61 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
         if (maxDd.error) errs.maxDd = maxDd.error;
       }
     } else if (botType === 'dca') {
-      if (!currentStep) return false;
+      if (!stepId) return errs;
       const sym = String(dca.symbol || '').trim().toUpperCase();
-      if (currentStep.id === 'basics') {
+      if (stepId === 'basics') {
         if (!sym) errs.symbol = 'Enter a symbol, e.g. BTCUSDT.';
         else if (dca.venue === 'oanda' && !isValidForexCoin(sym)) errs.symbol = 'OANDA symbols look like EUR_USD.';
         else if (dca.venue === 'oanda' && !/_USD$/.test(sym)) errs.symbol = 'OANDA bots support USD-quoted pairs like EUR_USD, GBP_USD or XAU_USD.';
         else if (dca.venue !== 'oanda' && !isValidCryptoCoin(sym)) errs.symbol = 'Use a USDT pair like BTCUSDT.';
-      } else if (currentStep.id === 'trigger') {
+      } else if (stepId === 'trigger') {
         if (dca.entryTrigger === 'indicator') {
           if (editingCond) errs.trigger = 'Finish editing the condition (press Done) or cancel it before continuing.';
           else if (!(dca.entryConditions || []).length) errs.trigger = 'Add at least one indicator condition, or choose Immediate.';
         }
-      } else if (currentStep.id === 'base') {
-        if (!(n(dca.baseOrderSize) > 0)) errs.baseOrderSize = 'Base order must be greater than 0.';
-        if (dca.venue !== 'oanda' && !(n(dca.leverage) >= 1 && n(dca.leverage) <= 125)) errs.leverage = 'Leverage must be between 1 and 125.';
-      } else if (currentStep.id === 'safety') {
-        if (!(Number.isInteger(n(dca.maxSafetyOrders)) && n(dca.maxSafetyOrders) >= 0 && n(dca.maxSafetyOrders) <= 20)) errs.maxSafetyOrders = 'Max safety orders must be 0 to 20.';
-        if (!(n(dca.safetyOrderSize) >= 0)) errs.safetyOrderSize = 'First safety size cannot be negative.';
-        if (!(n(dca.safetyOrderSizeScale) >= 1 && n(dca.safetyOrderSizeScale) <= 20)) errs.safetyOrderSizeScale = 'Size scale must be 1 to 20.';
-        if (!(n(dca.priceDeviationPct) > 0 && n(dca.priceDeviationPct) <= 90)) errs.priceDeviationPct = 'Price deviation must be above 0 and up to 90%.';
-        if (!(n(dca.priceDeviationScale) >= 1 && n(dca.priceDeviationScale) <= 20)) errs.priceDeviationScale = 'Deviation scale must be 1 to 20.';
-        if (!(n(dca.cooldownAfterCloseMinutes) >= 0)) errs.cooldownAfterCloseMinutes = 'Cooldown cannot be negative.';
-      } else if (currentStep.id === 'exit') {
-        if (!(n(dca.takeProfitPct) > 0)) errs.takeProfitPct = 'Take profit must be greater than 0.';
-        if (!(n(dca.stopLossPct) >= 0 && n(dca.stopLossPct) <= 90)) errs.stopLossPct = 'Stop loss must be 0 (off) to 90%.';
+      } else if (stepId === 'base' || stepId === 'safety' || stepId === 'exit') {
+        Object.assign(errs, validateDcaConfig(dca));
       }
     } else if (botType === 'grid') {
-      if (!currentStep) return false;
+      if (!stepId) return errs;
       const sym = String(grid.symbol || '').trim().toUpperCase();
-      if (currentStep.id === 'basics') {
+      if (stepId === 'basics') {
         if (!sym) errs.symbol = 'Enter a symbol, e.g. BTCUSDT.';
         else if (grid.venue === 'oanda' && !isValidForexCoin(sym)) errs.symbol = 'OANDA symbols look like EUR_USD.';
         else if (grid.venue !== 'oanda' && !isValidCryptoCoin(sym)) errs.symbol = 'Use a USDT pair like BTCUSDT.';
-      } else if (currentStep.id === 'range') {
-        if (!(n(grid.lowerPrice) > 0)) errs.lowerPrice = 'Enter a lower price above 0.';
-        if (!(n(grid.upperPrice) > n(grid.lowerPrice))) errs.upperPrice = 'Upper price must be above the lower price.';
-        else if (gridOutOfRange) errs.range = `Current price ${fmtPx(gridPrice)} is outside ${fmtPx(grid.lowerPrice)} – ${fmtPx(grid.upperPrice)}. Widen the range or use the 30-day suggestion.`;
-      } else if (currentStep.id === 'capital') {
-        if (!(Number.isInteger(n(grid.gridCount)) && n(grid.gridCount) >= 2 && n(grid.gridCount) <= 200)) errs.gridCount = 'Grid levels must be 2 to 200.';
-        if (!(n(grid.investmentAmount) > 0)) errs.investmentAmount = 'Investment amount must be greater than 0.';
-        if (!(n(grid.leverage) >= 1 && n(grid.leverage) <= 125)) errs.leverage = 'Leverage must be between 1 and 125.';
+      } else if (stepId === 'range' || stepId === 'capital') {
+        Object.assign(errs, validateGridConfig(grid));
+        if (stepId === 'range' && !errs.lowerPrice && !errs.upperPrice && gridOutOfRange) {
+          errs.range = `Current price ${fmtPx(gridPrice)} is outside ${fmtPx(grid.lowerPrice)} – ${fmtPx(grid.upperPrice)}. Widen the range or use the 30-day suggestion.`;
+        }
       }
     }
+    return errs;
+  }
+
+  function validateCurrentStep() {
+    const errs = validateStep(currentStep?.id);
     setFieldErrors(errs);
     return Object.keys(errs).length === 0;
   }
 
+  function validateAllSteps() {
+    const errs = {};
+    for (const st of steps) Object.assign(errs, validateStep(st.id));
+    if (botType === 'dca' && !dcaExecAccount) errs.account = 'Choose an execution account (Scanr Demo paper or live) before deploying.';
+    if (botType === 'grid' && !gridExecAccount) errs.account = 'Choose an execution account (Scanr Demo paper or live) before deploying.';
+    setFieldErrors(errs);
+    return errs;
+  }
+
   async function handleDeploy() {
     if (busy) return;
+    // BOT-61: re-validate every step at deploy, not just the current one.
+    const deployErrs = validateAllSteps();
+    if (Object.keys(deployErrs).length) {
+      setError(`Please fix: ${Object.values(deployErrs)[0]}`);
+      return;
+    }
     setBusy(true);
     setError('');
     try {
@@ -743,10 +757,10 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           maxDrawdownLimit: maxDd.value,
           maxConcurrentPositions: maxPositions.value,
         };
-        if (selectedAccount) {
-          payload.exchange = isForex ? 'oanda' : 'binance';
-          payload.exchangeAccount = selectedAccount.id;
-        }
+        // BOT-48: always send the execution account explicitly — including
+        // alert-only, which must not fall back to a connected live account.
+        payload.exchange = isForex ? 'oanda' : 'binance';
+        payload.exchangeAccount = selectedAccount ? selectedAccount.id : ALERT_ONLY_ID;
         const updated = await api.put(`/api/strategy/${selectedStrategy._id}`, payload);
         if (updated && updated.ok === false) throw new Error(updated.error || 'Could not save the bot settings');
         const result = await api.post(`/api/strategy/${selectedStrategy._id}/activate`);
@@ -760,7 +774,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           maxSafetyOrders: Math.round(n(dca.maxSafetyOrders)), priceDeviationPct: n(dca.priceDeviationPct), priceDeviationScale: n(dca.priceDeviationScale),
           takeProfitPct: n(dca.takeProfitPct), stopLossPct: n(dca.stopLossPct), cooldownAfterCloseMinutes: Math.round(n(dca.cooldownAfterCloseMinutes)),
           leverage: Math.max(1, Math.round(n(dca.leverage) || 1)), maxActiveDeals: 1,
-          ...(dcaExecAccount ? { exchangeAccount: dcaExecAccount.id } : {}),
+          exchangeAccount: dcaExecAccount ? dcaExecAccount.id : (() => { throw new Error('Choose an execution account (Scanr Demo paper or live) before deploying.'); })(),
         };
         const res = await api.post('/api/dca', payload);
         if (res && res.ok === false) throw new Error(res.error || 'Could not deploy the DCA bot.');
@@ -772,16 +786,18 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           lowerPrice: n(grid.lowerPrice), upperPrice: n(grid.upperPrice), gridCount: Math.round(n(grid.gridCount)),
           investmentAmount: n(grid.investmentAmount), leverage: Math.max(1, Math.round(n(grid.leverage) || 1)),
           trailingUp: !!grid.trailingUp, trailingDown: !!grid.trailingDown,
+          exchangeAccount: gridExecAccount ? gridExecAccount.id : (() => { throw new Error('Choose an execution account (Scanr Demo paper or live) before deploying.'); })(),
         };
         const res = await api.post('/api/grid', payload);
         if (res && res.ok === false) throw new Error(res.error || 'Could not deploy the grid bot.');
         onDeployed?.('grid', res?.bot?._id ? String(res.bot._id) : '');
       }
     } catch (e) {
-      if (aliveRef.current) {
-        setError(e.message || 'Could not deploy the bot.');
-        setBusy(false);
-      }
+      if (aliveRef.current) setError(e.message || 'Could not deploy the bot.');
+    } finally {
+      // BOT-61: busy always resets — a failed (or successful) deploy must
+      // never leave the button stuck on "Deploying…".
+      if (aliveRef.current) setBusy(false);
     }
   }
 
@@ -809,8 +825,8 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
   }
 
   const deployLabel = botType === 'strategy'
-    ? (selectedIsRunning ? 'Save & restart bot' : 'Deploy strategy bot')
-    : botType === 'dca' ? 'Deploy DCA bot' : botType === 'grid' ? 'Deploy Grid bot' : 'Deploy bot';
+    ? (selectedIsRunning ? 'Save & restart bot' : strategyAlertOnly ? 'Deploy alert-only bot' : selectedAccount?.kind === 'live' ? 'Deploy LIVE strategy bot' : 'Deploy paper strategy bot')
+    : botType === 'dca' ? (dcaExecAccount?.kind === 'live' ? 'Deploy LIVE DCA bot' : 'Deploy paper DCA bot') : botType === 'grid' ? (gridExecAccount?.kind === 'live' ? 'Deploy LIVE Grid bot' : 'Deploy paper Grid bot') : 'Deploy bot';
 
   const footerPrimaryLabel = !botType ? 'Next' : isLastStep ? deployLabel : 'Next';
   const primaryDisabled = busy || (!botType && !selectedType);
@@ -933,9 +949,9 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           {stepTitle('Where should it trade, and on what?', 'Choose the account the bot places orders on and the pairs it should watch.')}
           <div className="dw-block">
             <div className="dw-label">Execution account</div>
-            {accounts.length > 0 ? (
+            {strategyAccounts.length > 0 ? (
               <div className="dw-options-grid" role="radiogroup" aria-label="Execution account">
-                {accounts.map((account) => {
+                {strategyAccounts.map((account) => {
                   const active = sAccountId === account.id;
                   return (
                     <button
@@ -952,6 +968,8 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
                         <small>{account.hint}</small>
                       </span>
                       {account.kind === 'demo' && <span className="dw-tag">Paper</span>}
+                      {account.kind === 'live' && <span className="dw-tag is-live">Live</span>}
+                      {account.kind === 'alert' && <span className="dw-tag">No orders</span>}
                     </button>
                   );
                 })}
@@ -1066,8 +1084,8 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           {stepTitle('Ready to deploy?', 'Review the setup below. Deploy saves these settings to the strategy and starts scanning.')}
           <div className="dw-summary-grid">
             <div><span>Strategy</span><strong>{selectedStrategy?.name || '—'}</strong><small>{selectedStrategy ? `${pairText(selectedStrategy.coins, isForex)} · ${String(selectedStrategy.timeframe || '5m').toUpperCase()}` : ''}</small></div>
-            <div><span>Execution account</span><strong>{selectedAccount ? selectedAccount.label : 'Alert-only mode'}</strong><small>{selectedAccount ? selectedAccount.hint : 'Signals are logged, no orders are placed'}</small></div>
-            <div><span>Coins to run on</span><strong>{pairText(sCoins, isForex)}</strong><small>{sCoins.length ? `${sCoins.length} pair${sCoins.length === 1 ? '' : 's'} selected` : 'Default pairs'}</small></div>
+            <div><span>Execution mode</span><strong>{executionModeLabel(selectedAccount)}</strong><small>{selectedAccount ? selectedAccount.hint : 'Signals are logged, no orders are placed'}</small></div>
+            <div><span>Coins to run on</span><strong>{pairText(sCoins, isForex)}</strong><small>{sCoins.length ? `${sCoins.length} pair${sCoins.length === 1 ? '' : 's'} selected` : `Default pairs ${isForex ? 'EUR_USD' : 'BTCUSDT and ETHUSDT'} will be used`}</small></div>
             <div><span>Scan every</span><strong>{scan.seconds ? formatScanInterval(scan.seconds) : sScan}</strong><small>On {String(selectedStrategy?.timeframe || '5m').toUpperCase()} candles</small></div>
             <div><span>Trade limits</span><strong>Max {sMaxTrades}/day · {sMaxPositions} position{sMaxPositions === '1' ? '' : 's'}</strong><small>Concurrent open positions</small></div>
             <div><span>Drawdown protection</span><strong>{n(dailyDd.value) > 0 ? `$${dailyDd.value} daily` : 'Daily off'} · {n(maxDd.value) > 0 ? `$${maxDd.value} max` : 'max off'}</strong><small>Automatic pause / stop guards</small></div>
@@ -1088,6 +1106,12 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
             <div className="dw-warn">
               <i className="fa-solid fa-plug" />
               <span>Alert-only mode: no execution account is selected, so the bot will scan and log signals without placing orders.</span>
+            </div>
+          )}
+          {selectedAccount?.kind === 'live' && (
+            <div className="dw-warn">
+              <i className="fa-solid fa-triangle-exclamation" />
+              <span><strong>LIVE trading:</strong> this bot will place real orders with real funds on {selectedAccount.label}. Choose Scanr Demo or Alert only if you are still testing.</span>
             </div>
           )}
           <p className="dw-note"><i className="fa-solid fa-circle-info" /> Strategy rules (entry conditions, stop-loss and take-profit) are managed in Strategy Builder. You can edit them any time from the bot page.</p>
@@ -1115,8 +1139,41 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
             </div>
           </div>
           {fieldErrors.symbol && <div className="dw-err dw-err-block">{fieldErrors.symbol}</div>}
+          <div className="dw-block">
+            <div className="dw-label">Execution account</div>
+            {dcaAccounts.length > 0 ? (
+              <div className="dw-options-grid" role="radiogroup" aria-label="DCA execution account">
+                {dcaAccounts.map((account) => {
+                  const active = dcaExecAccount?.id === account.id;
+                  return (
+                    <button
+                      key={account.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`dw-account${active ? ' is-selected' : ''}`}
+                      onClick={() => { setDcaAccountId(account.id); setError(''); }}
+                    >
+                      <span className="dw-radio" aria-hidden="true"><i className="fa-solid fa-check" /></span>
+                      <span className="dw-account-copy">
+                        <strong>{account.label}</strong>
+                        <small>{account.hint}</small>
+                      </span>
+                      {account.kind === 'demo' && <span className="dw-tag">Paper · default</span>}
+                      {account.kind === 'live' && <span className="dw-tag is-live">Live</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="dw-warn"><i className="fa-solid fa-plug" /><span>No {dca.venue === 'oanda' ? 'OANDA' : 'Binance'} live account or Scanr Demo account is connected. Connect one in Settings → Integrations before deploying.</span></div>
+            )}
+          </div>
           {dcaExecAccount?.kind === 'demo' && (
-            <div className="dw-info"><i className="fa-solid fa-flask" /><span>No live {dca.venue === 'oanda' ? 'OANDA' : 'Binance'} account is connected — this DCA bot will paper trade on your <strong>Scanr Demo</strong> account with live {dca.venue === 'oanda' ? 'forex' : 'market'} prices. No real funds are used.</span></div>
+            <div className="dw-info"><i className="fa-solid fa-flask" /><span>Paper trading is selected — this DCA bot will trade on your <strong>Scanr Demo</strong> account with live {dca.venue === 'oanda' ? 'forex' : 'market'} prices. No real funds are used. Pick the live account above only when you deliberately want real orders.</span></div>
+          )}
+          {dcaExecAccount?.kind === 'live' && (
+            <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span><strong>LIVE trading selected:</strong> this DCA bot will place real orders with real funds on {dcaExecAccount.label}.</span></div>
           )}
           {!dataLoading && !dcaExecAccount && (
             <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span>No {dca.venue === 'oanda' ? 'OANDA' : 'Binance'} account is connected. Connect one in Settings → Integrations before deploying; you can still finish the preview.</span></div>
@@ -1356,7 +1413,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
             <strong>{dca.entryTrigger === 'indicator' ? `Indicator · ${dca.entryTimeframe}` : 'Immediate'}</strong>
             <small>{dca.entryTrigger === 'indicator' ? triggerSummaryText : 'Opens as soon as the bot is idle'}</small>
           </div>
-          <div><span>Execution account</span><strong>{dcaExecAccount ? dcaExecAccount.label : `${dca.venue === 'oanda' ? 'OANDA' : 'Binance Futures'} · not connected`}</strong><small>{dcaExecAccount ? (dcaExecAccount.kind === 'demo' ? 'Paper trading · virtual balance' : 'Live trading') : 'Connect an account before deploying'}</small></div>
+          <div><span>Execution mode</span><strong>{dcaExecAccount ? executionModeLabel(dcaExecAccount) : `${dca.venue === 'oanda' ? 'OANDA' : 'Binance Futures'} · not connected`}</strong><small>{dcaExecAccount ? dcaExecAccount.hint : 'Connect an account before deploying'}</small></div>
           <div><span>Entry</span><strong>Base {fmtUsd(dca.baseOrderSize)}</strong><small>Then up to {dca.maxSafetyOrders} safety orders</small></div>
           <div><span>Take profit</span><strong>{fmtNum(dca.takeProfitPct, 2)}%</strong><small>From blended average</small></div>
           <div><span>Stop loss</span><strong>{n(dca.stopLossPct) > 0 ? `${fmtNum(dca.stopLossPct, 2)}%` : 'Off'}</strong><small>{n(dca.stopLossPct) > 0 ? 'Caps the loss on all fills' : 'No hard stop — use with care'}</small></div>
@@ -1366,6 +1423,9 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
         )}
         {dcaExecAccount?.kind === 'demo' && (
           <div className="dw-info"><i className="fa-solid fa-flask" /><span>Paper trading on <strong>Scanr Demo</strong> — base order, safety fills and take-profit are simulated with virtual funds at live market prices.</span></div>
+        )}
+        {dcaExecAccount?.kind === 'live' && (
+          <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span><strong>LIVE trading:</strong> deploying will place real orders with real funds on {dcaExecAccount.label}, starting with the base order. Switch to Scanr Demo on the first step if you are still testing.</span></div>
         )}
         <div className="dg-preview">
           <div className="dg-preview-head">
@@ -1425,8 +1485,38 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
             </label>
           </div>
           {fieldErrors.symbol && <div className="dw-err dw-err-block">{fieldErrors.symbol}</div>}
-          {!gridVenueConnected && (
-            <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span>No {grid.venue === 'oanda' ? 'OANDA' : 'Binance'} account is connected. Connect one in Settings → Integrations before deploying; you can still finish the preview.</span></div>
+          <div className="dw-block">
+            <div className="dw-label">Execution account</div>
+            {gridAccounts.length > 0 ? (
+              <div className="dw-options-grid" role="radiogroup" aria-label="Grid execution account">
+                {gridAccounts.map((account) => {
+                  const active = gridExecAccount?.id === account.id;
+                  return (
+                    <button
+                      key={account.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`dw-account${active ? ' is-selected' : ''}`}
+                      onClick={() => { setGridAccountId(account.id); setError(''); }}
+                    >
+                      <span className="dw-radio" aria-hidden="true"><i className="fa-solid fa-check" /></span>
+                      <span className="dw-account-copy">
+                        <strong>{account.label}</strong>
+                        <small>{account.hint}</small>
+                      </span>
+                      {account.kind === 'demo' && <span className="dw-tag">Paper · default</span>}
+                      {account.kind === 'live' && <span className="dw-tag is-live">Live</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="dw-warn"><i className="fa-solid fa-plug" /><span>No {grid.venue === 'oanda' ? 'OANDA' : 'Binance'} live account or Scanr Demo account is connected. Connect one in Settings → Integrations before deploying.</span></div>
+            )}
+          </div>
+          {gridExecAccount?.kind === 'live' && (
+            <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span><strong>LIVE trading selected:</strong> this grid bot will place real orders with real funds on {gridExecAccount.label}.</span></div>
           )}
           <p className="dw-note"><i className="fa-solid fa-circle-info" /> Neutral and long grids place buy orders below the market; short grids place sell orders above it. The bot trades one symbol per grid.</p>
         </>
@@ -1490,7 +1580,11 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           <div><span>Price range</span><strong>{fmtPx(grid.lowerPrice)} – {fmtPx(grid.upperPrice)}</strong><small>{gridRangeInvalid ? 'Range incomplete' : gridOutOfRange ? 'Live price outside range' : 'Live price sits inside'}</small></div>
           <div><span>Capital</span><strong>{fmtUsd(grid.investmentAmount)}</strong><small>{grid.gridCount} levels · margin {fmtUsd(n(grid.investmentAmount) / Math.max(1, n(grid.leverage) || 1))} at {grid.leverage || 1}×</small></div>
           <div><span>Grid mode</span><strong>{grid.gridMode === 'geometric' ? 'Geometric (%)' : 'Arithmetic ($)'}</strong><small>{grid.trailingUp || grid.trailingDown ? `Trailing ${grid.trailingUp && grid.trailingDown ? 'up & down' : grid.trailingUp ? 'up' : 'down'} on` : 'Trailing off'}</small></div>
+          <div><span>Execution mode</span><strong>{gridExecAccount ? executionModeLabel(gridExecAccount) : 'No account connected'}</strong><small>{gridExecAccount ? gridExecAccount.hint : 'Connect an account before deploying'}</small></div>
         </div>
+        {gridExecAccount?.kind === 'live' && (
+          <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span><strong>LIVE trading:</strong> deploying will place real grid orders with real funds on {gridExecAccount.label}. Switch to Scanr Demo on the first step if you are still testing.</span></div>
+        )}
         {!gridVenueConnected && (
           <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span>No {grid.venue === 'oanda' ? 'OANDA' : 'Binance'} account is connected. Deploying now will fail until one is connected in Settings → Integrations.</span></div>
         )}

@@ -117,7 +117,10 @@ export default function TradingViewWebhookCard() {
         Use any TradingView indicator that Scanr doesn&apos;t have a block for. Create a TradingView alert,
         paste the webhook URL below, and send a JSON message such as <code>{'{"action":"buy","symbol":"BTCUSDT","signal":"squeeze"}'}</code>.
         In <strong>Use in strategy</strong> mode the alert is stored for the matching
-        <strong> TradingView Signal</strong> block in your strategy; the strategy&apos;s own filters, sizing, SL and TP apply.
+        <strong> TradingView Signal</strong> block in your strategy; the strategy&apos;s own filters and sizing apply.
+        If the alert JSON includes <code>sl</code>/<code>tp</code> prices they are used as the position&apos;s
+        stop-loss/take-profit (validated against the entry); alert <code>qty</code>/<code>price</code> are ignored —
+        strategy sizing and the live entry price always win.
         Leave the mode on <strong>Alert only</strong> until you have tested the signal.
       </p>
 
@@ -153,11 +156,11 @@ export default function TradingViewWebhookCard() {
             className="s-input-full"
             readOnly
             aria-label="Webhook URL"
-            value={config.url}
+            value={config.url || 'Token is stored securely and cannot be shown again — rotate the token to get a new URL.'}
             onFocus={(e) => e.target.select()}
             style={{ fontFamily: 'monospace', fontSize: 11 }}
           />
-          <button type="button" className="aip-btn" onClick={copyUrl}>{copied ? 'Copied ✓' : 'Copy'}</button>
+          <button type="button" className="aip-btn" onClick={copyUrl} disabled={!config.url}>{copied ? 'Copied ✓' : 'Copy'}</button>
         </div>
       </div>
 

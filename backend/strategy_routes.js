@@ -35,6 +35,10 @@ function normalizeCoins(coins, assetClass = 'crypto') {
 function normalizeTradingAccount(value, assetClass = 'crypto') {
     const raw = String(value ?? '').trim().toLowerCase();
     if (!raw) return '';
+    // BOT-48: explicit alert-only. Stored as-is so execution routing can tell
+    // "user chose no orders" apart from legacy empty (which defaults to the
+    // connected live account).
+    if (raw === 'alert-only' || raw === 'alert') return 'alert-only';
     // The Scanr demo account can execute both crypto and forex strategies.
     if (raw === 'demo:paper' || raw === 'demo') return 'demo:paper';
     const parts = raw.split(':');

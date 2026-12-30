@@ -103,6 +103,12 @@ test('Binance order placement uses market entry and Algo SL/TP', async () => {
         if (path === '/fapi/v1/positionSide/dual') {
             return { ok: true, status: 200, data: { dualSidePosition: false } };
         }
+        if (path === '/fapi/v2/positionRisk') {
+            return { ok: true, status: 200, data: [{ symbol: 'BTCUSDT', positionAmt: '0', leverage: '5', marginType: 'cross', positionSide: 'BOTH' }] };
+        }
+        if (path === '/fapi/v1/leverageBracket') {
+            return { ok: true, status: 200, data: [{ symbol: 'BTCUSDT', brackets: [{ initialLeverage: 50, notionalCap: 1000000 }] }] };
+        }
         if (path === '/fapi/v1/leverage' && method === 'POST') {
             return { ok: true, status: 200, data: { leverage: params.leverage, maxNotionalValue: '1000000' } };
         }

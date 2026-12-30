@@ -698,7 +698,8 @@ async function startBotUnlocked(userId, botId) {
             if (/Not enough virtual balance/.test(String(e.message || ''))) throw e;
         }
     }
-    if (bot.venue === 'binance') { try { await broker.setLeverage(bot.symbol, Math.max(1, num(bot.leverage, 1))); } catch (_) {} }
+    // BOT-19: leverage failures (open position at another leverage, bracket cap) block the start — never swallow them.
+    if (bot.venue === 'binance') await broker.setLeverage(bot.symbol, Math.max(1, num(bot.leverage, 1)), num(bot.investmentAmount, 0));
     const now = new Date();
     const autoCloseAt = bot.autoCloseEnabled ? new Date(now.getTime() + Math.max(1, num(bot.autoCloseHours, 24)) * 3600000) : null;
     const tpPrice = bot.takeProfitEnabled && num(bot.takeProfitPrice, 0) > 0 ? roundPrice(num(bot.takeProfitPrice), filters) : num(bot.takeProfitPrice, 0);

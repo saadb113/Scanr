@@ -1,5 +1,26 @@
 const mongoose = require('mongoose');
 
+// BOT-58: schema-level validation mirrors route validation. Bounds are the
+// route clamps (dca_routes/grid_routes/share_routes), so anything a route
+// legitimately writes still validates; direct writes cannot bypass them.
+const cappedArray = (max, label) => ({
+    validator: (v) => !Array.isArray(v) || v.length <= max,
+    message: `${label} must contain at most ${max} entries.`,
+});
+// Demo wallets stay Mixed (shape differs per engine) but are size-capped so a
+// runaway wallet document cannot grow without bound.
+const cappedWallet = {
+    validator: (v) => {
+        if (v == null) return true;
+        if (typeof v !== 'object') return false;
+        if (Array.isArray(v.orders) && v.orders.length > 5000) return false;
+        if (v.positions && typeof v.positions === 'object' && Object.keys(v.positions).length > 500) return false;
+        if (v.assets && typeof v.assets === 'object' && Object.keys(v.assets).length > 500) return false;
+        return true;
+    },
+    message: 'Demo wallet exceeds its size cap (orders/positions/assets).',
+};
+
 // ── Scanner card (one chart tile: symbol + its own timeframe) ──
 const ScannerCardSchema = new mongoose.Schema({
     id:        { type: String, required: true },
@@ -12,7 +33,7 @@ const ScannerCardSchema = new mongoose.Schema({
 
 // ── Scanner settings (timeframe, RSI/MACD params, colors, symbol list, etc.) ──
 const SettingsSchema = new mongoose.Schema({
-    userId:         { type: String, default: 'default' },
+    userId:         { type: String, required: true },
     timeframe:      String,
     rsiLen:         Number,
     fastLen:        Number,
@@ -107,21 +128,21 @@ PriceAlertSchema.index({ triggered: 1, symbol: 1 });
 
 // ── Watchlist ──
 const WatchlistSchema = new mongoose.Schema({
-    userId:  { type: String, default: 'default' },
+    userId:  { type: String, required: true },
     symbols: [String],
 }, { timestamps: true });
 WatchlistSchema.index({ userId: 1 }, { unique: true });
 
 // ── Filter visibility toggles ──
 const FilterVisSchema = new mongoose.Schema({
-    userId: { type: String, default: 'default' },
+    userId: { type: String, required: true },
     state:  mongoose.Schema.Types.Mixed,   // { fAll: true, fOB: false, ... }
 }, { timestamps: true });
 FilterVisSchema.index({ userId: 1 }, { unique: true });
 
 // ── Position calculator settings ──
 const PosSettingsSchema = new mongoose.Schema({
-    userId:        { type: String, default: 'default' },
+    userId:        { type: String, required: true },
     capital:       Number,
     riskPerTrade:  Number,
     risk:          Number,   // legacy alias — prefer riskPerTrade
@@ -133,14 +154,14 @@ PosSettingsSchema.index({ userId: 1 }, { unique: true });
 // ── Chart drawings — one doc per user, all symbols nested inside ──
 // Structure: { userId, drawings: { "BTCUSDT": { "1h": [...objs] } } }
 const DrawingsSchema = new mongoose.Schema({
-    userId:   { type: String, default: 'default' },
+    userId:   { type: String, required: true },
     drawings: mongoose.Schema.Types.Mixed,
 }, { timestamps: true });
 DrawingsSchema.index({ userId: 1 }, { unique: true });
 
 // ── Kimi AI settings ──
 const KimiSettingsSchema = new mongoose.Schema({
-    userId:  { type: String, default: 'default' },
+    userId:  { type: String, required: true },
     apiKey:  String,
     model:   String,
     baseUrl: String,
@@ -149,14 +170,14 @@ KimiSettingsSchema.index({ userId: 1 }, { unique: true });
 
 // ── Kimi AI analysis cache — keyed by "SYM:TF" ──
 const KimiCacheSchema = new mongoose.Schema({
-    userId: { type: String, default: 'default' },
+    userId: { type: String, required: true },
     cache:  mongoose.Schema.Types.Mixed,   // { "BTCUSDT:1h": { dir, tp, sl, ... } }
 }, { timestamps: true });
 KimiCacheSchema.index({ userId: 1 }, { unique: true });
 
 // ── Bybit credentials & active account ──
 const BybitStoreSchema = new mongoose.Schema({
-    userId:    { type: String, default: 'default' },
+    userId:    { type: String, required: true },
     activeEnv: String,
     mainnet:   mongoose.Schema.Types.Mixed,   // { apiKey, apiSecret }
     testnet:   mongoose.Schema.Types.Mixed,
@@ -165,7 +186,7 @@ BybitStoreSchema.index({ userId: 1 }, { unique: true });
 
 // ── Binance credentials ──
 const BinanceStoreSchema = new mongoose.Schema({
-    userId:      { type: String, default: 'default' },
+    userId:      { type: String, required: true },
     // Both fields are encrypted at rest by utils/credentials.js.
     apiKey:      { type: String, default: '' },
     apiSecret:   { type: String, default: '' },
@@ -183,7 +204,7 @@ BinanceStoreSchema.index({ userId: 1 }, { unique: true });
 
 // ── Autopilot persistent state ──
 const AutopilotStateSchema = new mongoose.Schema({
-    userId:    { type: String, default: 'default' },
+    userId:    { type: String, required: true },
     running:   { type: Boolean, default: false },
     position:  mongoose.Schema.Types.Mixed,   // { sym, entry, sl, initSl, tp, side, size, isLong }
     triggered: mongoose.Schema.Types.Mixed,   // { tp40, tp50, sl60 }
@@ -294,35 +315,35 @@ const DcaBotSchema = new mongoose.Schema({
     exchangeAccount:         { type: String, default: '' },
     symbol:                  { type: String, required: true, uppercase: true, trim: true },
     direction:               { type: String, enum: ['long', 'short'], default: 'long' },
-    baseOrderSize:           { type: Number, default: 50 },          // quote currency of the first order
-    safetyOrderSize:         { type: Number, default: 25 },          // quote currency of the FIRST safety order
-    safetyOrderSizeScale:    { type: Number, default: 1.5 },         // size multiplier per safety order
+    baseOrderSize:           { type: Number, default: 50, min: 0, max: 1e8 },          // quote currency of the first order
+    safetyOrderSize:         { type: Number, default: 25, min: 0, max: 1e8 },          // quote currency of the FIRST safety order
+    safetyOrderSizeScale:    { type: Number, default: 1.5, min: 0.1, max: 20 },         // size multiplier per safety order
     maxSafetyOrders:         { type: Number, default: 5, min: 0, max: 20 },
-    priceDeviationPct:       { type: Number, default: 1.5 },         // % adverse move from the last fill for safety order 1
-    priceDeviationScale:     { type: Number, default: 1.2 },         // deviation % multiplier per level
-    takeProfitPct:           { type: Number, default: 1.5 },         // % from blended average entry
-    stopLossPct:             { type: Number, default: 0 },           // optional hard stop from blended average; 0 = off
-    maxActiveDeals:          { type: Number, default: 1 },           // concurrent deals for this bot (single-pair bots run 1)
-    cooldownAfterCloseMinutes: { type: Number, default: 15 },        // wait before the next deal after a close
+    priceDeviationPct:       { type: Number, default: 1.5, min: 0, max: 90 },         // % adverse move from the last fill for safety order 1
+    priceDeviationScale:     { type: Number, default: 1.2, min: 0.1, max: 20 },         // deviation % multiplier per level
+    takeProfitPct:           { type: Number, default: 1.5, min: 0, max: 500 },         // % from blended average entry
+    stopLossPct:             { type: Number, default: 0, min: 0, max: 90 },           // optional hard stop from blended average; 0 = off
+    maxActiveDeals:          { type: Number, default: 1, min: 1, max: 1 },           // concurrent deals for this bot (single-pair bots run 1)
+    cooldownAfterCloseMinutes: { type: Number, default: 15, min: 0, max: 10080 },        // wait before the next deal after a close
     status:                  { type: String, enum: ['running', 'paused', 'stopped', 'error'], default: 'stopped', index: true },
     startedAt:               { type: Date, default: null },
     stoppedAt:               { type: Date, default: null },
     nextDealAt:              { type: Date, default: null },
     lastPollAt:              { type: Date, default: null },
     lastError:               { type: String, default: '' },
-    closedDeals:             { type: Number, default: 0 },
+    closedDeals:             { type: Number, default: 0, min: 0 },
     realizedPnl:             { type: Number, default: 0 },
-    feesPaid:                { type: Number, default: 0 },
-    leverage:                { type: Number, default: 1 },
+    feesPaid:                { type: Number, default: 0, min: 0 },
+    leverage:                { type: Number, default: 1, min: 1, max: 125 },
     // Entry trigger: 'immediate' opens a deal whenever the bot is idle;
     // 'indicator' waits until entryConditions become true on entryTimeframe.
     // Conditions are Strategy-Builder style blocks ({ id, type, params }) and
     // triggerState keeps the last evaluation for edge detection.
     entryTrigger:            { type: String, enum: ['immediate', 'indicator'], default: 'immediate' },
     entryTimeframe:          { type: String, default: '15m' },
-    entryConditions:         { type: [mongoose.Schema.Types.Mixed], default: [] },
+    entryConditions:         { type: [mongoose.Schema.Types.Mixed], default: [], validate: cappedArray(12, 'entryConditions') },
     // DCA-11: pinned copies of the custom indicator definitions used by this bot.
-    entryIndicatorSnapshot:  { type: [mongoose.Schema.Types.Mixed], default: [] },
+    entryIndicatorSnapshot:  { type: [mongoose.Schema.Types.Mixed], default: [], validate: cappedArray(12, 'entryIndicatorSnapshot') },
     triggerState:            { type: mongoose.Schema.Types.Mixed, default: null },
     // DCA-10: an indicator edge that fired while the bot could not open (cooldown, active
     // deal, ambiguous/failed open). { candleOpenTs, expiresAt, detail, createdAt }
@@ -333,11 +354,11 @@ DcaBotSchema.index({ userId: 1, createdAt: -1 });
 
 const DcaOrderSchema = new mongoose.Schema({
     orderId:   { type: String, default: '' },
-    price:     { type: Number, default: 0 },
-    qty:       { type: Number, default: 0 },
+    price:     { type: Number, default: 0, min: 0 },
+    qty:       { type: Number, default: 0, min: 0 },
     filledAt:  { type: Date, default: null },
-    level:     { type: Number, default: 0 },
-    commission:{ type: Number, default: 0 },
+    level:     { type: Number, default: 0, min: 0, max: 20 },
+    commission:{ type: Number, default: 0, min: 0 },
 }, { _id: false });
 
 const DcaDealSchema = new mongoose.Schema({
@@ -346,46 +367,53 @@ const DcaDealSchema = new mongoose.Schema({
     symbol:              { type: String, required: true, uppercase: true },
     direction:           { type: String, enum: ['long', 'short'], default: 'long' },
     status:              { type: String, enum: ['opening', 'active', 'completed', 'cancelled'], default: 'active', index: true },
-    safetyOrdersFilled:  { type: Number, default: 0 },
+    safetyOrdersFilled:  { type: Number, default: 0, min: 0 },
     baseOrderId:         { type: String, default: '' },
     baseClientId:        { type: String, default: '' },
     tpClientId:          { type: String, default: '' },
     slClientId:          { type: String, default: '' },
-    tpAttempt:           { type: Number, default: 0 },
-    slAttempt:           { type: Number, default: 0 },
-    safetyAttempt:       { type: Number, default: 0 },
-    baseOrderPrice:      { type: Number, default: 0 },
-    baseOrderQty:        { type: Number, default: 0 },
+    tpAttempt:           { type: Number, default: 0, min: 0 },
+    slAttempt:           { type: Number, default: 0, min: 0 },
+    safetyAttempt:       { type: Number, default: 0, min: 0 },
+    baseOrderPrice:      { type: Number, default: 0, min: 0 },
+    baseOrderQty:        { type: Number, default: 0, min: 0 },
     baseFilledAt:        { type: Date, default: null },
-    safetyOrders:        { type: [DcaOrderSchema], default: [] },    // filled safety orders only
+    safetyOrders:        { type: [DcaOrderSchema], default: [], validate: cappedArray(20, 'safetyOrders') },    // filled safety orders only
     pendingSafety:       { type: mongoose.Schema.Types.Mixed, default: null }, // { orderId, price, qty, level }
-    safetySkippedLevel:  { type: Number, default: 0 }, // set when a safety level is below the exchange minimum (self-heal must not retry it)
-    averageEntryPrice:   { type: Number, default: 0 },
-    totalQty:            { type: Number, default: 0 },
+    safetySkippedLevel:  { type: Number, default: 0, min: 0 }, // set when a safety level is below the exchange minimum (self-heal must not retry it)
+    averageEntryPrice:   { type: Number, default: 0, min: 0 },
+    totalQty:            { type: Number, default: 0, min: 0 },
     // Partial-exit ledger: totalQty is the gross opened quantity; closedQty is what
     // has actually been exited (TP / SL / manual), possibly across several fills.
-    closedQty:           { type: Number, default: 0 },
+    closedQty:           { type: Number, default: 0, min: 0 },
     realizedGross:       { type: Number, default: 0 },
-    partialExits:        { type: [mongoose.Schema.Types.Mixed], default: [] },
-    tpRecordedQty:       { type: Number, default: 0 },
-    tpRecordedCommission:{ type: Number, default: 0 },
-    slRecordedQty:       { type: Number, default: 0 },
-    slRecordedCommission:{ type: Number, default: 0 },
-    takeProfitPrice:     { type: Number, default: 0 },
-    stopLossPrice:       { type: Number, default: 0 },
+    partialExits:        { type: [mongoose.Schema.Types.Mixed], default: [], validate: cappedArray(1000, 'partialExits') },
+    tpRecordedQty:       { type: Number, default: 0, min: 0 },
+    tpRecordedCommission:{ type: Number, default: 0, min: 0 },
+    slRecordedQty:       { type: Number, default: 0, min: 0 },
+    slRecordedCommission:{ type: Number, default: 0, min: 0 },
+    takeProfitPrice:     { type: Number, default: 0, min: 0 },
+    stopLossPrice:       { type: Number, default: 0, min: 0 },
     tpOrderId:           { type: String, default: '' },
-    tpOrderPrice:        { type: Number, default: 0 },
+    tpOrderPrice:        { type: Number, default: 0, min: 0 },
     slOrderId:           { type: String, default: '' },
-    slOrderPrice:        { type: Number, default: 0 },
+    slOrderPrice:        { type: Number, default: 0, min: 0 },
     realizedPnl:         { type: Number, default: 0 },
-    fees:                { type: Number, default: 0 },
-    exitPrice:           { type: Number, default: 0 },
+    fees:                { type: Number, default: 0, min: 0 },
+    exitPrice:           { type: Number, default: 0, min: 0 },
     closeReason:         { type: String, default: '' },               // TP | SL | manual | cancelled
     openedAt:            { type: Date, default: Date.now },
     closedAt:            { type: Date, default: null },
 }, { timestamps: true });
 DcaDealSchema.index({ userId: 1, openedAt: -1 });
 DcaDealSchema.index({ dcaBotId: 1, status: 1 });
+// BOT-58: at most one opening/active deal per DCA bot, enforced by the DB.
+// (If a legacy DB already holds duplicates, index creation will surface them
+// for cleanup instead of silently allowing more.)
+DcaDealSchema.index(
+    { dcaBotId: 1 },
+    { unique: true, partialFilterExpression: { status: { $in: ['opening', 'active'] } }, name: 'dca_one_active_deal_per_bot' },
+);
 
 // ── Grid Bot (dedicated engine) ──────────────────────────────────────────────
 const GridBotSchema = new mongoose.Schema({
@@ -395,10 +423,10 @@ const GridBotSchema = new mongoose.Schema({
     exchangeAccount:    { type: String, default: '' },
     symbol:             { type: String, required: true, uppercase: true, trim: true },
     direction:          { type: String, enum: ['long', 'short', 'neutral'], default: 'neutral' },
-    upperPrice:         { type: Number, required: true },
-    lowerPrice:         { type: Number, required: true },
+    upperPrice:         { type: Number, required: true, min: 0, validate: { validator: function (v) { return !(Number(this.lowerPrice) > 0) || v > Number(this.lowerPrice); }, message: 'upperPrice must be above lowerPrice.' } },
+    lowerPrice:         { type: Number, required: true, min: 0 },
     gridCount:          { type: Number, default: 20, min: 2, max: 200 },
-    investmentAmount:   { type: Number, default: 500 },              // total quote capital spread across the grid
+    investmentAmount:   { type: Number, default: 500, min: 0, max: 1e9 },              // total quote capital spread across the grid
     gridMode:           { type: String, enum: ['arithmetic', 'geometric'], default: 'arithmetic' },
     leverage:           { type: Number, default: 1, min: 1, max: 125 },
     trailingUp:         { type: Boolean, default: false },
@@ -413,41 +441,41 @@ const GridBotSchema = new mongoose.Schema({
     lastPollAt:         { type: Date, default: null },
     lastError:          { type: String, default: '' },
     realizedProfit:     { type: Number, default: 0 },
-    totalFees:          { type: Number, default: 0 },
-    completedCycles:    { type: Number, default: 0 },
-    gridShiftCount:     { type: Number, default: 0 },
+    totalFees:          { type: Number, default: 0, min: 0 },
+    completedCycles:    { type: Number, default: 0, min: 0 },
+    gridShiftCount:     { type: Number, default: 0, min: 0 },
     inventoryQty:       { type: Number, default: 0 },                // signed net base position held by the grid
-    avgInventoryCost:   { type: Number, default: 0 },
-    initialPrice:       { type: Number, default: 0 },
+    avgInventoryCost:   { type: Number, default: 0, min: 0 },
+    initialPrice:       { type: Number, default: 0, min: 0 },
     // ── Spot grid v2 (Altrady-style) ────────────────────────────────────────
     spotGrid:           { type: Boolean, default: false, index: true }, // true → handled by spotGrid.js (Binance Spot)
     baseAsset:          { type: String, default: 'BTC' },
     quoteAsset:         { type: String, default: 'USDT' },
     takeProfitEnabled:  { type: Boolean, default: true },
-    takeProfitPrice:    { type: Number, default: 0 },
+    takeProfitPrice:    { type: Number, default: 0, min: 0 },
     stopLossEnabled:    { type: Boolean, default: true },
-    stopLossPrice:      { type: Number, default: 0 },
+    stopLossPrice:      { type: Number, default: 0, min: 0 },
     autoCloseEnabled:   { type: Boolean, default: false },
-    autoCloseHours:     { type: Number, default: 24 },
+    autoCloseHours:     { type: Number, default: 24, min: 0, max: 8760 },
     autoCloseAt:        { type: Date, default: null },
     autoTopUpFees:      { type: Boolean, default: false },
-    feeRate:            { type: Number, default: 0.001 },
-    feeTopUps:          { type: Number, default: 0 },
+    feeRate:            { type: Number, default: 0.001, min: 0, max: 0.05 },
+    feeTopUps:          { type: Number, default: 0, min: 0 },
     behaviorOnTp:       { type: String, enum: ['convert_quote', 'convert_base', 'cancel'], default: 'convert_quote' },
     behaviorOnSl:       { type: String, enum: ['convert_quote', 'convert_base', 'cancel'], default: 'convert_quote' },
     behaviorOnAutoClose:{ type: String, enum: ['convert_quote', 'convert_base', 'cancel'], default: 'convert_quote' },
     fundingMode:        { type: String, enum: ['quote', 'both', 'base'], default: 'quote' },
-    initialBaseQty:     { type: Number, default: 0 },
-    initialBaseBudget:  { type: Number, default: 0 },
-    quoteBudget:        { type: Number, default: 0 },
+    initialBaseQty:     { type: Number, default: 0, min: 0 },
+    initialBaseBudget:  { type: Number, default: 0, min: 0 },
+    quoteBudget:        { type: Number, default: 0, min: 0 },
     closeReason:        { type: String, default: '' },
     closedAt:           { type: Date, default: null },
-    pnlHistory:         { type: [{ t: Number, v: Number }], default: [] },
+    pnlHistory:         { type: [{ t: Number, v: Number }], default: [], validate: cappedArray(10000, 'pnlHistory') },
     // Every buy entry the grid made: initial market buy + filled grid buy orders.
-    entryFills:         { type: [{ t: Number, price: Number, qty: Number, kind: String, levelIndex: Number }], default: [] },
-    fillsCount:         { type: Number, default: 0 },
-    buysCount:          { type: Number, default: 0 },
-    sellsCount:         { type: Number, default: 0 },
+    entryFills:         { type: [{ t: Number, price: Number, qty: Number, kind: String, levelIndex: Number }], default: [], validate: cappedArray(10000, 'entryFills') },
+    fillsCount:         { type: Number, default: 0, min: 0 },
+    buysCount:          { type: Number, default: 0, min: 0 },
+    sellsCount:         { type: Number, default: 0, min: 0 },
 }, { timestamps: true });
 GridBotSchema.index({ status: 1, venue: 1 });
 GridBotSchema.index({ userId: 1, createdAt: -1 });
@@ -459,21 +487,21 @@ GridBotSchema.index(
 const GridLevelSchema = new mongoose.Schema({
     gridBotId:      { type: String, required: true, index: true },
     userId:         { type: String, required: true },
-    levelIndex:     { type: Number, required: true },
-    price:          { type: Number, required: true },
+    levelIndex:     { type: Number, required: true, min: 0, max: 200 },
+    price:          { type: Number, required: true, min: 0 },
     side:           { type: String, enum: ['buy', 'sell', ''], default: '' }, // side of the order resting here
     orderId:        { type: String, default: null },
     clientId:       { type: String, default: '' },   // deterministic client order ID of the current/last placement intent
-    orderSeq:       { type: Number, default: 0 },    // generation counter for client order IDs on this level
+    orderSeq:       { type: Number, default: 0, min: 0 },    // generation counter for client order IDs on this level
     status:         { type: String, enum: ['pending', 'filled', 'empty'], default: 'empty' },
-    qty:            { type: Number, default: 0 },                     // resting order quantity
+    qty:            { type: Number, default: 0, min: 0 },                     // resting order quantity
     sourceLevel:    { type: Number, default: null },                  // entry level whose lot this exit order closes
-    filledQty:      { type: Number, default: 0 },
-    fillPrice:      { type: Number, default: 0 },
+    filledQty:      { type: Number, default: 0, min: 0 },
+    fillPrice:      { type: Number, default: 0, min: 0 },
     filledAt:       { type: Date, default: null },
     // An entry fill held at this level until its paired exit order fills.
-    lotQty:         { type: Number, default: 0 },
-    lotPrice:       { type: Number, default: 0 },
+    lotQty:         { type: Number, default: 0, min: 0 },
+    lotPrice:       { type: Number, default: 0, min: 0 },
     lotAt:          { type: Date, default: null },
 }, { timestamps: true });
 GridLevelSchema.index({ gridBotId: 1, levelIndex: 1 }, { unique: true });
@@ -483,14 +511,14 @@ const GridFillSchema = new mongoose.Schema({
     gridBotId:    { type: String, required: true, index: true },
     userId:       { type: String, required: true, index: true },
     symbol:       { type: String, default: '' },
-    buyPrice:     { type: Number, required: true },
-    sellPrice:    { type: Number, required: true },
-    qty:          { type: Number, required: true },
+    buyPrice:     { type: Number, required: true, min: 0 },
+    sellPrice:    { type: Number, required: true, min: 0 },
+    qty:          { type: Number, required: true, min: 0 },
     profit:       { type: Number, default: 0 },                       // (sellPrice − buyPrice) × qty − fees
-    fees:         { type: Number, default: 0 },
+    fees:         { type: Number, default: 0, min: 0 },
     buyLevelIndex:  { type: Number, default: null },
     sellLevelIndex: { type: Number, default: null },
-    side:         { type: String, default: 'long' },                  // cycle opened by buy (long) or sell (short)
+    side:         { type: String, enum: ['long', 'short'], default: 'long' },                  // cycle opened by buy (long) or sell (short)
     buyAt:        { type: Date, default: null },                      // when the base lot was bought (arrow anchor)
     filledAt:     { type: Date, default: Date.now },                  // when the sell closed the cycle
 }, { timestamps: true });
@@ -499,7 +527,7 @@ GridFillSchema.index({ userId: 1, filledAt: -1 });
 
 // ── Agent settings (user config) ──
 const AgentSettingsSchema = new mongoose.Schema({
-    userId:                { type: String, default: 'default' },
+    userId:                { type: String, required: true },
     startTime:             { type: String, default: '08:00' },
     endTime:               { type: String, default: '18:00' },
     maxTrades:             { type: Number, default: 3 },
@@ -527,7 +555,7 @@ AgentSettingsSchema.index({ userId: 1 }, { unique: true });
 
 // ── Agent day sessions ──
 const AgentSessionSchema = new mongoose.Schema({
-    userId:            { type: String, default: 'default' },
+    userId:            { type: String, required: true },
     date:              String,
     tradesTaken:       { type: Number, default: 0 },
     wins:              { type: Number, default: 0 },
@@ -545,7 +573,7 @@ AgentSessionSchema.index({ userId: 1, date: 1 });
 
 // ── Agent individual trades ──
 const AgentTradeSchema = new mongoose.Schema({
-    userId:        { type: String, default: 'default' },
+    userId:        { type: String, required: true },
     sessionId:     String,
     symbol:        String,
     side:          String,
@@ -567,7 +595,7 @@ AgentTradeSchema.index({ userId: 1, sessionId: 1 });
 
 // ── Agent runtime state (for resume on boot) ──
 const AgentStateSchema = new mongoose.Schema({
-    userId:       { type: String, default: 'default' },
+    userId:       { type: String, required: true },
     running:      { type: Boolean, default: false },
     status:       { type: String, default: 'idle' },
     sessionId:    String,
@@ -832,7 +860,7 @@ const ContactSchema = new mongoose.Schema({
 
 // ── Funded Account Challenges ──
 const FundedChallengeSchema = new mongoose.Schema({
-    userId:              { type: String, default: 'default' },
+    userId:              { type: String, required: true },
     title:               { type: String, default: 'My Challenge' },
     accountSize:         { type: Number, required: true },
     profitTargetPct:     { type: Number, default: 10 },
@@ -869,7 +897,7 @@ const ChallengeTradeSchema = new mongoose.Schema({
     tp:          { type: Number, default: null },
     pnl:         { type: Number, default: 0 },
     rrAchieved:  { type: Number, default: null },
-    status:      { type: String, default: 'open' }, // 'pending' | 'open' | 'closed'
+    status:      { type: String, enum: ['open', 'filled', 'canceled', 'cancelled'], default: 'open' }, // 'pending' | 'open' | 'closed'
     openedAt:    { type: Date, default: Date.now },
     filledAt:    { type: Date, default: null },
     closedAt:    { type: Date, default: null },
@@ -883,7 +911,11 @@ ChallengeTradeSchema.index({ userId: 1, challengeId: 1 });
 // not have a matching block in its visual strategy builder.
 const TradingViewWebhookSchema = new mongoose.Schema({
     userId:       { type: String, required: true },
-    token:        { type: String, required: true },
+    // BOT-37: token is stored only as a SHA-256 hash; plaintext is shown once
+    // at creation/rotation. `token` is the legacy plaintext field, migrated
+    // to tokenHash on first use and then cleared.
+    token:        { type: String, default: '' },
+    tokenHash:    { type: String, default: '' },
     enabled:      { type: Boolean, default: true },
     // 'alert' = notify only, 'trade' = execute directly against Bybit,
     // 'strategy' = queue the signal for a strategy's TradingView Signal block.
@@ -899,7 +931,8 @@ const TradingViewWebhookSchema = new mongoose.Schema({
     alertCount:   { type: Number, default: 0 },
 }, { timestamps: true });
 TradingViewWebhookSchema.index({ userId: 1 }, { unique: true });
-TradingViewWebhookSchema.index({ token: 1 }, { unique: true });
+TradingViewWebhookSchema.index({ token: 1 });
+TradingViewWebhookSchema.index({ tokenHash: 1 }, { unique: true, sparse: true });
 
 // Inbound external signals, consumed once by the strategy engine.
 // `signal` is the alert name (e.g. "my-squeeze"), so one webhook can feed
@@ -921,6 +954,12 @@ const ExternalSignalSchema = new mongoose.Schema({
     consumedBy:  { type: String, default: '' },
 }, { timestamps: true });
 ExternalSignalSchema.index({ userId: 1, symbol: 1, consumedAt: 1, expiresAt: 1 });
+// BOT-37: atomic supersede — at most one unconsumed signal per
+// user/name/symbol/action, even under concurrent duplicate alerts.
+ExternalSignalSchema.index(
+    { userId: 1, signal: 1, symbol: 1, action: 1 },
+    { unique: true, partialFilterExpression: { consumedAt: null }, name: 'external_one_unconsumed_signal' },
+);
 ExternalSignalSchema.index({ receivedAt: -1 });
 // Housekeeping: old signals do not need to stay around forever.
 ExternalSignalSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 86400 });
@@ -933,16 +972,16 @@ ExternalSignalSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 86400 });
 const DemoAccountSchema = new mongoose.Schema({
     userId:          { type: String, required: true, unique: true, index: true },
     balance:         { type: Number, default: 10000 },   // realized cash balance
-    startingBalance: { type: Number, default: 10000 },
+    startingBalance: { type: Number, default: 10000, min: 0 },
     currency:        { type: String, default: 'USD' },
-    orderSeq:        { type: Number, default: 0 },
+    orderSeq:        { type: Number, default: 0, min: 0 },
     resetAt:         { type: Date, default: null },
     // Paper-trading wallet for the spot grid engine (kept apart from the futures demo balance).
-    spotWallet:      { type: mongoose.Schema.Types.Mixed, default: null },
+    spotWallet:      { type: mongoose.Schema.Types.Mixed, default: null, validate: cappedWallet },
     // Paper-trading wallet for DCA bots on Scanr Demo (virtual margin, positions, simulated orders).
-    dcaWallet:       { type: mongoose.Schema.Types.Mixed, default: null },
+    dcaWallet:       { type: mongoose.Schema.Types.Mixed, default: null, validate: cappedWallet },
     // Paper-trading USD wallet for OANDA-style forex bots (DCA ladder + classic grid).
-    forexWallet:     { type: mongoose.Schema.Types.Mixed, default: null },
+    forexWallet:     { type: mongoose.Schema.Types.Mixed, default: null, validate: cappedWallet },
 }, { timestamps: true });
 
 const DemoPositionSchema = new mongoose.Schema({
@@ -952,10 +991,10 @@ const DemoPositionSchema = new mongoose.Schema({
     assetClass:          { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
     market:              { type: String, default: 'futures' },  // futures | spot | forex
     side:                { type: String, enum: ['Buy', 'Sell'], required: true },
-    qty:                 { type: Number, required: true },      // contracts / units
-    entryPrice:          { type: Number, required: true },
-    leverage:            { type: Number, default: 1 },
-    margin:              { type: Number, default: 0 },          // reserved margin in account currency
+    qty:                 { type: Number, required: true, min: 0 },      // contracts / units
+    entryPrice:          { type: Number, required: true, min: 0 },
+    leverage:            { type: Number, default: 1, min: 1, max: 125 },
+    margin:              { type: Number, default: 0, min: 0 },          // reserved margin in account currency
     marginRate:          { type: Number, default: 0 },
     quoteToAccountRate:  { type: Number, default: 1 },
     sl:                  { type: Number, default: 0 },
@@ -978,10 +1017,10 @@ const DemoOrderSchema = new mongoose.Schema({
     market:      { type: String, default: 'futures' },
     side:        { type: String, enum: ['Buy', 'Sell'], required: true },
     orderType:   { type: String, default: 'Limit' },
-    price:       { type: Number, required: true },
+    price:       { type: Number, required: true, min: 0 },
     qty:         { type: Number, required: true },
     leverage:    { type: Number, default: 1 },
-    marginMode:  { type: String, default: 'ISOLATED' },
+    marginMode:  { type: String, enum: ['ISOLATED', 'CROSSED'], default: 'ISOLATED' },
     sl:          { type: Number, default: 0 },
     tp:          { type: Number, default: 0 },
     source:      { type: String, default: 'terminal' },
@@ -1003,9 +1042,9 @@ const DemoTradeSchema = new mongoose.Schema({
     exitSide:           { type: String, default: '' },
     qty:                { type: Number, required: true },
     entryPrice:         { type: Number, required: true },
-    exitPrice:          { type: Number, required: true },
+    exitPrice:          { type: Number, required: true, min: 0 },
     pnl:                { type: Number, default: 0 },
-    fee:                { type: Number, default: 0 },
+    fee:                { type: Number, default: 0, min: 0 },
     leverage:           { type: Number, default: 1 },
     quoteToAccountRate: { type: Number, default: 1 },
     closeReason:        { type: String, default: 'manual' }, // manual | sl | tp | limit | liquidation
@@ -1027,9 +1066,9 @@ const TradeShareSchema = new mongoose.Schema({
     userId:     { type: String, required: true, index: true },
     trade:      { type: mongoose.Schema.Types.Mixed, required: true },
     caption:    { type: String, default: '', maxlength: 1200 },
-    image:      { type: Buffer, required: true },
-    imageMime:  { type: String, default: 'image/png' },
-    imageSize:  { type: Number, default: 0 },
+    image:      { type: Buffer, required: true, validate: { validator: (v) => !v || v.length <= 1.6 * 1024 * 1024, message: 'Share image exceeds the 1.6 MB cap.' } },
+    imageMime:  { type: String, enum: ['image/png'], default: 'image/png' },
+    imageSize:  { type: Number, default: 0, min: 0, max: 1.6 * 1024 * 1024 },
     createdAt:  { type: Date, default: Date.now },
 }, { versionKey: false });
 TradeShareSchema.index({ userId: 1, createdAt: -1 });
@@ -1123,7 +1162,7 @@ AffiliatePayoutSchema.index({ affiliateId: 1, paidAt: -1 });
 
 // ── Chart preferences (persisted indicator selection / timeframe / tool style) ──
 const ChartPrefsSchema = new mongoose.Schema({
-    userId: { type: String, default: 'default' },
+    userId: { type: String, required: true },
     prefs:  mongoose.Schema.Types.Mixed,
 }, { timestamps: true });
 ChartPrefsSchema.index({ userId: 1 }, { unique: true });
@@ -1196,11 +1235,11 @@ module.exports = {
     BotLog:           mongoose.model('BotLog',           new mongoose.Schema({
         userId:     { type: String, required: true, index: true },
         strategyId: { type: String, default: null },
-        botType:    { type: String, default: 'strategy' }, // strategy|dca|grid
+        botType:    { type: String, enum: ['strategy', 'dca', 'grid'], default: 'strategy' },
         botId:      { type: String, default: null },
         timestamp:  { type: Date, default: Date.now },
-        level:      { type: String, default: 'info' }, // info|warn|error|trade|signal
-        message:    { type: String, required: true },
+        level:      { type: String, enum: ['info', 'warn', 'error', 'trade', 'signal'], default: 'info' },
+        message:    { type: String, required: true, maxlength: 4000 },
     }, { timestamps: false }).index({ userId: 1, timestamp: -1 })),
     DcaBot:           mongoose.model('DcaBot',           DcaBotSchema),
     DcaDeal:          mongoose.model('DcaDeal',          DcaDealSchema),

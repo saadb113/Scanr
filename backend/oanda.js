@@ -488,8 +488,21 @@ function parseFillResult(data, { fallbackPrice = 0, fallbackUnits = 0 } = {}) {
     };
 }
 
-function formatPrice(value, instrument) {
-    const decimals = Number.isFinite(Number(instrument?.displayPrecision)) ? Number(instrument.displayPrecision) : 5;
+// BOT-67: price precision must match the instrument (XAU 2dp, XAG/JPY 3dp,
+// most FX 5dp). Defaulting to 5dp when the instrument lookup failed made
+// OANDA reject metals TP/SL orders while market orders succeeded, leaving
+// positions unprotected — infer from the symbol instead.
+function inferredDecimals(symbol) {
+    const sym = String(symbol || '').toUpperCase();
+    if (/^XAU_/.test(sym)) return 2;
+    if (/^XAG_/.test(sym) || /_JPY$/.test(sym)) return 3;
+    return 5;
+}
+function formatPrice(value, instrument, symbol = '') {
+    const known = Number(instrument?.displayPrecision);
+    const decimals = Number.isFinite(known) && instrument?.displayPrecision != null
+        ? known
+        : inferredDecimals(symbol || instrument?.name || instrument?.symbol || '');
     return Number(value).toFixed(Math.max(0, Math.min(10, decimals)));
 }
 
@@ -520,10 +533,10 @@ async function placeOrder(store, { symbol, side, type = 'MARKET', units, price =
     if (cid) order.clientExtensions = { id: cid };
     if (orderType === 'LIMIT' || orderType === 'STOP') {
         if (!(Number(price) > 0)) throw new Error(orderType === 'STOP' ? 'Stop price is required.' : 'Limit price is required.');
-        order.price = formatPrice(price, instrument);
+        order.price = formatPrice(price, instrument, symbol);
     }
-    if (Number(sl) > 0) order.stopLossOnFill = { price: formatPrice(sl, instrument), timeInForce: 'GTC' };
-    if (Number(tp) > 0) order.takeProfitOnFill = { price: formatPrice(tp, instrument), timeInForce: 'GTC' };
+    if (Number(sl) > 0) order.stopLossOnFill = { price: formatPrice(sl, instrument, symbol), timeInForce: 'GTC' };
+    if (Number(tp) > 0) order.takeProfitOnFill = { price: formatPrice(tp, instrument, symbol), timeInForce: 'GTC' };
     const data = await request(store, 'POST', accountPath(store, '/orders'), { body: { order } });
     orderFillError(data);
     const parsed = parseFillResult(data, { fallbackPrice: price, fallbackUnits: Math.abs(signed) });
@@ -653,12 +666,12 @@ async function amendOrder(store, orderId, { price, units } = {}) {
     for (const key of CARRY_FIELDS) {
         if (existing[key] !== undefined && existing[key] !== null) next[key] = existing[key];
     }
-    if (existing.price != null && inst) next.price = formatPrice(existing.price, inst);
+    if (existing.price != null) next.price = formatPrice(existing.price, inst, existing.instrument);
 
     if (price !== undefined && price !== null && price !== '') {
         const px = Number(price);
         if (!Number.isFinite(px) || px <= 0) throw new Error('Order price must be a positive number.');
-        next.price = inst ? formatPrice(px, inst) : String(px);
+        next.price = formatPrice(px, inst, existing.instrument);
     }
     if (units !== undefined && units !== null && units !== '') {
         const u = Number(units);
@@ -782,17 +795,17 @@ async function setProtection(store, symbol, { sl, tp, side = '' } = {}) {
         if (sl !== undefined) {
             if (Number(sl) > 0) {
                 if (!(tradeRef > 0)) throw new Error('Cannot validate stop-loss: no current price is available for this instrument.');
-                const px = Number(formatPrice(sl, inst));
+                const px = Number(formatPrice(sl, inst, symbol));
                 if (isLong ? !(px < tradeRef) : !(px > tradeRef)) throw new Error(`Stop-loss must be ${isLong ? 'below' : 'above'} the current price (${tradeRef}) after rounding.`);
-                body.stopLoss = { price: formatPrice(sl, inst), timeInForce: 'GTC' };
+                body.stopLoss = { price: formatPrice(sl, inst, symbol), timeInForce: 'GTC' };
             } else body.stopLoss = null;
         }
         if (tp !== undefined) {
             if (Number(tp) > 0) {
                 if (!(tradeRef > 0)) throw new Error('Cannot validate take-profit: no current price is available for this instrument.');
-                const px = Number(formatPrice(tp, inst));
+                const px = Number(formatPrice(tp, inst, symbol));
                 if (isLong ? !(px > tradeRef) : !(px < tradeRef)) throw new Error(`Take-profit must be ${isLong ? 'above' : 'below'} the current price (${tradeRef}) after rounding.`);
-                body.takeProfit = { price: formatPrice(tp, inst), timeInForce: 'GTC' };
+                body.takeProfit = { price: formatPrice(tp, inst, symbol), timeInForce: 'GTC' };
             } else body.takeProfit = null;
         }
         if (Object.keys(body).length) prepared.push({ trade: t, body });
@@ -868,11 +881,11 @@ async function setTradeProtection(store, tradeId, { sl = null, tp = null, symbol
     const body = {};
     if (sl != null) {
         if (!(Number(sl) > 0)) throw new Error('Stop-loss price must be positive.');
-        body.stopLoss = { price: inst ? formatPrice(sl, inst) : String(sl), timeInForce: 'GTC' };
+        body.stopLoss = { price: formatPrice(sl, inst, symbol), timeInForce: 'GTC' };
     }
     if (tp != null) {
         if (!(Number(tp) > 0)) throw new Error('Take-profit price must be positive.');
-        body.takeProfit = { price: inst ? formatPrice(tp, inst) : String(tp), timeInForce: 'GTC' };
+        body.takeProfit = { price: formatPrice(tp, inst, symbol), timeInForce: 'GTC' };
     }
     if (!Object.keys(body).length) return { ok: true, tradeId: id };
     const data = await request(store, 'PUT', accountPath(store, `/trades/${encodeURIComponent(id)}/orders`), { body });

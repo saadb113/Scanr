@@ -156,6 +156,8 @@ test('BOT-18: the explicit allowNoStop opt-out lets a leveraged entry proceed wi
         calls.push({ method, path, params });
         if (path === '/fapi/v2/account') return { ok: true, data: { availableBalance: '5000' } };
         if (path === '/fapi/v1/positionSide/dual') return { ok: true, data: { dualSidePosition: false } };
+        if (path === '/fapi/v2/positionRisk') return { ok: true, data: [{ symbol: 'BTCUSDT', positionAmt: '0', leverage: '5', marginType: 'cross' }] };
+        if (path === '/fapi/v1/leverageBracket') return { ok: true, data: [{ symbol: 'BTCUSDT', brackets: [{ initialLeverage: 50, notionalCap: 1000000 }] }] };
         if (path === '/fapi/v1/leverage') return { ok: true, data: { leverage: '10' } };
         if (path === '/fapi/v1/order' && method === 'POST') return { ok: true, data: { orderId: 11, status: 'FILLED', avgPrice: '100' } };
         if (path === '/fapi/v1/order' && method === 'GET') return { ok: true, data: { orderId: 11, status: 'FILLED', avgPrice: '100', executedQty: '1' } };

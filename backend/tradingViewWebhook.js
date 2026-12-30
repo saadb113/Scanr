@@ -19,16 +19,15 @@ const alertWindows = new Map();
 // alerts arrive on bar close, so ten minutes is plenty for the next scan.
 const SIGNAL_TTL_MS = 10 * 60 * 1000;
 
-function normalizeSignalName(value) {
-    return String(value || '')
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, '')
-        .slice(0, 60) || 'default';
-}
+const { normalizeSignalName } = require('./utils/signalName');
 
 function newToken() {
     return crypto.randomBytes(24).toString('base64url');
+}
+
+// BOT-37: only the hash is stored; plaintext exists once at create/rotate.
+function hashToken(token) {
+    return crypto.createHash('sha256').update(String(token || '')).digest('hex');
 }
 
 function allowAlert(token) {
@@ -47,9 +46,20 @@ function allowAlert(token) {
 
 async function getOrCreate(userId) {
     let doc = await TradingViewWebhook.findOne({ userId });
-    if (doc) return doc;
+    if (doc) {
+        // Migrate a legacy plaintext token to hashed storage in place; the
+        // token value (and existing TradingView alerts) keep working.
+        if (doc.token && !doc.tokenHash) {
+            doc.tokenHash = hashToken(doc.token);
+            doc.token = '';
+            await doc.save().catch(() => {});
+        }
+        return doc;
+    }
+    const plain = newToken();
     try {
-        doc = await TradingViewWebhook.create({ userId, token: newToken() });
+        doc = await TradingViewWebhook.create({ userId, token: '', tokenHash: hashToken(plain) });
+        doc._plainToken = plain;
     } catch (error) {
         // Two first-load requests can race on the unique userId index.
         if (error?.code === 11000) {
@@ -122,15 +132,23 @@ function parseAlertBody(body) {
 }
 
 function webhookUrl(req, token) {
-    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || req.protocol || 'https';
-    const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+    // BOT-37: build from the configured public base URL, never from
+    // attacker-controlled forwarded headers. Falls back to the request host
+    // only when no public base is configured (local development).
+    const configured = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (configured) return `${configured}/api/webhook/tradingview/${token}`;
+    const proto = req.protocol || 'https';
+    const host = String(req.get('host') || '').split(',')[0].trim();
     return `${proto}://${host}/api/webhook/tradingview/${token}`;
 }
 
 function publicConfig(req, doc, hasBybit) {
+    // Plaintext is only available at creation/rotation (hashed at rest).
+    const plain = doc._plainToken || '';
     return {
-        token: doc.token,
-        url: webhookUrl(req, doc.token),
+        token: plain,
+        tokenKnown: Boolean(plain),
+        url: plain ? webhookUrl(req, plain) : '',
         enabled: doc.enabled,
         mode: doc.mode,
         defaultSymbol: doc.defaultSymbol,
@@ -196,8 +214,11 @@ async function rotateToken(req, res) {
     try {
         const userId = req.session.userId;
         const doc = await getOrCreate(userId);
-        doc.token = newToken();
+        const plain = newToken();
+        doc.token = '';
+        doc.tokenHash = hashToken(plain);
         await doc.save();
+        doc._plainToken = plain;
         const store = await getBybitStoreForUser(userId);
         res.json({ ok: true, webhook: publicConfig(req, doc, Boolean(store)) });
     } catch (e) {
@@ -244,8 +265,19 @@ function formatSignal(signal) {
 
 async function handleAlert(req, res) {
     try {
-        const token = String(req.params.token || '').trim();
-        const doc = await TradingViewWebhook.findOne({ token });
+        // BOT-37: accept the token via header as well as the URL path.
+        const token = String(req.params.token || req.headers['x-scanr-webhook-token'] || '').trim();
+        if (!token) return res.status(404).json({ ok: false, error: 'Webhook not found.' });
+        let doc = await TradingViewWebhook.findOne({ tokenHash: hashToken(token) });
+        if (!doc) {
+            // Legacy plaintext row: authenticate, then migrate to hashed.
+            doc = await TradingViewWebhook.findOne({ token });
+            if (doc) {
+                doc.tokenHash = hashToken(token);
+                doc.token = '';
+                await doc.save().catch(() => {});
+            }
+        }
         if (!doc) return res.status(404).json({ ok: false, error: 'Webhook not found.' });
         if (!doc.enabled) return res.status(403).json({ ok: false, error: 'Webhook is disabled.' });
         if (doc.mode === 'trade') return res.status(400).json({ ok: false, error: 'Direct trade execution is no longer supported. Use Alert only or Use in strategy.' });
@@ -253,8 +285,9 @@ async function handleAlert(req, res) {
 
         const account = await User.findById(doc.userId).select('role licenseStatus licenseExpiresAt').lean();
         if (!account) return res.status(403).json({ ok: false, error: 'Account not available.' });
+        // BOT-37: same licence rules as other trading — inactive is not active.
         if (account.role !== 'admin') {
-            if (account.licenseStatus === 'suspended') return res.status(403).json({ ok: false, error: 'License is not active.' });
+            if (account.licenseStatus !== 'active') return res.status(403).json({ ok: false, error: 'License is not active.' });
             if (account.licenseExpiresAt && new Date() > new Date(account.licenseExpiresAt)) {
                 return res.status(403).json({ ok: false, error: 'License has expired.' });
             }
@@ -306,13 +339,12 @@ async function handleAlert(req, res) {
             // A newer alert replaces an older, still-unused signal with the
             // same name/symbol/action. This also makes TradingView retries
             // idempotent instead of queuing a second trade.
-            if (doc.mode === 'strategy') {
-                await ExternalSignal.updateMany(
-                    { userId: doc.userId, signal: signalName, symbol, action, consumedAt: null },
-                    { $set: { consumedAt: receivedAt, consumedBy: 'superseded' } }
-                );
-            }
-            storedSignal = await ExternalSignal.create({
+            const supersede = () => ExternalSignal.updateMany(
+                { userId: doc.userId, signal: signalName, symbol, action, consumedAt: null },
+                { $set: { consumedAt: receivedAt, consumedBy: 'superseded' } }
+            );
+            if (doc.mode === 'strategy') await supersede();
+            const createSignal = () => ExternalSignal.create({
                 userId: doc.userId,
                 source: 'tradingview',
                 signal: signalName,
@@ -330,6 +362,19 @@ async function handleAlert(req, res) {
                 consumedAt: doc.mode === 'strategy' ? null : receivedAt,
                 consumedBy: doc.mode === 'strategy' ? '' : (doc.mode === 'trade' ? 'tradingview-webhook' : 'alert-only'),
             });
+            try {
+                storedSignal = await createSignal();
+            } catch (createError) {
+                // BOT-37: concurrent duplicate alert hit the unique
+                // unconsumed-signal index — supersede and retry once so
+                // exactly one unconsumed signal remains.
+                if (doc.mode === 'strategy' && createError?.code === 11000) {
+                    await supersede();
+                    storedSignal = await createSignal();
+                } else {
+                    throw createError;
+                }
+            }
         } catch (error) {
             if (doc.mode === 'strategy') {
                 return res.status(500).json({ ok: false, error: 'Could not queue the signal for strategy.' });
@@ -383,5 +428,5 @@ module.exports = {
     saveConfig,
     rotateToken,
     handleAlert,
-    __test: { parseAlertBody, normalizeAction, normalizeSymbol, normalizeSignalName, SIGNAL_TTL_MS },
+    __test: { parseAlertBody, normalizeAction, normalizeSymbol, normalizeSignalName, hashToken, webhookUrl, SIGNAL_TTL_MS },
 };

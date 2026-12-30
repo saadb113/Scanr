@@ -286,6 +286,16 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
     return deal.pendingSafety;
 }
 
+// BOT-67: a deal whose TP (or configured SL) could not be placed is
+// UNPROTECTED. Alert at error level and block new safety entries until the
+// protection is armed or the deal closes — never average into a naked deal.
+function protectionMissing(bot, deal) {
+    if (!deal) return false;
+    const tpMissing = Number(deal.takeProfitPrice) > 0 && !deal.tpOrderId;
+    const slMissing = Number(bot?.stopLossPct) > 0 && !deal.slOrderId;
+    return tpMissing || slMissing;
+}
+
 async function placeTpOrder(bot, deal, broker, filters) {
     if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; deal.tpClientId = ''; }
     deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
@@ -340,7 +350,8 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
     if (!(qty > 0) || qty < minQty || (minNotional > 0 && qty * price < minNotional)) {
         throw new Error(`Base order is below the exchange minimum: ${bot.baseOrderSize} USDT at ${price} → qty ${qty} (min qty ${minQty}, min notional ${minNotional} USDT).`);
     }
-    if (bot.venue === 'binance') { try { await broker.setLeverage(bot.symbol, num(bot.leverage, 1)); } catch (_) {} }
+    // BOT-19: leverage failures (open position at another leverage, bracket cap) block the deal — never swallow them.
+    if (bot.venue === 'binance') await broker.setLeverage(bot.symbol, num(bot.leverage, 1), num(bot.baseOrderSize, 0));
     const dealId = new mongoose.Types.ObjectId();
     const baseClientId = `dca-${String(dealId)}-base`;
     // Persist the deal in `opening` state BEFORE the market order is sent. A crash or
@@ -389,12 +400,14 @@ async function activateOpeningDeal(bot, deal, broker, filters, entry, { nowMs = 
     recalcDeal(deal, bot);
     await saveDeal(deal);
     try { await placeTpOrder(bot, deal, broker, filters); } catch (e) {
-        await addLog(bot, 'warn', `Take-profit could not be placed yet (${e.message}); retrying on the next poll.`);
+        await addLog(bot, 'error', `UNPROTECTED deal: take-profit could not be placed (${e.message}); retrying on the next poll and blocking new safety entries until protected.`);
     }
     try { await placeSlOrder(bot, deal, broker, filters); } catch (e) {
-        await addLog(bot, 'warn', `Stop-loss could not be placed yet (${e.message}); retrying on the next poll.`);
+        await addLog(bot, 'error', `UNPROTECTED deal: stop-loss could not be placed (${e.message}); retrying on the next poll and blocking new safety entries until protected.`);
     }
-    if ((Number(bot.maxSafetyOrders) || 0) > 0) {
+    if ((Number(bot.maxSafetyOrders) || 0) > 0 && protectionMissing(bot, deal)) {
+        await addLog(bot, 'error', 'UNPROTECTED deal: safety orders are blocked until take-profit/stop-loss protection is armed or the deal is closed.');
+    } else if ((Number(bot.maxSafetyOrders) || 0) > 0) {
         try { await placeSafetyOrder(bot, deal, broker, filters, 1, nowMs); } catch (e) {
             await addLog(bot, 'warn', `Safety order 1 could not be placed yet (${e.message}); retrying on the next poll.`);
         }
@@ -887,7 +900,11 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             // minimum does not block the remaining ladder — later levels (bigger size /
             // lower trigger price) are tried in the same pass.
             let nextLevel = Math.max(Number(deal.safetyOrdersFilled) || 0, Number(deal.safetySkippedLevel) || 0) + 1;
-            if (running && !deal.pendingSafety && nextLevel <= maxSafety) {
+            if (running && protectionMissing(bot, deal)) {
+                const message = 'UNPROTECTED deal: take-profit/stop-loss protection is missing, so new safety entries are blocked until it is armed or the deal is closed.';
+                await logOnce('error', message);
+                if (!patch.lastError) patch.lastError = message;
+            } else if (running && !deal.pendingSafety && nextLevel <= maxSafety) {
                 let attempts = 0;
                 while (nextLevel <= maxSafety && attempts < maxSafety) {
                     attempts += 1;
@@ -1040,7 +1057,9 @@ async function resumeBotUnlocked(userId, botId) {
     await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'running', lastError: '', triggerState: null } });
     bot.status = 'running';
     const deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' });
-    if (deal && !deal.pendingSafety && !(deal.safetySkippedLevel > 0) && deal.safetyOrdersFilled < (Number(bot.maxSafetyOrders) || 0)) {
+    if (deal && protectionMissing(bot, deal)) {
+        await addLog(bot, 'error', 'UNPROTECTED deal: safety orders stay blocked on resume until take-profit/stop-loss protection is armed or the deal is closed.');
+    } else if (deal && !deal.pendingSafety && !(deal.safetySkippedLevel > 0) && deal.safetyOrdersFilled < (Number(bot.maxSafetyOrders) || 0)) {
         try {
             const broker = await resolveBroker(bot); const filters = await broker.getFilters(bot.symbol);
             await placeSafetyOrder(bot, deal, broker, filters, deal.safetyOrdersFilled + 1);
@@ -1080,10 +1099,16 @@ async function closeDealNowUnlocked(userId, botId) {
     try { pos = await broker.getPosition(bot.symbol); } catch (e) {
         throw new Error(`Could not read the open position: ${e.message}. The deal is still open and its protection was not touched.`);
     }
-    if (pos && Math.abs(num(pos.size, 0)) > 0) {
+    // BOT-51: on a hedge account the net size can be 0 while this deal's leg
+    // is open — size the close from the leg matching the bot's direction.
+    const ownLegQty = Array.isArray(pos?.legs) && pos.legs.length
+        ? pos.legs.filter((l) => (bot.direction === 'short' ? num(l.size, 0) < 0 : num(l.size, 0) > 0))
+            .reduce((a, l) => a + Math.abs(num(l.size, 0)), 0)
+        : Math.abs(num(pos?.size, 0));
+    if (pos && ownLegQty > 0) {
         // Close FIRST, while the deal's TP/SL/safety orders are still resting. If
         // the exchange rejects the market close, protection stays in place [DCA-17].
-        const posQty = Math.abs(num(pos.size, 0));
+        const posQty = ownLegQty;
         const exitQty = Math.min(posQty, remaining);
         let res;
         try {
@@ -1250,7 +1275,7 @@ module.exports = {
     takeProfitPrice, stopLossPrice, weightedAverage, recalcDeal,
     __test: {
         computeSafetyPlan, previewDca, averageEntry: weightedAverage, takeProfitPrice, stopLossPrice, recalcDeal,
-        closeDealInternal, placeSafetyOrder, placeTpOrder, placeSlOrder, roundPrice, roundQty, pollBot, pollBotUnlocked, readOrder, isMissingOrderError, pollAll,
+        closeDealInternal, placeSafetyOrder, placeTpOrder, placeSlOrder, protectionMissing, roundPrice, roundQty, pollBot, pollBotUnlocked, readOrder, isMissingOrderError, pollAll,
         activeBots, dcaPollTimeoutMs,
     },
 };

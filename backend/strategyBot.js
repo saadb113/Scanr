@@ -2,6 +2,8 @@
 
 const https    = require('https');
 const { isBinanceErrorPayload } = require('./utils/binanceResult');
+const leverageGuard = require('./utils/leverageGuard');
+const { normalizeSignalName } = require('./utils/signalName');
 const crypto   = require('crypto');
 const { Strategy, BotTrade, BybitStore, BinanceStore, ExternalSignal, CustomIndicator } = require('./models');
 const { Settings, BotLog }               = require('./models');
@@ -476,24 +478,41 @@ function findExternalSignal(block, ind, now = Date.now()) {
     if (!signals.length) return null;
 
     const p = block.params || {};
-    const wantedName = String(p.signal || '').trim().toLowerCase();
+    // BOT-37: same normalization as the webhook that stored the alert.
+    const wantedName = p.signal ? normalizeSignalName(p.signal) : '';
     let wantedDir = String(p.direction || 'any').trim().toLowerCase();
     if (wantedDir === 'long') wantedDir = 'buy';
     if (wantedDir === 'short') wantedDir = 'sell';
 
-    const maxAge = Number(p.maxAge);
-    const cutoff = Number.isFinite(maxAge) && maxAge > 0 ? now - maxAge * 60000 : null;
+    // BOT-37: clamp maxAge server-side to the UI maximum (10 minutes) — a
+    // crafted strategy payload cannot resurrect stale alerts.
+    const rawMaxAge = Number(p.maxAge);
+    const maxAge = Number.isFinite(rawMaxAge) && rawMaxAge > 0 ? Math.min(10, Math.max(1, rawMaxAge)) : 10;
+    const cutoff = now - maxAge * 60000;
 
     return signals.find((signal) => {
         if (!signal || signal.consumedAt) return false;
-        if (signal.expiresAt && new Date(signal.expiresAt).getTime() <= now) return false;
+        // BOT-37: freshness must be provable — no received/expiry timestamp,
+        // no match (fail closed instead of bypassing the age cutoff).
         const received = signal.receivedAt || signal.createdAt;
-        if (cutoff != null && received && new Date(received).getTime() < cutoff) return false;
-        const name = String(signal.signal || 'default').trim().toLowerCase();
+        const receivedMs = received ? new Date(received).getTime() : NaN;
+        if (!Number.isFinite(receivedMs) || receivedMs < cutoff) return false;
+        const expiresMs = signal.expiresAt ? new Date(signal.expiresAt).getTime() : NaN;
+        if (!Number.isFinite(expiresMs) || expiresMs <= now) return false;
+        const name = normalizeSignalName(signal.signal || 'default');
         if (wantedName && name !== wantedName) return false;
         if (wantedDir !== 'any' && String(signal.action || '').toLowerCase() !== wantedDir) return false;
         return true;
     }) || null;
+}
+
+// BOT-37: a signal's action must match the branch intent — a "close" alert
+// can never open a position, and a buy/sell alert cannot satisfy an exit.
+function signalActionMatchesBranch(action, branch) {
+    const a = String(action || '').trim().toLowerCase();
+    if (branch === 'entry') return a === 'buy' || a === 'sell';
+    if (branch === 'exit') return a === 'close';
+    return false;
 }
 
 async function consumeExternalSignal(signal, strategyId) {
@@ -1910,9 +1929,16 @@ function resolveProtection(side, price, atr, actions, signal = null, qty = null)
             const tpPnl = Math.max(0, Number(p.tpPnl) || 0);
             tpDist = size > 0 && tpPnl > 0 ? tpPnl / size : null;
         }
+        // BOT-37: explicit SL/TP levels from the TradingView alert are
+        // honoured (they override the block's computed levels); wrong-side
+        // levels are rejected by assertProtectionPlan, never silently used.
+        // Signal qty/price are intentionally NOT honoured — strategy sizing
+        // and live entry price always win (documented in the webhook UI).
+        const signalSl = Number(signal?.sl) > 0 ? Number(signal.sl) : null;
+        const signalTp = Number(signal?.tp) > 0 ? Number(signal.tp) : null;
         return {
-            sl: slDist != null ? (side === 'Buy' ? price - slDist : price + slDist) : null,
-            tp: tpDist != null ? (side === 'Buy' ? price + tpDist : price - tpDist) : null,
+            sl: signalSl != null ? signalSl : (slDist != null ? (side === 'Buy' ? price - slDist : price + slDist) : null),
+            tp: signalTp != null ? signalTp : (tpDist != null ? (side === 'Buy' ? price + tpDist : price - tpDist) : null),
         };
     }
 
@@ -2106,16 +2132,38 @@ function calculateEntryQuantity(entryBlock, price, balance = null, atr = 0) {
 }
 
 // ── Exchange leverage ───────────────────────────────────────
-async function setBinanceLeverage(store, symbol, leverage) {
-    const value = Math.max(1, Math.min(125, Math.round(Number(leverage) || 1)));
+async function setBinanceLeverage(store, symbol, leverage, notional = 0) {
+    // BOT-19: refuse to change leverage under an open position (it would move
+    // that position's liquidation price), respect the symbol bracket, and
+    // verify/report the margin mode instead of silently inheriting it.
+    const value = leverageGuard.normalizeLeverage(leverage);
+    const rows = await binanceSigned(store, 'GET', '/fapi/v2/positionRisk', { symbol });
+    const plan = leverageGuard.planLeverageChange(rows, symbol, value);
+    if (plan.action === 'noop') return { changed: false, leverage: value, marginType: plan.marginType };
+    const brackets = await binanceSigned(store, 'GET', '/fapi/v1/leverageBracket', { symbol });
+    const max = leverageGuard.bracketMaxLeverage(brackets, symbol, Number(notional) || 0);
+    if (max == null) throw new Error(`Could not verify the Binance leverage bracket for ${symbol} — no order was placed.`);
+    if (value > max) throw new Error(`Leverage ${value}x exceeds the Binance bracket maximum of ${max}x for ${symbol} at this order size. Lower the strategy leverage — no order was placed.`);
     await binanceSigned(store, 'POST', '/fapi/v1/leverage', {
         symbol,
         leverage: String(value),
     });
+    return { changed: true, leverage: value, marginType: plan.marginType, bracketMax: max };
 }
 
 async function setBybitLeverage(store, symbol, leverage) {
-    const value = Math.max(1, Math.min(125, Math.round(Number(leverage) || 1)));
+    const value = leverageGuard.normalizeLeverage(leverage);
+    // BOT-19 (legacy Bybit): same rule — never re-leverage an open position.
+    const open = (await getBybitPositions(store)).filter(
+        (p) => String(p.symbol || '').toUpperCase() === String(symbol || '').toUpperCase() && Number(p.size) > 0,
+    );
+    if (open.length) {
+        const current = [...new Set(open.map((p) => Number(p.leverage)).filter((v) => Number.isFinite(v) && v > 0))];
+        if (!(current.length === 1 && current[0] === value)) {
+            throw new Error(`Refusing to change ${symbol} leverage to ${value}x: an open Bybit position already exists at ${current.length ? current.join('/') : 'unknown'}x. Close it first, or match its leverage — no order was placed.`);
+        }
+        return { changed: false, leverage: value };
+    }
     const res = await bybitRequest(
         store.apiKey, store.apiSecret, store.env,
         'POST', '/v5/position/set-leverage',
@@ -2224,7 +2272,12 @@ async function placeBinanceProtection(store, { symbol, side, qty, dual, sl = nul
             symbol,
             side: side === 'Buy' ? 'SELL' : 'BUY',
             type,
-            triggerPrice: binanceApi.roundToTick(triggerPrice, f.tickSize),
+            // BOT-55: side-aware trigger rounding — a long's SL/TP triggers
+            // round up, a short's round down; nearest-tick could move a stop
+            // later than intended or a take-profit cheaper than intended.
+            triggerPrice: side === 'Buy'
+                ? binanceApi.roundUpToTick(triggerPrice, f.tickSize)
+                : binanceApi.roundDownToTick(triggerPrice, f.tickSize),
             quantity: String(qty),
             workingType: 'MARK_PRICE',
         };
@@ -2253,6 +2306,15 @@ async function placeBinanceProtection(store, { symbol, side, qty, dual, sl = nul
 }
 
 async function placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal = null, opts = {}) {
+    // BOT-19: serialize entries per account+symbol so leverage setting and
+    // order placement cannot race a concurrent entry on the same symbol.
+    return leverageGuard.withSymbolLock(
+        leverageGuard.accountSymbolKey(store?.apiKey || userId, symbol),
+        () => placeBinanceOrderLocked(userId, symbol, side, price, atr, actions, store, signal, opts),
+    );
+}
+
+async function placeBinanceOrderLocked(userId, symbol, side, price, atr, actions, store, signal = null, opts = {}) {
     const entryBlock = getEntryBlock(actions);
     const sizeSource = entryBlock || (actions || []).find((b) => b.type === 'POSITION_SIZE') || null;
     const leverage = getEntryLeverage(entryBlock);
@@ -2292,7 +2354,7 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         side: side === 'Buy' ? 'LONG' : 'SHORT', qty, dual, positionSide,
     }).catch(() => {});
 
-    await setBinanceLeverage(store, symbol, leverage);
+    await setBinanceLeverage(store, symbol, leverage, qty * price);
 
     const entryParams = {
         symbol,
@@ -2440,6 +2502,10 @@ async function placeOandaOrder(userId, symbol, side, price, atr, actions, store,
     const protection = forexMath.resolveForexProtection({
         side, price: fillPrice, atr, entryBlock, units: sizing.units, quoteToAccountRate: quoteRate,
     });
+    // BOT-37: honour explicit alert SL/TP levels on forex too (validated
+    // against the fill price below; wrong-side levels close the position).
+    if (Number(signal?.sl) > 0) protection.sl = Number(signal.sl);
+    if (Number(signal?.tp) > 0) protection.tp = Number(signal.tp);
     const isBuy = String(side).toLowerCase() === 'buy';
     if (protection.sl != null && (isBuy ? !(protection.sl < fillPrice) : !(protection.sl > fillPrice))) {
         await closeUnprotected('OANDA stop-loss resolved on the wrong side of the fill price');
@@ -2653,6 +2719,9 @@ async function getBinanceStoreForUser(userId, envOverride = null) {
 
 async function getExecutionStore(userId, exchange = 'bybit', exchangeAccount = '') {
     const account = String(exchangeAccount || '').trim().toLowerCase();
+    // BOT-48: explicit alert-only never resolves to an execution store, even
+    // when live credentials are connected.
+    if (account === 'alert-only' || account === 'alert') return null;
     // Per-user Scanr demo account: works for both crypto (Binance-based) and
     // forex (OANDA-based) strategies; fills are simulated by demo_broker.js.
     if (account === 'demo:paper' || account === 'demo') {
@@ -2716,6 +2785,10 @@ async function binancePositionMode(store) {
     const cached = _binanceModeCache.get(key);
     if (cached && Date.now() - cached.cachedAt < 300000) return cached.dual;
     const data = await binanceSigned(store, 'GET', '/fapi/v1/positionSide/dual');
+    // BOT-51: unknown position mode fails closed, never defaults to one-way.
+    if (typeof data?.dualSidePosition !== 'boolean') {
+        throw new Error('Could not verify the Binance position mode (hedge vs one-way) — no order was sent.');
+    }
     const dual = data.dualSidePosition === true;
     _binanceModeCache.set(key, { dual, cachedAt: Date.now() });
     return dual;
@@ -4144,6 +4217,12 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                         addLog(userId, 'info', `${sym} matched an exit action but no position is open — nothing to do`);
                     } else if (!entryBlock && !isAlertOnly) {
                         addLog(userId, 'warn', `${sym} matched ${ifBlock.type.toUpperCase()} but has no entry action — skipping`);
+                    } else if (ind._pendingSignal && entryBlock && !signalActionMatchesBranch(ind._pendingSignal.action, 'entry')) {
+                        // BOT-37: e.g. a "close" alert matching an entry branch
+                        // (direction "any") must never open a position.
+                        addLog(userId, 'warn', `${sym} TradingView "${ind._pendingSignal.action}" signal matched an entry branch — ignored (close signals cannot open positions)`);
+                        await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
+                        ind._pendingSignal = null;
                     } else {
                         // BOT-08/09: one signal per strategy+symbol per closed candle.
                         // An open trade already blocks this symbol above; this also
@@ -4879,7 +4958,7 @@ module.exports = {
     getExecutionStore, getExchangePositions,
     __test: {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
-        blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal,
+        blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal, signalActionMatchesBranch,
         findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, calculateEntryQuantity,
         getEntryBlock, getEntryDirection, getEntryLeverage, isWithinTradingHours, zonedHourMinute,
         getTrend, getStrategyTimeframes, runScanCycle, pollCandle, bots,

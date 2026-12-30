@@ -19,6 +19,7 @@ const { isBinanceErrorPayload } = require('./utils/binanceResult');
 const binanceApi = require('./binance');
 const oanda = require('./oanda');
 const { DemoAccount, DemoOrder } = require('./models');
+const leverageGuard = require('./utils/leverageGuard');
 
 const TERMINAL_ORDER_STATES = new Set(['FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH']);
 
@@ -83,6 +84,67 @@ function normalizeOrderStatus(status) {
     return s || 'UNKNOWN';
 }
 
+// BOT-54: commission is only a quote-currency fee when it was actually charged
+// in the quote asset. BNB-denominated fees are reported by asset and flagged,
+// never summed into the USDT commission engines book as fees/PnL.
+function summarizeCommission(fills, quoteAsset = 'USDT') {
+    const byAsset = {};
+    for (const f of Array.isArray(fills) ? fills : []) {
+        const asset = String(f?.commissionAsset || quoteAsset).toUpperCase();
+        const amount = Math.abs(Number(f?.commission) || 0);
+        if (amount > 0) byAsset[asset] = (byAsset[asset] || 0) + amount;
+    }
+    const quote = String(quoteAsset || 'USDT').toUpperCase();
+    return {
+        commission: byAsset[quote] || 0,
+        commissionByAsset: byAsset,
+        feesIgnoredNonQuote: Object.keys(byAsset).some((a) => a !== quote),
+    };
+}
+
+// BOT-55: side-aware price rounding + pre-send exchange-filter validation.
+// Buy limits round DOWN, sell limits round UP (never worsen the intended
+// level); stops round toward the trigger side so they never fire later than
+// intended (sell stop up, buy stop down).
+function roundLimitPrice(price, tick, side) {
+    return side === 'buy' ? binanceApi.roundDownToTick(price, tick) : binanceApi.roundUpToTick(price, tick);
+}
+function roundStopPrice(price, tick, side) {
+    return side === 'sell' ? binanceApi.roundUpToTick(price, tick) : binanceApi.roundDownToTick(price, tick);
+}
+function validateOrderFilters({ filters = {}, qty, price = 0, referencePrice = 0, symbol = '', market = false } = {}) {
+    const q = Number(qty) || 0;
+    const px = Number(price) || 0;
+    const minQty = market && Number(filters.marketMinQty) > 0 ? Number(filters.marketMinQty) : Number(filters.minQty) || 0;
+    const maxQty = market && Number(filters.marketMaxQty) > 0 ? Number(filters.marketMaxQty) : Number(filters.maxQty) || 0;
+    if (minQty > 0 && q < minQty - 1e-12) throw new Error(`Order quantity ${q} is below the minimum quantity (minQty ${minQty}) for ${symbol}.`);
+    if (maxQty > 0 && q > maxQty + 1e-12) throw new Error(`Order quantity ${q} exceeds the maximum quantity (maxQty ${maxQty}) for ${symbol}.`);
+    if (px > 0) {
+        if (Number(filters.minPrice) > 0 && px < Number(filters.minPrice)) throw new Error(`Order price ${px} is below the minimum price (minPrice ${filters.minPrice}) for ${symbol}.`);
+        if (Number(filters.maxPrice) > 0 && px > Number(filters.maxPrice)) throw new Error(`Order price ${px} exceeds the maximum price (maxPrice ${filters.maxPrice}) for ${symbol}.`);
+        if (Number(filters.minNotional) > 0 && q * px < Number(filters.minNotional) - 1e-9) {
+            throw new Error(`Order value ${q * px} is below the minimum notional (minNotional ${filters.minNotional}) for ${symbol}. Increase the order size.`);
+        }
+        const ref = Number(referencePrice) || 0;
+        if (ref > 0 && (Number(filters.percentPriceMultiplierUp) > 0 || Number(filters.percentPriceMultiplierDown) > 0)) {
+            const up = Number(filters.percentPriceMultiplierUp) > 0 ? ref * Number(filters.percentPriceMultiplierUp) : Infinity;
+            const down = Number(filters.percentPriceMultiplierDown) > 0 ? ref * Number(filters.percentPriceMultiplierDown) : 0;
+            if (px > up || px < down) {
+                throw new Error(`Order price ${px} is outside the percent-price band (${down} – ${up}) around the reference price ${ref} for ${symbol}.`);
+            }
+        }
+    }
+    return true;
+}
+// Percent-price needs a reference price; only fetch one when the symbol
+// actually carries the filter, and fail closed if it cannot be read.
+async function percentPriceReference(filters, fetchPrice) {
+    if (!(Number(filters.percentPriceMultiplierUp) > 0 || Number(filters.percentPriceMultiplierDown) > 0)) return 0;
+    const ref = Number(await fetchPrice()) || 0;
+    if (!(ref > 0)) throw new Error('Could not read a reference price to validate the percent-price filter — order was not sent.');
+    return ref;
+}
+
 // ── Binance USDⓈ-M futures ────────────────────────────────────────────────────
 function makeBinanceBroker(store) {
     const signed = async (method, path, params = {}) => {
@@ -98,20 +160,26 @@ function makeBinanceBroker(store) {
     };
 
     let dualCache = null;
+    // BOT-51: hedge/one-way mode must be KNOWN before any order is sent.
+    // Treating a lookup failure as one-way silently misroutes hedge orders
+    // (missing positionSide), so unknown mode fails closed and is not cached.
     const dualMode = async () => {
         if (dualCache != null && Date.now() - dualCache.at < 300000) return dualCache.dual;
+        let data;
         try {
-            const data = await signed('GET', '/fapi/v1/positionSide/dual');
-            dualCache = { dual: data.dualSidePosition === true, at: Date.now() };
-            return dualCache.dual;
-        } catch (_) { return false; }
+            data = await signed('GET', '/fapi/v1/positionSide/dual');
+        } catch (error) {
+            throw new Error(`Could not verify the Binance position mode (hedge vs one-way) — no order was sent. Retry when the account API is reachable. (${error.message})`);
+        }
+        if (typeof data?.dualSidePosition !== 'boolean') {
+            throw new Error('Could not verify the Binance position mode (hedge vs one-way): unexpected response — no order was sent.');
+        }
+        dualCache = { dual: data.dualSidePosition === true, at: Date.now() };
+        return dualCache.dual;
     };
 
-    const filtersCache = new Map();
-    const filtersFor = async (symbol) => {
-        if (!filtersCache.has(symbol)) filtersCache.set(symbol, await binanceApi.getExchangeFilters(symbol, false));
-        return filtersCache.get(symbol);
-    };
+    // BOT-55: no broker-level cache — binance.js caches filters with a TTL.
+    const filtersFor = async (symbol) => binanceApi.getExchangeFilters(symbol, false);
 
     return {
         venue: 'binance',
@@ -125,29 +193,67 @@ function makeBinanceBroker(store) {
             const account = await signed('GET', '/fapi/v2/account');
             return Number(account.availableBalance) || 0;
         },
-        async setLeverage(symbol, leverage) {
-            const lev = Math.max(1, Math.min(125, Math.round(Number(leverage) || 1)));
-            try { await signed('POST', '/fapi/v1/leverage', { symbol, leverage: lev }); } catch (_) { /* already set */ }
+        async setLeverage(symbol, leverage, notional = 0) {
+            // BOT-19: never mutate leverage under an open position, respect the
+            // symbol bracket, serialize per account+symbol, fail closed.
+            const lev = leverageGuard.normalizeLeverage(leverage);
+            return leverageGuard.withSymbolLock(leverageGuard.accountSymbolKey(store.apiKey, symbol), async () => {
+                const rows = await signed('GET', '/fapi/v2/positionRisk', { symbol });
+                const plan = leverageGuard.planLeverageChange(rows, symbol, lev);
+                if (plan.action === 'noop') return { ok: true, changed: false, leverage: lev, marginType: plan.marginType };
+                const brackets = await signed('GET', '/fapi/v1/leverageBracket', { symbol });
+                const max = leverageGuard.bracketMaxLeverage(brackets, symbol, Number(notional) || 0);
+                if (max == null) throw new Error(`Could not verify the Binance leverage bracket for ${symbol} — leverage was not changed and no order should be placed.`);
+                if (lev > max) throw new Error(`Leverage ${lev}x exceeds the Binance bracket maximum of ${max}x for ${symbol}${Number(notional) > 0 ? ' at this order size' : ''}. Lower the bot leverage.`);
+                await signed('POST', '/fapi/v1/leverage', { symbol, leverage: lev });
+                return { ok: true, changed: true, leverage: lev, marginType: plan.marginType, bracketMax: max };
+            });
         },
         async getPosition(symbol) {
             const rows = await signed('GET', '/fapi/v2/positionRisk', { symbol });
             const list = Array.isArray(rows) ? rows : [];
+            // BOT-51: report every leg. Netting a hedge long+short to "flat"
+            // made engines cancel protection / skip closes while both legs
+            // were open. `size` stays the net for compatibility; `legs`,
+            // `longQty`/`shortQty` and `hedged` are authoritative.
+            const legs = [];
             let size = 0;
-            let entry = 0;
             let pnl = 0;
             for (const row of list) {
                 if (String(row.symbol).toUpperCase() !== String(symbol).toUpperCase()) continue;
-                size += Number(row.positionAmt) || 0;
-                if (Number(row.entryPrice) > 0) entry = Number(row.entryPrice);
+                const amt = Number(row.positionAmt) || 0;
+                if (amt === 0) continue;
+                size += amt;
                 pnl += Number(row.unRealizedProfit) || 0;
+                legs.push({
+                    positionSide: String(row.positionSide || (amt > 0 ? 'LONG' : 'SHORT')).toUpperCase(),
+                    side: amt > 0 ? 'long' : 'short',
+                    size: amt,
+                    qty: Math.abs(amt),
+                    entryPrice: Number(row.entryPrice) || 0,
+                    unrealizedPnl: Number(row.unRealizedProfit) || 0,
+                    leverage: Number(row.leverage) || null,
+                    marginType: row.marginType ? String(row.marginType).toLowerCase() : null,
+                });
             }
-            return { size, side: size > 0 ? 'long' : size < 0 ? 'short' : 'flat', entryPrice: entry, unrealizedPnl: pnl };
+            const longQty = legs.filter((l) => l.size > 0).reduce((a, l) => a + l.qty, 0);
+            const shortQty = legs.filter((l) => l.size < 0).reduce((a, l) => a + l.qty, 0);
+            const hedged = longQty > 0 && shortQty > 0;
+            const dominant = legs.slice().sort((a, b) => b.qty - a.qty)[0] || null;
+            return {
+                size,
+                side: hedged ? 'hedged' : size > 0 ? 'long' : size < 0 ? 'short' : 'flat',
+                entryPrice: dominant ? dominant.entryPrice : 0,
+                unrealizedPnl: pnl,
+                legs, longQty, shortQty, hedged,
+            };
         },
         async placeMarket({ symbol, side, quantity, reduceOnly = false, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
-            const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
+            const qty = binanceApi.roundDownToStep(quantity, filters.marketStepSize > 0 ? filters.marketStepSize : filters.stepSize);
             if (!(Number(qty) > 0)) throw new Error('Order quantity is too small after exchange lot-size rounding.');
+            validateOrderFilters({ filters, qty: Number(qty), symbol, market: true });
             const dual = await dualMode();
             const cid = clientIdFor(clientOrderId, 36);
             const params = {
@@ -168,28 +274,39 @@ function makeBinanceBroker(store) {
                 else throw error;
             }
             const detail = await signed('GET', '/fapi/v1/order', { symbol, orderId: order.orderId }).catch(() => order);
-            const avgPrice = Number(detail.avgPrice) || Number(order.avgPrice) || Number(detail.price) || 0;
-            const executedQty = Number(detail.executedQty) || Number(order.executedQty) || Number(qty) || 0;
+            // BOT-54: report only what the venue proved. Missing executedQty /
+            // avgPrice / status is an unknown fill to re-query, never the
+            // requested quantity, the limit price, or an assumed FILLED.
+            const avgPrice = Number(detail.avgPrice) || Number(order.avgPrice) || 0;
+            const executedRaw = detail.executedQty ?? order.executedQty;
+            const executedQty = executedRaw == null || executedRaw === '' ? 0 : (Number(executedRaw) || 0);
+            const status = normalizeOrderStatus(detail.status || order.status);
+            const fillUnknown = status === 'UNKNOWN' || executedRaw == null || executedRaw === '' || !(avgPrice > 0);
             // Futures order queries do not reliably include the fee: sum the order's fills instead.
-            let commission = 0;
+            let fees = { commission: 0, commissionByAsset: {}, feesIgnoredNonQuote: false };
             try {
                 const trades = await signed('GET', '/fapi/v1/userTrades', { symbol, orderId: order.orderId });
-                if (Array.isArray(trades) && trades.length) commission = trades.reduce((sum, t) => sum + Math.abs(Number(t.commission) || 0), 0);
+                if (Array.isArray(trades) && trades.length) fees = summarizeCommission(trades, 'USDT');
             } catch (_) { /* fall back to the order's own commission if provided */ }
-            if (!(commission > 0)) commission = Math.abs(Number(detail.commission) || Number(order.commission) || 0);
+            if (!Object.keys(fees.commissionByAsset).length && (detail.commission != null || order.commission != null)) {
+                fees = summarizeCommission([{ commission: detail.commission ?? order.commission, commissionAsset: detail.commissionAsset || order.commissionAsset || 'USDT' }], 'USDT');
+            }
             return {
                 orderId: String(order.orderId || detail.orderId || ''),
-                status: normalizeOrderStatus(detail.status || order.status || 'FILLED'),
+                status,
                 avgPrice, executedQty, price: avgPrice, origQty: Number(qty),
-                commission, side: s, type: 'MARKET',
+                commission: fees.commission, commissionByAsset: fees.commissionByAsset,
+                feesIgnoredNonQuote: fees.feesIgnoredNonQuote, fillUnknown,
+                side: s, type: 'MARKET',
             };
         },
         async placeLimit({ symbol, side, price, quantity, reduceOnly = false, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
-            const px = binanceApi.roundToTick(price, filters.tickSize);
+            const px = roundLimitPrice(price, filters.tickSize, s);
             if (!(Number(qty) > 0) || !(Number(px) > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
+            validateOrderFilters({ filters, qty: Number(qty), price: Number(px), symbol, referencePrice: await percentPriceReference(filters, () => strategyBot.getLastPrice(symbol, store)) });
             const dual = await dualMode();
             const cid = clientIdFor(clientOrderId, 36);
             const params = {
@@ -217,11 +334,12 @@ function makeBinanceBroker(store) {
         async placeStopMarket({ symbol, side, stopPrice, quantity, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
-            const trigger = binanceApi.roundToTick(stopPrice, filters.tickSize);
+            const trigger = roundStopPrice(stopPrice, filters.tickSize, s);
             // Position-scoped stop: always sized to the bot's own quantity. Never
             // `closePosition=true`, which would flatten unrelated/manual positions.
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
-            if (!(Number(qty) > 0)) throw new Error('Stop-loss quantity is required and must be above the exchange lot size.');
+            if (!(Number(qty) > 0) || !(Number(trigger) > 0)) throw new Error('Stop-loss quantity is required and must be above the exchange lot size.');
+            validateOrderFilters({ filters, qty: Number(qty), price: Number(trigger), symbol });
             const dual = await dualMode();
             const cid = clientIdFor(clientOrderId, 36);
             const params = {
@@ -246,13 +364,17 @@ function makeBinanceBroker(store) {
         async getOrder(symbol, orderId) {
             const order = await signed('GET', '/fapi/v1/order', { symbol, orderId });
             const status = normalizeOrderStatus(order.status);
-            let commission = 0;
-            if (status === 'FILLED') {
+            // BOT-54: partial fills have real commission too — report it from
+            // the fills (quote asset only), not 0 until FILLED.
+            let fees = { commission: 0, commissionByAsset: {}, feesIgnoredNonQuote: false };
+            if (Number(order.executedQty) > 0 || status === 'FILLED' || status === 'PARTIALLY_FILLED') {
                 try {
                     const trades = await signed('GET', '/fapi/v1/userTrades', { symbol, orderId: order.orderId || orderId });
-                    if (Array.isArray(trades) && trades.length) commission = trades.reduce((sum, t) => sum + Math.abs(Number(t.commission) || 0), 0);
+                    if (Array.isArray(trades) && trades.length) fees = summarizeCommission(trades, 'USDT');
                 } catch (_) { /* fall back below */ }
-                if (!(commission > 0)) commission = Math.abs(Number(order.commission) || 0);
+                if (!Object.keys(fees.commissionByAsset).length && order.commission != null) {
+                    fees = summarizeCommission([{ commission: order.commission, commissionAsset: order.commissionAsset || 'USDT' }], 'USDT');
+                }
             }
             return {
                 orderId: String(order.orderId || orderId),
@@ -261,7 +383,8 @@ function makeBinanceBroker(store) {
                 avgPrice: Number(order.avgPrice) || 0,
                 origQty: Number(order.origQty) || 0,
                 executedQty: Number(order.executedQty) || 0,
-                commission,
+                commission: fees.commission, commissionByAsset: fees.commissionByAsset,
+                feesIgnoredNonQuote: fees.feesIgnoredNonQuote,
                 side: /sell/i.test(order.side) ? 'sell' : 'buy',
                 type: String(order.type || ''),
                 updateTime: Number(order.updateTime) || Date.now(),
@@ -280,12 +403,44 @@ function makeBinanceBroker(store) {
         },
         async getOpenOrders(symbol) {
             const rows = await signed('GET', '/fapi/v1/openOrders', { symbol });
-            return (Array.isArray(rows) ? rows : []).map((o) => ({
+            const regular = (Array.isArray(rows) ? rows : []).map((o) => ({
                 orderId: String(o.orderId), side: /sell/i.test(o.side) ? 'sell' : 'buy', price: Number(o.price) || 0,
                 origQty: Number(o.origQty) || 0, executedQty: Number(o.executedQty) || 0, type: String(o.type || ''),
                 stopPrice: Number(o.stopPrice) || 0, status: normalizeOrderStatus(o.status || 'NEW'),
-                clientOrderId: String(o.clientOrderId || ''),
+                clientOrderId: String(o.clientOrderId || ''), isAlgo: false, source: 'regular',
             }));
+            // BOT-68: conditional/algo orders (SL/TP protection) live on a
+            // different endpoint. Merge them with type tagging so engines
+            // reconciling open orders can see their own protection instead
+            // of re-arming duplicates. A failed algo lookup fails closed —
+            // silently returning regular orders only would hide protection.
+            let algoRows;
+            try {
+                algoRows = await signed('GET', '/fapi/v1/openAlgoOrders', { symbol });
+            } catch (error) {
+                throw new Error(`Could not read Binance algo/conditional open orders for ${symbol} — protection state is unknown (${error.message}).`);
+            }
+            const algoList = Array.isArray(algoRows) ? algoRows : (Array.isArray(algoRows?.orders) ? algoRows.orders : []);
+            const seen = new Set(regular.map((o) => o.orderId));
+            for (const o of algoList) {
+                const id = String(o.algoId ?? o.orderId ?? '');
+                if (!id || seen.has(id)) continue;
+                if (symbol && o.symbol && String(o.symbol).toUpperCase() !== String(symbol).toUpperCase()) continue;
+                seen.add(id);
+                regular.push({
+                    orderId: id, algoId: id,
+                    side: /sell/i.test(o.side) ? 'sell' : 'buy',
+                    price: Number(o.price) || 0,
+                    origQty: Number(o.quantity ?? o.origQty) || 0,
+                    executedQty: Number(o.executedQty) || 0,
+                    type: String(o.orderType || o.type || ''),
+                    stopPrice: Number(o.triggerPrice ?? o.stopPrice) || 0,
+                    status: normalizeOrderStatus(o.algoStatus || o.status || 'NEW'),
+                    clientOrderId: String(o.clientAlgoId || o.clientOrderId || ''),
+                    isAlgo: true, source: 'algo',
+                });
+            }
+            return regular;
         },
         // Look an order up by the deterministic client ID (used to reconcile after a timeout/restart).
         async getOrderByClientId(symbol, clientOrderId) {
@@ -322,21 +477,27 @@ function makeBinanceSpotBroker(store) {
         }
         return result.data;
     };
-    const filtersCache = new Map();
-    const filtersFor = async (symbol) => {
-        if (!filtersCache.has(symbol)) filtersCache.set(symbol, await binanceApi.getExchangeFilters(symbol, false, 'spot'));
-        return filtersCache.get(symbol);
-    };
+    const filtersFor = async (symbol) => binanceApi.getExchangeFilters(symbol, false, 'spot');
     const mapSpotOrder = (order) => {
         const executedQty = Number(order.executedQty) || 0;
         const quoteQty = Number(order.cummulativeQuoteQty) || 0;
-        const avgPrice = executedQty > 0 && quoteQty > 0 ? quoteQty / executedQty : (Number(order.avgPrice) || Number(order.price) || 0);
-        let commission = 0;
-        if (Array.isArray(order.fills)) for (const f of order.fills) commission += Number(f.commission) || 0;
+        // BOT-54: avgPrice only from executed quote qty / fills — never the
+        // resting limit price of an unfilled order.
+        let avgPrice = executedQty > 0 && quoteQty > 0 ? quoteQty / executedQty : 0;
+        if (!(avgPrice > 0) && executedQty > 0 && Array.isArray(order.fills) && order.fills.length) {
+            const filledQty = order.fills.reduce((a, f) => a + (Number(f.qty) || 0), 0);
+            const filledQuote = order.fills.reduce((a, f) => a + (Number(f.price) || 0) * (Number(f.qty) || 0), 0);
+            if (filledQty > 0 && filledQuote > 0) avgPrice = filledQuote / filledQty;
+        }
+        const quoteAsset = splitSpotSymbol(order.symbol || '').quote || 'USDT';
+        const fees = summarizeCommission(order.fills, quoteAsset);
         return {
             orderId: String(order.orderId || ''), status: normalizeOrderStatus(order.status),
             price: Number(order.price) || 0, avgPrice, origQty: Number(order.origQty) || 0,
-            executedQty, quoteQty, commission, side: /sell/i.test(order.side || '') ? 'sell' : 'buy',
+            executedQty, quoteQty, commission: fees.commission, commissionByAsset: fees.commissionByAsset,
+            feesIgnoredNonQuote: fees.feesIgnoredNonQuote,
+            fillUnknown: normalizeOrderStatus(order.status) === 'UNKNOWN' || (executedQty > 0 && !(avgPrice > 0)),
+            side: /sell/i.test(order.side || '') ? 'sell' : 'buy',
             type: String(order.type || ''), updateTime: Number(order.updateTime) || Date.now(),
         };
     };
@@ -368,8 +529,9 @@ function makeBinanceSpotBroker(store) {
         async placeMarket({ symbol, side, quantity, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
-            const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
+            const qty = binanceApi.roundDownToStep(quantity, filters.marketStepSize > 0 ? filters.marketStepSize : filters.stepSize);
             if (!(Number(qty) > 0)) throw new Error('Order quantity is too small after exchange lot-size rounding.');
+            validateOrderFilters({ filters, qty: Number(qty), symbol, market: true });
             const cid = clientIdFor(clientOrderId, 36);
             const params = { symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'MARKET', quantity: qty, newOrderRespType: 'FULL' };
             if (cid) params.newClientOrderId = cid;
@@ -378,16 +540,17 @@ function makeBinanceSpotBroker(store) {
                 if (cid && isDuplicateClientIdError(error)) order = await signed('GET', '/api/v3/order', { symbol, origClientOrderId: cid });
                 else throw error;
             }
-            const mapped = mapSpotOrder(order);
-            if (!(mapped.avgPrice > 0)) mapped.avgPrice = Number(await this.getPrice(symbol)) || 0;
-            return mapped;
+            // BOT-54: no ticker-price fallback — an unproven fill price stays
+            // 0 with fillUnknown set so engines re-query instead of booking it.
+            return mapSpotOrder(order);
         },
         async placeLimit({ symbol, side, price, quantity, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
-            const px = binanceApi.roundToTick(price, filters.tickSize);
+            const px = roundLimitPrice(price, filters.tickSize, s);
             if (!(Number(qty) > 0) || !(Number(px) > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
+            validateOrderFilters({ filters, qty: Number(qty), price: Number(px), symbol, referencePrice: await percentPriceReference(filters, async () => Number((await binanceApi.publicRequest({ market: 'spot', path: '/api/v3/ticker/price', params: { symbol } }))?.price) || 0) });
             const cid = clientIdFor(clientOrderId, 36);
             const params = { symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'LIMIT', timeInForce: 'GTC', quantity: qty, price: px, newOrderRespType: 'RESULT' };
             if (cid) params.newClientOrderId = cid;
@@ -396,7 +559,7 @@ function makeBinanceSpotBroker(store) {
                 if (cid && isDuplicateClientIdError(error)) order = await signed('GET', '/api/v3/order', { symbol, origClientOrderId: cid });
                 else throw error;
             }
-            return { orderId: String(order.orderId || ''), status: normalizeOrderStatus(order.status || 'NEW'), price: Number(order.price) || Number(px), origQty: Number(order.origQty) || Number(qty), executedQty: Number(order.executedQty) || 0, avgPrice: Number(order.price) || Number(px), side: s, type: 'LIMIT' };
+            return { orderId: String(order.orderId || ''), status: normalizeOrderStatus(order.status || 'NEW'), price: Number(order.price) || Number(px), origQty: Number(order.origQty) || Number(qty), executedQty: Number(order.executedQty) || 0, avgPrice: Number(order.executedQty) > 0 ? (Number(order.avgPrice) || 0) : 0, side: s, type: 'LIMIT' };
         },
         async getOrder(symbol, orderId) { return mapSpotOrder(await signed('GET', '/api/v3/order', { symbol, orderId })); },
         async getOrderByClientId(symbol, clientOrderId) {
@@ -433,7 +596,9 @@ function makeOandaBroker(store) {
                 const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.instruments) ? raw.instruments : []);
                 found = list.find((i) => String(i?.name || '').toUpperCase() === String(symbol || '').toUpperCase()) || null;
             } catch (_) { found = null; }
-            instrumentCache.set(symbol, found);
+            // BOT-67: never cache a failed lookup — retry next call so a
+            // transient failure cannot pin wrong precision for the session.
+            if (found) instrumentCache.set(symbol, found);
         }
         return instrumentCache.get(symbol);
     };
@@ -706,7 +871,7 @@ function makeDemoSpotBroker(userId) {
             }
             const filters = await binanceApi.getExchangeFilters(sym, false, 'spot');
             const qty = Number(binanceApi.roundDownToStep(quantity, filters.stepSize));
-            const px = Number(binanceApi.roundToTick(price, filters.tickSize));
+            const px = Number(roundLimitPrice(price, filters.tickSize, s));
             if (!(qty > 0) || !(px > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
             const w = await loadWallet();
             if (s === 'buy') {
@@ -930,9 +1095,17 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
         },
         async setLeverage(_symbol, leverage) {
             const w = await loadWallet();
-            w.leverage = Math.max(1, Math.min(125, Math.round(Number(leverage) || 1)));
+            const lev = leverageGuard.normalizeLeverage(leverage);
+            // BOT-19 (paper): wallet leverage is shared; do not change it under
+            // an open demo position (it would re-margin that position).
+            const hasOpen = Object.values(w.positions || {}).some((pos) => Math.abs(Number(pos?.qty) || 0) > 0);
+            if (hasOpen && lev !== Math.round(Number(w.leverage) || 1)) {
+                throw new Error(`Refusing to change Scanr Demo leverage to ${lev}x while a demo position is open at ${Math.round(Number(w.leverage) || 1)}x. Close the demo position first, or match its leverage.`);
+            }
+            const changed = lev !== Math.round(Number(w.leverage) || 1);
+            w.leverage = lev;
             await saveWallet(w);
-            return { ok: true, leverage: w.leverage };
+            return { ok: true, changed, leverage: w.leverage };
         },
         async placeMarket({ symbol, side, quantity, reduceOnly = false, clientOrderId = '' }) {
             const sym = String(symbol || '').toUpperCase();
@@ -974,7 +1147,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             const s = normalizeSide(side);
             const filters = await getFilters(sym);
             let qty = Number(binanceApi.roundDownToStep(Number(quantity) || 0, filters.stepSize));
-            const px = Number(binanceApi.roundToTick(Number(price) || 0, filters.tickSize));
+            const px = Number(roundLimitPrice(Number(price) || 0, filters.tickSize, s));
             if (!(qty > 0) || !(px > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
             const w = await loadWallet();
             if (clientOrderId) { const prior = w.orders.find((o) => o.orderId === String(clientOrderId).slice(0, 64)); if (prior) return mapOrder(prior); }
@@ -1006,7 +1179,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             const s = normalizeSide(side);
             const filters = await getFilters(sym);
             let qty = Number(binanceApi.roundDownToStep(Number(quantity) || 0, filters.stepSize));
-            const sp = Number(binanceApi.roundToTick(Number(stopPrice) || 0, filters.tickSize));
+            const sp = Number(roundStopPrice(Number(stopPrice) || 0, filters.tickSize, s));
             if (!(qty > 0) || !(sp > 0)) throw new Error('Stop order price / quantity is too small after exchange rounding.');
             const w = await loadWallet();
             if (clientOrderId) { const prior = w.orders.find((o) => o.orderId === String(clientOrderId).slice(0, 64)); if (prior) return { ...mapOrder(prior), stopPrice: Number(prior.stopPrice) || sp, type: 'STOP_MARKET' }; }
@@ -1079,5 +1252,5 @@ module.exports = {
     normalizeOrderStatus,
     isTerminalStatus,
     splitSpotSymbol,
-    __test: { makeBinanceBroker, makeBinanceSpotBroker, makeOandaBroker, makeDemoDcaBroker, makeDemoForexBroker, makeDemoLeverageBroker, makeDemoSpotBroker },
+    __test: { makeBinanceBroker, makeBinanceSpotBroker, makeOandaBroker, makeDemoDcaBroker, makeDemoForexBroker, makeDemoLeverageBroker, makeDemoSpotBroker, validateOrderFilters, roundLimitPrice, roundStopPrice },
 };

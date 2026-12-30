@@ -43,6 +43,22 @@ function roundToTick(value, tick) {
     return (Math.round(number / size) * size).toFixed(stepDecimals(size));
 }
 
+// BOT-55: side-aware tick rounding. Nearest-tick rounding can round a buy
+// limit UP through the intended level or a stop across its trigger.
+function roundDownToTick(value, tick) {
+    const number = Number(value);
+    const size = Number(tick);
+    if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
+    return (Math.floor(number / size + 1e-9) * size).toFixed(stepDecimals(size));
+}
+
+function roundUpToTick(value, tick) {
+    const number = Number(value);
+    const size = Number(tick);
+    if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
+    return (Math.ceil(number / size - 1e-9) * size).toFixed(stepDecimals(size));
+}
+
 const _filterCache = new Map();
 const FILTER_TTL_MS = 5 * 60 * 1000;
 
@@ -86,15 +102,29 @@ async function getExchangeFilters(symbol, testnet = false, market = 'futures') {
     const info = data.symbols?.find((item) => item.symbol === symbol) || data.symbols?.[0];
     if (!info) throw new Error(`Binance symbol ${symbol} not found.`);
     const lot = info.filters.find((filter) => filter.filterType === 'LOT_SIZE') || {};
+    const marketLot = info.filters.find((filter) => filter.filterType === 'MARKET_LOT_SIZE') || {};
     const price = info.filters.find((filter) => filter.filterType === 'PRICE_FILTER') || {};
     const notional = info.filters.find((filter) => filter.filterType === 'NOTIONAL')
         || info.filters.find((filter) => filter.filterType === 'MIN_NOTIONAL')
         || {};
+    const percent = info.filters.find((filter) => filter.filterType === 'PERCENT_PRICE_BY_SIDE')
+        || info.filters.find((filter) => filter.filterType === 'PERCENT_PRICE')
+        || {};
+    // BOT-55: expose the full filter set so orders can be validated pre-send.
+    // Absent optional filters stay 0/null (not invented) and are not enforced.
     const value = {
         stepSize: Number(lot.stepSize) || 0.001,
         minQty: Number(lot.minQty) || Number(lot.stepSize) || 0.001,
+        maxQty: Number(lot.maxQty) || 0,
+        marketStepSize: Number(marketLot.stepSize) || 0,
+        marketMinQty: Number(marketLot.minQty) || 0,
+        marketMaxQty: Number(marketLot.maxQty) || 0,
         tickSize: Number(price.tickSize) || 0.1,
+        minPrice: Number(price.minPrice) || 0,
+        maxPrice: Number(price.maxPrice) || 0,
         minNotional: Number(notional.minNotional ?? notional.notional) || 5,
+        percentPriceMultiplierUp: Number(percent.multiplierUp ?? percent.bidMultiplierUp) || 0,
+        percentPriceMultiplierDown: Number(percent.multiplierDown ?? percent.askMultiplierDown) || 0,
     };
     _filterCache.set(key, { value, cachedAt: Date.now() });
     return value;
@@ -282,4 +312,6 @@ module.exports = {
     getExchangeFilters,
     roundDownToStep,
     roundToTick,
+    roundDownToTick,
+    roundUpToTick,
 };
