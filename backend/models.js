@@ -1196,8 +1196,31 @@ module.exports = {
         openedAt:    { type: Date, default: Date.now },
         closedAt:    { type: Date, default: null },
         pnl:         { type: Number, default: 0 },
-        fees:        { type: Number, default: 0 },
+        fees:        { type: Number, default: 0 }, // always stored positive (JRNL-14)
+        funding:     { type: Number, default: 0 }, // signed funding included in pnl (JRNL-06)
         rMultiple:   { type: Number, default: null },
+        // Initial risk frozen at entry so R = pnl / initial risk even after the
+        // live stop moves to breakeven (JRNL-16). stopLoss/takeProfit stay current.
+        initialStopLoss:   { type: Number, default: 0 },
+        initialTakeProfit: { type: Number, default: 0 },
+        initialRisk:       { type: Number, default: 0 },
+        quoteToAccountRate:{ type: Number, default: 0 }, // forex conversion at exit (JRNL-13)
+        remainingQuantity: { type: Number, default: null }, // after partial closes (JRNL-07)
+        partialCloses: [{ // one event per partial exit, own timestamp/PnL (JRNL-07)
+            qty: { type: Number, default: 0 }, exitPrice: { type: Number, default: 0 },
+            pnl: { type: Number, default: 0 }, fees: { type: Number, default: 0 },
+            funding: { type: Number, default: 0 }, closedAt: { type: Date, default: null },
+            orderId: { type: String, default: '' }, fillId: { type: String, default: '' },
+        }],
+        // Fill quantity already allocated to this entry, so no closing fill is
+        // ever counted by two entries (JRNL-01/02).
+        closingFillAllocations: [{
+            fillId: { type: String, default: '' }, orderId: { type: String, default: '' },
+            qty: { type: Number, default: 0 }, price: { type: Number, default: 0 },
+            time: { type: Number, default: 0 },
+        }],
+        syncWarning: { type: String, default: '' }, // incomplete/ambiguous sync data (JRNL-04/05)
+        needsReview: { type: Boolean, default: false },
         setup:       { type: String, default: '' },
         emotion:     { type: String, default: '' },
         rating:      { type: Number, default: 0 },
@@ -1210,6 +1233,8 @@ module.exports = {
             kind:    { type: String, default: 'entry' },
             caption: { type: String, default: '' },
             takenAt: { type: Date, default: Date.now },
+            ownerId: { type: String, default: '' }, // file ownership proof (JRNL-10)
+            sizeBytes: { type: Number, default: 0 }, // per-user quota accounting (JRNL-22)
         }],
         // Chart kinds ('entry' / 'exit') the user deleted on purpose, so the
         // page never draws the auto chart screenshot again for that entry.
@@ -1225,13 +1250,27 @@ module.exports = {
             partialFilterExpression: { botTradeId: { $gt: '' } },
             name: 'userId_1_botTradeId_1_unique',
         })
-        // One auto-journal entry per terminal order id (retries / racing
-        // requests can never duplicate the same order).
-        .index({ userId: 1, orderId: 1 }, {
+        // One auto-journal entry per order id WITHIN its venue/source: the same
+        // numeric id on Binance, Bybit, demo and OANDA is a different trade
+        // (JRNL-08). MIGRATION: drop legacy index userId_1_orderId_1_unique
+        // before/with deploy (db.journaltrades.dropIndex('userId_1_orderId_1_unique'));
+        // no dedupe needed — the new key is strictly wider.
+        .index({ userId: 1, source: 1, exchange: 1, market: 1, venue: 1, orderId: 1 }, {
             unique: true,
             partialFilterExpression: { orderId: { $gt: '' } },
-            name: 'userId_1_orderId_1_unique',
-        })),
+            name: 'userId_source_exchange_market_venue_orderId_unique',
+        })
+        .index({ userId: 1, status: 1, openedAt: -1 })
+        .index({ userId: 1, status: 1, closedAt: -1 })
+        .index({ userId: 1, symbol: 1, side: 1, status: 1 })),
+
+    // Persistent mirroring watermark so bot journal sync is eventually complete
+    // regardless of hold duration or backlog size (JRNL-12).
+    JournalSyncState: mongoose.model('JournalSyncState', new mongoose.Schema({
+        userId: { type: String, required: true, index: true },
+        kind:   { type: String, required: true }, // bot | dca | grid
+        watermark: { type: Date, default: null },
+    }, { timestamps: true }).index({ userId: 1, kind: 1 }, { unique: true })),
 
     // Auto-journal entries the user deleted on purpose (a strategy-bot trade
     // would otherwise be mirrored again by the next sync pass).

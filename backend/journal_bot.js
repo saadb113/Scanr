@@ -3,26 +3,47 @@
 // Mirrors strategy-bot trades (BotTrade) into the journal.
 //
 // One journal entry per bot trade (source: 'bot', keyed by botTradeId). Any
-// still-open bot trade is picked up the same pass it is opened, closed bot
-// trades are re-checked for 14 days (so a brief backend outage still catches
-// up, and recent history is backfilled once), and each entry gets the bot's
+// still-open bot trade is picked up the same pass it is opened; closed trades
+// are selected by closed/updated time behind a persistent watermark and
+// processed in cursor batches until caught up, so a trade held 30 days closing
+// today — or a backlog over one batch — still mirrors (JRNL-12). Each entry gets the bot's
 // real entry/exit/SL/TP/PnL and the exchange's candles around entry and exit,
 // so the journal page draws entry and exit chart screenshots exactly as it
 // does for terminal trades.
 
-const { BotTrade, JournalTrade, JournalDismissal, Strategy, BinanceStore, BybitStore, DcaBot, DcaDeal, GridBot, GridFill } = require('./models');
+const { BotTrade, JournalTrade, JournalDismissal, JournalSyncState, Strategy, BinanceStore, BybitStore, DcaBot, DcaDeal, GridBot, GridFill } = require('./models');
+const logic = require('./journal_logic');
 const charts = require('./journal_charts');
 const journalSync = require('./journal_sync');
 
 // DCA deal closures and Grid fill cycles are mirrored into the same Journal
 // (source: 'bot') as strategy-bot trades, one entry per closed deal / cycle.
+async function getWatermark(userId, kind) {
+    const doc = await JournalSyncState.findOne({ userId, kind }).lean().catch(() => null);
+    // First run: look back 14 days; after that the watermark only moves forward
+    // as batches complete, so nothing closing later is ever skipped.
+    return doc?.watermark ? new Date(doc.watermark) : new Date(Date.now() - WINDOW_MS);
+}
+async function setWatermark(userId, kind, when) {
+    if (!when) return;
+    await JournalSyncState.updateOne({ userId, kind }, { $set: { watermark: when } }, { upsert: true }).catch(() => {});
+}
+
 async function syncDerivedBotJournal(userId) {
-    let created = 0; let updated = 0;
-    const since = new Date(Date.now() - WINDOW_MS);
+    let created = 0; let updated = 0; let truncated = false; let lastDerivedAt = null;
+    const since = await getWatermark(userId, 'derived');
     const isFx = (sym) => /^[A-Z]{3}_[A-Z]{3}$/.test(String(sym || '').toUpperCase());
     const upsertEntry = async (botTradeId, fields) => {
         let doc = await JournalTrade.findOne({ userId, botTradeId });
-        if (doc) return false;
+        if (doc) {
+            // Corrections propagate to sync-owned fields; user fields preserved.
+            const patch = {};
+            for (const k of ['status', 'entryPrice', 'exitPrice', 'quantity', 'pnl', 'fees', 'closedAt', 'closeReason', 'stopLoss', 'takeProfit']) {
+                if (fields[k] !== undefined && String(fields[k]) !== String(doc[k] ?? '')) patch[k] = fields[k];
+            }
+            if (Object.keys(patch).length) { Object.assign(doc, patch); await doc.save(); updated += 1; }
+            return false;
+        }
         const dismissed = await JournalDismissal.exists({ userId, kind: 'bot', refId: botTradeId }).catch(() => null);
         if (dismissed) return false;
         try {
@@ -43,7 +64,8 @@ async function syncDerivedBotJournal(userId) {
 
     // ── DCA closed deals ────────────────────────────────────────────────────
     try {
-        const deals = await DcaDeal.find({ userId, status: 'completed', closedAt: { $gte: since } }).sort({ closedAt: 1 }).limit(300).lean();
+        const deals = await DcaDeal.find({ userId, status: 'completed', closedAt: { $gte: since } }).sort({ closedAt: 1, _id: 1 }).limit(1000).lean();
+        if (deals.length >= 1000) { truncated = true; lastDerivedAt = deals[deals.length - 1].closedAt; }
         if (deals.length) {
             const botIds = [...new Set(deals.map((d) => String(d.dcaBotId)))];
             const bots = await DcaBot.find({ _id: { $in: botIds } }).select('name venue leverage exchangeAccount').lean().catch(() => []);
@@ -78,7 +100,8 @@ async function syncDerivedBotJournal(userId) {
 
     // ── Grid completed cycles ────────────────────────────────────────────────
     try {
-        const fills = await GridFill.find({ userId, filledAt: { $gte: since } }).sort({ filledAt: 1 }).limit(500).lean();
+        const fills = await GridFill.find({ userId, filledAt: { $gte: since } }).sort({ filledAt: 1, _id: 1 }).limit(1000).lean();
+        if (fills.length >= 1000) { truncated = true; const t = fills[fills.length - 1].filledAt; if (!lastDerivedAt || new Date(t) < new Date(lastDerivedAt)) lastDerivedAt = t; }
         if (fills.length) {
             const botIds = [...new Set(fills.map((f) => String(f.gridBotId)))];
             const bots = await GridBot.find({ _id: { $in: botIds } }).select('name venue leverage symbol exchangeAccount').lean().catch(() => []);
@@ -111,6 +134,9 @@ async function syncDerivedBotJournal(userId) {
         }
     } catch (error) { console.warn(`[journal-bot] grid sync: ${error.message}`); }
 
+    // Advance only when not truncated; a capped batch keeps the watermark so
+    // the next pass continues where this one stopped (JRNL-12).
+    await setWatermark(userId, 'derived', truncated && lastDerivedAt ? new Date(lastDerivedAt) : new Date(Date.now() - 60000));
     return { created, updated };
 }
 
@@ -145,12 +171,24 @@ async function syncUserBotJournal(userId) {
     running.add(userId);
     try {
         const derived = await syncDerivedBotJournal(userId).catch(() => ({ created: 0, updated: 0 }));
-        const since = new Date(Date.now() - WINDOW_MS);
-        const trades = await BotTrade.find({
-            userId,
-            $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }],
-        }).sort({ openedAt: 1 }).limit(200).lean();
-        if (!trades.length) return derived;
+        const since = await getWatermark(userId, 'bot');
+        // Cursor batches until caught up (JRNL-12): selection keyed on
+        // closed/updated time so long-held trades closing now are included,
+        // and a >200 backlog fully mirrors over successive batches.
+        const trades = [];
+        let after = null;
+        for (let batch = 0; batch < 100; batch += 1) {
+            const filter = {
+                userId,
+                $or: [{ status: 'open' }, { closedAt: { $gte: since } }, { updatedAt: { $gte: since } }],
+            };
+            if (after) filter._id = { $gt: after };
+            const rows = await BotTrade.find(filter).sort({ _id: 1 }).limit(200).lean();
+            trades.push(...rows);
+            if (rows.length < 200) break;
+            after = rows[rows.length - 1]._id;
+        }
+        if (!trades.length) { await setWatermark(userId, 'bot', new Date(Date.now() - 60000)); return derived; }
 
         const strategyIds = [...new Set(trades.map((t) => String(t.strategyId)))];
         const strategies = await Strategy.find({ _id: { $in: strategyIds } })
@@ -245,22 +283,30 @@ async function syncUserBotJournal(userId) {
                     continue;
                 }
 
+                // Sync-owned fields always follow the BotTrade, including
+                // corrections after close; notes/tags/screenshots/emotion/
+                // rating/setup (user fields) are never overwritten (JRNL-15).
                 const patch = {};
-                if (closed && doc.status !== 'closed') {
-                    Object.assign(patch, {
-                        status: 'closed',
-                        exitPrice,
-                        closedAt: trade.closedAt || new Date(),
-                        pnl,
-                        fees,
-                        closeReason,
-                    });
-                } else if (!closed) {
-                    if (Math.abs((Number(doc.entryPrice) || 0) - (Number(trade.entryPrice) || 0)) > 1e-9) patch.entryPrice = Number(trade.entryPrice) || 0;
-                    if (Math.abs((Number(doc.quantity) || 0) - (Number(trade.quantity) || 0)) > 1e-9) patch.quantity = Number(trade.quantity) || 0;
-                    if (stopLoss !== (Number(doc.stopLoss) || 0)) patch.stopLoss = stopLoss;
-                    if (takeProfit !== (Number(doc.takeProfit) || 0)) patch.takeProfit = takeProfit;
+                const syncFields = {
+                    status: closed ? 'closed' : 'open',
+                    entryPrice: Number(trade.entryPrice) || 0,
+                    exitPrice: closed ? exitPrice : (Number(doc.exitPrice) || 0),
+                    quantity: Number(isForexTrade ? (trade.units || trade.quantity) : trade.quantity) || 0,
+                    stopLoss, takeProfit,
+                    pnl: closed ? pnl : 0,
+                    fees: closed ? fees : 0,
+                    closedAt: closed ? (trade.closedAt || doc.closedAt || new Date()) : null,
+                    closeReason: closed ? (doc.closeReason && doc.closeReason !== 'unknown' ? doc.closeReason : closeReason) : '',
+                };
+                for (const [k, v] of Object.entries(syncFields)) {
+                    const cur = doc[k];
+                    const same = v instanceof Date || cur instanceof Date
+                        ? logic.timeMs(v) === logic.timeMs(cur)
+                        : typeof v === 'number' ? Math.abs(v - (Number(cur) || 0)) <= 1e-9 : String(v ?? '') === String(cur ?? '');
+                    if (!same) patch[k] = v;
                 }
+                if (!(doc.initialStopLoss > 0) && stopLoss > 0) patch.initialStopLoss = stopLoss;
+                if (!(doc.initialTakeProfit > 0) && takeProfit > 0) patch.initialTakeProfit = takeProfit;
                 if (Object.keys(patch).length) {
                     Object.assign(doc, patch);
                     await doc.save();
@@ -281,6 +327,7 @@ async function syncUserBotJournal(userId) {
             }
         }
 
+        await setWatermark(userId, 'bot', new Date(Date.now() - 60000));
         return { created: created + derived.created, updated: updated + derived.updated };
     } finally {
         running.delete(userId);
@@ -294,7 +341,7 @@ async function syncAllBotUsers() {
         let userIds = [];
         try {
             const since = new Date(Date.now() - WINDOW_MS);
-            const baseIds = await BotTrade.distinct('userId', { $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }] });
+            const baseIds = await BotTrade.distinct('userId', { $or: [{ status: 'open' }, { closedAt: { $gte: since } }, { updatedAt: { $gte: since } }] });
             const dcaIds = await DcaDeal.distinct('userId', { status: 'completed', closedAt: { $gte: since } }).catch(() => []);
             const gridIds = await GridFill.distinct('userId', { filledAt: { $gte: since } }).catch(() => []);
             userIds = [...new Set([...baseIds, ...dcaIds, ...gridIds].map(String))];
@@ -324,4 +371,4 @@ function startBotJournalSync(intervalMs = 20000) {
     return timer;
 }
 
-module.exports = { syncUserBotJournal, syncAllBotUsers, startBotJournalSync, syncDerivedBotJournal };
+module.exports = { syncUserBotJournal, syncAllBotUsers, startBotJournalSync, syncDerivedBotJournal, _test: { botTradeInWindow: logic.botTradeInWindow } };
