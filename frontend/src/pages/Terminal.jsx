@@ -6,12 +6,10 @@ import PositionsList from '../components/trading/PositionsList';
 import OrdersList from '../components/trading/OrdersList';
 import AssetsList from '../components/trading/AssetsList';
 import TradeHistory from '../components/trading/TradeHistory';
-import AutopilotPanel from '../components/trading/AutopilotPanel';
 import ModifyPositionModal from '../components/trading/ModifyPositionModal';
 import ModifyOrderModal from '../components/trading/ModifyOrderModal';
 import TradeShareModal from '../components/trading/TradeShareModal';
 import { useExchangeAccounts } from '../hooks/useExchangeAccounts';
-import { useAutopilot } from '../hooks/useAutopilot';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
 import { api, API_BASE } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -68,7 +66,6 @@ function TerminalContent({ isForex = false }) {
   // `/api/oanda/terminal/*` and `/api/binance/terminal/*` are used for live
   // accounts; the demo account talks to `/api/demo/terminal/*` everywhere.
   const activeAccountId = activeAccount?.id || '';
-  const autopilot = useAutopilot();
   const ai = useAiAnalysis();
 
   // One-time bootstrap: a symbol in the URL (?symbol=SOL) or a prefill left
@@ -515,10 +512,8 @@ function TerminalContent({ isForex = false }) {
     setCategory(next);
   }
 
-  // Resume autopilot display if it was already running server-side, and
-  // apply any entry/sl/tp that came along with a cross-page prefill.
+  // Apply any entry/sl/tp that came along with a cross-page prefill.
   useEffect(() => {
-    autopilot.checkResume();
     if (bootRef.current.prefill) {
       const p = bootRef.current.prefill;
       setApplySignal({ nonce: Date.now(), entry: p.entry, sl: p.sl, tp: p.tp, dir: p.dir });
@@ -737,11 +732,6 @@ function TerminalContent({ isForex = false }) {
             <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => openTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount}</span></button>
             <button type="button" className={`trd-tab ${activeTab === 'assets' ? 'active' : ''}`} onClick={() => openTab('assets')}>Assets</button>
             <button type="button" className={`trd-tab ${activeTab === 'history' ? 'active' : ''}`} onClick={() => openTab('history')}>History</button>
-            {category === 'linear' && exchange === 'bybit' && (
-              <button type="button" className={`trd-tab ${activeTab === 'autopilot' ? 'active' : ''}`} onClick={() => openTab('autopilot')}>
-                Autopilot <span className="trd-tab-badge" style={{ background: '#1b1f2a', color: '#2b7fff' }}>{autopilot.running ? 'ON' : 'OFF'}</span>
-              </button>
-            )}
             <button type="button" className={`trd-tab ${activeTab === 'pricealerts' ? 'active' : ''}`} onClick={() => openTab('pricealerts')}>Price Alerts <span className="trd-tab-badge">{alertCount}</span></button>
             <button type="button" className="term-bottom-toggle" onClick={() => setBottomOpen((v) => !v)} title={bottomOpen ? 'Collapse panel' : 'Expand panel'}>
               <i className={`fa-solid fa-chevron-${bottomOpen ? 'down' : 'up'}`} />
@@ -779,10 +769,6 @@ function TerminalContent({ isForex = false }) {
                 demo={demo}
                 demoClass={isForex ? 'forex' : 'crypto'}
                 creds={creds} clockOffset={clockOffset} category={category}
-                showAutopilotButton={exchange === 'bybit'}
-                autopilotActiveSymbol={autopilot.running ? (autopilot.position?.sym || autopilot.position?.symbol) : null}
-                onStartAutopilot={(pos) => autopilot.start(pos)}
-                onStopAutopilot={() => autopilot.stop()}
                 onModify={(p) => setModifyPosition(p)}
                 onShareTrade={setShareTrade}
                 onCountChange={setPosCount}
@@ -829,11 +815,6 @@ function TerminalContent({ isForex = false }) {
                 category={category}
                 onShareTrade={setShareTrade}
               />
-            </div>
-          )}
-          {activeTab === 'autopilot' && category === 'linear' && (
-            <div className="trd-page">
-              <AutopilotPanel autopilot={autopilot} creds={creds} clockOffset={clockOffset} />
             </div>
           )}
           {activeTab === 'pricealerts' && (
@@ -921,10 +902,7 @@ function TerminalContent({ isForex = false }) {
           demo={demo}
           clockOffset={clockOffset}
           qtyModes={['cost']}
-          showAutopilotToggle={exchange === 'bybit'}
-          autopilotMode="inline"
           notifyDiscordOnOrder
-          onAutopilotStarted={(snapshot) => { autopilot.start(snapshot); openTab('autopilot'); }}
           onPlaceOrder={(result) => {
             openTab(result?.orderType === 'Limit' ? 'orders' : 'positions');
             autoJournalOrder(result);

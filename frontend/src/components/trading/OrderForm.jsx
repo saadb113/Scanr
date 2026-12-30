@@ -43,13 +43,9 @@ export default function OrderForm({
   demo = false,
   clockOffset,
   qtyModes = ['cost'],
-  showAutopilotToggle = true,
-  autopilotMode = 'inline', // 'inline' (Terminal: calls /api/autopilot/start itself) | 'redirect' (Coin-Detail: stores prefill + redirects)
   notifyDiscordOnOrder = false,
   broadcastOrderChannel = false,
   onPlaceOrder,
-  onAutopilotStarted,
-  onAutopilotRedirect,
   prefill, // optional { dir, entry, sl, tp, maxLev } applied once on mount (cross-page prefill)
   applySignal, // optional { nonce, dir, entry, sl, tp } — re-applied every time `nonce` changes (AI "apply to form")
   advancedCollapsible = false, // Terminal: fold TP/SL, margin mode and Auto Mode behind one toggle
@@ -70,7 +66,6 @@ export default function OrderForm({
   const [tpPrice, setTpPrice] = useState(prefill?.tp ? String(prefill.tp) : '');
   const [slPnl, setSlPnl] = useState('');
   const [tpPnl, setTpPnl] = useState('');
-  const [apMode, setApMode] = useState('manual');
   const [advancedOpen, setAdvancedOpen] = useState(() => !advancedCollapsible || Boolean(prefill?.sl || prefill?.tp));
   const [livePrice, setLivePrice] = useState(0);
   const [symInfo, setSymInfo] = useState({ maxLev: 125, qtyStep: 0.001, minQty: 0, tickSize: 0, minNotional: 0 });
@@ -503,29 +498,6 @@ export default function OrderForm({
         try { new BroadcastChannel('orders').postMessage({ type: 'position:new', symbol: rawSymbol, side: dir }); } catch { /* ignore */ }
       }
 
-      if (showAutopilotToggle && apMode === 'autopilot' && slFinal > 0 && tpFinal > 0) {
-        let effectiveEntry = (orderType === 'Limit' && limitEntry > 0) ? limitEntry : 0;
-        if (!effectiveEntry) effectiveEntry = (await fetchLivePriceNow(rawSymbol)) || 0;
-        if (effectiveEntry > 0) {
-          if (autopilotMode === 'inline') {
-            try {
-              await api.post('/api/autopilot/start', { sym: rawSymbol, entry: effectiveEntry, sl: slFinal, tp: tpFinal, side: dir, size: finalQty });
-              onAutopilotStarted?.({
-                sym: rawSymbol, entry: effectiveEntry, sl: slFinal, initSl: slFinal, tp: tpFinal,
-                side: dir, size: finalQty, isLong: dir === 'Buy', lev,
-              });
-            } catch (e) {
-              showMsg(`Order placed, but autopilot failed to start: ${e.message}`, AMBER);
-            }
-          } else {
-            sessionStorage.setItem('bybit_prefill', JSON.stringify({
-              sym: rawSymbol, dir: dir === 'Buy' ? 'LONG' : 'SHORT', entry: effectiveEntry, sl: slFinal, tp: tpFinal,
-            }));
-            onAutopilotRedirect?.();
-          }
-        }
-      }
-
       onPlaceOrder?.({
         ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType,
         leverage: lev, price: orderType === 'Limit' ? limitEntry : (livePrice || effEntry || 0), orderId: String(res.result?.orderId || ''), market: category,
@@ -540,9 +512,7 @@ export default function OrderForm({
   const isSpot = category === 'spot';
   const placeLabel = isSpot
     ? (dir === 'Buy' ? '▲ Place BUY Order' : '▼ Place SELL Order')
-    : (showAutopilotToggle && apMode === 'autopilot'
-      ? `🤖 Place ${dir === 'Buy' ? 'LONG' : 'SHORT'} + Start Auto Mode`
-      : `${dir === 'Buy' ? '▲' : '▼'} Place ${dir === 'Buy' ? 'LONG' : 'SHORT'} Order`);
+    : `${dir === 'Buy' ? '▲' : '▼'} Place ${dir === 'Buy' ? 'LONG' : 'SHORT'} Order`;
 
   return (
     <div className="trd-order-form">
@@ -661,7 +631,6 @@ export default function OrderForm({
           <span className="trd-adv-label"><i className="fa-solid fa-sliders" /> TP/SL, margin &amp; risk tools</span>
           <span className="trd-adv-meta">
             {(slPrice || slPnl || tpPrice || tpPnl) ? <em>SL/TP set</em> : null}
-            {apMode === 'autopilot' ? <em>Auto</em> : null}
             <i className={`fa-solid fa-chevron-${advancedOpen ? 'up' : 'down'}`} />
           </span>
         </button>
@@ -708,15 +677,6 @@ export default function OrderForm({
         </div>
       )}
 
-      {!isSpot && showAutopilotToggle && (
-        <div className="trd-ap-mode-toggle">
-          <button type="button" className={`manual ${apMode === 'manual' ? 'active' : ''}`} onClick={() => setApMode('manual')}>Manual</button>
-          <button type="button" className={`autopilot ${apMode === 'autopilot' ? 'active' : ''}`} onClick={() => setApMode('autopilot')}><i className="fa-solid fa-wand-magic-sparkles" /> Auto Mode</button>
-        </div>
-      )}
-      {!isSpot && showAutopilotToggle && apMode === 'autopilot' && (
-        <div className="trd-ap-hint"><i className="fa-solid fa-wand-magic-sparkles" /> Order will be placed and Auto Mode will monitor SL/TP milestones. Requires both SL and TP.</div>
-      )}
         </div>
       )}
 

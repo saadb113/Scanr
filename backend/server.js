@@ -2514,20 +2514,6 @@ app.all('/api/autopilot', (req, res) => res.status(410).json({ ok: false, error:
 app.all('/api/autopilot/*', (req, res) => res.status(410).json({ ok: false, error: 'Autopilot was Bybit-only and has been removed.' }));
 
 // ═══════════════════════════════════════════════════════════════
-app.get('/api/autopilot/status', async (req, res) => {
-    try { res.json(await autopilot.getStatus(req.appUserId)); }
-    catch (e) { res.status(500).json({ error: e.message }); }
-});
-app.post('/api/autopilot/start', async (req, res) => {
-    try { await autopilot.apStart(req.appUserId, req.body); res.json({ ok: true }); }
-    catch (e) { res.status(500).json({ error: e.message }); }
-});
-app.post('/api/autopilot/stop', async (req, res) => {
-    try { autopilot.apStop(req.appUserId); res.json({ ok: true }); }
-    catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// ═══════════════════════════════════════════════════════════════
 //  DISCORD INTEGRATION
 // ═══════════════════════════════════════════════════════════════
 
