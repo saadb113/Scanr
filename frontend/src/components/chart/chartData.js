@@ -8,6 +8,7 @@
 // 1000 bars, so deeper history is pulled by walking backwards with endTime.
 
 import { api } from '../../api/client';
+import { validateCandles } from './chartLogic';
 
 export const CHART_TIMEFRAMES = [
   { label: '1m', binance: '1m', bybit: '1', minutes: 1 },
@@ -41,25 +42,29 @@ export function barSecondsFor(label) {
 }
 
 export function normaliseBinanceRows(rows) {
-  return (rows || [])
-    .map((row) => ({
-      time: Math.floor(Number(row[0]) / 1000),
-      open: Number(row[1]),
-      high: Number(row[2]),
-      low: Number(row[3]),
-      close: Number(row[4]),
-      volume: Number(row[5]),
-    }))
-    .filter((c) => Number.isFinite(c.time) && c.time > 0 && Number.isFinite(c.close) && c.close > 0);
+  // Full OHLCV validation [CHART-12]: invalid rows dropped, never NaN-poison.
+  return validateCandles((rows || []).map((row) => ({
+    time: Math.floor(Number(row[0]) / 1000),
+    open: Number(row[1]), high: Number(row[2]), low: Number(row[3]),
+    close: Number(row[4]), volume: Number(row[5]),
+  }))).candles;
 }
 
 export function dedupeCandles(candles) {
-  const out = [];
-  for (const candle of [...candles].sort((a, b) => a.time - b.time)) {
-    if (!out.length || out[out.length - 1].time !== candle.time) out.push(candle);
-    else out[out.length - 1] = candle;
+  return validateCandles(candles).candles;
+}
+
+// Fetch with timeout + caller abort [CHART-12/20].
+export async function fetchWithTimeout(url, { signal, timeoutMs = 15000 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('Chart data request timed out')), timeoutMs);
+  const onAbort = () => ctrl.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) ctrl.abort(signal.reason);
+    else signal.addEventListener('abort', onAbort, { once: true });
   }
-  return out;
+  try { return await fetch(url, { signal: ctrl.signal }); }
+  finally { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); }
 }
 
 export function mergeCandleSets(base, incoming) {
@@ -74,7 +79,7 @@ function binanceBase(spot, testnet) {
   return testnet ? BINANCE_DEMO_FAPI : BINANCE_FAPI;
 }
 
-async function fetchCryptoPage({ exchange, category, testnet, symbol, timeframe, limit, endTimeMs }) {
+async function fetchCryptoPage({ exchange, category, testnet, symbol, timeframe, limit, endTimeMs, signal }) {
   const tf = timeframeSpec(timeframe);
   const sym = String(symbol || '').toUpperCase();
   const ask = Math.max(1, Math.min(PAGE, Math.floor(limit || PAGE)));
@@ -83,37 +88,31 @@ async function fetchCryptoPage({ exchange, category, testnet, symbol, timeframe,
     const spot = category === 'spot';
     const q = new URLSearchParams({ symbol: sym, interval: tf.binance, limit: String(ask) });
     if (endTimeMs) q.set('endTime', String(Math.max(0, Math.floor(endTimeMs))));
-    const request = async (isSpot) => {
-      const r = await fetch(`${binanceBase(isSpot, testnet)}${isSpot ? '/api/v3/klines' : '/fapi/v1/klines'}?${q.toString()}`);
-      if (!r.ok) throw new Error(`klines fetch failed (${r.status})`);
-      return r.json();
-    };
-    let data;
-    if (spot) {
-      try { data = await request(true); } catch { data = await request(false); }
-    } else {
-      data = await request(false);
-    }
+    // No silent spot->futures fallback [CHART-07]: the label must match data.
+    const r = await fetchWithTimeout(
+      `${binanceBase(spot, testnet)}${spot ? '/api/v3/klines' : '/fapi/v1/klines'}?${q.toString()}`, { signal },
+    );
+    if (!r.ok) throw new Error(`${spot ? 'Spot' : 'Futures'} klines fetch failed (${r.status})`);
+    const data = await r.json();
     const rows = normaliseBinanceRows(data);
     return { rows, rawCount: Array.isArray(data) ? data.length : 0 };
   }
 
-  // Bybit linear (legacy mode keeps working if a non-Binance account is ever chosen).
+  // Honour Bybit category [CHART-07]; unsupported categories error loudly.
+  const bybitCategory = { linear: 'linear', spot: 'spot', inverse: 'inverse' }[category];
+  if (!bybitCategory) throw new Error(`Unsupported Bybit category: ${category}`);
   const base = testnet ? BYBIT_DEMO : BYBIT_MAIN;
-  const q = new URLSearchParams({ category: 'linear', symbol: sym, interval: tf.bybit, limit: String(ask) });
+  const q = new URLSearchParams({ category: bybitCategory, symbol: sym, interval: tf.bybit, limit: String(ask) });
   if (endTimeMs) q.set('end', String(Math.max(0, Math.floor(endTimeMs))));
-  const r = await fetch(`${base}/v5/market/kline?${q.toString()}`);
+  const r = await fetchWithTimeout(`${base}/v5/market/kline?${q.toString()}`, { signal });
   if (!r.ok) throw new Error(`Bybit klines fetch failed (${r.status})`);
   const data = await r.json();
   if (data?.retCode !== 0) throw new Error(data?.retMsg || 'Bybit klines failed');
   const list = data?.result?.list || [];
-  const rows = list
-    .map((row) => ({
-      time: Math.floor(Number(row[0]) / 1000),
-      open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]),
-    }))
-    .filter((c) => Number.isFinite(c.time) && c.time > 0 && Number.isFinite(c.close) && c.close > 0)
-    .sort((a, b) => a.time - b.time);
+  const rows = validateCandles(list.map((row) => ({
+    time: Math.floor(Number(row[0]) / 1000),
+    open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]),
+  }))).candles;
   return { rows, rawCount: list.length };
 }
 
@@ -127,13 +126,11 @@ async function fetchForexRows({ symbol, timeframe, limit, before }) {
     url += `&from=${encodeURIComponent(new Date(fromMs).toISOString())}&to=${encodeURIComponent(new Date(toMs).toISOString())}`;
   }
   const res = await api.get(url);
-  return (res?.candles || [])
-    .map((c) => {
-      const raw = Number(c.time);
-      const sec = raw > 1e11 ? Math.floor(raw / 1000) : Math.floor(raw);
-      return { time: sec, open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close), volume: Number(c.volume) || 0 };
-    })
-    .filter((c) => Number.isFinite(c.time) && c.time > 0 && Number.isFinite(c.close) && c.close > 0 && (!before || c.time < before));
+  return validateCandles((res?.candles || []).map((c) => {
+    const raw = Number(c.time);
+    const sec = raw > 1e11 ? Math.floor(raw / 1000) : Math.floor(raw);
+    return { time: sec, open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close), volume: Number(c.volume) || 0 };
+  })).candles.filter((c) => !before || c.time < before);
 }
 
 /**
@@ -143,6 +140,7 @@ async function fetchForexRows({ symbol, timeframe, limit, before }) {
  */
 export async function fetchInitialCandles({
   exchange, category = 'linear', testnet = false, symbol, timeframe, count = INITIAL_HISTORY, before = null,
+  signal = null, onProgress = null,
 }) {
   const want = Math.max(1, Math.min(MAX_HISTORY, Math.floor(Number(count) || INITIAL_HISTORY)));
   const isForex = exchange === 'oanda' || exchange === 'forex';
@@ -163,7 +161,9 @@ export async function fetchInitialCandles({
   for (let page = 0; page < maxPages && remaining > 0; page += 1) {
     const ask = Math.min(PAGE, remaining);
     // eslint-disable-next-line no-await-in-loop
-    const { rows } = await fetchCryptoPage({ exchange, category, testnet, symbol, timeframe, limit: ask, endTimeMs });
+    if (signal?.aborted) throw signal.reason || new Error('Aborted');
+    const { rows } = await fetchCryptoPage({ exchange, category, testnet, symbol, timeframe, limit: ask, endTimeMs, signal });
+    if (onProgress) onProgress({ loaded: byTime.size + rows.length, want });
     if (!rows.length) { exhausted = true; break; }
     for (const c of rows) byTime.set(c.time, c);
     remaining = want - byTime.size;
@@ -181,11 +181,11 @@ export async function fetchInitialCandles({
 
 /** Latest candles only (for the live refresh poll). */
 export async function pollLatestCandles({
-  exchange, category = 'linear', testnet = false, symbol, timeframe, limit = LIVE_POLL_LIMIT,
+  exchange, category = 'linear', testnet = false, symbol, timeframe, limit = LIVE_POLL_LIMIT, signal = null,
 }) {
   const isForex = exchange === 'oanda' || exchange === 'forex';
   if (!symbol) return [];
   if (isForex) return dedupeCandles(await fetchForexRows({ symbol, timeframe, limit, before: null }));
-  const { rows } = await fetchCryptoPage({ exchange, category, testnet, symbol, timeframe, limit, endTimeMs: null });
+  const { rows } = await fetchCryptoPage({ exchange, category, testnet, symbol, timeframe, limit, endTimeMs: null, signal });
   return dedupeCandles(rows);
 }

@@ -38,6 +38,7 @@ const referralRoutes = require('./referral_routes');
 const referrals = require('./referrals');
 const shareRoutes = require('./share_routes');
 const chartRoutes = require('./chart_routes');
+const chartValidation = require('./chart_validation');
 const affiliateRoutes = require('./affiliate_routes');
 const affiliates = require('./affiliates');
 const chatService = require('./chat');
@@ -1164,73 +1165,102 @@ app.post('/api/pos-settings', async (req, res) => {
     }
 });
 
-// ── Chart drawings ─────────────────────────────────────────────
-app.get('/api/drawings', async (req, res) => {
-    try {
-        const doc = await Drawings.findOne({ userId: req.appUserId }).lean();
-        res.json(doc ? doc.drawings : {});
-    } catch (e) { res.status(500).json({ error: e.message }); }
-});
+// ── Chart drawings [CHART-05/06/17] ─────────────────────────────────────
+// Validated, venue-scoped (exchange:category:mode|SYM), optimistic
+// concurrency per symbol/timeframe. Legacy bare-symbol entries are returned
+// as a read fallback for any venue until that venue writes its own entry
+// (copy-on-write migration; legacy data is never deleted by a venue write).
 function isSafeObjectKey(value) {
     return typeof value === 'string'
         && /^[A-Za-z0-9._-]{1,24}$/.test(value)
         && !(value in Object.prototype)
         && value !== '__proto__';
 }
+const drawingKeyOf = (sym, venue) => (venue ? `${venue}|${sym}` : sym).replace(/\./g, '%2E');
+app.get('/api/drawings', async (req, res) => {
+    try {
+        const doc = await Drawings.findOne({ userId: req.appUserId }).lean();
+        const all = (doc && doc.drawings && typeof doc.drawings === 'object') ? doc.drawings : {};
+        const venue = chartValidation.drawingVenueKey(req.query || {});
+        if (!req.query?.exchange) return res.json(all);
+        if (!venue) return res.status(400).json({ error: 'Invalid venue' });
+        // Scoped view: { SYM: { tf: {objs,version} } }, legacy fallback per sym/tf.
+        const out = {};
+        for (const [key, byTf] of Object.entries(all)) {
+            if (!byTf || typeof byTf !== 'object') continue;
+            const isVenue = key.includes('|');
+            if (isVenue && !key.startsWith(`${venue}|`)) continue;
+            const sym = (isVenue ? key.slice(venue.length + 1) : key).replace(/%2E/g, '.');
+            out[sym] = out[sym] || {};
+            for (const [tf, entry] of Object.entries(byTf)) {
+                if (isVenue || !(tf in out[sym])) out[sym][tf] = entry;
+            }
+        }
+        return res.json(out);
+    } catch (e) { return res.status(500).json({ error: 'Could not load drawings.' }); }
+});
 app.post('/api/drawings/:sym/:tf', async (req, res) => {
     try {
         const { sym, tf } = req.params;
         if (!isSafeObjectKey(sym) || !isSafeObjectKey(tf)) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
-        const objs = req.body?.objs || [];
-        const doc  = await Drawings.findOne({ userId: req.appUserId });
-        const drawings = (doc && doc.drawings) ? { ...doc.drawings } : {};
-        if (objs.length > 0) {
-            if (!drawings[sym]) drawings[sym] = {};
-            drawings[sym][tf] = objs;
+        const objs = req.body?.objs;
+        const check = chartValidation.validateDrawings(objs);
+        if (check.error) return res.status(400).json({ error: check.error });
+        const venue = req.body?.exchange ? chartValidation.drawingVenueKey(req.body) : null;
+        if (req.body?.exchange && !venue) return res.status(400).json({ error: 'Invalid venue' });
+        const key = drawingKeyOf(sym, venue);
+        const doc = await Drawings.findOne({ userId: req.appUserId }).lean();
+        const all = (doc && doc.drawings && typeof doc.drawings === 'object') ? doc.drawings : {};
+        const current = all[key]?.[tf] ?? (venue ? all[drawingKeyOf(sym, null)]?.[tf] : undefined);
+        const vc = chartValidation.checkVersion(current, req.body?.baseVersion);
+        if (vc.error) return res.status(400).json({ error: vc.error });
+        if (vc.conflict) return res.status(409).json({ error: 'Drawings changed elsewhere.', version: vc.version, objs: chartValidation.unwrapEntry(current).objs });
+        const entry = { objs, version: vc.version + 1, updatedAt: Date.now() };
+        const path = `drawings.${key}.${tf}`;
+        // Atomic per-key write conditioned on the version we read, so
+        // concurrent saves for other symbols/timeframes never clobber.
+        let filter;
+        if (!doc) filter = { userId: req.appUserId };
+        else if (all[key]?.[tf] && typeof all[key][tf] === 'object' && !Array.isArray(all[key][tf])) {
+            filter = { userId: req.appUserId, [`${path}.version`]: vc.version };
+        } else if (all[key]?.[tf]) {
+            filter = { userId: req.appUserId, [path]: all[key][tf] };
         } else {
-            if (drawings[sym]) {
-                delete drawings[sym][tf];
-                if (Object.keys(drawings[sym]).length === 0) delete drawings[sym];
-            }
+            filter = { userId: req.appUserId, [path]: { $exists: false } };
         }
-        await upsert(Drawings, { drawings }, req.appUserId);
-        res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+        const updated = await Drawings.findOneAndUpdate(
+            filter, { $set: { [path]: entry } }, { upsert: !doc, new: true },
+        ).lean().catch((e) => { if (e?.code === 11000) return null; throw e; });
+        if (!updated) {
+            const fresh = await Drawings.findOne({ userId: req.appUserId }).lean();
+            const cur = fresh?.drawings?.[key]?.[tf];
+            return res.status(409).json({ error: 'Drawings changed elsewhere.', version: chartValidation.unwrapEntry(cur).version, objs: chartValidation.unwrapEntry(cur).objs });
+        }
+        return res.json({ ok: true, version: entry.version });
+    } catch (e) { return res.status(500).json({ error: 'Could not save drawings.' }); }
 });
+async function deleteDrawingKey(req, res, sym, tf) {
+    if (!isSafeObjectKey(sym) || (tf && !isSafeObjectKey(tf))) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
+    const venue = (req.query?.exchange || req.body?.exchange)
+        ? chartValidation.drawingVenueKey({ ...(req.query || {}), ...(req.body || {}) }) : null;
+    const key = drawingKeyOf(sym, venue);
+    const unset = tf ? { [`drawings.${key}.${tf}`]: '' } : { [`drawings.${key}`]: '' };
+    await Drawings.findOneAndUpdate({ userId: req.appUserId }, { $unset: unset });
+    return res.json({ ok: true });
+}
 app.delete('/api/drawings/:sym/:tf', async (req, res) => {
-    try {
-        const { sym, tf } = req.params;
-        if (!isSafeObjectKey(sym) || !isSafeObjectKey(tf)) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
-        const doc = await Drawings.findOne({ userId: req.appUserId });
-        if (doc && doc.drawings) {
-            const drawings = { ...doc.drawings };
-            if (drawings[sym]) {
-                delete drawings[sym][tf];
-                if (Object.keys(drawings[sym]).length === 0) delete drawings[sym];
-            }
-            await upsert(Drawings, { drawings }, req.appUserId);
-        }
-        res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    try { return await deleteDrawingKey(req, res, req.params.sym, req.params.tf); }
+    catch { return res.status(500).json({ error: 'Could not delete drawings.' }); }
 });
 app.delete('/api/drawings/:sym', async (req, res) => {
-    try {
-        const { sym } = req.params;
-        if (!isSafeObjectKey(sym)) return res.status(400).json({ error: 'Invalid symbol' });
-        const doc = await Drawings.findOne({ userId: req.appUserId });
-        if (doc && doc.drawings) {
-            const drawings = { ...doc.drawings };
-            delete drawings[sym];
-            await upsert(Drawings, { drawings }, req.appUserId);
-        }
-        res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    try { return await deleteDrawingKey(req, res, req.params.sym, null); }
+    catch { return res.status(500).json({ error: 'Could not delete drawings.' }); }
 });
 app.delete('/api/drawings', async (req, res) => {
     try {
         await upsert(Drawings, { drawings: {} }, req.appUserId);
         res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch { res.status(500).json({ error: 'Could not delete drawings.' }); }
 });
 
 // ── Kimi AI settings ───────────────────────────────────────────

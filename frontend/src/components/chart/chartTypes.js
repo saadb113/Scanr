@@ -9,8 +9,8 @@
 //   - line / line_markers / step_line: close line (2px #3ea6ff), optional dots (r 3) or step joins
 //   - area: close line + gradient fill (brand-subtle -> brand-subtler)
 //   - hlc_area: high/close/low lines with green fill high→close and red fill close→low
-//   - baseline: close line coloured green above / red below the pane mid-line with 20% fills
-//   - column: close histogram columns from the pane bottom, coloured close vs previous close
+//   - baseline: coloured above/below a FIXED base value (first loaded close), not pane middle [CHART-14]
+//   - column: columns anchored at zero (clamped to pane), not pane bottom [CHART-14]
 //   - high_low: high-to-low vertical bars coloured close vs previous close
 //   - footprint: listed like Altrady but unavailable without footprint data (disabled row)
 
@@ -97,8 +97,10 @@ export function buildSeriesData(type, candles) {
       return list.map((c, i) => ({ ...ohlc(c), pc: withPrev(c, i) }));
     case 'column':
       return list.map((c, i) => ({ time: c.time, value: Number(c.close), pc: withPrev(c, i) }));
-    case 'baseline':
-      return list.map((c) => ({ time: c.time, value: Number(c.close) }));
+    case 'baseline': {
+      const base = list.length ? Number(list[0].close) : 0;
+      return list.map((c) => ({ time: c.time, value: Number(c.close), base }));
+    }
     case 'line':
     case 'line_markers':
     case 'step_line':
@@ -179,9 +181,11 @@ export function createAltPaneView(mode, palette = CT_COLORS) {
       const val = Number(d.value); const prev = num(d.pc) ? Number(d.pc) : val;
       const color = val > prev ? palette.up : val < prev ? palette.down : palette.neutral;
       const yy = Math.max(0, Math.min(H, y));
-      const top = Math.min(yy, H);
+      const yZeroRaw = priceConverter(0);
+      const yZero = Number.isFinite(yZeroRaw) ? Math.max(0, Math.min(H, yZeroRaw)) : H;
+      const top = Math.min(yy, yZero);
       ctx.fillStyle = color;
-      ctx.fillRect(b.x - half, top, half * 2, Math.max(1, H - top));
+      ctx.fillRect(b.x - half, top, half * 2, Math.max(1, Math.abs(yZero - yy)));
     }
   };
 
@@ -196,8 +200,10 @@ export function createAltPaneView(mode, palette = CT_COLORS) {
       pts.push({ x: b.x, y });
     }
     if (pts.length < 2) return;
-    // Altrady's baseline sits at the 50% level of the visible price range = the pane's vertical middle.
-    const baseY = H / 2;
+    // Fixed base value (first loaded close), invariant under pan/zoom [CHART-14].
+    const baseVal = state.bars.find((b) => Number.isFinite(Number(b.originalData?.base)))?.originalData.base;
+    const baseYRaw = baseVal != null ? priceConverter(Number(baseVal)) : NaN;
+    const baseY = Number.isFinite(baseYRaw) ? Math.max(0, Math.min(H, baseYRaw)) : H / 2;
     const half = (clipTop, fill, line) => {
       ctx.save();
       ctx.beginPath();
