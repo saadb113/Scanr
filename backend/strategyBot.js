@@ -1037,9 +1037,11 @@ function evaluateBlockInternal(block, ind) {
             const thr    = +(block.params.value ?? 0);
             const period = +(block.params.period ?? 14);
             const candles = candlesForCalc(ind);
-            const value = (usesPrecomputed(ind, { atrPeriod: period }) || !candles)
-                ? ind.atr
-                : calcATR(candles, period);
+            // BOT-30: each ATR block reads the series computed for ITS OWN period.
+            const perPeriod = ind.atrByPeriod ? ind.atrByPeriod[period] : undefined;
+            const value = (perPeriod != null && Number.isFinite(Number(perPeriod)))
+                ? Number(perPeriod)
+                : ((usesPrecomputed(ind, { atrPeriod: period }) || !candles) ? ind.atr : calcATR(candles, period));
             const result = compareValue(value, op, thr);
             ind._logMsgs?.push(`ATR(${period}) ${value?.toFixed(2)} ${op} ${thr} ${result ? '✓' : '✗'}`);
             return result;
@@ -1678,6 +1680,16 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     const prevRsi = calcRSI(closes.slice(0, -1), ip.rsiPeriod);
     const macd   = calcMACD(closes);
     const atr    = calcATR(candles, ip.atrPeriod);
+    // BOT-30: precompute ATR for every period the strategy uses (ATR condition
+    // blocks and Enter Position ATR stops/targets) so each block reads its own
+    // series instead of whichever period happened to be assigned last.
+    const atrByPeriod = {};
+    const defaultAtrPeriod = Math.max(1, Math.round(Number(ip.atrPeriod) || 14));
+    atrByPeriod[defaultAtrPeriod] = atr;
+    for (const raw of (Array.isArray(ip.atrPeriods) ? ip.atrPeriods : [])) {
+        const period = Math.max(1, Math.round(Number(raw) || 14));
+        if (atrByPeriod[period] === undefined) atrByPeriod[period] = calcATR(candles, period);
+    }
     const price  = closes[closes.length - 1] ?? 0;
     const stoch  = calcStochastic(candles, ip.stochKPeriod, ip.stochDPeriod);
     const bb     = calcBollingerBands(closes, ip.bbPeriod, ip.bbStdDev);
@@ -1714,7 +1726,7 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     }
 
     return {
-        price, rsi, prevRsi, macd, atr, volumeRatio, emas, smas, stoch, bb,
+        price, rsi, prevRsi, macd, atr, atrByPeriod, volumeRatio, emas, smas, stoch, bb,
         adx, supertrend, ichimoku, vwap, stochRsi, cci, williamsR, mfi, obv, psar,
         indicatorParams: ip,
         trend4h:  getTrend(c4h),
@@ -1742,6 +1754,9 @@ function getNeededPeriods(allBlocks) {
     // RSI is recursive, so every period used by a block needs a full-history
     // series. indicatorParams can only hold one default, so keep the full set.
     const rsiPeriods   = new Set();
+    // BOT-30: every distinct ATR period used by ATR blocks or Enter Position ATR
+    // stops/targets is precomputed, so blocks with different periods never collide.
+    const atrPeriods   = new Set();
     const indicatorParams = {};
     for (const b of allBlocks) {
         if (b.type === 'RSI' || b.type === 'RSI_CROSS') {
@@ -1749,9 +1764,15 @@ function getNeededPeriods(allBlocks) {
             indicatorParams.rsiPeriod = period;
             rsiPeriods.add(period);
         }
-        if (b.type === 'ATR') indicatorParams.atrPeriod = +(b.params.period ?? 14);
-        if (b.type === 'ENTER_POSITION' && b.params?.stopMode === 'atr') {
-            indicatorParams.atrPeriod = +(b.params.atrPeriod ?? 20);
+        if (b.type === 'ATR') {
+            const period = Math.max(1, Math.round(Number(b.params.period ?? 14) || 14));
+            atrPeriods.add(period);
+            indicatorParams.atrPeriod = period;
+        }
+        if (b.type === 'ENTER_POSITION' && (b.params?.stopMode === 'atr' || b.params?.tpMode === 'atr')) {
+            const period = Math.max(1, Math.round(Number(b.params.atrPeriod ?? 20) || 20));
+            atrPeriods.add(period);
+            indicatorParams.atrPeriod = period;
         }
         if (b.type === 'BB') {
             indicatorParams.bbPeriod = +(b.params.period ?? 20);
@@ -1808,17 +1829,33 @@ function getNeededPeriods(allBlocks) {
             if (b.params.tfB) mtfTimeframes.add(b.params.tfB);
         }
     }
+    if (atrPeriods.size) indicatorParams.atrPeriods = [...atrPeriods];
     return {
         emaPeriods: [...emaPeriods],
         smaPeriods: [...smaPeriods],
         mtfTimeframes: [...mtfTimeframes],
         rsiPeriods: [...rsiPeriods],
+        atrPeriods: [...atrPeriods],
         indicatorParams,
     };
 }
 
 function getSLBlock(actions) { return actions.find(b => b.type === 'STOP_LOSS'); }
 function getTPBlock(actions) { return actions.find(b => b.type === 'TAKE_PROFIT'); }
+
+// BOT-30: the ATR that belongs to THIS entry's own blocks (its atrPeriod), not
+// whichever ATR period happened to be precomputed last for the whole strategy.
+function resolveEntryAtr(actions, ind) {
+    const entryBlock = getEntryBlock(actions);
+    const p = entryBlock?.params || {};
+    const usesOwnAtr = entryBlock?.type === 'ENTER_POSITION' && (p.stopMode === 'atr' || p.tpMode === 'atr');
+    const period = Math.max(1, Math.round(Number(p.atrPeriod ?? 20) || 20));
+    if (usesOwnAtr && ind?.atrByPeriod && ind.atrByPeriod[period] != null) {
+        const value = Number(ind.atrByPeriod[period]);
+        if (Number.isFinite(value)) return value;
+    }
+    return Number(ind?.atr) || 0;
+}
 
 async function getBybitPositions(store) {
     if (!store?.apiKey) return [];
@@ -3886,7 +3923,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                                     // open; proven absent → failed and a fresh attempt is allowed
                                     // with the SAME deterministic client order id (no duplicate).
                                     const resolved = await reconcilePendingEntryTrade(userId, priorSignal, store, {
-                                        actions, atr: branchInd.atr, signal: ind._pendingSignal,
+                                        actions, atr: resolveEntryAtr(actions, branchInd), signal: ind._pendingSignal,
                                     });
                                     if (resolved?.status === 'failed') blocking = false;
                                     else if (resolved?.status === 'open') {
@@ -3959,7 +3996,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                                         timeExitBars,
                                         clientOrderId,
                                         pendingSince: new Date().toISOString(),
-                                        pendingAtr: Number(branchInd.atr) || 0,
+                                        pendingAtr: resolveEntryAtr(actions, branchInd),
                                         protectionActions: actions,
                                     },
                                 });
@@ -3975,7 +4012,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                                 const {
                                     orderId, tradeId, sl, tp, qty, entryPrice, leverage: filledLeverage, accountCurrency, protectionIds,
                                 } = await placeOrder(
-                                    userId, sym, side, branchInd.price, branchInd.atr, actions, store, ind._pendingSignal,
+                                    userId, sym, side, branchInd.price, resolveEntryAtr(actions, branchInd), actions, store, ind._pendingSignal,
                                     { botTradeId: String(pendingTrade._id || pendingTrade.id || ''), clientOrderId },
                                 );
                                 await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
@@ -4053,7 +4090,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                                 // the attempt as failed.
                                 try {
                                     const reconciled = await reconcilePendingEntryTrade(userId, pendingTrade, store, {
-                                        actions, atr: branchInd.atr, signal: ind._pendingSignal,
+                                        actions, atr: resolveEntryAtr(actions, branchInd), signal: ind._pendingSignal,
                                     });
                                     if (reconciled?.status === 'open') { foundSignals++; positionsOpen += 1; }
                                 } catch (_) { /* stays pending for the next scan */ }
@@ -4614,6 +4651,7 @@ module.exports = {
         entryClientOrderId, lookupEntryOrderByClientId, reconcilePendingEntryTrade, reconcilePendingEntries,
         closeBinanceOwnQuantity, placeBinanceProtection, closeExternalPosition,
         assertProtectionPlan, assertForexProtectionPlan, placeDemoOrder,
+        resolveEntryAtr,
     },
 };
 

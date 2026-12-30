@@ -53,6 +53,7 @@ const {
     isWithinTradingHours,
     getNeededPeriods,
     getStrategyTimeframes,
+    resolveEntryAtr,
 } = bot.__test;
 
 const BINANCE_FAPI = 'https://fapi.binance.com/fapi/v1/klines';
@@ -957,7 +958,8 @@ async function simulate(prepared, strategy, config, hooks = {}) {
                             const branchInd = matched.frame || ind;
                             const spreadEntry = isForex && halfSpread > 0 ? (direction === 'LONG' ? halfSpread : -halfSpread) : 0;
                             const entryPrice = applyEntrySlippage(next.open + spreadEntry, direction, slippageRate);
-                            const atr = Number(branchInd.atr) || Number(ind.atr) || 0;
+                            // BOT-30: the entry's own ATR period (atrPeriod), not whichever was precomputed last.
+                            const atr = resolveEntryAtr(actions, branchInd) || Number(branchInd.atr) || Number(ind.atr) || 0;
 
                             let sl = null;
                             let tp = null;
