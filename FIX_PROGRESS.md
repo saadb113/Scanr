@@ -460,21 +460,21 @@ JRNL-20 | TODO | Medium | OANDA/demo journal sync gaps
 JRNL-21 | TODO | Medium | Close-reason misclassification
 JRNL-22 | TODO | Medium | Screenshot upload abuse, orphans, weak validation
 JRNL-23 | TODO | Low | Journal UI/date/chart defects
-CHAL-01 | TODO | Critical | Challenge SL/TP never execute
-CHAL-02 | TODO | Critical | Pass/fail/drawdown ignore unrealised equity
-CHAL-03 | TODO | Critical | No margin/balance/size/liquidation constraint
-CHAL-04 | TODO | High | Pass beats earlier failure/expiry; post-deadline closing allowed
-CHAL-05 | TODO | High | Rules retroactively editable after pass/fail
-CHAL-06 | TODO | High | Pending limits fill after challenge ended
-CHAL-07 | TODO | High | Limit fills poll-dependent; wicks missed, gaps fill at limit
-CHAL-08 | TODO | High | Daily drawdown is net UTC realised PnL, evadable and misdated
-CHAL-09 | TODO | High | Total drawdown trailing realised, not static as labelled; unrealised ignored
-CHAL-10 | TODO | Medium | Pre-start/future trading allowed; daily series disagrees
-CHAL-11 | TODO | Medium | No costs; last-price fills with stale cache
-CHAL-12 | TODO | Medium | Recalc writes on every GET; races overwrite status
-CHAL-13 | TODO | Medium | Placement not transactional/idempotent
-CHAL-14 | TODO | Medium | Frontend/backend limit comparisons disagree at exactly-at-limit
-CHAL-15 | TODO | Low | Challenge UI and model defects
+CHAL-01 | DONE | Critical | Challenge SL/TP never execute
+CHAL-02 | DONE | Critical | Pass/fail/drawdown ignore unrealised equity
+CHAL-03 | DONE | Critical | No margin/balance/size/liquidation constraint
+CHAL-04 | DONE | High | Pass beats earlier failure/expiry; post-deadline closing allowed
+CHAL-05 | DONE | High | Rules retroactively editable after pass/fail
+CHAL-06 | DONE | High | Pending limits fill after challenge ended
+CHAL-07 | DONE | High | Limit fills poll-dependent; wicks missed, gaps fill at limit
+CHAL-08 | DONE | High | Daily drawdown is net UTC realised PnL, evadable and misdated
+CHAL-09 | DONE | High | Total drawdown trailing realised, not static as labelled; unrealised ignored
+CHAL-10 | DONE | Medium | Pre-start/future trading allowed; daily series disagrees
+CHAL-11 | DONE | Medium | No costs; last-price fills with stale cache
+CHAL-12 | DONE | Medium | Recalc writes on every GET; races overwrite status
+CHAL-13 | DONE | Medium | Placement not transactional/idempotent
+CHAL-14 | DONE | Medium | Frontend/backend limit comparisons disagree at exactly-at-limit
+CHAL-15 | DONE | Low | Challenge UI and model defects
 AI-01 | TODO | High | /api/ai/analyze bypasses free-pool quota
 AI-02 | TODO | High | Chat quota check-then-consume race; failures free; DB errors fail open
 AI-03 | TODO | High | No AI input caps; cost amplification
