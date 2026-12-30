@@ -327,7 +327,11 @@ async function initGrid(bot, broker, filters, price, nowMs = Date.now()) {
     for (const l of levels) {
         const shouldEnter = isShortMode(bot) ? l.price > price : l.price < price;
         if (!shouldEnter) continue;
-        try { await placeEntryOnLevel(bot, l, broker, filters); placed += 1; } catch (e) { await addLog(bot, 'error', `Grid order at ${l.price} rejected: ${e.message}`); }
+        try { await placeEntryOnLevel(bot, l, broker, filters); placed += 1; } catch (e) {
+            await addLog(bot, 'error', `Grid order at ${l.price} rejected: ${e.message}`);
+            // GRID-02: fail the start so the caller's rollback cancels already-armed orders.
+            throw new Error(`Grid order at ${l.price} rejected: ${e.message}`);
+        }
     }
     await addLog(bot, 'info', `Grid armed: ${levels.length} levels ${bot.lowerPrice}–${bot.upperPrice} (${bot.gridMode}), ${placed} ${isShortMode(bot) ? 'sell' : 'buy'} orders resting.`);
     return levels;
@@ -670,9 +674,30 @@ async function startBotUnlocked(userId, botId) {
         await addLog(bot, 'info', `Grid bot started on ${bot.symbol} (${bot.direction}) — ${bot.gridCount} levels ${bot.lowerPrice}–${bot.upperPrice}, ${bot.investmentAmount} ${bot.venue === 'oanda' ? 'USD' : 'USDT'}, ${bot.venue === 'oanda' ? 'OANDA account leverage' : `${bot.leverage || 1}x`}, ${bot.gridMode}.`);
         await initGrid(bot, broker, filters, price, now.getTime());
     } catch (e) {
-        await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: String(e.message || e).slice(0, 500) } }).catch(() => {});
-        await addLog(bot, 'error', `Could not start grid: ${e.message}`).catch(() => {});
-        throw e;
+        // GRID-02: never delete the records of a half-started grid. Cancel every order
+        // we placed; only when that is proven complete may the levels be removed.
+        // Otherwise keep the bot in `error` state listing the live order IDs.
+        const errMsg = String(e.message || e).slice(0, 300);
+        let levelsNow = [];
+        try { levelsNow = await GridLevel.find({ gridBotId: String(bot._id) }).lean(); } catch (_) { levelsNow = []; }
+        const cancelFailed = [];
+        for (const lv of levelsNow) {
+            if (!lv.orderId) continue;
+            try {
+                const r = await broker.cancelOrder(bot.symbol, lv.orderId);
+                if (r && r.ok === false && !r.gone) cancelFailed.push(String(lv.orderId));
+            } catch (_) { cancelFailed.push(String(lv.orderId)); }
+        }
+        if (!cancelFailed.length) {
+            await GridLevel.deleteMany({ gridBotId: String(bot._id) }).catch(() => {});
+            await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: `Start failed: ${errMsg}` } }).catch(() => {});
+            await addLog(bot, 'error', `Could not start grid: ${errMsg}. Placed orders were cancelled.`).catch(() => {});
+            throw e;
+        }
+        const detail = `Start failed (${errMsg}). Rollback incomplete — live orders may remain: ${cancelFailed.join(', ')}. Press Stop to retry cleanup.`;
+        await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'error', lastError: detail.slice(0, 500) } }).catch(() => {});
+        await addLog(bot, 'error', detail).catch(() => {});
+        throw new Error(detail);
     }
     refreshInventory(bot, await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 }));
     await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles, gridShiftCount: bot.gridShiftCount });

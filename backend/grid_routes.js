@@ -405,6 +405,10 @@ router.post('/', async (req, res) => {
         res.json({ ok: true, ...result });
     } catch (e) {
         if (bot) {
+            // If rollback could not cancel everything, the engine keeps the bot in `error`
+            // state with the live order IDs — never delete that record.
+            const fresh = await GridBot.findById(bot._id).lean().catch(() => null);
+            if (fresh && fresh.status === 'error') return res.status(400).json({ ok: false, error: e.message, bot: fresh });
             await GridLevel.deleteMany({ gridBotId: String(bot._id) }).catch(() => {});
             await GridBot.deleteOne({ _id: bot._id }).catch(() => {});
         }

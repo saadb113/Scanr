@@ -493,14 +493,22 @@ async function initSpotGrid(bot, broker, filters, price, nowMs) {
     for (const l of sellLevels) {
         if (!(l.lotQty > 0)) { await saveLevel(l); continue; }
         try { await placeOrMergeSell(bot, l, broker, filters, levels, price, nowMs); placedSells += 1; }
-        catch (e) { await addLog(bot, 'error', `Sell order at ${l.price} rejected: ${e.message}`); }
+        catch (e) {
+            await addLog(bot, 'error', `Sell order at ${l.price} rejected: ${e.message}`);
+            // GRID-02: a rejected placement fails the start so the rollback cancels
+            // everything already armed instead of leaving a half-built ladder.
+            throw new Error(`Sell order at ${l.price} rejected: ${e.message}`);
+        }
     }
     let placedBuys = 0;
     const buyOrderQty = stepFloor(alloc.orderQty, filters);
     for (const l of buyLevels) {
         if (!(buyOrderQty > 0)) continue;
         try { await placeBuy(bot, l, buyOrderQty, broker, filters); placedBuys += 1; }
-        catch (e) { await addLog(bot, 'error', `Buy order at ${l.price} rejected: ${e.message}`); }
+        catch (e) {
+            await addLog(bot, 'error', `Buy order at ${l.price} rejected: ${e.message}`);
+            throw new Error(`Buy order at ${l.price} rejected: ${e.message}`);
+        }
     }
     const inv = inventoryFromLevels(levels);
     Object.assign(bot, {
