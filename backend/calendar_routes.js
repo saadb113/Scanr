@@ -744,7 +744,8 @@ async function checkCalendarAlerts() {
                     ];
                     if (description) lines.push(escapeHtml(description.slice(0, 1200)));
                     lines.push('<i>Scanr Economic Calendar</i>');
-                    await sendTelegramMessage(require('./utils/secretBox').open(settings.telegram?.botToken || '') || req.appTelegram?.getBotToken?.() || '', telegramChat, lines.join('\n'));
+                    // SYS-18: single admin-global Telegram bot token only.
+                    await sendTelegramMessage(require('./telegramBot').getBotToken(), telegramChat, lines.join('\n'));
                 } catch (_) { /* notifier already logs */ }
             }
             if (inAppNotify) {

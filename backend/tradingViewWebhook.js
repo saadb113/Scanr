@@ -235,7 +235,8 @@ async function notifyUser(userId, text) {
         }
         const telegram = settings?.telegram;
         if (telegram?.chatId && telegram?.alerts?.strategyBotAlerts !== false) {
-            sendTelegramMessage(telegram.botToken, telegram.chatId, text).catch(() => {});
+            // SYS-18: admin-global bot token only; per-user settings hold just the chat id.
+            sendTelegramMessage(require('./telegramBot').getBotToken(), telegram.chatId, text).catch(() => {});
         }
     } catch (_) { /* notifications must never block execution */ }
 }

@@ -282,6 +282,11 @@ router.post('/oanda/terminal/order', async (req, res) => {
                 data: { symbol, side, orderType, units, price: price || result?.order?.price || 0, sl: sl || 0, tp: tp || 0, market: 'forex' },
             }).catch(() => {});
         } catch (_) { /* never block the order response */ }
+        // SYS-18: receipt so any order-summary notification is server-verified.
+        await require('./utils/orderReceipts').recordOrderReceipt(req.appUserId || req.session.userId, {
+            orderId: result?.orderId, symbol, side: side === 'Sell' ? 'Sell' : 'Buy', orderType: orderType === 'LIMIT' ? 'Limit' : 'Market',
+            qty: result?.units || units, price: result?.price || price || 0, sl: sl || 0, tp: tp || 0, leverage: 1, market: 'forex',
+        }).catch(() => {});
         res.json({ ok: true, order: result, symbol, side, orderType, sl: sl || null, tp: tp || null });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });

@@ -377,11 +377,8 @@ export default function OrderForm({
           if (!result?.ok) throw new Error(result?.error || `${demo ? 'Demo' : 'Binance'} spot order failed`);
           showMsg(`✓ ${demo ? 'Demo' : ''} Spot order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
           if (notifyDiscordOnOrder) {
-            api.post('/api/discord/notify/order', {
-              symbol: rawSymbol, side: dir, orderType,
-              price: orderType === 'Limit' ? limitEntry : null,
-              qty: finalQty, sl: 0, tp: 0,
-            }).catch(() => {});
+            // SYS-18: only the verified order ID — the server builds the summary.
+            api.post('/api/discord/notify/order', { orderId: String(result.orderId || '') }).catch(() => {});
           }
           onPlaceOrder?.({
             ok: true, symbol: rawSymbol, side: dir,
@@ -412,11 +409,8 @@ export default function OrderForm({
         if (!result?.ok) throw new Error(result?.error || `${demo ? 'Demo' : 'Binance'} order failed`);
         showMsg(`✓ ${demo ? 'Demo' : ''} Order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
         if (notifyDiscordOnOrder) {
-          api.post('/api/discord/notify/order', {
-            symbol: rawSymbol, side: dir, orderType,
-            price: orderType === 'Limit' ? limitEntry : null,
-            qty: finalQty, sl: slFinal, tp: tpFinal,
-          }).catch(() => {});
+          // SYS-18: send only the order ID — the server builds the summary from its receipt.
+          api.post('/api/discord/notify/order', { orderId: String(result.orderId || '') }).catch(() => {});
         }
         onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType, leverage: lev, price: Number(result.price) || livePrice || 0, orderId: String(result.orderId || ''), market: 'futures' });
         return;
@@ -490,9 +484,8 @@ export default function OrderForm({
       showMsg(`✓ Order placed! ID: ${ordId}…`, GREEN);
 
       if (notifyDiscordOnOrder) {
-        api.post('/api/discord/notify/order', {
-          symbol: rawSymbol, side: dir, orderType, price: orderType === 'Limit' ? limitEntry : null, qty: finalQty, sl: slFinal, tp: tpFinal,
-        }).catch(() => {});
+        // SYS-18: legacy Bybit orders have no server receipt → this sends nothing.
+        api.post('/api/discord/notify/order', { orderId: String(res.result?.orderId || '') }).catch(() => {});
       }
       if (broadcastOrderChannel) {
         try { new BroadcastChannel('orders').postMessage({ type: 'position:new', symbol: rawSymbol, side: dir }); } catch { /* ignore */ }

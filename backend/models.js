@@ -1451,4 +1451,21 @@ module.exports = {
         expiresAt: { type: Date, required: true },
         usedAt:    { type: Date, default: null },
     }, { timestamps: true }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 })),
+
+    // SYS-18: server-side proof that an order was really placed. Order-summary
+    // notifications are built ONLY from this receipt (never from a client body).
+    OrderReceipt: mongoose.model('OrderReceipt', new mongoose.Schema({
+        userId:    { type: String, required: true, index: true },
+        orderId:   { type: String, required: true },
+        symbol:    { type: String, required: true },
+        side:      { type: String, default: '' },
+        orderType: { type: String, default: '' },
+        qty:       { type: Number, default: 0 },
+        price:     { type: Number, default: 0 },
+        sl:        { type: Number, default: 0 },
+        tp:        { type: Number, default: 0 },
+        leverage:  { type: Number, default: 1 },
+        market:    { type: String, default: '' },
+        expiresAt: { type: Date, required: true },
+    }, { timestamps: true }).index({ userId: 1, orderId: 1 }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 })),
 };

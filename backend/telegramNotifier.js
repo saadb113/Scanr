@@ -223,7 +223,8 @@ function agentTradeClosedText(type, data) {
 async function sendAgentAlert(userId, type, data) {
     try {
         const settingsDoc = await Settings.findOne({ userId }).lean();
-        const botToken = settingsDoc?.telegram?.botToken || tgBot.getBotToken();
+        // SYS-18: single admin-global bot token; never read a legacy per-user token.
+        const botToken = tgBot.getBotToken();
         const chatId = settingsDoc?.telegram?.chatId;
         if (!chatId) return { ok: false, error: 'Telegram is not linked' };
         if (settingsDoc?.telegram?.alerts?.aiAgentAlerts === false) return { ok: false, error: 'AI agent alerts are turned off' };

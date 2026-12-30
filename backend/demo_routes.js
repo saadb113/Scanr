@@ -133,6 +133,11 @@ router.post('/demo/terminal/order', async (req, res) => {
         try {
             const uid = String(req.appUserId || req.session.userId || '');
             const sym = String(result?.symbol || req.body?.symbol || '');
+            // SYS-18: server-side receipt so order-summary notifications are verified.
+            await require('./utils/orderReceipts').recordOrderReceipt(uid, {
+                orderId: result?.orderId, symbol: sym, side: result?.side || req.body?.side, orderType: result?.orderType || req.body?.orderType,
+                qty: result?.qty, price: result?.price, sl: result?.sl, tp: result?.tp, leverage: result?.leverage, market: 'demo',
+            }).catch(() => {});
             const side = result?.side === 'Sell' ? 'Sell' : 'Buy';
             const bits = [
                 result?.orderType || 'Market',

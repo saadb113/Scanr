@@ -30,6 +30,7 @@ const { createTelegramLinkToken } = require('./utils/telegramLink');
 const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
 const adminDtos = require('./utils/adminDtos');
+const orderReceipts = require('./utils/orderReceipts');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -304,6 +305,11 @@ function _recordAttempt(ip) {
 const registerRateLimit = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10, message: 'Too many sign-up attempts. Try again later.' })();
 const licenseRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many license attempts. Try again in 15 minutes.' })();
 const contactRateLimit = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 5, message: 'Too many messages. Try again shortly.' })();
+// SYS-18: the Discord test endpoint is a webhook relay — throttle per user + webhook.
+const discordTestRateLimit = createRateLimiter({ windowMs: 60 * 1000, max: 5, message: 'Too many Discord test messages. Wait a minute and try again.' })((req) => {
+    const raw = String(req.body?.useSaved ? 'saved' : (req.body?.webhookUrl || '')).trim().toLowerCase();
+    return `${req.session?.userId || req.appUserId || 'anon'}|${raw.slice(0, 160)}`;
+});
 
 // Requires logged-in session with a valid single-session token (no license check).
 // SYS-07: tokenless/legacy sessions are rejected with 401 reauth_required.
@@ -1207,9 +1213,11 @@ app.post('/api/settings', async (req, res) => {
             settingsBody.ai = ai;
         }
         if (rest.telegram && typeof rest.telegram === 'object') {
-            const cur = currentSettings.telegram || {};
-            settingsBody.telegram = { ...rest.telegram };
-            if ('botToken' in rest.telegram) settingsBody.telegram.botToken = secretBox.sealFieldUpdate(rest.telegram.botToken, cur.botToken);
+            // SYS-18: the Telegram bot token is admin-global (AppSettings/.env). Per-user
+            // settings only keep chat linkage + alert toggles; ignore any client-sent token.
+            const tg = { ...rest.telegram };
+            delete tg.botToken;
+            settingsBody.telegram = tg;
         }
         if (typeof firstName === 'string') settingsBody.firstName = firstName.trim().slice(0, 60);
         if (typeof lastName === 'string') settingsBody.lastName = lastName.trim().slice(0, 60);
@@ -2049,6 +2057,11 @@ app.post('/api/binance/terminal/order', async (req, res) => {
                 link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
                 data: { symbol, side, orderType, qty: executedQty, price: avgPrice, market: 'spot' },
             }).catch(() => {});
+            // SYS-18: server-side receipt for the spot order summary notification.
+            await orderReceipts.recordOrderReceipt(req.appUserId, {
+                orderId: order.orderId, symbol, side: side === 'BUY' ? 'Buy' : 'Sell', orderType: orderType === 'LIMIT' ? 'Limit' : 'Market',
+                qty: Number(order.executedQty) || 0, price: avgPrice, sl: 0, tp: 0, leverage: 1, market: 'spot',
+            }).catch(() => {});
             return res.json({
                 ok: true, market: 'spot', orderId: order.orderId,
                 qty: executedQty, price: avgPrice, quoteQty,
@@ -2126,6 +2139,12 @@ app.post('/api/binance/terminal/order', async (req, res) => {
             }
         }
 
+        // SYS-18: write a short-lived server-side receipt so order-summary notifications
+        // are built from what the venue actually accepted, never from a client body.
+        await orderReceipts.recordOrderReceipt(req.appUserId, {
+            orderId: entry.orderId, symbol, side: side === 'BUY' ? 'Buy' : 'Sell', orderType: orderType === 'LIMIT' ? 'Limit' : 'Market',
+            qty: filledQty || finalQty, price: entryPrice, sl, tp, leverage, market: 'futures',
+        }).catch(() => {});
         res.json({ ok: true, orderId: entry.orderId, status: entryStatus, executedQty: filledQty, qty: filledQty, price: entryPrice, sl, tp, protection: protection.length, protectionPending });
         if (entryFilled) notifications.notifyTrade(req.appUserId, {
             title: `Order placed: ${side === 'BUY' ? 'Long' : 'Short'} ${notifications.displaySymbol(symbol)}`,
@@ -2543,7 +2562,7 @@ app.post('/api/discord/config', requireActiveAuth, async (req, res) => {
     } catch(e) { res.status(500).json({ error: 'Could not save Discord settings' }); }
 });
 
-app.post('/api/discord/test', requireActiveAuth, async (req, res) => {
+app.post('/api/discord/test', requireActiveAuth, discordTestRateLimit, async (req, res) => {
     try {
         const body = req.body || {};
         let webhookUrl = body.webhookUrl;
@@ -2635,21 +2654,29 @@ app.post('/api/telegram/test', requireActiveAuth, async (req, res) => {
     } catch(e) { res.json({ ok: false, error: e.message }); }
 });
 
-// Called from frontend after placing an order to send Discord notification (server-side only)
+// SYS-18: called from the frontend after placing an order. The client may send ONLY
+// { orderId }; every notification field is read from the server-side order receipt
+// written by the order route. Unknown/stale/forged order IDs send nothing.
 app.post('/api/discord/notify/order', requireActiveAuth, async (req, res) => {
-    res.json({ ok: true }); // respond instantly
     try {
-        const doc = await Settings.findOne({ userId: req.appUserId }).lean();
-        const orderDiscordUrl = secretBox.open(doc?.discord?.webhookUrl || '');
-        if (orderDiscordUrl && doc?.discord?.alerts?.orderSummary !== false) {
-            sendDiscordAlert(orderDiscordUrl, orderSummaryEmbed(req.body));
-        }
-        // The bot token is admin-level (AppSettings/.env); per-user stores only
-        // the chat id. sendTelegramMessage falls back to the global token.
-        if (doc?.telegram?.chatId && doc?.telegram?.alerts?.orderSummary !== false) {
-            sendTelegramMessage(doc.telegram.botToken, doc.telegram.chatId, orderSummaryText(req.body));
-        }
-    } catch(_) {}
+        const orderId = String(req.body?.orderId || '').trim();
+        if (!orderId) return res.status(400).json({ ok: false, error: 'orderId is required' });
+        const receipt = await orderReceipts.getOrderReceipt(req.appUserId, orderId);
+        if (!receipt) return res.status(404).json({ ok: false, error: 'Order receipt not found for this account.' });
+        const summary = orderReceipts.receiptToOrderSummary(receipt);
+        res.json({ ok: true });
+        try {
+            const doc = await Settings.findOne({ userId: req.appUserId }).lean();
+            const orderDiscordUrl = secretBox.open(doc?.discord?.webhookUrl || '');
+            if (orderDiscordUrl && doc?.discord?.alerts?.orderSummary !== false) {
+                sendDiscordAlert(orderDiscordUrl, orderSummaryEmbed(summary));
+            }
+            // Single admin-global Telegram bot token; per-user stores only the chat id.
+            if (doc?.telegram?.chatId && doc?.telegram?.alerts?.orderSummary !== false) {
+                sendTelegramMessage(tgBot.getBotToken(), doc.telegram.chatId, orderSummaryText(summary));
+            }
+        } catch (_) {}
+    } catch (e) { res.status(500).json({ ok: false, error: 'Could not verify the order receipt.' }); }
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -3356,7 +3383,7 @@ async function checkPriceAlerts() {
                     sendDiscordAlert(alertDiscordUrl, priceAlertEmbed({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
                 }
                 if (settings?.telegram?.chatId && settings?.telegram?.alerts?.priceAlert !== false) {
-                    sendTelegramMessage(secretBox.open(settings.telegram.botToken || ''), settings.telegram.chatId, priceAlertText({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
+                    sendTelegramMessage(tgBot.getBotToken(), settings.telegram.chatId, priceAlertText({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
                 }
             } catch(_) {}
         }
