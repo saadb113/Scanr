@@ -27,16 +27,29 @@ function normalizeCoins(coins, assetClass = 'crypto') {
     return [...new Set(list.map((c) => instruments.normalizeForexSymbol(c)).filter(Boolean))];
 }
 
+// BOT-27: an unknown or cross-venue account is REJECTED (thrown) instead of
+// being silently cleared. Clearing it used to fall back to legacy env-based
+// routing, which could send orders to a different (live) account than the one
+// the user picked. An empty value still means "no explicit account" (legacy).
 function normalizeTradingAccount(value, assetClass = 'crypto') {
-    const raw = String(value || '').trim().toLowerCase();
+    const raw = String(value ?? '').trim().toLowerCase();
     if (!raw) return '';
     // The Scanr demo account can execute both crypto and forex strategies.
     if (raw === 'demo:paper' || raw === 'demo') return 'demo:paper';
-    const [venue, env] = raw.split(':');
+    const parts = raw.split(':');
+    const [venue, env] = parts;
+    if (parts.length > 2) {
+        throw new Error(`Unknown trading account "${raw}".`);
+    }
     if (assetClass === 'forex') {
         // OANDA Practice was removed: only live OANDA accounts remain.
-        if (venue !== 'oanda') return '';
-        return env === 'live' ? 'oanda:live' : '';
+        if (venue !== 'oanda') {
+            throw new Error(`Trading account "${raw}" does not match a forex strategy. Use "oanda:live" or "demo:paper".`);
+        }
+        if (env && env !== 'live') {
+            throw new Error(`Trading account "${raw}" is not available. OANDA Practice was removed — use "oanda:live" or "demo:paper".`);
+        }
+        return 'oanda:live';
     }
     return normalizeExchangeAccount(raw);
 }
@@ -83,16 +96,26 @@ function normalizeMaxConcurrentPositions(value, fallback = 1) {
 }
 
 // Connected-account id used by the bot. Scanr trades on Binance Live or the
-// per-user Scanr demo account: "binance:mainnet" or "demo:paper". Anything
-// else (including the removed Binance testnet id) is rejected so a typo can
-// never silently route orders to the wrong account.
+// per-user Scanr demo account: "binance:mainnet" or "demo:paper". BOT-27:
+// anything else (including the removed Binance testnet/demo id or another
+// venue) throws so a typo or cross-venue pick can never silently route orders
+// to the wrong account by clearing the field.
 function normalizeExchangeAccount(value) {
-    const raw = String(value || '').trim().toLowerCase();
+    const raw = String(value ?? '').trim().toLowerCase();
     if (!raw) return '';
     if (raw === 'demo:paper' || raw === 'demo') return 'demo:paper';
-    const [exchange, env] = raw.split(':');
-    if (exchange !== 'binance') return '';
-    if (env === 'testnet' || env === 'demo') return '';
+    const parts = raw.split(':');
+    const [exchange, env] = parts;
+    if (parts.length > 2) throw new Error(`Unknown trading account "${raw}". Use "binance:mainnet" or "demo:paper".`);
+    if (exchange !== 'binance') {
+        throw new Error(`Trading account "${raw}" does not match a crypto strategy. Use "binance:mainnet" or "demo:paper".`);
+    }
+    if (env === 'testnet' || env === 'demo') {
+        throw new Error(`Trading account "${raw}" is not available. Binance testnet/demo was removed — use "binance:mainnet" or "demo:paper".`);
+    }
+    if (env && env !== 'mainnet' && env !== 'live') {
+        throw new Error(`Unknown trading account "${raw}". Use "binance:mainnet" or "demo:paper".`);
+    }
     return 'binance:mainnet';
 }
 
@@ -367,7 +390,9 @@ router.post('/', async (req, res) => {
         if (problem) return res.status(400).json({ ok: false, error: problem });
         const cls = assetClass === 'forex' || venue === 'oanda' ? 'forex' : 'crypto';
         const primaryTimeframe = normalizeTfForAsset(timeframe, cls, '5m');
-        const account = normalizeTradingAccount(exchangeAccount, cls);
+        let account;
+        try { account = normalizeTradingAccount(exchangeAccount, cls); }
+        catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         const primaryVenue = cls === 'forex' ? 'oanda' : 'binance';
         let dailyDd; let maxDd;
         try {
@@ -434,7 +459,9 @@ router.put('/:id', async (req, res) => {
         if (update.coins !== undefined) update.coins = normalizeCoins(update.coins, assetClass);
         if (update.exchange !== undefined || update.exchangeAccount !== undefined) {
             const rawAccount = update.exchangeAccount !== undefined ? update.exchangeAccount : existing.exchangeAccount;
-            const account = normalizeTradingAccount(rawAccount, assetClass);
+            let account;
+            try { account = normalizeTradingAccount(rawAccount, assetClass); }
+            catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
             if (update.exchangeAccount !== undefined) update.exchangeAccount = account;
             // The account is the source of truth for routing, so keep the
             // strategy's exchange/venue in sync with the account prefix.
