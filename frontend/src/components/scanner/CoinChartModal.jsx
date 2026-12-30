@@ -4,6 +4,7 @@ import {
   ColorType, CrosshairMode, LineStyle,
 } from 'lightweight-charts';
 import CoinIcon from '../CoinIcon';
+import { sanitizeChartCandles, chartBias, pricePrecision } from './scannerLogic';
 
 const MAX_CANDLES = 200;
 const TF_SECONDS = { '1m': 60, '3m': 180, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400, '1w': 604800 };
@@ -44,29 +45,30 @@ function buildChartData(data, timeframe, theme = CHART_THEMES.dark) {
   const step = TF_SECONDS[timeframe] || 900;
   const now = Math.floor(Date.now() / 1000);
 
-  const candles = ohlc.slice(start).map((candle, index) => {
+  const rawCandles = ohlc.slice(start).map((candle, index) => {
     const absoluteIndex = start + index;
     const time = Number.isFinite(times[absoluteIndex])
       ? times[absoluteIndex]
       : now - (count - index) * step;
     return {
       time,
-      open: candle[0],
-      high: candle[1],
-      low: candle[2],
-      close: candle[3],
+      open: Number(candle[0]),
+      high: Number(candle[1]),
+      low: Number(candle[2]),
+      close: Number(candle[3]),
+      _volume: Number(volumes[absoluteIndex]) || 0,
     };
   });
-
-  const volume = candles.map((candle, index) => {
-    const absoluteIndex = start + index;
-    const value = Number(volumes[absoluteIndex]) || 0;
-    return {
-      time: candle.time,
-      value,
-      color: candle.close >= candle.open ? theme.volUp : theme.volDown,
-    };
-  });
+  // Sort/dedupe/drop NaN before setData: duplicate or non-ascending times
+  // make lightweight-charts throw. [SCAN-10]
+  const volumeByTime = new Map(rawCandles.map((c) => [c.time, c._volume]));
+  const candles = sanitizeChartCandles(rawCandles);
+  if (candles.length < 2) return null;
+  const volume = candles.map((candle) => ({
+    time: candle.time,
+    value: volumeByTime.get(candle.time) || 0,
+    color: candle.close >= candle.open ? theme.volUp : theme.volDown,
+  }));
 
   return { candles, volume };
 }
@@ -90,11 +92,12 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
     return () => observer.disconnect();
   }, [chartThemeName]);
 
-  const base = isForex ? (instrument?.displaySymbol || sym.replace('_', '/')) : sym.replace('USDT', '');
-  const firstClose = data?.ohlcFull?.[0]?.[3] ?? data?.ohlc?.[0]?.[3];
-  const lastClose = data?.price ?? data?.ohlcFull?.at(-1)?.[3] ?? data?.ohlc?.at(-1)?.[3];
-  const bullish = lastClose != null && firstClose != null ? lastClose >= firstClose : true;
-  const bias = bullish ? 'Bullish bias' : 'Bearish bias';
+  const base = isForex ? (instrument?.displaySymbol || sym.replace('_', '/')) : sym.replace(/USDT$/, '');
+  // Defined bias (close vs SMA20), neutral without enough data. [SCAN-10]
+  const closes = (data?.ohlcFull || data?.ohlc || []).map((c) => Number(c[3]));
+  const biasInfo = chartBias(closes);
+  const bias = biasInfo.label;
+  const lastClose = data?.price ?? closes.at(-1);
 
   // Modal behaviour: close on Escape, lock background scroll, move focus into the
   // dialog and put it back on the card that opened the dialog when it closes.
@@ -142,6 +145,7 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
     });
 
     candlesRef.current = chart.addSeries(CandlestickSeries, {
+      priceFormat: { type: 'price', precision: 5, minMove: 0.00001 },
       upColor: initialTheme.up,
       downColor: initialTheme.down,
       borderUpColor: initialTheme.up,
@@ -192,6 +196,8 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
       return;
     }
 
+    const dp = pricePrecision(lastClose, instrument);
+    candlesRef.current.applyOptions({ priceFormat: { type: 'price', precision: dp, minMove: 10 ** -dp } });
     candlesRef.current.setData(chartData.candles);
     volumeRef.current?.setData(chartData.volume);
     if (!fittedRef.current) {
@@ -217,7 +223,7 @@ export default function CoinChartModal({ sym, data, timeframe, timeframeOptions 
             <span className="cell-fx-mark" aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 20, height: 20, borderRadius: 6, background: 'rgba(43,182,115,.18)', color: '#22c585', fontSize: 9, fontWeight: 800 }}>FX</span>
           ) : <CoinIcon symbol={sym} size={20} />}
             <span className="sym">{isForex ? base : `${base}/USDT`}</span>
-            <span className={`badge ${bullish ? 'badge-bull' : 'badge-bear'}`}>{bias}</span>
+            <span className={`badge ${biasInfo.tone === 'bull' ? 'badge-bull' : biasInfo.tone === 'bear' ? 'badge-bear' : ''}`}>{bias}</span>
           </div>
           <div className="coin-chart-actions">
             <select

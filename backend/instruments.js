@@ -9,8 +9,10 @@ const fs = require('fs');
 const path = require('path');
 const { Instrument } = require('./models');
 
-// OANDA's trading week in UTC (approximate default until a venue calendar is
-// available). Instruments may override tradingSessions in the database.
+// OANDA's trading week: Sunday 17:00 to Friday 17:00 America/New_York.
+// FX_WEEK below is the summer (EDT) UTC rendering kept for stored-session
+// compatibility; isMarketOpen() evaluates the NY wall clock so winter
+// (EST, 22:00 UTC close) is correct too. [SCAN-17]
 const FX_WEEK = {
     sun: [['21:00', '24:00']],
     mon: [['00:00', '24:00']],
@@ -135,20 +137,59 @@ function buildCryptoSeed() {
             base,
             quote: 'USDT',
             pipSize: null,
-            tickSize: 0.01,
-            lotStep: 0.001,
-            minSize: 0,
+            // Unknown until synced from Binance exchangeInfo — never
+            // fabricate uniform tick/leverage/precision. [SCAN-17]
+            tickSize: null,
+            lotStep: null,
+            minSize: null,
             contractSize: 1,
-            maxLeverage: 125,
+            maxLeverage: null,
             marginRate: null,
             spreadPips: null,
-            displayPrecision: 2,
+            displayPrecision: null,
+            metadataSource: 'seed-unknown',
             marketType: 'CRYPTO',
             tradingSessions: null,
             source: 'seed',
             active: true,
         };
     });
+}
+
+// Populate crypto metadata from Binance public exchangeInfo (no API key).
+// Pure mapper is exported for tests; the sync writes only real venue values.
+function cryptoMetadataFromExchangeInfo(exchangeInfo) {
+    const out = new Map();
+    for (const sym of exchangeInfo?.symbols || []) {
+        if (!sym?.symbol) continue;
+        const priceFilter = (sym.filters || []).find((f) => f.filterType === 'PRICE_FILTER');
+        const lotFilter = (sym.filters || []).find((f) => f.filterType === 'LOT_SIZE');
+        const tickSize = Number(priceFilter?.tickSize);
+        const stepSize = Number(lotFilter?.stepSize);
+        out.set(sym.symbol, {
+            tickSize: tickSize > 0 ? tickSize : null,
+            lotStep: stepSize > 0 ? stepSize : null,
+            minSize: Number(lotFilter?.minQty) > 0 ? Number(lotFilter.minQty) : null,
+            displayPrecision: Number.isInteger(sym.pricePrecision) ? sym.pricePrecision : null,
+            quantityPrecision: Number.isInteger(sym.quantityPrecision) ? sym.quantityPrecision : null,
+            active: sym.status === 'TRADING',
+            metadataSource: 'binance-exchangeInfo',
+        });
+    }
+    return out;
+}
+
+async function syncCryptoMetadata(fetchImpl = fetch) {
+    const res = await fetchImpl('https://fapi.binance.com/fapi/v1/exchangeInfo', { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error(`Binance exchangeInfo: HTTP ${res.status}`);
+    const meta = cryptoMetadataFromExchangeInfo(await res.json());
+    const ops = [...meta.entries()].map(([symbol, fields]) => ({
+        updateOne: { filter: { symbol, assetClass: 'crypto' }, update: { $set: fields } },
+    }));
+    if (!ops.length) return { updated: 0 };
+    const result = await Instrument.bulkWrite(ops, { ordered: false });
+    clearInstrumentCache();
+    return { updated: result.modifiedCount || 0 };
 }
 
 let cryptoSeedCache = null;
@@ -197,7 +238,11 @@ async function listInstruments(assetClass = '', { activeOnly = true } = {}) {
     if (assetClass === 'crypto' || assetClass === 'forex') query.assetClass = assetClass;
     if (activeOnly) query.active = true;
     const docs = await Instrument.find(query).sort({ assetClass: 1, symbol: 1 }).lean();
-    return docs.length ? docs : [...cryptoSeed(), ...FOREX_SEED].filter((i) => (!assetClass || i.assetClass === assetClass));
+    if (docs.length) return docs;
+    // DB-empty fallback honours the same filters as the query. [SCAN-17]
+    return [...cryptoSeed(), ...FOREX_SEED].filter((i) => (
+        (!assetClass || i.assetClass === assetClass) && (!activeOnly || i.active !== false)
+    ));
 }
 
 async function getInstrument(symbol) {
@@ -258,9 +303,29 @@ function parseMinutes(hhmm) {
     return Math.min(1440, Math.max(0, h * 60 + (Number.isFinite(m) ? m : 0)));
 }
 
+function isFxWeekSessions(sessions) {
+    try { return JSON.stringify(sessions) === JSON.stringify(FX_WEEK); } catch (_) { return false; }
+}
+
 function isMarketOpen(instrument, now = new Date()) {
     const sessions = instrument?.tradingSessions;
     if (!sessions || typeof sessions !== 'object') return true; // crypto / unknown = 24/7
+    if (instrument?.assetClass === 'forex' || isFxWeekSessions(sessions)) {
+        // DST-aware: Sun 17:00 -> Fri 17:00 New York wall clock. [SCAN-17]
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'America/New_York', weekday: 'short', hourCycle: 'h23',
+            hour: '2-digit', minute: '2-digit',
+        }).formatToParts(now);
+        const v = Object.fromEntries(parts.map((x) => [x.type, x.value]));
+        const minute = (Number(v.hour) % 24) * 60 + Number(v.minute);
+        const close = 17 * 60;
+        switch (v.weekday) {
+            case 'Sat': return false;
+            case 'Sun': return minute >= close;
+            case 'Fri': return minute < close;
+            default: return true; // Mon-Thu
+        }
+    }
     const days = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
     const day = days[now.getUTCDay()];
     const ranges = Array.isArray(sessions[day]) ? sessions[day] : [];
@@ -291,4 +356,6 @@ module.exports = {
     displaySymbolFor,
     isMarketOpen,
     extractArrayStrings,
+    cryptoMetadataFromExchangeInfo,
+    syncCryptoMetadata,
 };

@@ -59,6 +59,7 @@ const binanceApi     = require('./binance');
 const oandaRoutes    = require('./oanda_routes');
 const oanda          = require('./oanda');
 const forexData      = require('./forexData');
+const scannerPersistence = require('./utils/scannerPersistence');
 const instruments    = require('./instruments');
 const { getOandaStore } = require('./utils/oandaStore');
 const credentials    = require('./utils/credentials');
@@ -1091,8 +1092,18 @@ app.post('/api/settings', async (req, res) => {
         }
         if (typeof firstName === 'string') settingsBody.firstName = firstName.trim().slice(0, 60);
         if (typeof lastName === 'string') settingsBody.lastName = lastName.trim().slice(0, 60);
-        await upsert(Settings, settingsBody, req.appUserId);
-        res.json({ ok: true });
+        // Deep-merge nested objects so a partial update from one tab cannot
+        // clobber sibling fields; optional optimistic version check. [SCAN-18]
+        const current = await Settings.findOne({ userId: req.appUserId }).lean();
+        if (body.expectedUpdatedAt && current?.updatedAt
+            && new Date(body.expectedUpdatedAt).getTime() !== new Date(current.updatedAt).getTime()) {
+            return res.status(409).json({ ok: false, error: 'Settings changed elsewhere; reload before saving.' });
+        }
+        const merged = scannerPersistence.mergeSettings(current || {}, settingsBody);
+        const toSave = {};
+        for (const key of Object.keys(settingsBody)) toSave[key] = merged[key];
+        const saved = await upsert(Settings, toSave, req.appUserId);
+        res.json({ ok: true, updatedAt: saved?.updatedAt || null });
     } catch (e) { res.status(500).json({ error: 'Could not save settings' }); }
 });
 app.delete('/api/settings', async (req, res) => {
@@ -1111,19 +1122,12 @@ app.get('/api/watchlist', async (req, res) => {
 });
 app.post('/api/watchlist', async (req, res) => {
     try {
-        const raw = req.body?.symbols;
-        if (raw !== undefined && !Array.isArray(raw)) {
-            return res.status(400).json({ ok: false, error: 'symbols must be an array' });
-        }
-        // Watchlist entries are market symbols only (BTCUSDT, EUR_USD, XAU_USD…):
-        // drop non-strings, trim/uppercase, de-duplicate and cap the list.
-        const symbols = [...new Set((raw || [])
-            .filter((s) => typeof s === 'string')
-            .map((s) => s.trim().toUpperCase())
-            .filter((s) => /^[A-Z0-9_]{2,24}$/.test(s)))]
-            .slice(0, 200);
-        await upsert(Watchlist, { symbols }, req.appUserId);
-        res.json({ ok: true, symbols });
+        // Missing symbols is a 400, never an implicit wipe; over-cap is a
+        // 400, never silent truncation. [SCAN-18]
+        const check = scannerPersistence.validateWatchlist(req.body);
+        if (!check.ok) return res.status(400).json({ ok: false, error: check.error });
+        await upsert(Watchlist, { symbols: check.symbols }, req.appUserId);
+        res.json({ ok: true, symbols: check.symbols });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1171,8 +1175,10 @@ app.post('/api/pos-settings', async (req, res) => {
 // as a read fallback for any venue until that venue writes its own entry
 // (copy-on-write migration; legacy data is never deleted by a venue write).
 function isSafeObjectKey(value) {
+    // No dots: keys become Mongo dot-path segments for atomic per-symbol
+    // updates, so a dot would nest instead of naming one symbol. [SCAN-18]
     return typeof value === 'string'
-        && /^[A-Za-z0-9._-]{1,24}$/.test(value)
+        && /^[A-Za-z0-9_-]{1,24}$/.test(value)
         && !(value in Object.prototype)
         && value !== '__proto__';
 }
@@ -3231,6 +3237,8 @@ connectDB()
         // Seed the instrument registry (crypto universe from the frontend lists,
         // plus provisional OANDA forex instruments) without overwriting synced specs.
         try { await instruments.ensureInstrumentSeeds(); } catch (e) { console.warn('[instruments] seed skipped:', e.message); }
+        // Populate real crypto tick/precision from public exchangeInfo (no keys). [SCAN-17]
+        instruments.syncCryptoMetadata().catch((e) => console.warn('[instruments] crypto metadata sync skipped:', e.message));
         await createAdminIfNeeded();
         try { await chatService.ensureSeed(); } catch (e) { console.warn('[chat] seed skipped:', e.message); }
         // Affiliate ledger upkeep: auto-approve commissions past the refund window

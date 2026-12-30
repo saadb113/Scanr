@@ -1,21 +1,21 @@
-// Indicator series for charts. NOTE [CHART-13]: chart parameters are fixed
-// display defaults and warmup/forming-candle handling differs from strategy
-// evaluation, so chart values do NOT guarantee matching bot decisions.
+// Indicator series used by the replay chart. The formulas intentionally mirror
+// backend/utils/indicators.js (the same functions the live strategy bot and
+// backtester evaluate) so chart values match strategy decisions.
 
+// EMA seeded with the SMA of the first `period` values; null during warmup
+// so consumers cannot mistake a seed artefact for a signal. Leading nulls
+// in the input (e.g. MACD line) are skipped the same way. [SCAN-15]
 export function emaSeries(values, period) {
-    // Warmup nulls; seeded with SMA of first `period` finite values [CHART-13].
     const out = new Array(values.length).fill(null);
-    if (values.length < period || period < 1) return out;
-    let seed = 0;
-    for (let i = 0; i < period; i += 1) {
-        if (!Number.isFinite(values[i])) return out;
-        seed += values[i];
-    }
+    const start = values.findIndex((v) => v != null && Number.isFinite(v));
+    if (start < 0 || values.length - start < period) return out;
     const k = 2 / (period + 1);
-    out[period - 1] = seed / period;
-    for (let i = period; i < values.length; i += 1) {
-        out[i] = Number.isFinite(values[i]) && out[i - 1] != null
-            ? values[i] * k + out[i - 1] * (1 - k) : null;
+    let ema = values.slice(start, start + period).reduce((a, b) => a + b, 0) / period;
+    out[start + period - 1] = ema;
+    for (let i = start + period; i < values.length; i += 1) {
+        if (values[i] == null) continue;
+        ema = values[i] * k + ema * (1 - k);
+        out[i] = ema;
     }
     return out;
 }
@@ -54,7 +54,7 @@ export function rsiSeries(closes, period = 14) {
     }
     let avgG = gains / period;
     let avgL = losses / period;
-    out[period] = avgL === 0 ? (avgG === 0 ? 50 : 100) : 100 - 100 / (1 + avgG / avgL); // flat = neutral 50
+    out[period] = avgL === 0 ? (avgG === 0 ? 50 : 100) : 100 - 100 / (1 + avgG / avgL);
     for (let i = period + 1; i < closes.length; i += 1) {
         const d = closes[i] - closes[i - 1];
         avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
@@ -67,14 +67,10 @@ export function rsiSeries(closes, period = 14) {
 export function macdSeries(closes, fast = 12, slow = 26, signal = 9) {
     const emaFast = emaSeries(closes, fast);
     const emaSlow = emaSeries(closes, slow);
+    // Null until both EMAs are warmed up; signal/hist null until the signal
+    // EMA has its own full warmup. [SCAN-15]
     const macd = emaFast.map((v, i) => (v == null || emaSlow[i] == null ? null : v - emaSlow[i]));
-    // Signal EMA over the valid MACD segment only.
-    const start = macd.findIndex((v) => v != null);
-    const signalLine = new Array(closes.length).fill(null);
-    if (start >= 0) {
-        const seg = emaSeries(macd.slice(start), signal);
-        seg.forEach((v, i) => { signalLine[start + i] = v; });
-    }
+    const signalLine = emaSeries(macd, signal);
     const hist = macd.map((v, i) => (v == null || signalLine[i] == null ? null : v - signalLine[i]));
     return { macd, signal: signalLine, hist };
 }
@@ -168,7 +164,7 @@ export function adxSeries(candles, period = 14) {
 
     const firstDx = dx();
     const dxs = [firstDx];
-    let adxValue = null; // warmup: ADX null until `period` DX values [CHART-13]
+    let adxValue = null; // null until `period` DX values exist [SCAN-15]
     plusDI[period] = atr > 0 ? (pdi / atr) * 100 : 0;
     minusDI[period] = atr > 0 ? (mdi / atr) * 100 : 0;
 
@@ -178,9 +174,13 @@ export function adxSeries(candles, period = 14) {
         mdi = (mdi * (period - 1) + minusDM[i]) / period;
         const dxValue = dx();
         dxs.push(dxValue);
-        if (dxs.length < period) adxValue = null;
-        else if (dxs.length === period) adxValue = dxs.reduce((a, b) => a + b, 0) / period;
-        else adxValue = (adxValue * (period - 1) + dxValue) / period;
+        if (dxs.length < period) {
+            adxValue = null;
+        } else if (dxs.length === period) {
+            adxValue = dxs.reduce((a, b) => a + b, 0) / period;
+        } else {
+            adxValue = (adxValue * (period - 1) + dxValue) / period;
+        }
         const index = i + 1;
         adx[index] = adxValue;
         plusDI[index] = atr > 0 ? (pdi / atr) * 100 : 0;
@@ -207,8 +207,7 @@ export function supertrendSeries(candles, period = 10, multiplier = 3) {
     let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
     let finalUpper = null;
     let finalLower = null;
-    // Initial direction from price action, not assumed uptrend [CHART-13].
-    let trendUp = candles[Math.min(period, n - 1)].close >= candles[0].close;
+    let trendUp = true;
 
     for (let i = period; i < n; i += 1) {
         if (i > period) atr = (atr * (period - 1) + trs[i - 1]) / period;
@@ -252,28 +251,24 @@ export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senk
     const kijun = new Array(n).fill(null);
     const senkouA = new Array(n).fill(null);
     const senkouB = new Array(n).fill(null);
-    const chikou = new Array(n).fill(null);
+    const displacement = kijunPeriod; // senkou spans plot +26 bars ahead
     for (let i = 0; i < n; i += 1) {
-        const t = midpoint(candles, tenkanPeriod, i);
-        const k = midpoint(candles, kijunPeriod, i);
-        const b = midpoint(candles, senkouBPeriod, i);
-        tenkan[i] = t;
-        kijun[i] = k;
-        // Senkou spans are plotted kijunPeriod bars ahead (cloud) [CHART-13].
-        const j = i + kijunPeriod;
-        if (j < n) {
-            senkouA[j] = t != null && k != null ? (t + k) / 2 : null;
-            senkouB[j] = b;
-        }
-        // Chikou: close plotted kijunPeriod bars back.
-        if (i - kijunPeriod >= 0) chikou[i - kijunPeriod] = candles[i].close;
+        tenkan[i] = midpoint(candles, tenkanPeriod, i);
+        kijun[i] = midpoint(candles, kijunPeriod, i);
     }
-    return { tenkan, kijun, senkouA, senkouB, chikou };
+    for (let i = 0; i < n; i += 1) {
+        const src = i - displacement;
+        if (src < 0) continue;
+        senkouA[i] = tenkan[src] != null && kijun[src] != null ? (tenkan[src] + kijun[src]) / 2 : null;
+        senkouB[i] = midpoint(candles, senkouBPeriod, src);
+    }
+    return { tenkan, kijun, senkouA, senkouB };
 }
 
+// Rolling-window VWAP (labelled "VWAP (rolling 20)" in the UI), NOT
+// session-anchored VWAP. Null until a full window exists. [SCAN-15]
 export function vwapSeries(candles, period = 20) {
     const out = new Array(candles.length).fill(null);
-    // Rolling VWAP: full window only, no partial-window values [CHART-13].
     for (let i = period - 1; i < candles.length; i += 1) {
         const start = i - period + 1;
         let pv = 0;
@@ -365,11 +360,10 @@ export function psarSeries(candles, step = 0.02, max = 0.2) {
     const sar = new Array(n).fill(null);
     const trendUp = new Array(n).fill(true);
     if (n < 2) return { sar, trendUp };
-    // Initial trend from first candle direction, documented [CHART-13].
-    let up = candles[1].close >= candles[0].close;
+    let up = true;
     let accel = step;
-    let extreme = up ? candles[0].high : candles[0].low;
-    let value = up ? candles[0].low : candles[0].high;
+    let extreme = candles[0].high;
+    let value = candles[0].low;
     sar[0] = value;
     trendUp[0] = up;
     for (let i = 1; i < n; i += 1) {
@@ -404,8 +398,8 @@ export function psarSeries(candles, step = 0.02, max = 0.2) {
 
 export function volumeRatioSeries(candles, period = 20) {
     const out = new Array(candles.length).fill(null);
-    for (let i = period; i < candles.length; i += 1) {
-        const start = i - period;
+    for (let i = 1; i < candles.length; i += 1) {
+        const start = Math.max(0, i - period);
         const slice = candles.slice(start, i);
         const avg = slice.reduce((sum, c) => sum + (c.volume || 0), 0) / Math.max(1, slice.length);
         out[i] = avg > 0 ? (candles[i].volume || 0) / avg : 0;

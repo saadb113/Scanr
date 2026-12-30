@@ -53,8 +53,32 @@ function eventAffectsBase(event, base) {
     return coins.some((c) => baseCoin(c) === base);
 }
 
-function eventAffectsSymbol(event, symbol) {
-    return eventAffectsBase(event, baseCoin(symbol));
+// Currencies/assets an event can be tagged with for a board symbol.
+// Forex pairs match either side (EUR_USD -> EUR and USD events); crypto
+// matches the base asset (BTCUSDT -> BTC). [SCAN-02]
+function symbolCurrencies(symbol, forexScope = false) {
+    const raw = String(symbol || '').trim().toUpperCase();
+    if (forexScope || raw.includes('_')) {
+        const parts = raw.split('_').map((c) => c.replace(/[^A-Z0-9]/g, '')).filter(Boolean);
+        if (parts.length === 2) return parts;
+    }
+    const base = baseCoin(raw);
+    return base ? [base] : [];
+}
+
+function eventAffectsSymbol(event, symbol, forexScope = false) {
+    const coins = Array.isArray(event.coins) ? event.coins : [];
+    if (!coins.length) return true; // market-wide event
+    const wanted = symbolCurrencies(symbol, forexScope);
+    return coins.some((c) => wanted.includes(baseCoin(c)));
+}
+
+// Mongo filter applied BEFORE limit so unrelated events cannot crowd out
+// relevant ones. [SCAN-02]
+function coinScopeQuery(currencies) {
+    if (!currencies.length) return {};
+    const variants = [...new Set(currencies.flatMap((c) => [c, c.toLowerCase()]))];
+    return { $or: [{ coins: { $exists: false } }, { coins: { $size: 0 } }, { coins: { $in: variants } }] };
 }
 
 function parseDate(value) {
@@ -324,22 +348,20 @@ router.get('/upcoming', async (req, res) => {
         const now = Date.now();
         const from = new Date(now - 30 * 60000);
         const to = new Date(now + hours * 3600000);
-        const symbols = String(req.query.symbols || '')
-            .split(',')
-            .map(baseCoin)
-            .filter(Boolean);
+        const rawSymbols = String(req.query.symbols || '').split(',').map((x) => x.trim()).filter(Boolean);
         const forexScope = String(req.query.assetClass || '').toLowerCase() === 'forex';
-        const eventQuery = { isActive: true, startsAt: { $gte: from, $lte: to } };
+        const currencies = [...new Set(rawSymbols.flatMap((sym) => symbolCurrencies(sym, forexScope)))];
+        const eventQuery = { isActive: true, startsAt: { $gte: from, $lte: to }, ...coinScopeQuery(currencies) };
         if (forexScope) eventQuery.type = 'macro';
         const docs = await EconomicEvent.find(eventQuery).sort({ startsAt: 1 }).limit(500).lean();
-        const unlockEvents = forexScope ? [] : await TokenUnlock.find({
-            unlock_date: { $gte: from, $lte: to },
-        }).sort({ unlock_date: 1 }).limit(500).lean();
+        const unlockQuery = { unlock_date: { $gte: from, $lte: to } };
+        if (currencies.length) unlockQuery.symbol = { $in: [...currencies, ...currencies.map((c) => c.toLowerCase())] };
+        const unlockEvents = forexScope ? [] : await TokenUnlock.find(unlockQuery).sort({ unlock_date: 1 }).limit(500).lean();
         const events = [...docs.map(publicEvent), ...unlockEvents.map(tokenUnlockToEvent)]
             .filter((ev) => {
-                if (!symbols.length) return true;
+                if (!currencies.length) return true;
                 if (!ev.coins.length) return true;
-                return ev.coins.some((c) => symbols.includes(baseCoin(c)));
+                return ev.coins.some((c) => currencies.includes(baseCoin(c)));
             })
             .sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
         res.json({ ok: true, windowHours: hours, events });
@@ -352,7 +374,10 @@ router.get('/upcoming', async (req, res) => {
 // Structured feed for the future News/Event Blackout Auto-Pause bot feature.
 router.get('/blackout-check', async (req, res) => {
     try {
-        const symbol = baseCoin(req.query.symbol);
+        const rawSymbol = String(req.query.symbol || '').trim();
+        const forexScope = String(req.query.assetClass || '').toLowerCase() === 'forex' || rawSymbol.includes('_');
+        const symbol = forexScope ? rawSymbol.toUpperCase() : baseCoin(rawSymbol);
+        const currencies = symbolCurrencies(rawSymbol, forexScope);
         const beforeMinutes = Math.min(1440, Math.max(1, Number(req.query.beforeMinutes) || 30));
         const afterMinutes = Math.min(1440, Math.max(0, Number(req.query.afterMinutes) || 15));
         const now = Date.now();
@@ -361,14 +386,16 @@ router.get('/blackout-check', async (req, res) => {
         const docs = await EconomicEvent.find({
             isActive: true,
             startsAt: { $gte: from, $lte: to },
+            ...coinScopeQuery(currencies),
         }).sort({ startsAt: 1 }).lean();
-        const unlockDocs = await TokenUnlock.find({
+        const unlockDocs = forexScope ? [] : await TokenUnlock.find({
             unlock_date: { $gte: from, $lte: to },
+            ...(currencies.length ? { symbol: { $in: [...currencies, ...currencies.map((c) => c.toLowerCase())] } } : {}),
         }).sort({ unlock_date: 1 }).lean();
         const events = [...docs.map(publicEvent), ...unlockDocs.map(tokenUnlockToEvent)]
             .filter((ev) => {
                 if (!symbol) return true;
-                return !ev.coins.length || ev.coins.some((c) => baseCoin(c) === symbol);
+                return !ev.coins.length || ev.coins.some((c) => currencies.includes(baseCoin(c)));
             })
             .sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
         const active = events.filter((ev) => {
@@ -781,3 +808,6 @@ module.exports.normalizeCoins = normalizeCoins;
 module.exports.publicEvent = publicEvent;
 module.exports.clearResponseCache = clearResponseCache;
 module.exports.tokenUnlockToEvent = tokenUnlockToEvent;
+module.exports.symbolCurrencies = symbolCurrencies;
+module.exports.eventAffectsSymbol = eventAffectsSymbol;
+module.exports.coinScopeQuery = coinScopeQuery;

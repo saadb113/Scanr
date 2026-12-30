@@ -1,35 +1,7 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { api } from '../api/client';
-import { fetchBinanceKlines, TF_TO_BINANCE, TF_LABELS } from '../utils/bybit';
-
-function calcRSI(arr, p = 14) {
-  const out = new Array(arr.length).fill(null);
-  if (arr.length < p + 1) return out;
-  let g = 0, l = 0;
-  for (let i = 1; i <= p; i++) { const d = arr[i] - arr[i - 1]; if (d > 0) g += d; else l -= d; }
-  let ag = g / p, al = l / p;
-  out[p] = al === 0 ? 100 : 100 - 100 / (1 + ag / al);
-  for (let i = p + 1; i < arr.length; i++) {
-    const d = arr[i] - arr[i - 1];
-    ag = (ag * (p - 1) + Math.max(d, 0)) / p;
-    al = (al * (p - 1) + Math.max(-d, 0)) / p;
-    out[i] = al === 0 ? 100 : 100 - 100 / (1 + ag / al);
-  }
-  return out;
-}
-function calcEMA(v, p) {
-  const k = 2 / (p + 1), e = v.map(() => null), f = v.findIndex((x) => x != null);
-  if (f < 0) return e;
-  e[f] = v[f];
-  for (let i = f + 1; i < v.length; i++) e[i] = v[i] * k + e[i - 1] * (1 - k);
-  return e;
-}
-function calcMACD(c, f = 12, s = 26, sig = 9) {
-  const ef = calcEMA(c, f), es = calcEMA(c, s);
-  const ml = c.map((_, i) => (ef[i] != null && es[i] != null ? ef[i] - es[i] : null));
-  const sl = calcEMA(ml, sig);
-  return { macd: ml, signal: sl };
-}
+import { fetchBinanceKlines, TF_LABELS } from '../utils/bybit';
+import { calcRSI, calcMACD, mapAiTimeframe } from '../utils/aiIndicators';
 
 // Shared AI-analysis logic for Terminal's sidebar panel and Coin-Detail's
 // drawer. Ported from bytRunAI()/bytFetchAIUsage() (terminal.html) — nearly
@@ -39,23 +11,33 @@ export function useAiAnalysis() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const runSeqRef = useRef(0);
+
+  const reset = useCallback(() => {
+    runSeqRef.current += 1; // invalidate any in-flight run [SCAN-11/12]
+    setResult(null);
+    setError(null);
+    setLoading(false);
+  }, []);
 
   const run = useCallback(async (symbol, tf, opts = {}) => {
+    const seq = ++runSeqRef.current;
+    const isCurrent = () => runSeqRef.current === seq;
     setLoading(true);
     setError(null);
     setResult(null);
     try {
       const isForex = opts.assetClass === 'forex' || String(symbol || '').includes('_');
+      const mappedTf = mapAiTimeframe(tf || '15m', isForex ? 'forex' : 'crypto');
       let ohlcv;
       if (isForex) {
-        const fxTf = String(tf || '15m').toLowerCase() === '1d' ? '1d' : (String(tf || '15m').toLowerCase().endsWith('m') ? String(tf).toLowerCase() : String(tf || '15m').toLowerCase());
-        const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(fxTf)}&limit=100`);
+        // 200 candles so the 50-candle prompt is past indicator warmup.
+        const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(mappedTf)}&limit=200`);
         const rows = Array.isArray(res?.candles) ? res.candles : [];
         if (!rows.length) throw new Error(`Failed to fetch candles for ${symbol}`);
         ohlcv = rows.map((c) => [Number(c.open), Number(c.high), Number(c.low), Number(c.close), Number(c.volume) || 0]);
       } else {
-        const interval = TF_TO_BINANCE[tf] || tf;
-        const klData = await fetchBinanceKlines(symbol, interval, 100);
+        const klData = await fetchBinanceKlines(symbol, mappedTf, 200);
         if (!Array.isArray(klData) || !klData.length) throw new Error(`Failed to fetch klines for ${symbol}`);
         ohlcv = klData.map((c) => [+c[1], +c[2], +c[3], +c[4], +c[5]]);
       }
@@ -71,13 +53,14 @@ export function useAiAnalysis() {
         const ri = rsiAll.length - n + i, mi = macdAll.length - n + i;
         return `${i + 1}\t${c[0].toFixed(dp)}\t${c[1].toFixed(dp)}\t${c[2].toFixed(dp)}\t${c[3].toFixed(dp)}\t${rsiAll[ri] != null ? rsiAll[ri].toFixed(2) : '-'}\t${macdAll[mi] != null ? macdAll[mi].toFixed(6) : '-'}\t${signalAll[mi] != null ? signalAll[mi].toFixed(6) : '-'}`;
       }).join('\n');
-      const lastRSI = rsiAll.filter((v) => v != null).at(-1) || 0;
-      const lastMACD = macdAll.filter((v) => v != null).at(-1) || 0;
-      const lastSig = signalAll.filter((v) => v != null).at(-1) || 0;
+      const lastRSI = rsiAll.filter((v) => v != null).at(-1) ?? null;
+      const lastMACD = macdAll.filter((v) => v != null).at(-1) ?? null;
+      const lastSig = signalAll.filter((v) => v != null).at(-1) ?? null;
+      const fmtInd = (v, dp) => (v == null ? '—' : v.toFixed(dp));
       const tfLabel = TF_LABELS[tf] || tf;
 
       const prompt = `You are an expert ${isForex ? 'forex spot and metals' : 'crypto futures'} technical analyst. Analyze ${symbol} on the ${tfLabel} timeframe.
-Symbol: ${symbol} | TF: ${tfLabel} | Price: ${price} | RSI(14): ${lastRSI.toFixed(2)} | MACD: ${lastMACD.toFixed(6)} | Signal: ${lastSig.toFixed(6)}${isForex ? ` | Quote currency prices; give entry, take-profit and stop-loss as prices in the same quote currency.` : ''}
+Symbol: ${symbol} | TF: ${tfLabel} | Price: ${price} | RSI(14): ${fmtInd(lastRSI, 2)} | MACD: ${fmtInd(lastMACD, 6)} | Signal: ${fmtInd(lastSig, 6)}${isForex ? ` | Quote currency prices; give entry, take-profit and stop-loss as prices in the same quote currency.` : ''}
 
 Last ${n} candles (# Open High Low Close RSI MACD Signal):
 ${candleTable}
@@ -92,15 +75,15 @@ Respond ONLY in this exact JSON (no markdown):
       let parsed;
       try { parsed = JSON.parse(raw.replace(/```json|```/gi, '').trim()); } catch { throw new Error('Could not parse AI response'); }
 
-      setResult(parsed);
+      if (isCurrent()) setResult(parsed); // latest run wins [SCAN-12]
       return parsed;
     } catch (e) {
-      setError(e);
+      if (isCurrent()) setError(e);
       throw e;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, []);
 
-  return { loading, result, error, run, setResult };
+  return { loading, result, error, run, setResult, reset };
 }

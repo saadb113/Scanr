@@ -4,9 +4,13 @@ import { useAiAnalysis } from '../hooks/useAiAnalysis';
 import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
 import CoinIcon from '../components/CoinIcon';
 import { fetchBinanceTicker24hr, TF_LABELS } from '../utils/bybit';
+import { api } from '../api/client';
+import { resolveCoinSymbol, formatScannerPrice } from '../components/scanner/scannerLogic';
 import './CoinDetail.css';
 
 const TV_CHARTS_KEY = 'SCANR_tv_charts_v1';
+const TV_CHARTS_MAX = 20;
+let tvSaveErrorListener = null; // component surfaces save failures [SCAN-11]
 const tvSaveLoadAdapter = {
   getAllCharts(cb) {
     try {
@@ -25,12 +29,20 @@ const tvSaveLoadAdapter = {
     try {
       const d = JSON.parse(localStorage.getItem(TV_CHARTS_KEY) || '[]');
       const id = (data.id != null && data.id !== '') ? String(data.id) : String(Date.now());
-      const record = { ...data, id };
+      const record = { ...data, id, timestamp: Date.now() };
       const i = d.findIndex((c) => c.id === id);
       if (i >= 0) d[i] = record; else d.push(record);
+      // Cap the stored list, evicting oldest, and say so. [SCAN-11]
+      let evicted = 0;
+      while (d.length > TV_CHARTS_MAX) { d.shift(); evicted += 1; }
       localStorage.setItem(TV_CHARTS_KEY, JSON.stringify(d));
+      if (evicted) tvSaveErrorListener?.(`Chart list full: removed ${evicted} oldest saved chart(s).`);
       cb(id);
-    } catch { cb(String(Date.now())); }
+    } catch (e) {
+      // Never report fake success: surface the failure and pass no id.
+      tvSaveErrorListener?.(`Could not save chart layout: ${e.message || 'storage unavailable'}`);
+      cb(null);
+    }
   },
   getChartContent(id, cb) {
     try {
@@ -41,7 +53,7 @@ const tvSaveLoadAdapter = {
   },
 };
 
-const AI_TF_OPTIONS = ['1', '3', '5', '15', '30', '45', '60', '240', 'D', 'W', 'M'];
+const AI_TF_OPTIONS = ['1', '3', '5', '15', '30', '60', '240', 'D', 'W', 'M']; // no 45m: unsupported by both venues [SCAN-12]
 
 // Coin detail: single-symbol chart + AI analysis, with trading handed off to
 // the Binance Terminal (Scanr now trades only on Binance).
@@ -49,12 +61,22 @@ export default function CoinDetail() {
   const [searchParams] = useSearchParams();
   const ai = useAiAnalysis();
 
-  const symbol = (searchParams.get('sym') || 'BTCUSDT').toUpperCase();
-  const symBase = symbol.replace('USDT', '');
+  const resolved = resolveCoinSymbol(searchParams.get('sym') || 'BTCUSDT');
+  const symbol = resolved?.symbol || 'BTCUSDT';
+  const isForex = resolved?.assetClass === 'forex';
+  const symBase = resolved?.base || 'BTC';
+  const quoteLabel = resolved?.quote || 'USDT';
 
   const [priceInfo, setPriceInfo] = useState({ price: null, pct: null });
   const [aiOpen, setAiOpen] = useState(false);
-  const [aiTf, setAiTf] = useState('1');
+  const [aiTf, setAiTf] = useState('15'); // sensible default, not 1m [SCAN-11]
+  const [saveError, setSaveError] = useState('');
+  useEffect(() => {
+    tvSaveErrorListener = setSaveError;
+    return () => { tvSaveErrorListener = null; };
+  }, []);
+  // AI result belongs to one symbol/timeframe only. [SCAN-11]
+  useEffect(() => { ai.reset(); }, [symbol, aiTf]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const chartRef = useRef(null);
   const tvOptions = useMemo(() => ({
@@ -73,19 +95,36 @@ export default function CoinDetail() {
     let cancelled = false;
     async function load() {
       try {
+        if (isForex) {
+          const res = await api.get(`/api/market/tickers?symbols=${encodeURIComponent(symbol)}`);
+          const t = res?.tickers?.[0];
+          if (cancelled) return;
+          const pct = Number(t?.sessionChangePct);
+          setPriceInfo({
+            price: Number(t?.price) > 0 ? Number(t.price) : null,
+            pct: Number.isFinite(pct) ? pct : null, // missing shows —, never 0.00% [SCAN-11]
+          });
+          return;
+        }
         const d = await fetchBinanceTicker24hr(symbol);
         if (cancelled) return;
-        setPriceInfo({ price: parseFloat(d?.lastPrice) || null, pct: parseFloat(d?.priceChangePercent) || 0 });
-      } catch { /* ignore */ }
+        const pct = parseFloat(d?.priceChangePercent);
+        setPriceInfo({
+          price: parseFloat(d?.lastPrice) || null,
+          pct: Number.isFinite(pct) ? pct : null,
+        });
+      } catch {
+        if (!cancelled) setPriceInfo({ price: null, pct: null });
+      }
     }
     load();
     const id = setInterval(load, 10000);
     return () => { cancelled = true; clearInterval(id); };
-  }, [symbol]);
+  }, [symbol, isForex]);
 
   async function runAI() {
     try {
-      await ai.run(symbol, aiTf);
+      await ai.run(symbol, aiTf, { assetClass: isForex ? 'forex' : 'crypto' });
     } catch { /* error already captured on the hook */ }
   }
 
@@ -93,9 +132,11 @@ export default function CoinDetail() {
     <div className="coindetail-page">
       <div className="cdet-header">
         <Link to="/scanner" className="cdet-back"><i className="fa-solid fa-arrow-left" /> Scanner</Link>
-        <span className="cdet-sym-badge"><CoinIcon symbol={symbol} size={20} />{symBase}/USDT</span>
-        <span className="cdet-price-badge">{priceInfo.price != null ? `$${priceInfo.price.toFixed(4)}` : '—'}</span>
-        {priceInfo.pct != null && (
+        <span className="cdet-sym-badge"><CoinIcon symbol={symbol} size={20} />{symBase}/{quoteLabel}</span>
+        <span className="cdet-price-badge">{priceInfo.price != null ? formatScannerPrice(priceInfo.price, { isForex, symbol }) : '—'}</span>
+        {priceInfo.pct == null ? (
+          <span className="cdet-pct-badge" title={isForex ? 'Session change unavailable' : '24h change unavailable'}>—</span>
+        ) : (
           <span className="cdet-pct-badge" style={{ color: priceInfo.pct >= 0 ? 'var(--accent-bull)' : 'var(--accent-red)' }}>
             {priceInfo.pct >= 0 ? '+' : ''}{priceInfo.pct.toFixed(2)}%
           </span>
@@ -106,6 +147,8 @@ export default function CoinDetail() {
         </div>
       </div>
 
+      {!resolved && <div className="cdet-ai-error" role="alert">Unknown symbol “{searchParams.get('sym')}” — showing BTCUSDT.</div>}
+      {saveError && <div className="cdet-ai-error" role="alert">{saveError}</div>}
       <div className="cdet-body">
         <div className="cdet-chart-area">
           <div id="cdetTvContainer" ref={chartRef} className="cdet-tv-container" />
@@ -114,7 +157,7 @@ export default function CoinDetail() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '6px 4px' }}>
             <div style={{ fontSize: 11, letterSpacing: '.12em', textTransform: 'uppercase', color: 'var(--text-tertiary)', fontWeight: 700 }}>Binance Terminal</div>
             <div style={{ fontSize: 18, fontWeight: 650, color: 'var(--text-primary)', lineHeight: 1.25 }}>
-              Trade {symBase}/USDT on Binance
+              Trade {symBase}/{quoteLabel} on Binance
             </div>
             <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55, color: 'var(--text-secondary)' }}>
               Open the Terminal to place market or limit orders, set TP/SL and manage your Binance Live or Scanr Demo positions.
@@ -124,7 +167,7 @@ export default function CoinDetail() {
               className="btn btn-primary"
               style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8, height: 38, textDecoration: 'none' }}
             >
-              Open {symBase}/USDT in Terminal <i className="fa-solid fa-arrow-right" />
+              Open {symBase}/{quoteLabel} in Terminal <i className="fa-solid fa-arrow-right" />
             </Link>
             <Link to="/settings" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
               Binance keys are managed in Settings → Integrations

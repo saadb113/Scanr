@@ -61,14 +61,22 @@ export function drawCell(canvas, data, colors = {}, priceType = 'candle', candle
   // The scanner fetches 200 klines but only keeps 50 in `ohlc`. Zooming out
   // past 50 draws from the full series so the card can show the whole window.
   const fullOhlc = Array.isArray(data.ohlcFull) && data.ohlcFull.length > data.ohlc.length ? data.ohlcFull : data.ohlc;
-  const wanted = Number.isFinite(Number(candles)) ? Number(candles) : data.ohlc.length;
-  const count = Math.max(2, Math.min(Math.round(wanted), fullOhlc.length));
-  const ohlc = fullOhlc.slice(-count);
-  const n = ohlc.length;
   const fullVolumes = Array.isArray(data.volumeFull) && data.volumeFull.length >= fullOhlc.length ? data.volumeFull : null;
-  const volumes = fullVolumes
-    ? fullVolumes.slice(-n)
-    : (Array.isArray(data.volume) && data.volume.length >= n ? data.volume.slice(-n) : null);
+  const rawVolumes = fullVolumes || (Array.isArray(data.volume) ? data.volume : null);
+  // Drop NaN/non-finite candles instead of poisoning min/max and blanking
+  // the card silently; no usable data -> placeholder. [SCAN-20]
+  const pairs = fullOhlc.map((c, i) => ({ c, v: rawVolumes ? Number(rawVolumes[i]) : null }))
+    .filter(({ c }) => Array.isArray(c) && c.slice(0, 4).every(Number.isFinite));
+  if (pairs.length < 2) { drawPlaceholder(canvas); return false; }
+  const wanted = Number.isFinite(Number(candles)) ? Number(candles) : data.ohlc.length;
+  const count = Math.max(2, Math.min(Math.round(wanted), pairs.length));
+  const windowPairs = pairs.slice(-count);
+  const ohlc = windowPairs.map(({ c }) => c);
+  const n = ohlc.length;
+  // No volume strip when volume is absent/all-zero (forex Yahoo ~0): a 1px
+  // minimum bar fabricated a volume series. [SCAN-20]
+  const rawVols = windowPairs.map(({ v }) => (Number.isFinite(v) && v > 0 ? v : 0));
+  const volumes = rawVols.some((v) => v > 0) ? rawVols : null;
   const volH = volumes ? Math.max(16, H * 0.2) : 0;
   const gap = volumes ? 6 : 0;
   const priceH = H - volH - gap;
@@ -160,7 +168,7 @@ export function drawCell(canvas, data, colors = {}, priceType = 'candle', candle
     const maxVol = Math.max(...volumes) || 1;
     const barW = Math.max(1, step * 0.6);
     for (let i = 0; i < n; i++) {
-      const height = Math.max(1, (volumes[i] / maxVol) * (volH - 2));
+      const height = volumes[i] > 0 ? Math.max(1, (volumes[i] / maxVol) * (volH - 2)) : 0;
       const x = (i + 0.5) * step - barW / 2;
       ctx.globalAlpha = i === n - 1 ? 0.75 : 0.42;
       ctx.fillStyle = ohlc[i][3] >= ohlc[i][0] ? bull : bear;
@@ -168,4 +176,5 @@ export function drawCell(canvas, data, colors = {}, priceType = 'candle', candle
     }
     ctx.globalAlpha = 1;
   }
+  return true;
 }

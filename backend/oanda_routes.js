@@ -182,10 +182,16 @@ router.get('/market/candles', async (req, res) => {
         }
         const fromMs = req.query.from ? new Date(req.query.from).getTime() : null;
         const toMs = req.query.to ? new Date(req.query.to).getTime() : Date.now();
-        const candles = fromMs && Number.isFinite(fromMs)
-            ? await provider.getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars: limit > 200 ? limit : 20000 })
-            : await provider.getCandles(symbol, timeframe, { limit });
-        res.json({ ok: true, symbol, timeframe, assetClass, venue: provider.venue, candles });
+        let candles; let meta = {};
+        if (fromMs && Number.isFinite(fromMs) && provider.getCandlesRangeMeta) {
+            const r = await provider.getCandlesRangeMeta(symbol, timeframe, fromMs, toMs, { maxBars: limit > 200 ? limit : 20000 });
+            candles = r.candles; meta = { truncated: r.truncated, partial: r.partial, failedChunks: r.failedChunks };
+        } else if (fromMs && Number.isFinite(fromMs)) {
+            candles = await provider.getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars: limit > 200 ? limit : 20000 });
+        } else {
+            candles = await provider.getCandles(symbol, timeframe, { limit });
+        }
+        res.json({ ok: true, symbol, timeframe, assetClass, venue: provider.venue, candles, ...meta });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 

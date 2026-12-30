@@ -171,7 +171,7 @@ function TerminalContent({ isForex = false }) {
             setTicker({
               lastPrice: t.price,
               price: t.price, // ForexOrderForm prices its previews / limits from ticker.price
-              priceChangePercent: Number(t.changePct) || 0,
+              priceChangePercent: Number.isFinite(Number(t.sessionChangePct)) ? Number(t.sessionChangePct) : null, // session, not 24h [SCAN-03]
               quoteVolume: null,
               spreadPips: t.spreadPips,
               bid: t.bid,
@@ -687,8 +687,8 @@ function TerminalContent({ isForex = false }) {
           {!tickerLoaded ? <b className="tms-skel" aria-label="Loading last price" /> : <b>{fmtPrice(lastPrice)}</b>}
         </div>
         <div className="tms-stat">
-          <span>24h change</span>
-          {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label="Loading 24h change" /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
+          <span>{isForex ? 'Session change' : '24h change'}</span>
+          {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label="Loading change" /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
         </div>
         <div className="tms-stat">
           <span>{isForex ? 'Spread (est.)' : '24h volume'}</span>
