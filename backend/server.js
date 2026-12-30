@@ -25,6 +25,8 @@ const {
 const allModels = require('./models');
 const uploadsAuth = require('./uploadsAuth');
 const userDeletion = require('./userDeletion');
+const secretBox = require('./utils/secretBox');
+const { createTelegramLinkToken } = require('./utils/telegramLink');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -915,7 +917,10 @@ app.get('/api/admin/settings', requireAdmin, async (req, res) => {
     try {
         const docs = await AppSettings.find().lean();
         const obj  = {};
-        docs.forEach(d => { obj[d.key] = d.value; });
+        docs.forEach(d => {
+            // SYS-01: the Telegram bot token is a credential — return a masked value only.
+            obj[d.key] = d.key === 'telegramBotToken' && d.value ? secretBox.mask(d.value) : d.value;
+        });
         res.json(obj);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -948,7 +953,7 @@ app.post('/api/admin/settings', requireAdmin, async (req, res) => {
             if (raw !== null && raw !== undefined && typeof raw !== 'string' && typeof raw !== 'number') {
                 return res.status(400).json({ ok: false, error: `${key} must be text or a number.` });
             }
-            updates[key] = raw === null || raw === undefined ? '' : String(raw).trim().slice(0, rule.max);
+            updates[key] = (key === 'telegramBotToken' && raw === null) ? null : (raw === null || raw === undefined ? '' : String(raw).trim().slice(0, rule.max));
         }
         if (!Object.keys(updates).length) {
             return res.status(400).json({ ok: false, error: 'No settings to save.' });
@@ -961,11 +966,14 @@ app.post('/api/admin/settings', requireAdmin, async (req, res) => {
         }
         let restartTelegram = false;
         for (const [key, value] of Object.entries(updates)) {
+            let toStore = value;
             if (key === 'telegramBotToken') {
                 const prev = await AppSettings.findOne({ key }).lean();
-                if ((prev?.value || '') !== value) restartTelegram = true;
+                // Blank/masked input keeps the stored (encrypted) token; a new token is encrypted at rest.
+                toStore = secretBox.sealFieldUpdate(value, prev?.value || '');
+                if ((prev?.value || '') !== toStore) restartTelegram = true;
             }
-            await AppSettings.findOneAndUpdate({ key }, { key, value }, { upsert: true });
+            await AppSettings.findOneAndUpdate({ key }, { key, value: toStore }, { upsert: true });
         }
         if (restartTelegram) {
             tgBot.stopTelegramPolling();
@@ -1116,7 +1124,8 @@ app.post('/api/tradingview/webhook/rotate', tradingViewWebhook.rotateToken);
 app.get('/api/settings', async (req, res) => {
     try {
         const doc = await Settings.findOne({ userId: req.appUserId }).lean();
-        res.json(doc || {});
+        // SYS-01: never return stored secrets raw — masked values + has* flags only.
+        res.json(secretBox.publicSettings(doc || {}));
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 const SETTINGS_WHITELIST = new Set(
@@ -1141,16 +1150,34 @@ app.post('/api/settings', async (req, res) => {
             const hash = await bcrypt.hash(appPassword, 10);
             await User.findByIdAndUpdate(req.appUserId, { password: hash });
         }
-        if (rest.discord && typeof rest.discord === 'object' && rest.discord.webhookUrl) {
-            if (!isDiscordWebhookUrl(rest.discord.webhookUrl)) {
-                return res.status(400).json({ error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
-            }
+        const currentSettings = await Settings.findOne({ userId: req.appUserId }).lean() || {};
+        const incomingDiscordUrl = rest.discord && typeof rest.discord === 'object' ? rest.discord.webhookUrl : undefined;
+        const newDiscordUrl = typeof incomingDiscordUrl === 'string' && incomingDiscordUrl.trim() && !secretBox.isMaskedValue(incomingDiscordUrl);
+        if (newDiscordUrl && !isDiscordWebhookUrl(incomingDiscordUrl)) {
+            return res.status(400).json({ error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
         }
         // Whitelist schema fields only — never let the body overwrite userId or
         // inject arbitrary paths/operators into the upsert.
         const settingsBody = {};
         for (const key of Object.keys(rest)) {
             if (SETTINGS_WHITELIST.has(key)) settingsBody[key] = rest[key];
+        }
+        // SYS-01: encrypt secret fields at rest. Blank or masked values keep the stored secret.
+        if (rest.discord && typeof rest.discord === 'object') {
+            const cur = currentSettings.discord || {};
+            const stored = secretBox.sealFieldUpdate(incomingDiscordUrl, cur.webhookUrl);
+            settingsBody.discord = { ...rest.discord, webhookUrl: stored };
+        }
+        if (rest.ai && typeof rest.ai === 'object') {
+            const cur = currentSettings.ai || {};
+            const ai = { ...rest.ai };
+            for (const k of ['kimiApiKey', 'glmApiKey', 'claudeApiKey']) ai[k] = secretBox.sealFieldUpdate(rest.ai[k], cur[k]);
+            settingsBody.ai = ai;
+        }
+        if (rest.telegram && typeof rest.telegram === 'object') {
+            const cur = currentSettings.telegram || {};
+            settingsBody.telegram = { ...rest.telegram };
+            if ('botToken' in rest.telegram) settingsBody.telegram.botToken = secretBox.sealFieldUpdate(rest.telegram.botToken, cur.botToken);
         }
         if (typeof firstName === 'string') settingsBody.firstName = firstName.trim().slice(0, 60);
         if (typeof lastName === 'string') settingsBody.lastName = lastName.trim().slice(0, 60);
@@ -1301,16 +1328,20 @@ app.delete('/api/drawings', async (req, res) => {
 app.get('/api/kimi-settings', async (req, res) => {
     try {
         const doc = await KimiSettings.findOne({ userId: req.appUserId }).lean();
-        res.json(doc || {});
+        const d = doc || {};
+        // SYS-01: return masked key + hasKey only.
+        res.json({ ...d, apiKey: secretBox.mask(d.apiKey), apiKeyMasked: secretBox.mask(d.apiKey), hasKey: Boolean(secretBox.open(d.apiKey)) });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.post('/api/kimi-settings', async (req, res) => {
     try {
         const raw = (req.body && typeof req.body === 'object') ? req.body : {};
+        const current = await KimiSettings.findOne({ userId: req.appUserId }).lean() || {};
         const body = {};
         for (const key of ['apiKey', 'model', 'baseUrl']) {
             if (typeof raw[key] === 'string') body[key] = raw[key].trim().slice(0, 500);
         }
+        if ('apiKey' in raw) body.apiKey = secretBox.sealFieldUpdate(raw.apiKey, current.apiKey);
         if (body.baseUrl) {
             if (/[?#\\]/.test(body.baseUrl)) return res.status(400).json({ error: 'Base URL must not contain a query, fragment or backslash.' });
             const check = await validateOutboundUrl(body.baseUrl, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
@@ -1323,14 +1354,15 @@ app.post('/api/kimi-settings', async (req, res) => {
 app.post('/api/kimi-settings/test', async (req, res) => {
     try {
         const doc = await KimiSettings.findOne({ userId: req.appUserId }).lean();
-        if (!doc?.apiKey) return res.json({ ok: false, error: 'No API key stored in database' });
-        const maskedKey = doc.apiKey.slice(0, 6) + '…' + doc.apiKey.slice(-4);
+        const storedKey = secretBox.open(doc?.apiKey || '');
+        if (!storedKey) return res.json({ ok: false, error: 'No API key stored in database' });
+        const maskedKey = secretBox.mask(doc.apiKey);
         const base = (doc.baseUrl || 'https://api.moonshot.ai/v1').trim().replace(/\/+$/, '');
         const check = await validateOutboundUrl(base, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
         if (!check.ok) return res.json({ ok: false, error: check.error });
         const resp = await fetch(`${base}/chat/completions`, {
             method: 'POST',
-            headers: { 'Authorization': `Bearer ${doc.apiKey}`, 'Content-Type': 'application/json' },
+            headers: { 'Authorization': `Bearer ${storedKey}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 model: doc.model || 'moonshot-v1-8k',
                 messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
@@ -2450,25 +2482,38 @@ app.post('/api/autopilot/stop', async (req, res) => {
 app.get('/api/discord/config', requireActiveAuth, async (req, res) => {
     try {
         const doc = await Settings.findOne({ userId: req.appUserId }).lean();
-        res.json(doc?.discord || {});
+        const d = doc?.discord || {};
+        // SYS-01: never return the raw webhook URL (it is a bearer credential).
+        res.json({ ...d, alerts: d.alerts || {}, webhookUrl: secretBox.mask(d.webhookUrl), webhookUrlMasked: secretBox.mask(d.webhookUrl), hasWebhook: Boolean(secretBox.open(d.webhookUrl)) });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
 app.post('/api/discord/config', requireActiveAuth, async (req, res) => {
     try {
         const { webhookUrl, alerts } = req.body || {};
-        const url = typeof webhookUrl === 'string' ? webhookUrl.trim() : '';
-        if (url && !isDiscordWebhookUrl(url)) {
+        const current = await Settings.findOne({ userId: req.appUserId }).lean() || {};
+        const cur = current.discord || {};
+        const incoming = typeof webhookUrl === 'string' ? webhookUrl.trim() : webhookUrl;
+        const isNew = typeof incoming === 'string' && incoming && !secretBox.isMaskedValue(incoming);
+        if (isNew && !isDiscordWebhookUrl(incoming)) {
             return res.status(400).json({ error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
         }
-        await upsert(Settings, { discord: { webhookUrl: url, alerts: (alerts && typeof alerts === 'object') ? alerts : {} } }, req.appUserId);
+        // Blank/masked input keeps the stored (encrypted) webhook [SYS-01].
+        const stored = secretBox.sealFieldUpdate(incoming, cur.webhookUrl);
+        await upsert(Settings, { discord: { ...cur, webhookUrl: stored, alerts: (alerts && typeof alerts === 'object') ? alerts : (cur.alerts || {}) } }, req.appUserId);
         res.json({ ok: true });
     } catch(e) { res.status(500).json({ error: 'Could not save Discord settings' }); }
 });
 
 app.post('/api/discord/test', requireActiveAuth, async (req, res) => {
     try {
-        const { webhookUrl } = req.body || {};
+        const body = req.body || {};
+        let webhookUrl = body.webhookUrl;
+        if (body.useSaved || !webhookUrl || (typeof webhookUrl === 'string' && secretBox.isMaskedValue(webhookUrl))) {
+            // Test the stored webhook without ever sending its raw URL back to the browser.
+            const doc = await Settings.findOne({ userId: req.appUserId }).lean();
+            webhookUrl = secretBox.open(doc?.discord?.webhookUrl || '');
+        }
         if (!webhookUrl || typeof webhookUrl !== 'string') return res.json({ ok: false, error: 'No webhook URL provided' });
         if (!isDiscordWebhookUrl(webhookUrl)) {
             return res.json({ ok: false, error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
@@ -2483,11 +2528,28 @@ app.post('/api/discord/test', requireActiveAuth, async (req, res) => {
     } catch(e) { res.json({ ok: false, error: e.message }); }
 });
 
+// SYS-02: mint a signed, expiring, single-use Telegram deep-link token. The link
+// carries this token — never the user's database id.
+app.post('/api/telegram/link-token', requireActiveAuth, async (req, res) => {
+    try {
+        const botUsername = tgBot.getBotUsername();
+        if (!botUsername) return res.status(400).json({ ok: false, error: 'Telegram bot is not configured by the admin yet.' });
+        const userId = String(req.appUserId || req.session.userId || '').toLowerCase();
+        if (!/^[a-f0-9]{24}$/.test(userId)) return res.status(400).json({ ok: false, error: 'Not authenticated' });
+        const { token, nonce, expiresAt } = createTelegramLinkToken(userId, { ttlMs: 10 * 60 * 1000 });
+        await allModels.TelegramLinkToken.deleteMany({ userId, usedAt: null });
+        await allModels.TelegramLinkToken.create({ jti: nonce, userId, expiresAt: new Date(expiresAt) });
+        res.json({ ok: true, token, url: `https://t.me/${botUsername}?start=${token}`, expiresAt, botUsername });
+    } catch (e) { res.status(500).json({ ok: false, error: 'Could not create a Telegram link token.' }); }
+});
+
 app.get('/api/telegram/config', requireActiveAuth, async (req, res) => {
     try {
         const doc = await Settings.findOne({ userId: req.appUserId }).lean();
         const botUsername = tgBot.getBotUsername();
-        res.json({ telegram: doc?.telegram || {}, botUsername });
+        const t = doc?.telegram || {};
+        // Never expose a stored bot token; alerts + chat linkage only.
+        res.json({ telegram: { ...t, botToken: secretBox.mask(t.botToken), hasBotToken: Boolean(secretBox.open(t.botToken)) }, botUsername });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2540,8 +2602,9 @@ app.post('/api/discord/notify/order', requireActiveAuth, async (req, res) => {
     res.json({ ok: true }); // respond instantly
     try {
         const doc = await Settings.findOne({ userId: req.appUserId }).lean();
-        if (doc?.discord?.webhookUrl && doc?.discord?.alerts?.orderSummary !== false) {
-            sendDiscordAlert(doc.discord.webhookUrl, orderSummaryEmbed(req.body));
+        const orderDiscordUrl = secretBox.open(doc?.discord?.webhookUrl || '');
+        if (orderDiscordUrl && doc?.discord?.alerts?.orderSummary !== false) {
+            sendDiscordAlert(orderDiscordUrl, orderSummaryEmbed(req.body));
         }
         // The bot token is admin-level (AppSettings/.env); per-user stores only
         // the chat id. sendTelegramMessage falls back to the global token.
@@ -2607,18 +2670,38 @@ app.get('/api/ai/settings', requireActiveAuth, async (req, res) => {
         const doc = await Settings.findOne({ userId: req.appUserId }).lean();
         const ai  = doc?.ai || {};
         // Migration: if no kimiApiKey yet, pull from legacy KimiSettings
-        if (!ai.kimiApiKey) {
+        let kimiStored = ai.kimiApiKey || '';
+        if (!secretBox.open(kimiStored)) {
             const legacy = await KimiSettings.findOne({ userId: req.appUserId }).lean();
-            if (legacy?.apiKey) ai.kimiApiKey = legacy.apiKey;
+            if (legacy?.apiKey) kimiStored = legacy.apiKey;
         }
-        res.json({ provider: ai.provider === 'gemini' ? 'glm' : (ai.provider || 'glm'), kimiApiKey: ai.kimiApiKey || '', glmApiKey: ai.glmApiKey || '', claudeApiKey: ai.claudeApiKey || '' });
+        // SYS-01: only masked keys + has* flags leave the server, never the raw key.
+        res.json({
+            provider: ai.provider === 'gemini' ? 'glm' : (ai.provider || 'glm'),
+            kimiApiKey: secretBox.mask(kimiStored), glmApiKey: secretBox.mask(ai.glmApiKey), claudeApiKey: secretBox.mask(ai.claudeApiKey),
+            hasKimiKey: Boolean(secretBox.open(kimiStored)), hasGlmKey: Boolean(secretBox.open(ai.glmApiKey)), hasClaudeKey: Boolean(secretBox.open(ai.claudeApiKey)),
+        });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
 app.post('/api/ai/settings', requireActiveAuth, async (req, res) => {
     try {
-        const { provider, kimiApiKey, glmApiKey, claudeApiKey } = req.body;
-        await upsert(Settings, { ai: { provider: provider || 'glm', kimiApiKey: kimiApiKey || '', glmApiKey: glmApiKey || '', claudeApiKey: claudeApiKey || '' } }, req.appUserId);
+        const { provider, kimiApiKey, glmApiKey, claudeApiKey } = req.body || {};
+        const current = await Settings.findOne({ userId: req.appUserId }).lean() || {};
+        const cur = current.ai || {};
+        let currentKimi = cur.kimiApiKey || '';
+        if (!secretBox.open(currentKimi)) {
+            const legacy = await KimiSettings.findOne({ userId: req.appUserId }).lean();
+            if (legacy?.apiKey) currentKimi = legacy.apiKey;
+        }
+        // Blank or masked values keep the stored key; new values are encrypted before saving.
+        const ai = {
+            provider: provider || cur.provider || 'glm',
+            kimiApiKey: secretBox.sealFieldUpdate(kimiApiKey, currentKimi),
+            glmApiKey: secretBox.sealFieldUpdate(glmApiKey, cur.glmApiKey),
+            claudeApiKey: secretBox.sealFieldUpdate(claudeApiKey, cur.claudeApiKey),
+        };
+        await upsert(Settings, { ai }, req.appUserId);
         res.json({ ok: true });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -3229,11 +3312,12 @@ async function checkPriceAlerts() {
             // Send Discord notification
             try {
                 const settings = await Settings.findOne({ userId: alert.userId }).lean();
-                if (settings?.discord?.webhookUrl && settings?.discord?.alerts?.priceAlert !== false) {
-                    sendDiscordAlert(settings.discord.webhookUrl, priceAlertEmbed({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
+                const alertDiscordUrl = secretBox.open(settings?.discord?.webhookUrl || '');
+                if (alertDiscordUrl && settings?.discord?.alerts?.priceAlert !== false) {
+                    sendDiscordAlert(alertDiscordUrl, priceAlertEmbed({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
                 }
                 if (settings?.telegram?.chatId && settings?.telegram?.alerts?.priceAlert !== false) {
-                    sendTelegramMessage(settings.telegram.botToken, settings.telegram.chatId, priceAlertText({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
+                    sendTelegramMessage(secretBox.open(settings.telegram.botToken || ''), settings.telegram.chatId, priceAlertText({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
                 }
             } catch(_) {}
         }

@@ -1442,4 +1442,13 @@ module.exports = {
         scope:      { type: String, required: true },
         lastReadAt: { type: Date, default: Date.now },
     }, { timestamps: true }).index({ userId: 1, scope: 1 }, { unique: true })),
+
+    // One-time, expiring Telegram link nonces [SYS-02]. A token can be consumed once;
+    // expired entries are removed automatically by MongoDB's TTL index.
+    TelegramLinkToken: mongoose.model('TelegramLinkToken', new mongoose.Schema({
+        jti:       { type: String, required: true, unique: true },
+        userId:    { type: String, required: true, index: true },
+        expiresAt: { type: Date, required: true },
+        usedAt:    { type: Date, default: null },
+    }, { timestamps: true }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 })),
 };

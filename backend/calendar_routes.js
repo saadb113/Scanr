@@ -682,7 +682,7 @@ async function checkCalendarAlerts() {
         const ca = settings.calendarAlerts || {};
         const windowMs = Math.min(168, Math.max(1, Number(ca.windowHours) || 24)) * 3600000;
         const impacts = Array.isArray(ca.impacts) && ca.impacts.length ? ca.impacts : ['high'];
-        const discordUrl = settings.discord?.webhookUrl || '';
+        const discordUrl = require('./utils/secretBox').open(settings.discord?.webhookUrl || '');
         const telegramChat = settings.telegram?.chatId || '';
         const inAppNotify = settings.notifications?.calendar !== false;
         if (!discordUrl && !telegramChat && !inAppNotify) continue;
@@ -744,7 +744,7 @@ async function checkCalendarAlerts() {
                     ];
                     if (description) lines.push(escapeHtml(description.slice(0, 1200)));
                     lines.push('<i>Scanr Economic Calendar</i>');
-                    await sendTelegramMessage(settings.telegram?.botToken || '', telegramChat, lines.join('\n'));
+                    await sendTelegramMessage(require('./utils/secretBox').open(settings.telegram?.botToken || '') || req.appTelegram?.getBotToken?.() || '', telegramChat, lines.join('\n'));
                 } catch (_) { /* notifier already logs */ }
             }
             if (inAppNotify) {

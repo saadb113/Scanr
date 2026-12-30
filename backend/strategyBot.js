@@ -2422,9 +2422,10 @@ async function getStrategyBotWebhook(userId) {
     try {
         const settings = await Settings.findOne({ userId }).lean();
         const discord  = settings?.discord;
-        if (!discord?.webhookUrl) return null;
+        const webhook = require('./utils/secretBox').open(discord?.webhookUrl || '');
+        if (!webhook) return null;
         if (discord?.alerts?.strategyBotAlerts === false) return null;
-        return discord.webhookUrl;
+        return webhook;
     } catch (_) { return null; }
 }
 

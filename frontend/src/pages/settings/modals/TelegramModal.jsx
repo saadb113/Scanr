@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../../api/client';
-import { useAuth } from '../../../context/AuthContext';
 import { useConfirm } from '../../../components/ConfirmDialog';
 
 const DEFAULT_ALERTS = { priceAlert: true, orderSummary: true, autopilotMilestone: true, tpSlHit: true, strategyBotAlerts: true, aiAgentAlerts: true };
@@ -14,7 +13,6 @@ const ALERT_ROWS = [
 ];
 
 export default function TelegramModal({ open, onClose, onSaved }) {
-  const { user } = useAuth();
   const { confirm, alert: notify } = useConfirm();
   const [botUsername, setBotUsername] = useState('');
   const [isLinked, setIsLinked] = useState(false);
@@ -44,12 +42,21 @@ export default function TelegramModal({ open, onClose, onSaved }) {
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
   }, [open]);
 
-  function openLink() {
-    if (!botUsername || !user?._id) {
+  async function openLink() {
+    if (!botUsername) {
       notify({ title: 'Telegram is not set up', message: 'The Telegram bot is not configured by the admin yet.' });
       return;
     }
-    window.open(`https://t.me/${botUsername}?start=user_${user._id}`, '_blank');
+    let link = '';
+    try {
+      const j = await api.post('/api/telegram/link-token', {});
+      link = j?.url || '';
+    } catch (e) { link = ''; }
+    if (!link) {
+      notify({ title: 'Could not start Telegram linking', message: 'Please try again in a moment.' });
+      return;
+    }
+    window.open(link, '_blank');
     if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
       const j = await api.get('/api/telegram/config').catch(() => null);

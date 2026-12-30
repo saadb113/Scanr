@@ -34,7 +34,8 @@ export default function DiscordModal({ open, onClose, onSaved }) {
     setErrMsg('');
     if (!url) { setTestMsg({ ok: false, text: 'Enter a webhook URL first.' }); return; }
     try {
-      const j = await api.post('/api/discord/test', { webhookUrl: url });
+      // A masked value means the webhook is saved; let the server test the stored secret.
+      const j = await api.post('/api/discord/test', url.includes('•') ? { useSaved: true } : { webhookUrl: url });
       setTestMsg(j.ok ? { ok: true, text: '✓ Test message sent!' } : { ok: false, text: `✗ ${j.error || 'Failed'}` });
     } catch (e) {
       setTestMsg({ ok: false, text: `✗ ${e.message}` });
