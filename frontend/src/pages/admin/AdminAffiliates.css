@@ -1,0 +1,86 @@
+/* Admin → Affiliates tab */
+.ada-root .adm-card { padding: 18px 20px; }
+.ada-root .adm-card[style*="padding: 0"] { padding: 0 !important; }
+.ada-card-head { padding: 16px 18px 12px; }
+.ada-empty { padding: 20px 18px; font-size: 13px; color: var(--muted, #8b93a7); line-height: 1.6; }
+.ada-empty code { color: var(--accent-500, #2b7fff); }
+
+.ada-socials { display: flex; flex-wrap: wrap; gap: 5px; max-width: 260px; }
+.ada-social-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border, #252a36); background: var(--surface2, #14171f); color: var(--text, #e0e4ef); white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+.ada-social-chip i { color: var(--accent-500, #2b7fff); font-size: 11px; }
+.ada-plan { max-width: 250px; font-size: 12px; line-height: 1.5; color: var(--muted, #8b93a7); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+.ada-detail-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.ada-detail-name { font-size: 19px; font-weight: 800; display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.ada-detail-sub { font-size: 12.5px; color: var(--muted, #8b93a7); margin-top: 4px; line-height: 1.5; overflow-wrap: anywhere; }
+.ada-stats .adm-stat-card { padding: 15px 16px; }
+.ada-stats .adm-stat-value { font-size: 22px; }
+.ada-stats .adm-stat-value small { font-size: 11.5px; color: var(--muted, #8b93a7); font-weight: 600; }
+
+.ada-grid2 { display: grid; grid-template-columns: minmax(0, .88fr) minmax(0, 1.32fr); gap: 18px; align-items: start; }
+.ada-grid2 .adm-tbl-wrap table th { padding-left: 8px; padding-right: 8px; font-size: 10px; white-space: nowrap; }
+.ada-grid2 .adm-tbl-wrap table td { padding-left: 8px; padding-right: 8px; font-size: 12px; }
+.ada-grid2 .adm-tbl-wrap table td small { display: block; max-width: 160px; overflow-wrap: anywhere; white-space: normal; }
+.ada-grid2 .adm-tbl-wrap table td:last-child { white-space: nowrap; }
+.ada-kv { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 8px 12px; font-size: 12.5px; line-height: 1.5; }
+.ada-kv > span { color: var(--muted, #8b93a7); }
+.ada-kv > strong { font-weight: 600; color: var(--text, #e0e4ef); overflow-wrap: anywhere; }
+.ada-kv a { color: var(--accent-500, #2b7fff); text-decoration: none; }
+.ada-kv code, .ada-token, .ada-root td code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--bg, #0d0f14); border: 1px solid var(--border, #252a36); padding: 2px 6px; border-radius: 6px; color: var(--text, #e0e4ef); }
+.ada-pre { white-space: pre-wrap; }
+.ada-token-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border, #252a36); }
+.ada-token-label { font-size: 11.5px; color: var(--muted, #8b93a7); width: 100%; }
+.ada-token { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ada-scroll { max-height: 320px; overflow-y: auto; }
+
+.ada-hint { display: flex; align-items: flex-start; gap: 7px; margin: 12px 0 0; font-size: 11.5px; line-height: 1.55; color: var(--muted, #8b93a7); }
+.ada-hint i { margin-top: 2px; color: var(--accent-500, #2b7fff); }
+.ada-hint b { color: var(--text, #e0e4ef); }
+
+.ada-payout-btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; font-size: 12.5px; border-radius: 8px; }
+.ada-payout-btn:disabled { opacity: .45; cursor: not-allowed; }
+.ada-payout-btn:disabled:hover { opacity: .45; }
+
+.ada-rejected summary { padding: 14px 18px; cursor: pointer; font-size: 13px; font-weight: 700; color: var(--muted, #8b93a7); }
+.ada-rejected summary:hover { color: var(--text, #e0e4ef); }
+.ada-rejected .adm-tbl-wrap { border-top: 1px solid var(--border, #252a36); }
+
+.ada-root .adm-modal-field select,
+.ada-root .adm-modal-field textarea,
+.ada-root .adm-modal-field input[type="text"],
+.ada-root .adm-modal-field input[type="number"],
+.ada-root .adm-modal-field input:not([type]) {
+  width: 100%; background: var(--bg, #0d0f14); border: 1.5px solid var(--border, #252a36); border-radius: 9px;
+  color: var(--text, #e0e4ef); font-size: 13px; padding: 9px 11px; outline: none; font-family: inherit; box-sizing: border-box;
+}
+.ada-root .adm-modal-field select:focus,
+.ada-root .adm-modal-field textarea:focus,
+.ada-root .adm-modal-field input:focus { border-color: var(--accent-500, #2b7fff); }
+.ada-root .adm-modal-field textarea { resize: vertical; line-height: 1.5; }
+.ada-modal-sub { font-size: 13px; line-height: 1.55; color: var(--muted, #8b93a7); margin: -12px 0 16px; }
+.ada-modal-sub b { color: var(--text, #e0e4ef); }
+.ada-modal-applicant { display: grid; gap: 6px; background: var(--bg, #0d0f14); border: 1px solid var(--border, #252a36); border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; }
+.ada-modal-applicant > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; font-size: 12.5px; line-height: 1.5; }
+.ada-modal-applicant span { color: var(--muted, #8b93a7); }
+.ada-modal-applicant strong { font-weight: 600; color: var(--text, #e0e4ef); overflow-wrap: anywhere; white-space: pre-wrap; }
+.ada-inline-prefix { display: flex; align-items: center; background: var(--bg, #0d0f14); border: 1.5px solid var(--border, #252a36); border-radius: 9px; overflow: hidden; }
+.ada-inline-prefix:focus-within { border-color: var(--accent-500, #2b7fff); }
+.ada-inline-prefix span { padding: 0 2px 0 11px; font-size: 11.5px; color: var(--muted, #8b93a7); white-space: nowrap; max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
+.ada-root .ada-inline-prefix input { border: 0 !important; border-radius: 0 !important; background: transparent !important; padding-left: 4px !important; }
+.ada-field-hint { display: block; margin-top: 7px; font-size: 11.5px; line-height: 1.5; color: var(--muted, #8b93a7); overflow-wrap: anywhere; }
+.ada-field-hint b { color: var(--text, #e0e4ef); }
+.ada-root .adm-modal-msg.err { background: rgba(239, 68, 68, .12); border: 1px solid rgba(239, 68, 68, .35); color: #ff9b9f; border-radius: 8px; padding: 9px 11px; font-size: 12.5px; margin-bottom: 13px; }
+.ada-root .adm-modal-btn-ok.danger { background: #7f1d1d; }
+.ada-root .adm-modal-btn-ok:disabled { opacity: .55; cursor: wait; }
+.ada-root .adm-modal-btns { display: flex; justify-content: flex-end; gap: 9px; margin-top: 6px; }
+.ada-root input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent-500, #2b7fff); cursor: pointer; }
+.ada-root .adm-act-btn:disabled { opacity: .45; cursor: not-allowed; }
+
+@media (max-width: 1100px) {
+  .ada-grid2 { grid-template-columns: 1fr; gap: 0; }
+}
+@media (max-width: 640px) {
+  .ada-root .adm-modal-row2 { grid-template-columns: 1fr !important; }
+  .ada-kv { grid-template-columns: 110px minmax(0, 1fr); }
+  .ada-detail-head { align-items: flex-start; flex-direction: column; gap: 8px; }
+}

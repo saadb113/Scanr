@@ -254,7 +254,7 @@ test('Fix 6 � BB multiplier is configurable and defaults to 2 (uses 2.5ϒ ban
   assert.equal(evaluateBlock({ type: 'BB', params: { period: 20, mult: 2.5, condition: 'above_upper' } }, preInd), false, 'non-default mult ignores the snapshot and recalculates the 2.5ϒ band');
 
   // Frontend definition exposes the param and default.
-  const strategySrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/pages/Strategy.jsx'), 'utf8');
+  const strategySrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/utils/strategyBlocks.js'), 'utf8');
   const start = strategySrc.indexOf('  BB: {');
   const end = strategySrc.indexOf('  DONCHIAN: {', start);
   const def = strategySrc.slice(start, end);

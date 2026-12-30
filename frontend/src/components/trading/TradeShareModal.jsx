@@ -1,7 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import TradeShareCard from './TradeShareCard';
 import { renderTradeShareBlob, shareFileName, tradeCaption } from '../../utils/tradeShare';
+
+// Platforms offered in "Share on social media". X / Facebook / LinkedIn /
+// WhatsApp / Telegram / Reddit open a composer pointing at the public share
+// card (/s/:id) so the platform unfurls the 1200x900 image + caption.
+// Instagram has no web share intent, so it downloads the PNG, copies the
+// caption and opens Instagram.
+const SOCIALS = [
+  { key: 'x', label: 'X', icon: 'fa-brands fa-x-twitter' },
+  { key: 'facebook', label: 'Facebook', icon: 'fa-brands fa-facebook-f' },
+  { key: 'instagram', label: 'Instagram', icon: 'fa-brands fa-instagram' },
+  { key: 'linkedin', label: 'LinkedIn', icon: 'fa-brands fa-linkedin-in' },
+  { key: 'whatsapp', label: 'WhatsApp', icon: 'fa-brands fa-whatsapp' },
+  { key: 'telegram', label: 'Telegram', icon: 'fa-brands fa-telegram' },
+  { key: 'reddit', label: 'Reddit', icon: 'fa-brands fa-reddit-alien' },
+];
+const LINK_PREVIEW_SOCIALS = new Set(['facebook', 'linkedin', 'reddit']);
 
 async function copyText(text) {
   try {
@@ -17,18 +33,54 @@ async function copyText(text) {
   } catch { return false; }
 }
 
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    try {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = () => reject(new Error('Could not read the share image.'));
+      r.readAsDataURL(blob);
+    } catch (e) { reject(e); }
+  });
+}
+
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 4000);
+}
+
+/** Compose URL for each platform. `url` is the public /s/:id share link (may be ''). */
+export function socialTarget(key, caption, url) {
+  const enc = encodeURIComponent;
+  const title = (String(caption || '').split('\n')[0] || 'My trade on Scanr').slice(0, 110);
+  const textWithLink = url ? `${caption}\n${url}` : caption;
+  switch (key) {
+    case 'x': return `https://twitter.com/intent/tweet?text=${enc(caption)}${url ? `&url=${enc(url)}` : ''}`;
+    case 'facebook': return url ? `https://www.facebook.com/sharer/sharer.php?u=${enc(url)}` : 'https://www.facebook.com/';
+    case 'linkedin': return url ? `https://www.linkedin.com/sharing/share-offsite/?url=${enc(url)}` : 'https://www.linkedin.com/feed/';
+    case 'whatsapp': return `https://wa.me/?text=${enc(textWithLink)}`;
+    case 'telegram': return `https://t.me/share/url?url=${enc(url || '')}&text=${enc(caption)}`;
+    case 'reddit': return url ? `https://www.reddit.com/submit?url=${enc(url)}&title=${enc(title)}` : 'https://www.reddit.com/';
+    default: return null;
+  }
+}
+
 /** Share one trade's P&L: preview card, post to community chat, download for socials. */
 export default function TradeShareModal({ trade, onClose, onToast }) {
   const [channels, setChannels] = useState([]);
   const [channel, setChannel] = useState('general');
   const [posting, setPosting] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  const [sharing, setSharing] = useState(false);
+  const [socialBusy, setSocialBusy] = useState(null);
   const [copied, setCopied] = useState(false);
   const [msg, setMsg] = useState(null); // { kind: 'ok' | 'err', text }
   const closeRef = useRef(null);
+  const linkRef = useRef(null);
+  const linkPromiseRef = useRef(null);
   const caption = useMemo(() => tradeCaption(trade), [trade]);
-  const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   useEffect(() => {
     let alive = true;
@@ -47,6 +99,25 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
     try { closeRef.current?.focus(); } catch { /* ignore */ }
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
+
+  // Public share card (/s/:id) used by the social buttons; created once per modal.
+  const ensureShareLink = useCallback(async () => {
+    if (linkRef.current) return linkRef.current;
+    if (!linkPromiseRef.current) {
+      linkPromiseRef.current = (async () => {
+        const blob = await renderTradeShareBlob(trade);
+        const image = await blobToDataUrl(blob);
+        const res = await api.post('/api/share/trade', { trade, caption, image });
+        const origin = window.location.origin;
+        linkRef.current = { id: res.id, path: res.path, url: `${origin}${res.path}`, imageUrl: `${origin}${res.imagePath}` };
+        return linkRef.current;
+      })().catch((e) => {
+        linkPromiseRef.current = null;
+        throw e;
+      });
+    }
+    return linkPromiseRef.current;
+  }, [trade, caption]);
 
   if (!trade) return null;
   const up = Number(trade.pnl) >= 0;
@@ -73,12 +144,8 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
     setDownloading(true); setMsg(null);
     try {
       const blob = await renderTradeShareBlob(trade);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = shareFileName(trade);
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 4000);
-      const text = 'Share image downloaded — post it to X, Instagram, WhatsApp or Telegram.';
+      triggerDownload(blob, shareFileName(trade));
+      const text = 'Share image downloaded — post it to X, Instagram, Facebook, LinkedIn, WhatsApp or Telegram.';
       setMsg({ kind: 'ok', text });
       onToast?.('Share image downloaded');
     } catch (e) {
@@ -96,21 +163,70 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
     if (ok) setTimeout(() => setCopied(false), 2200);
   }
 
-  async function nativeShare() {
-    if (sharing) return;
-    setSharing(true); setMsg(null);
+  async function shareOn(key) {
+    if (socialBusy) return;
+    const plat = SOCIALS.find((s) => s.key === key);
+    if (!plat) return;
+    setSocialBusy(key); setMsg(null);
+    // Opened synchronously inside the click so the browser does not treat the
+    // post-await navigation as a pop-up.
+    let popup = null;
+    try { popup = window.open('about:blank', '_blank'); } catch { popup = null; }
+    const go = (target) => {
+      if (popup) {
+        try { popup.opener = null; } catch { /* ignore */ }
+        try { popup.location.replace(target); return true; } catch { /* ignore */ }
+      }
+      return !!window.open(target, '_blank', 'noopener,noreferrer');
+    };
     try {
-      const blob = await renderTradeShareBlob(trade);
-      const file = new File([blob], shareFileName(trade), { type: 'image/png' });
-      if (navigator.canShare && !navigator.canShare({ files: [file] })) {
-        await copyText(caption);
-        setMsg({ kind: 'ok', text: 'This browser cannot share files — caption copied, use Download image instead.' });
+      if (key === 'instagram') {
+        const blob = await renderTradeShareBlob(trade);
+        triggerDownload(blob, shareFileName(trade));
+        const copiedOk = await copyText(caption);
+        const opened = go('https://www.instagram.com/');
+        setMsg({
+          kind: 'ok',
+          text: copiedOk
+            ? 'Image downloaded and caption copied — attach and paste them in your Instagram post.'
+            : 'Image downloaded — copy the caption and attach the image in your Instagram post.',
+        });
+        if (!opened) setMsg({ kind: 'ok', text: 'Image downloaded and caption copied — open Instagram and attach them.' });
+        onToast?.('Ready for Instagram — image downloaded');
         return;
       }
-      await navigator.share({ files: [file], title: `Scanr · ${sym} ${up ? 'profit' : 'loss'}`, text: caption });
+
+      let link = null;
+      try { link = await ensureShareLink(); } catch { link = null; }
+      const target = socialTarget(key, caption, link?.url || '');
+      const opened = target ? go(target) : false;
+
+      if (LINK_PREVIEW_SOCIALS.has(key) && !link) {
+        // No public link available: still hand the user the image + caption.
+        try {
+          const blob = await renderTradeShareBlob(trade);
+          triggerDownload(blob, shareFileName(trade));
+        } catch { /* ignore */ }
+        await copyText(caption);
+        setMsg({ kind: 'ok', text: `${plat.label} couldn't load a link preview — caption copied and image downloaded. Attach them in your post.` });
+        return;
+      }
+      if (!opened) {
+        setMsg({ kind: 'err', text: 'Your browser blocked the pop-up. Allow pop-ups for Scanr and try again.' });
+        return;
+      }
+      setMsg({
+        kind: 'ok',
+        text: link
+          ? `Opening ${plat.label} — your P&L card image and caption will preview in the post.`
+          : `Opening ${plat.label} with your caption.`,
+      });
     } catch (e) {
-      if (e?.name !== 'AbortError') setMsg({ kind: 'err', text: e.message || 'Could not open the share sheet.' });
-    } finally { setSharing(false); }
+      try { popup?.close(); } catch { /* ignore */ }
+      setMsg({ kind: 'err', text: e?.message || `Could not share to ${plat.label}.` });
+    } finally {
+      setSocialBusy(null);
+    }
   }
 
   return (
@@ -153,14 +269,25 @@ export default function TradeShareModal({ trade, onClose, onToast }) {
                 <button type="button" className="tsm-btn" onClick={copyCaption}>
                   <i className={`fa-solid ${copied ? 'fa-check' : 'fa-copy'}`} aria-hidden="true" /> {copied ? 'Copied' : 'Copy caption'}
                 </button>
-                {canNativeShare && (
-                  <button type="button" className="tsm-btn ghost" onClick={nativeShare} disabled={sharing} style={{ flexBasis: '100%' }}>
-                    <i className={`fa-solid ${sharing ? 'fa-circle-notch fa-spin' : 'fa-share-nodes'}`} aria-hidden="true" /> {sharing ? 'Opening…' : 'Share via apps…'}
+              </div>
+              <div className="tsm-social-grid" role="group" aria-label="Post on social media">
+                {SOCIALS.map((s) => (
+                  <button
+                    key={s.key}
+                    type="button"
+                    className={`tsm-social-btn ${s.key}`}
+                    data-social={s.key}
+                    onClick={() => shareOn(s.key)}
+                    disabled={!!socialBusy}
+                    aria-label={`Share on ${s.label}`}
+                  >
+                    <i className={socialBusy === s.key ? 'fa-solid fa-circle-notch fa-spin' : s.icon} aria-hidden="true" />
+                    <span>{s.label}</span>
                   </button>
-                )}
+                ))}
               </div>
               <textarea className="tsm-caption" readOnly value={caption} onFocus={(e) => e.target.select()} aria-label="Social media caption" />
-              <p className="tsm-note" style={{ marginTop: 8 }}>The downloaded PNG is 1200×900 — ready for X, Instagram, WhatsApp or Telegram. Caption includes the trade stats and hashtags.</p>
+              <p className="tsm-note" style={{ marginTop: 8 }}>Posts include a public link that previews your 1200×900 P&amp;L card on X, Facebook, LinkedIn, WhatsApp, Telegram and Reddit. Instagram gets the image downloaded and caption copied, ready to attach.</p>
             </div>
 
             {msg && (

@@ -15,6 +15,7 @@ const FOOTER_LINKS = [
   { to: '/', label: 'Home' },
   { to: '/features', label: 'Features' },
   { to: '/pricing', label: 'Pricing' },
+  { to: '/affiliates', label: 'Affiliate Program' },
   { to: '/copilot', label: 'Copilot' },
   { to: '/setup-guide', label: 'Setup Guide' },
   { to: '/terms', label: 'Terms of Service' },
@@ -23,7 +24,7 @@ const FOOTER_LINKS = [
 ];
 // Marketing pages already ported to React. The rest still live on Express, so
 // those links do a real browser navigation until they're migrated too.
-const MIGRATED_ROUTES = new Set(['/', '/terms', '/privacy', '/refund', '/features', '/pricing', '/setup-guide', '/copilot']);
+const MIGRATED_ROUTES = new Set(['/', '/terms', '/privacy', '/refund', '/features', '/pricing', '/setup-guide', '/copilot', '/affiliates']);
 
 function SiteLink({ to, className, children, onClick }) {
   if (MIGRATED_ROUTES.has(to)) {

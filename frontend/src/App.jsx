@@ -34,6 +34,7 @@ const Strategy = lazy(() => import('./pages/Strategy'));
 const IndicatorBuilder = lazy(() => import('./pages/IndicatorBuilder'));
 const EconomicCalendar = lazy(() => import('./pages/EconomicCalendar'));
 const Strategies = lazy(() => import('./pages/Strategies'));
+const BotsHub = lazy(() => import('./pages/BotsHub'));
 const Bots = lazy(() => import('./pages/Bots'));
 const Journal = lazy(() => import('./pages/Journal'));
 const Notifications = lazy(() => import('./pages/Notifications'));
@@ -44,6 +45,8 @@ const CoinDetail = lazy(() => import('./pages/CoinDetail'));
 const Scanner = lazy(() => import('./pages/Scanner'));
 const Referrals = lazy(() => import('./pages/Referrals'));
 const Chat = lazy(() => import('./pages/Chat'));
+const Affiliates = lazy(() => import('./pages/Affiliates'));
+const AffiliateDashboard = lazy(() => import('./pages/AffiliateDashboard'));
 
 function RouteFallback() {
   return (
@@ -116,6 +119,9 @@ export default function App() {
           <Route path="/features" element={<Features />} />
           <Route path="/pricing" element={<Pricing />} />
           <Route path="/setup-guide" element={<SetupGuide />} />
+          <Route path="/affiliates" element={<Affiliates />} />
+          <Route path="/partners" element={<Affiliates />} />
+          <Route path="/affiliate/:token" element={<AffiliateDashboard />} />
           <Route path="/" element={<Home />} />
           <Route
             path="/admin"
@@ -143,6 +149,30 @@ export default function App() {
           />
           <Route
             path="/bots"
+            element={
+              <ProtectedRoute>
+                <BotsHub />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/bots/new"
+            element={
+              <ProtectedRoute>
+                <BotsHub />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/bots/new/:newKind"
+            element={
+              <ProtectedRoute>
+                <BotsHub />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/bots/:kind/:id"
             element={
               <ProtectedRoute>
                 <Bots />

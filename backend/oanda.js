@@ -490,15 +490,17 @@ function formatPrice(value, instrument) {
 async function placeOrder(store, { symbol, side, type = 'MARKET', units, price = null, sl = null, tp = null, instrument = null }) {
     const signed = (Number(side) < 0 || /sell|short/i.test(String(side)) ? -1 : 1) * Math.abs(Number(units) || 0);
     if (!(Math.abs(signed) > 0)) throw new Error('OANDA order units must be greater than zero.');
+    const rawType = String(type).toUpperCase();
+    const orderType = rawType === 'LIMIT' ? 'LIMIT' : rawType === 'STOP' ? 'STOP' : 'MARKET';
     const order = {
-        type: String(type).toUpperCase() === 'LIMIT' ? 'LIMIT' : 'MARKET',
+        type: orderType,
         instrument: symbol,
         units: String(signed),
-        timeInForce: String(type).toUpperCase() === 'LIMIT' ? 'GTC' : 'FOK',
+        timeInForce: orderType === 'MARKET' ? 'FOK' : 'GTC',
         positionFill: 'DEFAULT',
     };
-    if (order.type === 'LIMIT') {
-        if (!(Number(price) > 0)) throw new Error('Limit price is required.');
+    if (orderType === 'LIMIT' || orderType === 'STOP') {
+        if (!(Number(price) > 0)) throw new Error(orderType === 'STOP' ? 'Stop price is required.' : 'Limit price is required.');
         order.price = formatPrice(price, instrument);
     }
     if (Number(sl) > 0) order.stopLossOnFill = { price: formatPrice(sl, instrument), timeInForce: 'GTC' };
@@ -512,7 +514,30 @@ async function placeOrder(store, { symbol, side, type = 'MARKET', units, price =
 
 async function getOrder(store, orderId) {
     const data = await request(store, 'GET', accountPath(store, `/orders/${encodeURIComponent(orderId)}`));
-    return data.order || null;
+    if (data.order) return data.order;
+    const missing = new Error(`Order not found ${orderId}`);
+    missing.status = 404;
+    missing.orderMissing = true;
+    throw missing;
+}
+
+// OANDA stops returning a filled order from GET /orders/{id} shortly after it fills.
+// Look the fill up in recent transactions so bots can still confirm executed price/units.
+async function findOrderFill(store, orderId, { minutes = 30 } = {}) {
+    const to = new Date();
+    const from = new Date(to.getTime() - Math.max(1, Math.min(180, Number(minutes) || 30)) * 60000);
+    const data = await request(store, 'GET', accountPath(store, '/transactions'), {
+        query: { from: iso(from.getTime()), to: iso(to.getTime()), type: 'ORDER_FILL', pageSize: 1000 },
+    });
+    let rows = Array.isArray(data.transactions) ? data.transactions : [];
+    const pages = Array.isArray(data.pages) ? data.pages : [];
+    if (!rows.length && pages.length) {
+        for (const pageUrl of pages.slice(0, 6)) {
+            const page = await request(store, 'GET', '', { rawUrl: pageUrl });
+            if (Array.isArray(page.transactions)) rows = rows.concat(page.transactions);
+        }
+    }
+    return rows.find((t) => t && t.type === 'ORDER_FILL' && String(t.orderID || '') === String(orderId)) || null;
 }
 
 async function cancelOrder(store, orderId) {
@@ -800,6 +825,7 @@ module.exports = {
     getOpenOrders,
     placeOrder,
     getOrder,
+    findOrderFill,
     cancelOrder,
     amendOrder,
     closeTrade,

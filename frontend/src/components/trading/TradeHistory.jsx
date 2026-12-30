@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+﻿import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import { bybitRequest } from '../../utils/bybit';
 import CoinIcon from '../CoinIcon';
@@ -138,7 +138,7 @@ export default function TradeHistory({ exchange, creds, demo = false, demoClass 
                         if (card) onShareTrade(card);
                       }}
                     >
-                      <i className="fa-solid fa-share-nodes" aria-hidden="true" /> Share P&amp;L
+                      <i className="fa-solid fa-share-nodes" aria-hidden="true" /> Share
                     </button>
                   </td>
                 )}

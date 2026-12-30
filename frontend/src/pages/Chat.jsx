@@ -14,7 +14,6 @@ const FALLBACK_REACTIONS = [
   { key: 'rocket', emoji: '🚀', label: 'Rocket' },
   { key: 'clap', emoji: '👏', label: 'Clap' },
 ];
-const PNL_PERIODS = [['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['all', 'All time']];
 const MAX_ATTACH = 4;
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 const CHANNEL_EMOJI = {
@@ -140,7 +139,7 @@ function PnlCard({ pnl }) {
   );
 }
 
-function MessageRow({ m, reactions, reactFor, setReactFor, onToggleReaction, onDelete, delBusy, onOpenThread, onImageClick, inThread = false, hideReplyLink = false }) {
+function MessageRow({ m, reactions, reactFor, setReactFor, onToggleReaction, onDelete, delBusy, onOpenThread, onImageClick, onMediaLoad, inThread = false, hideReplyLink = false }) {
   const images = Array.isArray(m.images) ? m.images : [];
   const active = reactFor === m.id;
   return (
@@ -168,7 +167,7 @@ function MessageRow({ m, reactions, reactFor, setReactFor, onToggleReaction, onD
               <div className={`cht-images n${Math.min(images.length, 4)}`}>
                 {images.map((img, i) => (
                   <button key={img.id || i} type="button" className="cht-img-btn" onClick={() => onImageClick?.(img)} aria-label={`Open image ${img.name || ''}`.trim()}>
-                    <img src={img.url} alt={img.name || 'Attached image'} loading="lazy" />
+                    <img src={img.url} alt={img.name || 'Attached image'} loading="lazy" onLoad={onMediaLoad} />
                   </button>
                 ))}
               </div>
@@ -229,7 +228,7 @@ function MessageRow({ m, reactions, reactFor, setReactFor, onToggleReaction, onD
   );
 }
 
-function Composer({ placeholder, onSend, onError, sending, onOpenPnl, note = '', inputRef, autoFocus = false, compact = false }) {
+function Composer({ placeholder, onSend, onError, sending, note = '', inputRef, autoFocus = false, compact = false }) {
   const [text, setText] = useState('');
   const [items, setItems] = useState([]);
   const fileRef = useRef(null);
@@ -324,11 +323,6 @@ function Composer({ placeholder, onSend, onError, sending, onOpenPnl, note = '',
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) { e.preventDefault(); submit(); } }}
         />
-        {onOpenPnl && (
-          <button type="button" className="cht-compose-tool" onClick={onOpenPnl} title="Share your P&L" aria-label="Share your P&L">
-            <i className="fa-solid fa-chart-line" aria-hidden="true" />
-          </button>
-        )}
         <button type="submit" className="cht-send" disabled={sending || uploading || hasFailed || (!text.trim() && !hasReady)} aria-label="Send message" title="Send">
           <i className={`fa-solid ${sending ? 'fa-circle-notch fa-spin' : 'fa-paper-plane'}`} aria-hidden="true" />
         </button>
@@ -355,12 +349,6 @@ export default function Chat() {
   const [delBusy, setDelBusy] = useState('');
   const [sideOpen, setSideOpen] = useState(false);
   const [socketOn, setSocketOn] = useState(false);
-  const [pnlOpen, setPnlOpen] = useState(false);
-  const [pnlPeriod, setPnlPeriod] = useState('30d');
-  const [pnlPreview, setPnlPreview] = useState(null);
-  const [pnlLoading, setPnlLoading] = useState(false);
-  const [pnlSending, setPnlSending] = useState(false);
-  const [pnlError, setPnlError] = useState('');
   const [thread, setThread] = useState(null); // { rootId, root, replies, loading, error }
   const [threadSending, setThreadSending] = useState(false);
   const [lightbox, setLightbox] = useState(null);
@@ -472,13 +460,25 @@ export default function Chat() {
     return () => clearTimeout(t);
   }, [search]);
 
-  // Keep pinned to the newest message when already at the bottom
+  // Keep pinned to the newest message when already at the bottom. Growing media
+  // (images loading above the fold) must not leave the view stranded on old posts.
+  const pinScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (el && stickRef.current && el.scrollHeight - el.scrollTop - el.clientHeight > 1) el.scrollTop = el.scrollHeight;
+  }, []);
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+    if (!el || !stickRef.current) return undefined;
+    el.scrollTop = el.scrollHeight;
+    const raf = requestAnimationFrame(pinScroll);
+    return () => cancelAnimationFrame(raf);
+  }, [messages, pinScroll]);
 
   // Keep the thread pinned to its newest reply while open
+  const pinThreadScroll = useCallback(() => {
+    const el = threadScrollRef.current;
+    if (el && threadStickRef.current && el.scrollHeight - el.scrollTop - el.clientHeight > 1) el.scrollTop = el.scrollHeight;
+  }, []);
   useEffect(() => {
     const el = threadScrollRef.current;
     if (el && thread && threadStickRef.current) el.scrollTop = el.scrollHeight;
@@ -580,7 +580,6 @@ export default function Chat() {
     appliedSearchRef.current = '';
     setSearchApplied('');
     setError('');
-    setPnlOpen(false);
     setSideOpen(false);
     closeThread();
   }
@@ -714,49 +713,6 @@ export default function Chat() {
     }
   }
 
-  // ---- Share P&L modal ----
-  async function openPnl() {
-    setPnlOpen(true); setPnlError(''); setPnlPreview(null);
-    setPnlLoading(true);
-    try {
-      const d = await api.get(`/api/chat/pnl?period=${encodeURIComponent(pnlPeriod)}`);
-      setPnlPreview(d.pnl);
-    } catch (e) {
-      setPnlError(e.message || 'Could not load your journal P&L.');
-    } finally {
-      setPnlLoading(false);
-    }
-  }
-  async function changePnlPeriod(k) {
-    setPnlPeriod(k); setPnlError(''); setPnlLoading(true);
-    try {
-      const d = await api.get(`/api/chat/pnl?period=${encodeURIComponent(k)}`);
-      setPnlPreview(d.pnl);
-    } catch (e) {
-      setPnlError(e.message || 'Could not load your journal P&L.');
-    } finally {
-      setPnlLoading(false);
-    }
-  }
-  async function sharePnl() {
-    if (pnlSending || !pnlPreview?.closed) return;
-    setPnlSending(true); setPnlError('');
-    try {
-      const view = activeRef.current;
-      const payload = { channel: view.type === 'channel' ? view.id : 'support', kind: 'pnl', period: pnlPeriod };
-      if (view.type === 'thread') payload.userId = view.userId;
-      const res = await api.post('/api/chat/messages', payload);
-      stickRef.current = true;
-      upsertMessage(res.message);
-      setPnlOpen(false);
-      loadMeta();
-    } catch (e) {
-      setPnlError(e.message || 'Could not share your P&L.');
-    } finally {
-      setPnlSending(false);
-    }
-  }
-
   // ---- Derived view info ----
   const channelInfo = active.type === 'channel' ? (meta?.channels || []).find((c) => c.id === active.id) || null : null;
   const threadInfo = active.type === 'thread' ? (meta?.threads || []).find((t) => t.userId === active.userId) || null : null;
@@ -783,7 +739,7 @@ export default function Chat() {
 
   const rowProps = {
     reactions, reactFor, setReactFor, onToggleReaction: toggleReaction, onDelete: askDelete, delBusy,
-    onOpenThread: openThread, onImageClick: (img) => setLightbox(img),
+    onOpenThread: openThread, onImageClick: (img) => setLightbox(img), onMediaLoad: pinScroll,
   };
 
   // Day-grouped timeline
@@ -966,7 +922,6 @@ export default function Chat() {
                 onSend={sendMessage}
                 onError={setError}
                 sending={sending}
-                onOpenPnl={openPnl}
                 note={composeNote}
                 inputRef={taRef}
               />
@@ -989,11 +944,11 @@ export default function Chat() {
                   <div className="cht-tpanel-state"><i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Loading thread…</div>
                 ) : (
                   <>
-                    <MessageRow m={thread.root} {...rowProps} inThread hideReplyLink />
+                    <MessageRow m={thread.root} {...rowProps} onMediaLoad={pinThreadScroll} inThread hideReplyLink />
                     <div className="cht-tpanel-sep"><span>{thread.replies.filter((r) => !r.deletedAt).length} {thread.replies.filter((r) => !r.deletedAt).length === 1 ? 'reply' : 'replies'}</span></div>
                     {thread.replies.length === 0 ? (
                       <div className="cht-tpanel-empty"><i className="fa-regular fa-comment-dots" aria-hidden="true" /><strong>No replies yet</strong><span>Be the first to reply in this thread.</span></div>
-                    ) : thread.replies.map((r) => <MessageRow key={r.id} m={r} {...rowProps} inThread />)}
+                    ) : thread.replies.map((r) => <MessageRow key={r.id} m={r} {...rowProps} onMediaLoad={pinThreadScroll} inThread />)}
                     {thread.error && <div className="cht-tpanel-inline-err" role="alert">{thread.error}</div>}
                   </>
                 )}
@@ -1012,36 +967,6 @@ export default function Chat() {
           )}
         </section>
       </div>
-
-      {pnlOpen && (
-        <div className="cht-modal-bg" onClick={(e) => { if (e.target === e.currentTarget) setPnlOpen(false); }}>
-          <div className="cht-modal" role="dialog" aria-modal="true" aria-label="Share your P&L">
-            <div className="cht-modal-head">
-              <h3><i className="fa-solid fa-chart-line" aria-hidden="true" /> Share your P&amp;L</h3>
-              <button type="button" className="cht-icon-btn" onClick={() => setPnlOpen(false)} aria-label="Close"><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
-            </div>
-            <p className="cht-modal-sub">Posts a P&amp;L card built from the closed trades in your Journal. No trade details or notes are shared.</p>
-            <div className="cht-periods" role="group" aria-label="Period">
-              {PNL_PERIODS.map(([k, l]) => (
-                <button key={k} type="button" className={`cht-period${pnlPeriod === k ? ' active' : ''}`} onClick={() => changePnlPeriod(k)}>{l}</button>
-              ))}
-            </div>
-            {pnlLoading ? (
-              <div className="cht-modal-state"><i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Reading your journal…</div>
-            ) : pnlError ? (
-              <div className="cht-modal-err" role="alert">{pnlError}</div>
-            ) : pnlPreview ? (
-              pnlPreview.closed ? <PnlCard pnl={pnlPreview} /> : <div className="cht-modal-state">No closed journal trades in this period yet.</div>
-            ) : null}
-            <div className="cht-modal-actions">
-              <button type="button" className="cht-btn ghost" onClick={() => setPnlOpen(false)}>Cancel</button>
-              <button type="button" className="cht-btn primary" onClick={sharePnl} disabled={!pnlPreview?.closed || pnlLoading || pnlSending}>
-                {pnlSending ? <><i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Sharing…</> : 'Share to chat'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {lightbox && (
         <div className="cht-lightbox" role="dialog" aria-modal="true" aria-label="Image preview" onClick={() => setLightbox(null)}>

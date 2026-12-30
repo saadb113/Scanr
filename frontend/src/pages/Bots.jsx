@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import CoinIcon from '../components/CoinIcon';
 import BotPerformance from '../components/bots/BotPerformance';
+import DcaGridDetail from '../components/bots/DcaGridDetail';
+import SpotGridDetail from '../components/bots/SpotGridDetail';
 import './Bots.css';
+import './BotDetail.css';
 
 const PKT_OFFSET = 5 * 60 * 60 * 1000;
 
@@ -312,14 +315,49 @@ function logMeta(level) {
   }
 }
 
-export default function Bots() {
-  return <BotsContent />;
+const DETAIL_TABS = [
+  { id: 'overview', label: 'Overview', icon: 'fa-gauge-high' },
+  { id: 'positions', label: 'Positions', icon: 'fa-crosshairs' },
+  { id: 'performance', label: 'Performance', icon: 'fa-chart-line' },
+  { id: 'logs', label: 'Logs', icon: 'fa-list-ul' },
+  { id: 'settings', label: 'Settings', icon: 'fa-sliders' },
+];
+
+// New Altrady-style spot grids (spotGrid: true) get the dedicated detail page;
+// legacy futures/OANDA grids created before the spot engine keep the old view.
+function GridDetailGate({ id }) {
+  const [legacy, setLegacy] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    api.get('/api/grid').then((res) => {
+      const found = (res?.bots || []).find((b) => String(b._id) === String(id));
+      if (alive) setLegacy(!found || found.spotGrid !== true);
+    }).catch(() => { if (alive) setLegacy(true); });
+    return () => { alive = false; };
+  }, [id]);
+  if (legacy === null) return <div className="page-shell bd-page"><div className="bd-loading"><i className="fa-solid fa-circle-notch fa-spin" /> Loading grid bot…</div></div>;
+  return legacy ? <DcaGridDetail kind="grid" id={id} /> : <SpotGridDetail id={id} />;
 }
 
-function BotsContent() {
+export default function Bots() {
+  const params = useParams();
+  const kind = String(params.kind || '').toLowerCase();
+  if (kind === 'grid') return <GridDetailGate id={String(params.id || '')} />;
+  if (kind === 'dca') return <DcaGridDetail kind="dca" id={String(params.id || '')} />;
+  return <StrategyBotPage />;
+}
+
+function StrategyBotPage() {
   const navigate = useNavigate();
   const { activeMode, setActiveMode } = useAuth();
   const isForex = activeMode === 'forex';
+  // /bots/strategy/:id  -> one strategy bot's details
+  // /bots/new/strategy  -> the deploy modal, returning to the hub when closed
+  const params = useParams();
+  const newFlowKind = String(params.newKind || '').toLowerCase();
+  const isNewFlow = Boolean(newFlowKind);
+  const routeKind = isNewFlow ? '' : 'strategy';
+  const routeId = isNewFlow ? '' : String(params.id || '');
   
   const [strategies, setStrategies] = useState([]);
   const [status, setStatus] = useState({ running: false });
@@ -344,6 +382,7 @@ function BotsContent() {
   const [now, setNow] = useState(() => Date.now());
 
   const [deployOpen, setDeployOpen] = useState(false);
+  const [detailTab, setDetailTab] = useState('overview');
   const [deployId, setDeployId] = useState(null);
   const [deployAccountId, setDeployAccountId] = useState('');
   const [deployCoins, setDeployCoins] = useState('');
@@ -362,6 +401,9 @@ function BotsContent() {
   const coinInputRef = useRef(null);
   const [confirm, setConfirm] = useState(null);
   const [confirmError, setConfirmError] = useState('');
+  const [deleteBotOpen, setDeleteBotOpen] = useState(false);
+  const [deleteBotBusy, setDeleteBotBusy] = useState(false);
+  const [deleteBotError, setDeleteBotError] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -428,9 +470,11 @@ function BotsContent() {
 
   const loadLogs = useCallback(async () => {
     try {
-      // Logs belong to the mode of the strategy that produced them, so one
-      // market mode never shows the other mode's bot activity.
-      const data = await api.get(`/api/strategy/bot/logs?limit=2000&assetClass=${isForex ? 'forex' : 'crypto'}`);
+      // This bot's details only: fetch just the events of the strategy on screen.
+      const scope = routeId
+        ? `strategyId=${encodeURIComponent(routeId)}`
+        : `assetClass=${isForex ? 'forex' : 'crypto'}`;
+      const data = await api.get(`/api/strategy/bot/logs?limit=2000&${scope}`);
       const list = data?.logs || [];
       setLogs(list);
       setKeyLogs(list.filter((log) => ['trade', 'signal', 'warn', 'error'].includes(log.level)));
@@ -439,7 +483,7 @@ function BotsContent() {
     } finally {
       setLogsLoading(false);
     }
-  }, [isForex]);
+  }, [isForex, routeId]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([loadCore(), loadLogs()]);
@@ -521,18 +565,69 @@ function BotsContent() {
   const paused = running && Boolean(status?.paused);
   const accounts = useMemo(() => buildAccounts(bybitStore, binanceStore, oandaStore, demoStore)
     .filter((account) => account.exchange === (isForex ? 'oanda' : 'binance') || account.exchange === 'demo'), [bybitStore, binanceStore, oandaStore, demoStore, isForex]);
-  const hasOpenTrades = trades.some((trade) => trade.status === 'open');
+  // Everything on this page is scoped to the one strategy bot in the route.
+  const botTrades = useMemo(
+    () => trades.filter((trade) => String(trade.strategyId) === String(routeId)),
+    [trades, routeId],
+  );
+  const hasOpenTrades = botTrades.some((trade) => trade.status === 'open');
+  const bot = useMemo(
+    () => strategies.find((s) => String(s._id) === String(routeId)) || null,
+    [strategies, routeId],
+  );
+  const botMeta = useMemo(() => (bot ? strategyMeta(bot) : null), [bot]);
+  const botExecution = useMemo(
+    () => executionInfo(bot, accounts, bybitStore),
+    [bot, accounts, bybitStore],
+  );
+  const botIsLive = Boolean(running && bot && String(runningStrategy?._id) === String(bot._id));
+  const botPaused = botIsLive && Boolean(paused);
+  const botStatusKey = !botIsLive ? 'stopped' : botPaused ? 'paused' : 'running';
+  const botStatusLabel = botPaused ? 'Paused' : botIsLive ? 'Running' : 'Stopped';
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, []);
+
+  useEffect(() => {
+    setDetailTab('overview');
+  }, [routeId]);
+
+  // /bots/new/strategy opens the deploy modal once strategies + accounts are loaded.
+  const routeHandledRef = useRef('');
+  useEffect(() => {
+    if (coreLoading || !isNewFlow) return;
+    if (routeHandledRef.current === newFlowKind) return;
+    routeHandledRef.current = newFlowKind;
+    openDeploy();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [coreLoading, isNewFlow, newFlowKind]);
+
+  // Closing the deploy modal opened from /bots/new/strategy returns to the hub.
+  const newFlowOpenedRef = useRef(false);
+  useEffect(() => {
+    if (!isNewFlow) return undefined;
+    if (deployOpen) {
+      newFlowOpenedRef.current = true;
+      return undefined;
+    }
+    if (!newFlowOpenedRef.current) return undefined;
+    const timer = window.setTimeout(() => navigate('/bots', { replace: true }), 80);
+    return () => window.clearTimeout(timer);
+  }, [isNewFlow, deployOpen, navigate]);
 
   useEffect(() => {
     if (!engineRunning && !hasOpenTrades) return undefined;
     let cancelled = false;
-    const logMode = isForex ? 'forex' : 'crypto';
+    const logScope = routeId
+      ? `strategyId=${encodeURIComponent(routeId)}`
+      : `assetClass=${isForex ? 'forex' : 'crypto'}`;
     const timer = window.setInterval(async () => {
       try {
         const [statusData, tradeData, logData] = await Promise.all([
           api.get('/api/strategy/bot/status'),
           api.get('/api/strategy/bot/trades'),
-          api.get(`/api/strategy/bot/logs?limit=2000&assetClass=${logMode}`),
+          api.get(`/api/strategy/bot/logs?limit=2000&${logScope}`),
         ]);
         if (cancelled) return;
         setStatus(statusData || { running: false });
@@ -548,7 +643,7 @@ function BotsContent() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [engineRunning, hasOpenTrades, isForex]);
+  }, [engineRunning, hasOpenTrades, isForex, routeId]);
 
   useEffect(() => {
     const locked = deployOpen || Boolean(confirm) || historyOpen || logHistoryOpen;
@@ -596,10 +691,10 @@ function BotsContent() {
   const dayStart = pktDayStart(now);
 
   const openTrades = useMemo(
-    () => trades
+    () => botTrades
       .filter((trade) => trade.status === 'open')
       .sort((a, b) => new Date(b.openedAt || 0) - new Date(a.openedAt || 0)),
-    [trades],
+    [botTrades],
   );
 
   const openSymbolsKey = openTrades.map((trade) => String(trade.symbol).toUpperCase()).join(',');
@@ -652,10 +747,10 @@ function BotsContent() {
   }, [openSymbolsKey, openStrategyId]);
 
   const closedTrades = useMemo(
-    () => trades
+    () => botTrades
       .filter((trade) => trade.status !== 'open')
       .sort((a, b) => new Date(b.closedAt || 0) - new Date(a.closedAt || 0)),
-    [trades],
+    [botTrades],
   );
 
   const strategyName = useCallback((id) => (
@@ -668,17 +763,9 @@ function BotsContent() {
   );
 
   const historyStrategyOptions = useMemo(() => {
-    const list = strategies.map((s) => ({ id: String(s._id), name: s.name || 'Untitled Strategy' }));
-    const known = new Set(list.map((s) => s.id));
-    for (const trade of closedTrades) {
-      const id = String(trade.strategyId || '');
-      if (id && !known.has(id)) {
-        known.add(id);
-        list.push({ id, name: strategyName(id) });
-      }
-    }
-    return list.sort((a, b) => a.name.localeCompare(b.name));
-  }, [strategies, closedTrades, strategyName]);
+    const list = bot ? [{ id: String(bot._id), name: bot.name || 'Untitled Strategy' }] : [];
+    return list;
+  }, [bot]);
 
   const historyTrades = useMemo(() => {
     const query = historyQuery.trim().toLowerCase();
@@ -756,8 +843,8 @@ function BotsContent() {
   }, [historyPage, historyPageCount]);
 
   const tradesToday = useMemo(
-    () => trades.filter((trade) => new Date(trade.openedAt || 0).getTime() >= dayStart).length,
-    [trades, dayStart],
+    () => botTrades.filter((trade) => new Date(trade.openedAt || 0).getTime() >= dayStart).length,
+    [botTrades, dayStart],
   );
 
   const closedToday = useMemo(
@@ -776,28 +863,38 @@ function BotsContent() {
     return Math.round((wins / closedToday.length) * 100);
   }, [closedToday]);
 
-  // The live-bot card is about the running strategy, not every strategy on the
-  // account. The overview strip above stays account-wide.
-  const activeStrategyKey = String(activeId || runningStrategy?._id || '');
-  const activeTradesToday = useMemo(
-    () => (activeStrategyKey
-      ? trades.filter((trade) => (
-        String(trade.strategyId) === activeStrategyKey
-        && new Date(trade.openedAt || 0).getTime() >= dayStart
-      )).length
-      : 0),
-    [trades, activeStrategyKey, dayStart],
+  // Single-bot view: today's counters and drawdown follow this bot only.
+  const activeStrategyKey = String(routeId || '');
+  const activeTradesToday = tradesToday;
+  const activeClosedToday = closedToday;
+  const activePnl = closedTodayPnl;
+
+  // Max peak-to-trough drawdown of this bot's closed-trade P&L (oldest first).
+  const botDrawdown = useMemo(() => {
+    const closedAsc = [...closedTrades].sort((a, b) => (
+      new Date(a.closedAt || a.openedAt || 0) - new Date(b.closedAt || b.openedAt || 0)
+    ));
+    let runningPnl = 0;
+    let peak = 0;
+    let maxDd = 0;
+    for (const trade of closedAsc) {
+      runningPnl += Number(trade.pnl) || 0;
+      peak = Math.max(peak, runningPnl);
+      maxDd = Math.max(maxDd, peak - runningPnl);
+    }
+    return { max: maxDd, current: peak - runningPnl };
+  }, [closedTrades]);
+
+  // All-time realized P&L of this bot (sum of its closed trades).
+  const totalPnl = useMemo(
+    () => closedTrades.reduce((sum, trade) => sum + (Number(trade.pnl) || 0), 0),
+    [closedTrades],
   );
-  const activeClosedToday = useMemo(
-    () => (activeStrategyKey
-      ? closedToday.filter((trade) => String(trade.strategyId) === activeStrategyKey)
-      : []),
-    [closedToday, activeStrategyKey],
+  const totalWins = useMemo(
+    () => closedTrades.filter((trade) => (Number(trade.pnl) || 0) > 0).length,
+    [closedTrades],
   );
-  const activePnl = useMemo(
-    () => activeClosedToday.reduce((sum, trade) => sum + (Number(trade.pnl) || 0), 0),
-    [activeClosedToday],
-  );
+  const totalWinRate = closedTrades.length ? Math.round((totalWins / closedTrades.length) * 100) : null;
 
   const filteredLogs = useMemo(() => {
     const list = logFilter === 'all' ? logs : keyLogs;
@@ -999,11 +1096,11 @@ function BotsContent() {
 
   const confirmExchange = isForex ? 'OANDA' : 'Binance';
   const confirmLogCount = confirm?.ids?.length || 0;
-  const maxToday = runningMeta?.maxTrades || 3;
+  const maxToday = botMeta?.maxTrades || 3;
   const tradeMeter = Math.min(100, Math.round((activeTradesToday / Math.max(1, maxToday)) * 100));
   const drawdownLabel = [
-    runningMeta?.drawdown ? `$${runningMeta.drawdown} daily DD` : 'No daily DD',
-    runningMeta?.maxDrawdown ? `$${runningMeta.maxDrawdown} max DD` : null,
+    botMeta?.drawdown ? `$${botMeta.drawdown} daily DD` : 'No daily DD',
+    botMeta?.maxDrawdown ? `$${botMeta.maxDrawdown} max DD` : null,
   ].filter(Boolean).join(' · ');
   const lastScanLabel = status?.status === 'scanning'
     ? 'Scanning now'
@@ -1212,6 +1309,46 @@ function BotsContent() {
     }
   }
 
+  function openDeleteBotConfirm() {
+    setDeleteBotError('');
+    setDeleteBotOpen(true);
+  }
+
+  async function confirmDeleteBot() {
+    if (deleteBotBusy || !bot) return;
+    setDeleteBotBusy(true);
+    setDeleteBotError('');
+    try {
+      if (botIsLive) {
+        const stopResult = await api.post(`/api/strategy/${bot._id}/stop`);
+        if (stopResult && stopResult.ok === false) throw new Error(stopResult.error || 'Could not stop the bot');
+      }
+      const result = await api.del(`/api/strategy/${bot._id}`);
+      if (result && result.ok === false) throw new Error(result.error || 'Could not delete the bot');
+      setDeleteBotOpen(false);
+      navigate('/bots', { replace: true });
+    } catch (error) {
+      setDeleteBotError(error.message || 'Could not delete the bot');
+      setDeleteBotBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!deleteBotOpen) return undefined;
+    document.body.classList.add('modal-open');
+    function onKey(event) {
+      if (event.key === 'Escape' && !deleteBotBusy) {
+        setDeleteBotOpen(false);
+        setDeleteBotError('');
+      }
+    }
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.body.classList.remove('modal-open');
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [deleteBotOpen, deleteBotBusy]);
+
   async function togglePause() {
     if (actionBusy || !running) return;
     setActionBusy(true);
@@ -1251,7 +1388,7 @@ function BotsContent() {
     setActionBusy(true);
     setConfirmError('');
     try {
-      const result = await api.del(`/api/strategy/bot/logs?assetClass=${isForex ? 'forex' : 'crypto'}`);
+      const result = await api.del(`/api/strategy/bot/logs?strategyId=${encodeURIComponent(routeId)}`);
       if (result && result.ok === false) throw new Error(result.error || 'Could not clear logs');
       const deleted = Number(result?.deleted) || 0;
       setLogs([]);
@@ -1273,7 +1410,7 @@ function BotsContent() {
     setActionBusy(true);
     setConfirmError('');
     try {
-      const result = await api.del(`/api/strategy/bot/logs?assetClass=${isForex ? 'forex' : 'crypto'}`, { ids });
+      const result = await api.del(`/api/strategy/bot/logs?strategyId=${encodeURIComponent(routeId)}`, { ids });
       if (result && result.ok === false) throw new Error(result.error || 'Could not delete logs');
       const deleted = Number(result?.deleted) || 0;
       const deletedSet = new Set(ids);
@@ -1289,546 +1426,699 @@ function BotsContent() {
     }
   }
 
+  const detailTabIndex = DETAIL_TABS.findIndex((tab) => tab.id === detailTab);
+  function onDetailTabKeyDown(event) {
+    const keys = ['ArrowRight', 'ArrowLeft', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    let next = detailTabIndex < 0 ? 0 : detailTabIndex;
+    if (event.key === 'ArrowRight') next = (next + 1) % DETAIL_TABS.length;
+    else if (event.key === 'ArrowLeft') next = (next - 1 + DETAIL_TABS.length) % DETAIL_TABS.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = DETAIL_TABS.length - 1;
+    setDetailTab(DETAIL_TABS[next].id);
+    const bar = event.currentTarget.parentElement;
+    window.requestAnimationFrame(() => bar?.querySelectorAll('[role="tab"]')[next]?.focus());
+  }
+
+  const botName = bot?.name || 'Untitled strategy';
+  const crumbLabel = isNewFlow ? 'New strategy bot' : botName;
+  const botPairs = pairLabel(bot?.coins);
+  const botTimeframe = botMeta?.timeframe || '5M';
+  const botEntryDirection = botMeta?.direction && botMeta.direction !== 'Rules' ? botMeta.direction : 'Rule-based';
+  const botDailyDd = Number(bot?.dailyDrawdownLimit) || 0;
+  const botMaxDd = Number(bot?.maxDrawdownLimit) || 0;
+  const botOpenMeta = openTrades.length
+    ? `${openTrades[0]?.side && /sell|short/i.test(String(openTrades[0].side)) ? 'Short' : 'Long'} entries · ${openTrades[0]?.leverage || botMeta?.leverage || 1}×`
+    : 'No open positions';
+  const scanningLine = botPaused
+    ? 'Paused — new scans are on hold. Open positions keep their exchange SL/TP.'
+    : `Scanning ${pairLabel(bot?.coins)} on ${botTimeframe}`;
+
   return (
-    <div className="page-shell page-shell-wide bots-page">
-      <div className="page-head bots-head">
-        <div>
-          <div className="eyebrow"><i className="fa-solid fa-robot" />Automation</div>
-          <h1 className="page-title">Bots that never <em>sleep.</em></h1>
-          <div className="page-sub">
-            <span className={`bots-engine${running ? ' is-on' : ''}`}><i />{running ? (paused ? 'Engine paused' : 'Engine online') : 'Engine idle'}</span>
-            <span className="dot" />
-            <span>{running ? (paused ? 'Bot paused — new scans are on hold' : 'Scanning the market 24/7') : 'Deploy a saved strategy to start scanning'}</span>
+    <div className="page-shell page-shell-wide bots-page bot-detail">
+      <nav className="bots-crumb" aria-label="Breadcrumb">
+        <button type="button" className="bots-back" onClick={() => navigate('/bots')}>
+          <i className="fa-solid fa-arrow-left" /> All bots
+        </button>
+        <span className="bots-crumb-sep" aria-hidden="true">/</span>
+        <span className="bots-crumb-now" aria-current="page">{crumbLabel}</span>
+      </nav>
+
+      {isNewFlow ? (
+        <div className="bd-loading" role="status">
+          <i className="fa-solid fa-circle-notch bd-spin" />
+          Preparing deployment…
+        </div>
+      ) : coreLoading ? (
+        <div className="bd-loading" role="status">
+          <i className="fa-solid fa-circle-notch bd-spin" />
+          Loading bot details…
+        </div>
+      ) : !bot ? (
+        <div className="bd-empty">
+          <i className="fa-solid fa-robot" />
+          <strong>Bot not found</strong>
+          <p>This bot may have been deleted, or it belongs to your other market mode. Switch market mode from the header and open it again.</p>
+          <div className="bd-empty-actions">
+            <button type="button" className="btn btn-primary" onClick={() => navigate('/bots')}>
+              <i className="fa-solid fa-arrow-left" /> Back to all bots
+            </button>
           </div>
         </div>
-        <div className="page-actions">
-          <button className="btn" type="button" onClick={() => navigate('/strategies')}>
-            <i className="fa-solid fa-layer-group" />Strategies
-          </button>
-          <button className="btn btn-primary" type="button" onClick={() => openDeploy()}>
-            <i className="fa-solid fa-bolt" />Deploy a bot
-          </button>
-        </div>
-      </div>
-
-      {loadError && (
-        <div className="bots-banner">
-          <i className="fa-solid fa-triangle-exclamation" />
-          <span>{loadError}</span>
-          <button type="button" onClick={refreshAll}>Retry</button>
-        </div>
-      )}
-
-      {otherModeRunning && (
-        <div className="bots-banner bots-banner-mode" role="status">
-          <i className="fa-solid fa-circle-info" />
-          <span>
-            A {isForex ? 'crypto' : 'forex'} bot is running in your other market mode. Scanr runs one
-            bot at a time per account, so manage it from {isForex ? 'Crypto' : 'Forex'} mode.
-          </span>
-          <button
-            type="button"
-            onClick={() => { setActiveMode(isForex ? 'crypto' : 'forex').catch(() => {}); }}
-          >
-            Switch to {isForex ? 'Crypto' : 'Forex'}
-          </button>
-        </div>
-      )}
-
-      <section className="bots-metrics" aria-label="Bot overview">
-        <div className="bots-metric">
-          <span className="bots-metric-label">Active bots</span>
-          <strong className="bots-metric-value">{running ? 1 : 0}<small> / 1 slot</small></strong>
-          <span className="bots-metric-meta">
-            <i className={`bots-dot${running ? ' is-on' : ''}`} />
-            {running ? 'Running 24/7' : 'No bot running'}
-          </span>
-        </div>
-        <div className="bots-metric">
-          <span className="bots-metric-label">Strategies</span>
-          <strong className="bots-metric-value">{strategies.length}<small> saved</small></strong>
-          <span className="bots-metric-meta">
-            <i className="fa-solid fa-layer-group" />
-            {running ? '1 armed' : strategies.length ? 'Ready to deploy' : 'None created yet'}
-          </span>
-        </div>
-        <div className="bots-metric">
-          <span className="bots-metric-label">Trades today</span>
-          <strong className="bots-metric-value">{tradesToday}</strong>
-          <span className="bots-metric-meta">
-            <i className="fa-solid fa-chart-line" />
-            {openTrades.length} open position{openTrades.length === 1 ? '' : 's'}
-          </span>
-        </div>
-        <div className="bots-metric">
-          <span className="bots-metric-label">Today&apos;s P&amp;L</span>
-          <strong className={`bots-metric-value ${pnlClass(closedTodayPnl)}`}>{fmtSignedMoney(closedTodayPnl)}</strong>
-          <span className="bots-metric-meta">
-            <i className="fa-solid fa-circle-check" />
-            {winRate == null ? 'No closed trades yet' : `${winRate}% win rate`}
-          </span>
-        </div>
-      </section>
-
-      <div className="bots-grid">
-        <div className="bots-main">
-          {coreLoading ? (
-            <section className="bots-runtime bots-runtime-loading">
-              <span className="bots-loading"><i className="fa-solid fa-circle-notch bots-spin" /> Loading bot runtime…</span>
-            </section>
-          ) : (
-            <section className={`bots-runtime${running ? (paused ? ' is-paused' : ' is-live') : ' is-idle'}`}>
-              <div className="bots-runtime-top">
-                <div className="bots-runtime-id">
-                  <span className={`bots-runtime-icon${running ? (paused ? ' is-paused' : ' is-live') : ''}`}>
-                    <i className={`fa-solid ${paused ? 'fa-pause' : 'fa-robot'}`} />
-                  </span>
-                  <div className="bots-runtime-copy">
-                    <span className="bots-runtime-kicker">
-                      {paused ? 'Paused bot' : running ? 'Live bot' : 'Bot runtime'}
-                      {running && !paused && <i className="bots-live-dot" />}
-                    </span>
-                    <h2>{runningStrategy?.name || (running ? 'Bot running' : 'No bot deployed yet')}</h2>
-                    <p>
-                      {running && runningStrategy
-                        ? `${pairLabel(runningStrategy.coins)} · ${runningMeta?.timeframe} · ${execution.label}`
-                        : 'Choose a saved strategy and Scanr will monitor the market around the clock.'}
-                    </p>
-                  </div>
-                </div>
-                <span className={`bots-state${running ? (paused ? ' is-paused' : ' is-live') : ' is-idle'}`}>
-                  <i />{paused ? 'Paused' : running ? 'Running' : 'Idle'}
+      ) : (
+        <>
+          <header className="bd-head">
+            <div className="bd-head-id">
+              <span className="bd-avatar"><i className="fa-solid fa-robot" /></span>
+              <div className="bd-head-copy">
+                <span className="bd-kicker">
+                  Strategy bot
+                  <i className="bd-kicker-dot" aria-hidden="true" />
+                  <span className={`bd-state is-${botStatusKey}`}><i />{botStatusLabel}</span>
                 </span>
-              </div>
-
-              {running ? (
-                <>
-                  <div className={`bots-scan${paused ? ' is-paused' : ''}`}>
-                    <i className={`fa-solid ${paused ? 'fa-pause' : 'fa-satellite-dish'}`} />
-                    <span className="bots-scan-main">
-                      {paused
-                        ? <>Paused — new scans are on hold. Open positions keep their exchange SL/TP.</>
-                        : <>Scanning <strong>{pairLabel(runningStrategy?.coins)}</strong> on {runningMeta?.timeframe || '5m'}</>}
-                    </span>
-                    <span className="bots-scan-time">{lastScanLabel}</span>
-                  </div>
-
-                  <div className="bots-run-stats">
-                    <div className="bots-run-stat">
-                      <span>Last scan</span>
-                      <strong>{timeAgo(status?.lastScan, now)}</strong>
-                      <small>Every {formatScanInterval(runningMeta?.scanSeconds || 30)}</small>
-                    </div>
-                    <div className="bots-run-stat">
-                      <span>Trades today</span>
-                      <strong>{activeTradesToday}<em> / {maxToday}</em></strong>
-                      <div className="bots-meter" aria-hidden="true">
-                        <span style={{ width: `${tradeMeter}%` }} />
-                      </div>
-                    </div>
-                    <div className="bots-run-stat">
-                      <span>Open positions</span>
-                      <strong>{openTrades.length}</strong>
-                      <small>
-                        {runningMeta?.entry
-                          ? `${openTrades.length && openTrades[0]?.side ? (openTrades[0].side === 'SHORT' ? 'Short' : 'Long') : runningMeta.direction} entries · ${runningMeta.leverage || 1}×`
-                          : 'No entry action'}
-                      </small>
-                    </div>
-                    <div className="bots-run-stat">
-                      <span>Today&apos;s P&amp;L</span>
-                      <strong className={pnlClass(activePnl)}>{fmtSignedMoney(activePnl)}</strong>
-                      <small>{activeClosedToday.length} closed trade{activeClosedToday.length === 1 ? '' : 's'} today</small>
-                    </div>
-                  </div>
-
-                  <div className="bots-runtime-foot">
-                    <div className="bots-guard">
-                      <i className={`fa-solid ${execution.connected ? 'fa-shield-halved' : 'fa-plug'}`} />
-                      <span>{execution.connected ? execution.label : 'Alert-only mode'}</span>
-                      <span className="dot" />
-                      <span>Max {maxToday}/day</span>
-                      <span className="dot" />
-                      <span>Max {runningMeta?.maxConcurrent || 1} pos</span>
-                      <span className="dot" />
-                      <span>{drawdownLabel}</span>
-                      {!execution.connected && (
-                        <button
-                          type="button"
-                          className="bots-guard-link"
-                          onClick={() => (accounts.length ? openDeploy(runningStrategy?._id) : navigate('/settings'))}
-                        >
-                          {accounts.length ? 'Change account' : 'Connect keys'}
-                        </button>
-                      )}
-                    </div>
-                    <div className="bots-runtime-actions">
-                      <button
-                        type="button"
-                        className={`bots-btn${paused ? ' is-resume' : ''}`}
-                        onClick={togglePause}
-                        disabled={actionBusy}
-                        title={paused ? 'Resume scanning for new setups' : 'Pause new scans; open positions keep their exchange SL/TP'}
-                      >
-                        <i className={`fa-solid ${paused ? 'fa-play' : 'fa-pause'}`} />{paused ? 'Resume' : 'Pause'}
-                      </button>
-                      <button
-                        type="button"
-                        className="bots-btn"
-                        onClick={() => openDeploy(runningStrategy?._id)}
-                        disabled={!runningStrategy}
-                      >
-                        <i className="fa-solid fa-sliders" />Settings
-                      </button>
-                      <button
-                        type="button"
-                        className="bots-btn"
-                        onClick={() => runningStrategy && navigate(`/strategy?load=${runningStrategy._id}`)}
-                        disabled={!runningStrategy}
-                      >
-                        <i className="fa-solid fa-pen" />Edit rules
-                      </button>
-                      <button type="button" className="bots-btn danger" onClick={openStopConfirm}>
-                        <i className="fa-solid fa-stop" />Stop bot
-                      </button>
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <div className="bots-idle">
-                  <div className="bots-pipeline" aria-label="How a bot runs">
-                    <button type="button" className="bots-pipeline-step" onClick={() => navigate('/strategies')} title="Choose a saved strategy">
-                      <span><i className="fa-solid fa-layer-group" /></span>
-                      <strong>Strategy</strong>
-                      <small>Your saved rules</small>
-                    </button>
-                    <i className="fa-solid fa-chevron-right bots-pipeline-arrow" />
-                    <button type="button" className="bots-pipeline-step" onClick={() => openDeploy()} title="Deploy a bot to start monitoring">
-                      <span><i className="fa-solid fa-satellite-dish" /></span>
-                      <strong>Monitor</strong>
-                      <small>24/7 candle scans</small>
-                    </button>
-                    <i className="fa-solid fa-chevron-right bots-pipeline-arrow" />
-                    <button type="button" className="bots-pipeline-step" onClick={() => openDeploy()} title="Review orders and guardrails while deploying">
-                      <span><i className="fa-solid fa-bolt" /></span>
-                      <strong>Execute</strong>
-                      <small>Orders + guardrails</small>
-                    </button>
-                  </div>
-                  <p className="bots-pipeline-hint">Pick any step to set up your bot.</p>
-                  <div className="bots-idle-actions">
-                    <button type="button" className="btn btn-primary" onClick={() => openDeploy()}>
-                      <i className="fa-solid fa-play" />Deploy a strategy
-                    </button>
-                    <button type="button" className="btn" onClick={() => navigate('/copilot')}>
-                      <i className="fa-solid fa-wand-magic-sparkles" />Build with Copilot
-                    </button>
-                  </div>
-                </div>
-              )}
-            </section>
-          )}
-
-          <BotPerformance
-            trades={trades}
-            strategies={strategies}
-            onViewAll={openHistory}
-          />
-        </div>
-
-        <aside className="bots-side">
-          <section className="bots-panel bots-positions">
-            <div className="bots-panel-head">
-              <div>
-                <h3>Positions</h3>
-                <p>{running ? `Bot trades on ${execution.exchange}` : 'No bot is running'}</p>
-              </div>
-              <div className="bots-tabs" role="tablist" aria-label="Bot positions">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tradeTab === 'open'}
-                  className={tradeTab === 'open' ? 'active' : ''}
-                  onClick={() => setTradeTab('open')}
-                >
-                  Open <span>{openTrades.length}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tradeTab === 'closed'}
-                  className={tradeTab === 'closed' ? 'active' : ''}
-                  onClick={() => setTradeTab('closed')}
-                >
-                  Closed <span>{closedTrades.length}</span>
-                </button>
+                <h1>{botName}</h1>
+                <p>
+                  {botPairs} · {botTimeframe} · <strong>{botExecution.label}</strong>
+                </p>
               </div>
             </div>
+            <div className="bd-actions">
+              <button type="button" className="btn bd-btn" onClick={() => setDetailTab('settings')}>
+                <i className="fa-solid fa-sliders" /> Settings
+              </button>
+              {botIsLive ? (
+                <button
+                  type="button"
+                  className="btn bd-btn bd-btn-stop"
+                  onClick={openStopConfirm}
+                  disabled={actionBusy}
+                >
+                  <i className="fa-solid fa-stop" /> Stop bot
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary bd-btn"
+                  onClick={() => openDeploy(bot._id)}
+                  disabled={actionBusy}
+                >
+                  <i className="fa-solid fa-play" /> Start bot
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn bd-btn bd-btn-delete"
+                onClick={openDeleteBotConfirm}
+                disabled={actionBusy}
+              >
+                <i className="fa-solid fa-trash" /> Delete bot
+              </button>
+            </div>
+          </header>
 
-            {tradeTab === 'open' ? (
-              openTrades.length ? (
-                <div className="bots-trades">
-                  {openTrades.map((trade) => {
-                    const isShort = /sell|short/i.test(String(trade.side || ''));
-                    const live = liveBySymbol.get(String(trade.symbol).toUpperCase());
-                    return (
-                      <article key={trade._id} className="bots-trade">
-                        <div className="bots-trade-top">
-                          <strong>{trade.symbol}</strong>
-                          <span className={`bots-trade-side ${isShort ? 'short' : 'long'}`}>{isShort ? 'Short' : 'Long'}</span>
-                          <span className="bots-trade-lev">{live?.leverage || Number(trade.leverage) || 1}×</span>
-                          <div className="bots-trade-pnl-box">
-                            {live ? (
-                              <>
-                                <strong className={pnlClass(live.unrealisedPnl)}>
-                                  {fmtSignedMoney(live.unrealisedPnl)}
-                                </strong>
-                                {Number.isFinite(live.roePct) && (
-                                  <small className={pnlClass(live.unrealisedPnl)}>
-                                    {live.roePct >= 0 ? '+' : ''}{live.roePct.toFixed(2)}% ROE
-                                  </small>
+          <div className="bd-tabs" role="tablist" aria-label="Bot sections">
+            {DETAIL_TABS.map((tab) => {
+              const selected = detailTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  id={`bd-tab-${tab.id}`}
+                  aria-selected={selected}
+                  aria-controls={`bd-panel-${tab.id}`}
+                  tabIndex={selected ? 0 : -1}
+                  className={`bd-tab${selected ? ' active' : ''}`}
+                  onClick={() => setDetailTab(tab.id)}
+                  onKeyDown={onDetailTabKeyDown}
+                >
+                  <i className={`fa-solid ${tab.icon}`} aria-hidden="true" />
+                  {tab.label}
+                  {tab.id === 'positions' && openTrades.length > 0 && (
+                    <span className="bd-tab-count">{openTrades.length}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {detailTab === 'overview' && (
+            <div className="bd-tabpanel" id="bd-panel-overview" role="tabpanel" aria-labelledby="bd-tab-overview">
+              <section className="bots-metrics" aria-label="Bot overview">
+                <div className="bots-metric">
+                  <span className="bots-metric-label">Open positions</span>
+                  <strong className="bots-metric-value">{openTrades.length}</strong>
+                  <span className="bots-metric-meta">
+                    <i className="fa-solid fa-crosshairs" />
+                    {botOpenMeta}
+                  </span>
+                </div>
+                <div className="bots-metric">
+                  <span className="bots-metric-label">Drawdown</span>
+                  <strong className={`bots-metric-value${botDrawdown.max > 0 ? ' neg' : ''}`}>
+                    {botDrawdown.max > 0 ? fmtSignedMoney(-botDrawdown.max) : '$0.00'}
+                  </strong>
+                  <span className="bots-metric-meta">
+                    <i className="fa-solid fa-arrow-trend-down" />
+                    {botDrawdown.max > 0
+                      ? `Max drawdown${botDrawdown.current > 0 ? ` · now −$${botDrawdown.current.toFixed(2)} from peak` : ' · recovered'}`
+                      : 'No drawdown on closed trades'}
+                  </span>
+                </div>
+                <div className="bots-metric">
+                  <span className="bots-metric-label">Trades today</span>
+                  <strong className="bots-metric-value">{tradesToday}</strong>
+                  <span className="bots-metric-meta">
+                    <i className="fa-solid fa-chart-line" />
+                    {closedToday.length} closed today
+                  </span>
+                </div>
+                <div className="bots-metric">
+                  <span className="bots-metric-label">Total P&amp;L</span>
+                  <strong className={`bots-metric-value ${pnlClass(totalPnl)}`}>{fmtSignedMoney(totalPnl)}</strong>
+                  <span className="bots-metric-meta">
+                    <i className="fa-solid fa-circle-check" />
+                    {totalWinRate == null
+                      ? 'No closed trades yet'
+                      : `${totalWinRate}% win rate · ${closedTrades.length} closed trade${closedTrades.length === 1 ? '' : 's'}`}
+                  </span>
+                </div>
+              </section>
+
+              <div className="bd-overview-grid">
+                <section className="bots-panel bd-run">
+                  <div className="bd-card-head">
+                    <div>
+                      <h3>Run status</h3>
+                      <p>
+                        {botIsLive
+                          ? 'Scanning your saved rules on the strategy timeframe'
+                          : bot && bot.runStartedAt
+                            ? 'Stopped — start the bot to resume scanning'
+                            : 'Not deployed yet'}
+                      </p>
+                    </div>
+                    {botIsLive && (
+                      <div className="bd-card-head-actions">
+                        <button
+                          type="button"
+                          className={`bots-btn${botPaused ? ' is-resume' : ''}`}
+                          onClick={togglePause}
+                          disabled={actionBusy}
+                          title={botPaused ? 'Resume scanning for new setups' : 'Pause new scans; open positions keep their exchange SL/TP'}
+                        >
+                          <i className={`fa-solid ${botPaused ? 'fa-play' : 'fa-pause'}`} />{botPaused ? 'Resume scanning' : 'Pause scanning'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className={`bd-scanbar${botIsLive ? (botPaused ? ' is-paused' : '') : ' is-stopped'}`}>
+                    <i className={`fa-solid ${botIsLive ? (botPaused ? 'fa-pause' : 'fa-satellite-dish') : 'fa-circle-stop'}`} />
+                    {botIsLive ? (
+                      <span>{scanningLine}</span>
+                    ) : (
+                      <span>{bot && bot.runStartedAt ? 'This bot is stopped. Its saved rules and settings are kept.' : 'Start this bot to deploy your saved strategy.'}</span>
+                    )}
+                    {botIsLive && <span className="bd-scanbar-time">{lastScanLabel}</span>}
+                  </div>
+
+                  {botIsLive ? (
+                    <div className="bots-run-stats">
+                      <div className="bots-run-stat">
+                        <span>Last scan</span>
+                        <strong>{timeAgo(status?.lastScan, now)}</strong>
+                        <small>Every {formatScanInterval(botMeta?.scanSeconds || 30)}</small>
+                      </div>
+                      <div className="bots-run-stat">
+                        <span>Trades today</span>
+                        <strong>{activeTradesToday}<em> / {maxToday}</em></strong>
+                        <div className="bots-meter" aria-hidden="true">
+                          <span style={{ width: `${tradeMeter}%` }} />
+                        </div>
+                      </div>
+                      <div className="bots-run-stat">
+                        <span>Open positions</span>
+                        <strong>{openTrades.length}</strong>
+                        <small>{botOpenMeta}</small>
+                      </div>
+                      <div className="bots-run-stat">
+                        <span>Today&apos;s P&amp;L</span>
+                        <strong className={pnlClass(activePnl)}>{fmtSignedMoney(activePnl)}</strong>
+                        <small>{activeClosedToday.length} closed trade{activeClosedToday.length === 1 ? '' : 's'} today</small>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="bots-run-stats">
+                      <div className="bots-run-stat">
+                        <span>Status</span>
+                        <strong>{botStatusLabel}</strong>
+                        <small>{bot?.runStartedAt ? 'Deployed earlier' : 'Never deployed'}</small>
+                      </div>
+                      <div className="bots-run-stat">
+                        <span>Scan cadence</span>
+                        <strong>{formatScanInterval(botMeta?.scanSeconds || 30)}</strong>
+                        <small>On {botTimeframe} candles</small>
+                      </div>
+                      <div className="bots-run-stat">
+                        <span>Open positions</span>
+                        <strong>{openTrades.length}</strong>
+                        <small>{botOpenMeta}</small>
+                      </div>
+                      <div className="bots-run-stat">
+                        <span>Trades today</span>
+                        <strong>{tradesToday}</strong>
+                        <small>{closedToday.length} closed today</small>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="bd-guard">
+                    <i className={`fa-solid ${botExecution.connected ? 'fa-shield-halved' : 'fa-plug'}`} />
+                    <span className="bd-guard-chip"><b>{botExecution.connected ? botExecution.label : 'Alert-only mode'}</b></span>
+                    <span className="bd-guard-chip">Max <b>{maxToday}/day</b></span>
+                    <span className="bd-guard-chip">Max <b>{botMeta?.maxConcurrent || 1} pos</b></span>
+                    <span className="bd-guard-chip">{botDailyDd > 0 ? `$${botDailyDd} daily DD` : 'No daily DD'}</span>
+                    {botMaxDd > 0 && <span className="bd-guard-chip">${botMaxDd} max DD</span>}
+                    {!botExecution.connected && botIsLive && (
+                      <button
+                        type="button"
+                        className="bd-guard-link"
+                        onClick={() => (accounts.length ? openDeploy(bot._id) : navigate('/settings'))}
+                      >
+                        {accounts.length ? 'Change account' : 'Connect keys'}
+                      </button>
+                    )}
+                  </div>
+                </section>
+
+                <section className="bots-panel bd-rules">
+                  <div className="bd-card-head">
+                    <div>
+                      <h3>Strategy rules</h3>
+                      <p>The saved strategy this bot executes</p>
+                    </div>
+                    <div className="bd-card-head-actions">
+                      <button
+                        type="button"
+                        className="bd-link-btn"
+                        onClick={() => navigate(`/strategy?load=${bot._id}`)}
+                      >
+                        <i className="fa-solid fa-pen" /> Edit rules
+                      </button>
+                    </div>
+                  </div>
+                  <dl className="bd-kv">
+                    <div><dt>Strategy</dt><dd>{botName}</dd></div>
+                    <div><dt>Timeframe</dt><dd>{botTimeframe}</dd></div>
+                    <div><dt>Direction</dt><dd>{botEntryDirection}</dd></div>
+                    <div><dt>Leverage</dt><dd>{botMeta?.leverage || 1}×</dd></div>
+                    <div><dt>Position size</dt><dd>{botMeta?.size || 'Rule-defined'}</dd></div>
+                    <div><dt>Entry conditions</dt><dd>{botMeta?.conditions ?? 0}</dd></div>
+                    <div><dt>Max trades / day</dt><dd>{maxToday}</dd></div>
+                    <div><dt>Max open positions</dt><dd>{botMeta?.maxConcurrent || 1}</dd></div>
+                  </dl>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {detailTab === 'positions' && (
+            <div className="bd-tabpanel" id="bd-panel-positions" role="tabpanel" aria-labelledby="bd-tab-positions">
+              <section className="bots-panel bots-positions bd-positions-panel">
+                <div className="bots-panel-head">
+                  <div>
+                    <h3>Positions</h3>
+                    <p>
+                      {botIsLive
+                        ? `This bot's trades on ${botExecution.exchange}${botExecution.connected ? '' : ' · alert-only'}`
+                        : 'This bot is not running'}
+                    </p>
+                  </div>
+                  <div className="bots-tabs" role="tablist" aria-label="Position view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tradeTab === 'open'}
+                      className={tradeTab === 'open' ? 'active' : ''}
+                      onClick={() => setTradeTab('open')}
+                    >
+                      Open <span>{openTrades.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tradeTab === 'closed'}
+                      className={tradeTab === 'closed' ? 'active' : ''}
+                      onClick={() => setTradeTab('closed')}
+                    >
+                      Closed <span>{closedTrades.length}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {tradeTab === 'open' ? (
+                  openTrades.length ? (
+                    <div className="bots-trades bd-trade-grid">
+                      {openTrades.map((trade) => {
+                        const isShort = /sell|short/i.test(String(trade.side || ''));
+                        const live = liveBySymbol.get(String(trade.symbol).toUpperCase());
+                        return (
+                          <article key={trade._id} className="bots-trade">
+                            <div className="bots-trade-top">
+                              <strong>{trade.symbol}</strong>
+                              <span className={`bots-trade-side ${isShort ? 'short' : 'long'}`}>{isShort ? 'Short' : 'Long'}</span>
+                              <span className="bots-trade-lev">{live?.leverage || Number(trade.leverage) || 1}×</span>
+                              <div className="bots-trade-pnl-box">
+                                {live ? (
+                                  <>
+                                    <strong className={pnlClass(live.unrealisedPnl)}>
+                                      {fmtSignedMoney(live.unrealisedPnl)}
+                                    </strong>
+                                    {Number.isFinite(live.roePct) && (
+                                      <small className={pnlClass(live.unrealisedPnl)}>
+                                        {live.roePct >= 0 ? '+' : ''}{live.roePct.toFixed(2)}% ROE
+                                      </small>
+                                    )}
+                                  </>
+                                ) : (
+                                  <span className="bots-trade-pnl-muted">
+                                    {livePositionsError || (livePositionsLoaded ? 'Live PnL unavailable' : 'Fetching PnL…')}
+                                  </span>
                                 )}
-                              </>
-                            ) : (
-                              <span className="bots-trade-pnl-muted">
-                                {livePositionsError || (livePositionsLoaded ? 'Live PnL unavailable' : 'Fetching PnL…')}
+                              </div>
+                            </div>
+
+                            <div className="bots-trade-stats">
+                              <div className="bots-trade-stat">
+                                <span>Entry</span>
+                                <strong>${fmtPrice(trade.entryPrice)}</strong>
+                              </div>
+                              <div className="bots-trade-stat">
+                                <span>Quantity</span>
+                                <strong>{trade.quantity ?? '—'}</strong>
+                              </div>
+                              <div className="bots-trade-stat">
+                                <span>Stop loss</span>
+                                <strong className="neg">{Number(trade.sl) > 0 ? `${fmtPrice(trade.sl)}` : '—'}</strong>
+                              </div>
+                              <div className="bots-trade-stat">
+                                <span>Take profit</span>
+                                <strong className="pos">{Number(trade.tp) > 0 ? `${fmtPrice(trade.tp)}` : '—'}</strong>
+                              </div>
+                            </div>
+
+                            <div className="bots-trade-foot">
+                              <span className="bots-trade-live">
+                                Opened {fmtDateTime(trade.openedAt)}
+                                <span className="dot" />
+                                <span>{timeAgo(trade.openedAt, now)}</span>
+                                {live && live.markPrice > 0 && (
+                                  <><span className="dot" /><span>Mark ${fmtPrice(live.markPrice)}</span></>
+                                )}
+                                {live && live.liquidationPrice > 0 && (
+                                  <><span className="dot" /><span>Liq ${fmtPrice(live.liquidationPrice)}</span></>
+                                )}
+                              </span>
+                              <button type="button" className="bots-trade-close" onClick={() => openCloseConfirm(trade)}>
+                                Close position
+                              </button>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="bots-empty compact">
+                      <i className="fa-solid fa-crosshairs" />
+                      <strong>No open positions</strong>
+                      <span>{botIsLive ? 'The bot is flat and waiting for a setup.' : 'Start this bot to open positions when its rules trigger.'}</span>
+                    </div>
+                  )
+                ) : (
+                  closedTrades.length ? (
+                    <>
+                      <div className="bots-trades bd-trade-grid">
+                        {closedTrades.slice(0, 12).map((trade) => {
+                          const pnl = Number(trade.pnl) || 0;
+                          return (
+                            <article key={trade._id} className="bots-trade is-closed">
+                              <div className="bots-trade-top">
+                                <strong>{trade.symbol}</strong>
+                                <span className={`bots-trade-side ${/sell|short/i.test(String(trade.side || '')) ? 'short' : 'long'}`}>
+                                  {/sell|short/i.test(String(trade.side || '')) ? 'Short' : 'Long'}
+                                </span>
+                                <div className="bots-trade-pnl-box">
+                                  <strong className={pnlClass(pnl)}>{fmtSignedMoney(pnl)}</strong>
+                                </div>
+                              </div>
+
+                              <div className="bots-trade-meta">
+                                <span>{fmtPrice(trade.entryPrice)} → {fmtPrice(trade.exitPrice)}</span>
+                                <span>{fmtDateTime(trade.closedAt)}</span>
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                      <button type="button" className="bots-history-open" onClick={() => openHistory('all')}>
+                        <i className="fa-solid fa-clock-rotate-left" />
+                        View all {closedTrades.length} closed trade{closedTrades.length === 1 ? '' : 's'}
+                        <i className="fa-solid fa-arrow-right" />
+                      </button>
+                    </>
+                  ) : (
+                    <div className="bots-empty compact">
+                      <i className="fa-solid fa-clock-rotate-left" />
+                      <strong>No closed trades yet</strong>
+                      <span>This bot&apos;s finished trades will be listed here with their P&amp;L.</span>
+                    </div>
+                  )
+                )}
+              </section>
+            </div>
+          )}
+
+          {detailTab === 'performance' && (
+            <div className="bd-tabpanel" id="bd-panel-performance" role="tabpanel" aria-labelledby="bd-tab-performance">
+              <BotPerformance
+                trades={botTrades}
+                strategies={bot ? [bot] : []}
+                showFilter={false}
+                onViewAll={() => openHistory('all')}
+              />
+            </div>
+          )}
+
+          {detailTab === 'logs' && (
+            <div className="bd-tabpanel" id="bd-panel-logs" role="tabpanel" aria-labelledby="bd-tab-logs">
+              <section className="bots-panel bots-activity bd-logs-panel">
+                <div className="bots-panel-head">
+                  <div>
+                    <h3>Activity logs</h3>
+                    <p>
+                      {botIsLive
+                        ? 'Signals, fills and guardrails from this bot'
+                        : logs.length
+                          ? 'Recent events from this bot’s runs'
+                          : 'Start this bot to stream its events'}
+                    </p>
+                  </div>
+                  <div className="bots-tabs" role="tablist" aria-label="Activity filter">
+                    {LOG_FILTERS.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="tab"
+                        aria-selected={logFilter === option.value}
+                        className={logFilter === option.value ? 'active' : ''}
+                        onClick={() => {
+                          setLogFilter(option.value);
+                          setSelectedLogIds(new Set());
+                        }}
+                      >
+                        {option.value === 'key' ? 'Key' : 'All'}
+                        {option.value === 'key' && keyEventCount > 0 && <span>{keyEventCount}</span>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="bots-activity-tools">
+                  {selectLogs ? (
+                    <>
+                      <span>{selectedLogIds.size} selected</span>
+                      <div className="bots-activity-actions">
+                        <button
+                          type="button"
+                          className="bots-log-action"
+                          onClick={selectAllVisibleLogs}
+                          disabled={!visibleLogs.length}
+                        >
+                          Select all
+                        </button>
+                        <button
+                          type="button"
+                          className="bots-log-action danger"
+                          onClick={() => openDeleteLogsConfirm([...selectedLogIds])}
+                          disabled={!selectedLogIds.size}
+                        >
+                          <i className="fa-solid fa-trash-can" />Delete
+                        </button>
+                        <button type="button" className="bots-log-action" onClick={cancelLogSelection}>
+                          Cancel
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <span>{filteredLogs.length} event{filteredLogs.length === 1 ? '' : 's'}</span>
+                      <div className="bots-activity-actions">
+                        <button
+                          type="button"
+                          className="bots-log-action"
+                          onClick={startLogSelection}
+                          disabled={!visibleLogs.length}
+                        >
+                          <i className="fa-solid fa-list-check" />Select
+                        </button>
+                        <button
+                          type="button"
+                          className="bots-log-action danger"
+                          onClick={openClearLogsConfirm}
+                          disabled={!logs.length}
+                        >
+                          <i className="fa-solid fa-trash-can" />Clear
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {logsLoading ? (
+                  <div className="bots-loading"><i className="fa-solid fa-circle-notch bots-spin" /> Loading activity…</div>
+                ) : visibleLogs.length === 0 ? (
+                  <div className="bots-empty compact">
+                    <i className="fa-solid fa-satellite-dish" />
+                    <strong>{logFilter === 'key' ? 'No signals yet' : 'No activity yet'}</strong>
+                    <span>
+                      {logFilter === 'key'
+                        ? 'Signals, fills and warnings for this bot will appear here as it scans.'
+                        : 'Every scan message and order event for this bot will appear here.'}
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="bots-feed">
+                      {visibleLogs.map((log) => {
+                        const meta = logMeta(log.level);
+                        const logId = String(log._id || `${log.timestamp}-${log.message}`);
+                        const selected = selectedLogIds.has(logId);
+                        return (
+                          <div
+                            key={logId}
+                            className={`bots-feed-row ${log.level}${selectLogs ? ' selecting' : ''}${selected ? ' selected' : ''}`}
+                            onClick={selectLogs ? () => toggleLogSelection(logId) : undefined}
+                            role={selectLogs ? 'button' : undefined}
+                            tabIndex={selectLogs ? 0 : undefined}
+                            aria-pressed={selectLogs ? selected : undefined}
+                            onKeyDown={selectLogs ? (event) => {
+                              if (event.key === 'Enter' || event.key === ' ') {
+                                event.preventDefault();
+                                toggleLogSelection(logId);
+                              }
+                            } : undefined}
+                          >
+                            <span className="bots-feed-icon"><i className={`fa-solid ${meta.icon}`} /></span>
+                            <div className="bots-feed-copy">
+                              <p title={log.message}>{log.message}</p>
+                              <time>{fmtClock(log.timestamp)} · {meta.label}</time>
+                            </div>
+                            {selectLogs && (
+                              <span className="bots-feed-check">
+                                <i className={`${selected ? 'fa-solid fa-square-check' : 'fa-regular fa-square'}`} />
                               </span>
                             )}
                           </div>
-                        </div>
-
-                        <div className="bots-trade-stats">
-                          <div className="bots-trade-stat">
-                            <span>Entry</span>
-                            <strong>${fmtPrice(trade.entryPrice)}</strong>
-                          </div>
-                          <div className="bots-trade-stat">
-                            <span>Quantity</span>
-                            <strong>{trade.quantity ?? '—'}</strong>
-                          </div>
-                          <div className="bots-trade-stat">
-                            <span>Stop loss</span>
-                            <strong className="neg">{Number(trade.sl) > 0 ? `${fmtPrice(trade.sl)}` : '—'}</strong>
-                          </div>
-                          <div className="bots-trade-stat">
-                            <span>Take profit</span>
-                            <strong className="pos">{Number(trade.tp) > 0 ? `${fmtPrice(trade.tp)}` : '—'}</strong>
-                          </div>
-                        </div>
-
-                        <div className="bots-trade-foot">
-                          <span className="bots-trade-live">
-                            Opened {fmtDateTime(trade.openedAt)}
-                            <span className="dot" />
-                            <span>{timeAgo(trade.openedAt, now)}</span>
-                            {live && live.markPrice > 0 && (
-                              <><span className="dot" /><span>Mark ${fmtPrice(live.markPrice)}</span></>
-                            )}
-                            {live && live.liquidationPrice > 0 && (
-                              <><span className="dot" /><span>Liq ${fmtPrice(live.liquidationPrice)}</span></>
-                            )}
-                          </span>
-                          <button type="button" className="bots-trade-close" onClick={() => openCloseConfirm(trade)}>
-                            Close position
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="bots-empty compact">
-                  <i className="fa-solid fa-crosshairs" />
-                  <strong>No open positions</strong>
-                  <span>{running ? 'The bot is flat and waiting for a setup.' : 'Deploy a bot to start watching for setups.'}</span>
-                </div>
-              )
-            ) : (
-              closedTrades.length ? (
-                <>
-                <div className="bots-trades">
-                  {closedTrades.slice(0, 6).map((trade) => {
-                    const pnl = Number(trade.pnl) || 0;
-                    return (
-                      <article key={trade._id} className="bots-trade is-closed">
-                        <div className="bots-trade-top">
-                          <strong>{trade.symbol}</strong>
-                          <span className={`bots-trade-side ${/sell|short/i.test(String(trade.side || '')) ? 'short' : 'long'}`}>
-                            {/sell|short/i.test(String(trade.side || '')) ? 'Short' : 'Long'}
-                          </span>
-                          <div className="bots-trade-pnl-box">
-                            <strong className={pnlClass(pnl)}>{fmtSignedMoney(pnl)}</strong>
-                          </div>
-                        </div>
-
-                        <div className="bots-trade-meta">
-                          <span>{fmtPrice(trade.entryPrice)} → {fmtPrice(trade.exitPrice)}</span>
-                          <span>{fmtDateTime(trade.closedAt)}</span>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-                <button type="button" className="bots-history-open" onClick={() => openHistory('all')}>
-                  <i className="fa-solid fa-clock-rotate-left" />
-                  View all {closedTrades.length} closed trades
-                  <i className="fa-solid fa-arrow-right" />
-                </button>
-                </>
-              ) : (
-                <div className="bots-empty compact">
-                  <i className="fa-solid fa-clock-rotate-left" />
-                  <strong>No closed trades</strong>
-                  <span>Finished bot trades will be listed here with their P&amp;L.</span>
-                </div>
-              )
-            )}
-          </section>
-
-          <section className="bots-panel bots-activity">
-            <div className="bots-panel-head">
-              <div>
-                <h3>Live activity</h3>
-                <p>
-                  {running
-                    ? 'Signals, fills and guardrails'
-                    : logs.length
-                      ? 'Recent events from your last run'
-                      : 'Start a bot to stream events'}
-                </p>
-              </div>
-              <div className="bots-tabs" role="tablist" aria-label="Activity filter">
-                {LOG_FILTERS.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    role="tab"
-                    aria-selected={logFilter === option.value}
-                    className={logFilter === option.value ? 'active' : ''}
-                    onClick={() => {
-                      setLogFilter(option.value);
-                      setSelectedLogIds(new Set());
-                    }}
-                  >
-                    {option.value === 'key' ? 'Key' : 'All'}
-                    {option.value === 'key' && keyEventCount > 0 && <span>{keyEventCount}</span>}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="bots-activity-tools">
-              {selectLogs ? (
-                <>
-                  <span>{selectedLogIds.size} selected</span>
-                  <div className="bots-activity-actions">
-                    <button
-                      type="button"
-                      className="bots-log-action"
-                      onClick={selectAllVisibleLogs}
-                      disabled={!visibleLogs.length}
-                    >
-                      Select all
-                    </button>
-                    <button
-                      type="button"
-                      className="bots-log-action danger"
-                      onClick={() => openDeleteLogsConfirm([...selectedLogIds])}
-                      disabled={!selectedLogIds.size}
-                    >
-                      <i className="fa-solid fa-trash-can" />Delete
-                    </button>
-                    <button type="button" className="bots-log-action" onClick={cancelLogSelection}>
-                      Cancel
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <span>{filteredLogs.length} event{filteredLogs.length === 1 ? '' : 's'}</span>
-                  <div className="bots-activity-actions">
-                    <button
-                      type="button"
-                      className="bots-log-action"
-                      onClick={startLogSelection}
-                      disabled={!visibleLogs.length}
-                    >
-                      <i className="fa-solid fa-list-check" />Select
-                    </button>
-                    <button
-                      type="button"
-                      className="bots-log-action danger"
-                      onClick={openClearLogsConfirm}
-                      disabled={!logs.length}
-                    >
-                      <i className="fa-solid fa-trash-can" />Clear
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {logsLoading ? (
-              <div className="bots-loading"><i className="fa-solid fa-circle-notch bots-spin" /> Loading activity…</div>
-            ) : visibleLogs.length === 0 ? (
-              <div className="bots-empty compact">
-                <i className="fa-solid fa-satellite-dish" />
-                <strong>{logFilter === 'key' ? 'No signals yet' : 'No activity yet'}</strong>
-                <span>
-                  {logFilter === 'key'
-                    ? 'Signals, fills and warnings will appear here as the bot scans.'
-                    : 'Every scan message and order event will appear here.'}
-                </span>
-              </div>
-            ) : (
-              <>
-              <div className="bots-feed">
-                {visibleLogs.map((log) => {
-                  const meta = logMeta(log.level);
-                  const logId = String(log._id || `${log.timestamp}-${log.message}`);
-                  const selected = selectedLogIds.has(logId);
-                  return (
-                    <div
-                      key={logId}
-                      className={`bots-feed-row ${log.level}${selectLogs ? ' selecting' : ''}${selected ? ' selected' : ''}`}
-                      onClick={selectLogs ? () => toggleLogSelection(logId) : undefined}
-                      role={selectLogs ? 'button' : undefined}
-                      tabIndex={selectLogs ? 0 : undefined}
-                      aria-pressed={selectLogs ? selected : undefined}
-                      onKeyDown={selectLogs ? (event) => {
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          event.preventDefault();
-                          toggleLogSelection(logId);
-                        }
-                      } : undefined}
-                    >
-                      <span className="bots-feed-icon"><i className={`fa-solid ${meta.icon}`} /></span>
-                      <div className="bots-feed-copy">
-                        <p title={log.message}>{log.message}</p>
-                        <time>{fmtClock(log.timestamp)} · {meta.label}</time>
-                      </div>
-                      {selectLogs && (
-                        <span className="bots-feed-check">
-                          <i className={`${selected ? 'fa-solid fa-square-check' : 'fa-regular fa-square'}`} />
-                        </span>
-                      )}
+                        );
+                      })}
                     </div>
-                  );
-                })}
+                    <button type="button" className="bots-history-open" onClick={openLogHistory}>
+                      <i className="fa-solid fa-list-ul" />
+                      View all {filteredLogs.length} events
+                      <i className="fa-solid fa-arrow-right" />
+                    </button>
+                  </>
+                )}
+              </section>
+            </div>
+          )}
+
+          {detailTab === 'settings' && (
+            <div className="bd-tabpanel" id="bd-panel-settings" role="tabpanel" aria-labelledby="bd-tab-settings">
+              <div className="bd-settings-grid">
+                <section className="bots-panel bd-settings-card">
+                  <div className="bd-card-head">
+                    <div>
+                      <h3>Bot settings</h3>
+                      <p>Scan cadence, limits and execution account saved to this bot</p>
+                    </div>
+                    <div className="bd-card-head-actions">
+                      <button type="button" className="bd-link-btn" onClick={() => openDeploy(bot._id)} disabled={actionBusy}>
+                        <i className="fa-solid fa-sliders" /> Edit settings
+                      </button>
+                    </div>
+                  </div>
+                  <dl className="bd-kv bd-kv-3">
+                    <div><dt>Execution account</dt><dd>{botExecution.label}</dd></div>
+                    <div><dt>Exchange</dt><dd>{isForex ? 'OANDA' : 'Binance'}</dd></div>
+                    <div><dt>Scan every</dt><dd>{formatScanInterval(botMeta?.scanSeconds || 30)}</dd></div>
+                    <div><dt>{isForex ? 'Pairs to run on' : 'Coins to run on'}</dt><dd>{botPairs}</dd></div>
+                    <div><dt>Max trades / day</dt><dd>{maxToday}</dd></div>
+                    <div><dt>Max concurrent positions</dt><dd>{botMeta?.maxConcurrent || 1}</dd></div>
+                    <div><dt>Max daily drawdown</dt><dd>{botDailyDd > 0 ? `$${botDailyDd}` : 'Off'}</dd></div>
+                    <div><dt>Max drawdown</dt><dd>{botMaxDd > 0 ? `$${botMaxDd}` : 'Off'}</dd></div>
+                    <div><dt>State</dt><dd>{botStatusLabel}</dd></div>
+                  </dl>
+                </section>
+
+                <section className="bots-panel bd-settings-card">
+                  <div className="bd-card-head">
+                    <div>
+                      <h3>Strategy rules</h3>
+                      <p>The saved strategy this bot executes</p>
+                    </div>
+                    <div className="bd-card-head-actions">
+                      <button
+                        type="button"
+                        className="bd-link-btn"
+                        onClick={() => navigate(`/strategy?load=${bot._id}`)}
+                      >
+                        <i className="fa-solid fa-pen" /> Edit rules
+                      </button>
+                    </div>
+                  </div>
+                  <dl className="bd-kv bd-kv-3">
+                    <div><dt>Strategy</dt><dd>{botName}</dd></div>
+                    <div><dt>Timeframe</dt><dd>{botTimeframe}</dd></div>
+                    <div><dt>Direction</dt><dd>{botEntryDirection}</dd></div>
+                    <div><dt>Leverage</dt><dd>{botMeta?.leverage || 1}×</dd></div>
+                    <div><dt>Position size</dt><dd>{botMeta?.size || 'Rule-defined'}</dd></div>
+                    <div><dt>Entry conditions</dt><dd>{botMeta?.conditions ?? 0}</dd></div>
+                  </dl>
+                  <p className="bd-settings-card-note">
+                    Rules are edited in the Strategy Builder. Changes are saved to the same strategy; a running bot picks them up on its next settings save or restart.
+                  </p>
+                </section>
               </div>
-              <button type="button" className="bots-history-open" onClick={openLogHistory}>
-                <i className="fa-solid fa-list-ul" />
-                View all {filteredLogs.length} events
-                <i className="fa-solid fa-arrow-right" />
-              </button>
-              </>
-            )}
-          </section>
-        </aside>
-      </div>
+            </div>
+          )}
+        </>
+      )}
 
       <p className="bots-disclaimer">
-        Bots execute your saved rules on the selected exchange account. Demo accounts use the venue's
+        Bots execute your saved rules on the selected exchange account. Demo accounts use the venue&apos;s
         demo market feed, which can differ from live charts. Market conditions can change quickly and
         automation does not remove trading risk. Paper test before going live.
       </p>
@@ -2216,7 +2506,7 @@ function BotsContent() {
               <span className="bots-modal-icon"><i className="fa-solid fa-clock-rotate-left" /></span>
               <div>
                 <span className="bots-modal-eyebrow">
-                  {historyStrategyId === 'all' ? 'All strategies' : strategyName(historyStrategyId)}
+                  {botName}
                 </span>
                 <h3 id="tradeHistoryTitle">Trade history</h3>
               </div>
@@ -2267,15 +2557,6 @@ function BotsContent() {
 
               {historyFiltersOpen && (
               <div id="botsHistoryFilters" className="bots-history-filters" role="group" aria-label="Filter trade history">
-                <label className="bots-hfilter">
-                  <span>Strategy</span>
-                  <select value={historyStrategyId} onChange={(event) => setHistoryStrategyId(event.target.value)} aria-label="Filter by strategy">
-                    <option value="all">All strategies</option>
-                    {historyStrategyOptions.map((option) => (
-                      <option key={option.id} value={option.id}>{option.name}</option>
-                    ))}
-                  </select>
-                </label>
                 <label className="bots-hfilter">
                   <span>Side</span>
                   <select value={historySide} onChange={(event) => setHistorySide(event.target.value)} aria-label="Filter by buy or sell">
@@ -2641,6 +2922,63 @@ function BotsContent() {
                       : confirm.type === 'clearLogs'
                         ? 'Clear logs'
                         : 'Delete logs'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteBotOpen && bot && (
+        <div
+          className="bots-modal-bg"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !deleteBotBusy) {
+              setDeleteBotOpen(false);
+              setDeleteBotError('');
+            }
+          }}
+        >
+          <div className="bots-modal small" role="alertdialog" aria-modal="true" aria-labelledby="deleteStrategyBotTitle">
+            <div className="bots-modal-head">
+              <span className="bots-modal-icon danger"><i className="fa-solid fa-trash-can" /></span>
+              <div>
+                <span className="bots-modal-eyebrow">Danger zone</span>
+                <h3 id="deleteStrategyBotTitle">Delete this bot?</h3>
+              </div>
+              <button
+                type="button"
+                className="bots-modal-close"
+                aria-label="Close"
+                disabled={deleteBotBusy}
+                onClick={() => { setDeleteBotOpen(false); setDeleteBotError(''); }}
+              >
+                <i className="fa-solid fa-xmark" />
+              </button>
+            </div>
+            <div className="bots-modal-body">
+              <p className="bots-confirm-copy">
+                {botIsLive ? 'The bot is stopped first, then deleting ' : 'Deleting '}
+                <strong>{botName}</strong> removes the saved strategy and its bot settings, and permanently deletes this
+                bot&apos;s trade history. Journal entries already recorded stay in your Journal. This cannot be undone.
+              </p>
+              {deleteBotError && <div className="bots-modal-error">{deleteBotError}</div>}
+            </div>
+            <div className="bots-modal-foot">
+              <button
+                type="button"
+                className="btn"
+                disabled={deleteBotBusy}
+                onClick={() => { setDeleteBotOpen(false); setDeleteBotError(''); }}
+              >
+                Keep bot
+              </button>
+              <button
+                type="button"
+                className="bots-btn danger"
+                disabled={deleteBotBusy}
+                onClick={confirmDeleteBot}
+              >
+                {deleteBotBusy ? 'Deleting…' : 'Delete bot'}
               </button>
             </div>
           </div>

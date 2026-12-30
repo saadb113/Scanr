@@ -3664,8 +3664,49 @@ async function closeTradeManually(userId, tradeId) {
     return updated;
 }
 
+// ── Indicator entry conditions for DCA bot triggers ─────────────────────────
+// Evaluates Strategy-Builder style condition blocks ({ type, params }) against
+// the latest CLOSED candle of `timeframe`, using the same indicator engine,
+// precomputation and custom-indicator support as strategy bots. Conditions are
+// AND-combined; the caller (dcaBot) handles false -> true edge detection.
+async function evaluateIndicatorConditions({
+    userId, symbol, timeframe = '15m', conditions = [], market = null, candlesFetcherOverride = null,
+} = {}) {
+    const blocks = (Array.isArray(conditions) ? conditions : [])
+        .filter((cond) => cond && typeof cond === 'object' && typeof cond.type === 'string' && cond.type);
+    if (!blocks.length) return { matched: false, detail: 'No entry conditions configured.', logs: [], price: 0 };
+    const marketObj = market || { exchange: 'binance' };
+    const candlesFetcher = candlesFetcherOverride
+        || ((sym, interval, limit) => fetchCandlesForMarket(marketObj, sym, interval, limit));
+    const needed = getNeededPeriods(blocks);
+    const defsById = await loadCustomIndicatorDefs(userId, customIndicatorIdsFromBlocks(blocks));
+    const byTimeframe = await calcIndicatorsForTimeframes(
+        symbol, [timeframe], needed.emaPeriods, needed.smaPeriods, needed.mtfTimeframes,
+        needed.indicatorParams, candlesFetcher, `dca-trigger:${userId}`,
+    );
+    if (defsById.size) attachCustomToByTimeframe(byTimeframe, defsById);
+    const ind = byTimeframe[timeframe] || Object.values(byTimeframe)[0];
+    if (!ind) throw new Error('No indicator data returned for the entry timeframes.');
+    ind.byTimeframe = byTimeframe;
+    ind.tradeDir = 'bullish';
+    ind.externalSignals = [];
+    ind._logMsgs = [];
+    ind._pendingSignal = null;
+    ind.now = Date.now();
+    const matched = evaluateConditionBlocks(blocks, ind);
+    const logs = (ind._logMsgs || []).filter(Boolean).slice();
+    const fallback = blocks.map((block) => blockSummary(block)).join(' AND ');
+    return {
+        matched: Boolean(matched),
+        detail: logs.length ? logs.join(' AND ') : fallback,
+        logs,
+        price: Number(ind.price) || 0,
+    };
+}
+
 module.exports = {
     setIO, startBot, stopBot, pauseBot, resumeBot, getStatus, getLogs, resumeActiveBots, closeTradeManually, reconcileOpenTrades,
+    evaluateIndicatorConditions,
     placeExternalOrder, closeExternalPosition, getLastPrice, getBybitStoreForUser, getBybitPositions,
     getExecutionStore, getExchangePositions,
     __test: {

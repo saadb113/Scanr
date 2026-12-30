@@ -36,6 +36,10 @@ const copilotRoutes = require('./copilot_routes');
 const notificationRoutes = require('./notification_routes');
 const referralRoutes = require('./referral_routes');
 const referrals = require('./referrals');
+const shareRoutes = require('./share_routes');
+const chartRoutes = require('./chart_routes');
+const affiliateRoutes = require('./affiliate_routes');
+const affiliates = require('./affiliates');
 const chatService = require('./chat');
 const chatRoutes = require('./chat_routes');
 const notifications = require('./notifications');
@@ -45,6 +49,10 @@ const journalBot   = require('./journal_bot');
 const backtestRoutes = require('./backtest_routes');
 const strategyBacktestRoutes = require('./strategyBacktestRoutes');
 const strategyBot    = require('./strategyBot');
+const dcaBot         = require('./dcaBot');
+const gridBot        = require('./gridBot');
+const dcaRoutes      = require('./dca_routes');
+const gridRoutes     = require('./grid_routes');
 const tradingViewWebhook = require('./tradingViewWebhook');
 const binanceApi     = require('./binance');
 const oandaRoutes    = require('./oanda_routes');
@@ -121,6 +129,8 @@ if (IS_PRODUCTION) app.set('trust proxy', 1);
 const io = new Server(httpServer, { cors: corsOptions });
 dayAgent.setIO(io);
 strategyBot.setIO(io);
+dcaBot.setIO(io);
+gridBot.setIO(io);
 // Realtime in-app notification push (the frontend also polls as a fallback).
 notifications.setEmitter((userId, payload) => {
     try { io.to(String(userId)).emit('notification:new', payload); } catch (_) { /* best effort */ }
@@ -360,7 +370,7 @@ function regenerateSession(req) {
 
 app.post('/api/auth/register', registerRateLimit, async (req, res) => {
     try {
-        const { firstName, lastName, email, password, ref } = req.body || {};
+        const { firstName, lastName, email, password, ref, aff } = req.body || {};
         if (typeof firstName !== 'string' || typeof lastName !== 'string'
             || typeof email !== 'string' || typeof password !== 'string') {
             return res.status(400).json({ error: 'All fields are required' });
@@ -396,11 +406,19 @@ app.post('/api/auth/register', registerRateLimit, async (req, res) => {
             try { referralResult = await referrals.attributeSignup(user, refRaw); }
             catch (err) { console.error('[register] referral attribution failed:', err.message); referralResult = { applied: false, reason: 'error' }; }
         }
+        // Influencer / affiliate programme: the /r/<slug> cookie (or the `aff`
+        // field forwarded from ?aff=slug) attributes this brand-new account.
+        let affiliateResult = { applied: false, reason: 'no_link' };
+        try {
+            const affSlug = affiliates.cookieValue(req.headers.cookie, affiliates.AFFILIATE_COOKIE)
+                || (typeof aff === 'string' ? aff.trim().slice(0, 48) : '');
+            if (affSlug) affiliateResult = await affiliates.attributeSignupBySlug(user, affSlug);
+        } catch (err) { console.error('[register] affiliate attribution failed:', err.message); affiliateResult = { applied: false, reason: 'error' }; }
         await regenerateSession(req);
         req.session.userId = user._id.toString();
         req.session.role   = user.role;
         req.session.sessionToken = sessionToken;
-        res.json({ ok: true, referral: referralResult });
+        res.json({ ok: true, referral: referralResult, affiliate: affiliateResult });
     } catch (e) { console.error('[register]', e.message); res.status(500).json({ error: 'Could not create account' }); }
 });
 
@@ -990,12 +1008,24 @@ app.post('/api/webhook/tradingview/:token', tradingViewWebhook.handleAlert);
 // ═══════════════════════════════════════════════════════════════
 // Public referral helper endpoints (code validation + link click tracking).
 app.use('/api/referrals', referralRoutes.publicRouter);
+// Public P&L share cards (social link previews): /s/:id and /s/:id/image.png.
+app.use('/s', shareRoutes.publicRouter);
+// Influencer / affiliate programme: public application helpers + signed webhook.
+app.use('/api/public', affiliateRoutes.publicRouter);
 app.use('/api/', requireActiveAuth);
+app.use('/api/share', shareRoutes.router);
+app.use('/api/chart', chartRoutes);
+app.use('/api/affiliates', affiliateRoutes.router);
 app.use('/api/referrals', referralRoutes.router);
 app.use('/api/admin/referrals', referralRoutes.adminRouter);
+app.use('/api/admin/affiliates', affiliateRoutes.adminRouter);
+// Affiliate links: /r/<slug> → attribution cookie → /register?aff=<slug>.
+app.use('/r', affiliateRoutes.redirectRouter);
 app.use('/api/indicators', indicatorRoutes);
 app.use('/api/calendar', calendarRoutes);
 app.use('/api/strategy', strategyRoutes);
+app.use('/api/dca', dcaRoutes);
+app.use('/api/grid', gridRoutes);
 app.use('/api/journal', journalRoutes);
 app.use('/api/challenge', challengeRoutes.router);
 app.use('/api/copilot', copilotRoutes);
@@ -3173,6 +3203,11 @@ connectDB()
         try { await instruments.ensureInstrumentSeeds(); } catch (e) { console.warn('[instruments] seed skipped:', e.message); }
         await createAdminIfNeeded();
         try { await chatService.ensureSeed(); } catch (e) { console.warn('[chat] seed skipped:', e.message); }
+        // Affiliate ledger upkeep: auto-approve commissions past the refund window
+        // and expire stale pending attributions. Runs hourly + once at boot.
+        const runAffiliateMaintenance = () => affiliates.runMaintenance().catch((e) => console.warn('[affiliates] maintenance failed:', e.message));
+        runAffiliateMaintenance();
+        setInterval(runAffiliateMaintenance, 60 * 60 * 1000).unref?.();
         // All features are currently available to every account, so make sure
         // previously registered normal users are not left stuck on the old
         // inactive-license screen.
@@ -3211,6 +3246,9 @@ connectDB()
             await autopilot.resumeOnBoot();
             await dayAgent.resumeOnBoot();
             await strategyBot.resumeActiveBots();
+            // Dedicated DCA & Grid bot engines (fill-event driven, own 5s polling loop).
+            await dcaBot.resumeActiveBots();
+            await gridBot.resumeActiveBots();
             // Scanr demo accounts: check open positions / pending limit orders
             // against live prices even when no Terminal tab is open.
             demoBroker.startEngine(12000);

@@ -28,6 +28,9 @@ export function isForexSymbol(symbol) {
 
 export function coinBase(symbol) {
   const raw = String(symbol || '').toUpperCase();
+  // Stablecoins that are written with the quote suffix (USDT, USDC …) are a
+  // coin on their own — don't strip the whole ticker down to nothing.
+  if (['USDT', 'USDC', 'FDUSD', 'BUSD', 'TUSD'].includes(raw)) return raw;
   // OANDA pairs use BASE_QUOTE (EUR_USD, XAU_USD): keep both legs and show
   // them as a currency pair instead of stripping a USDT suffix.
   if (raw.includes('_')) return raw.replace('_', '/');

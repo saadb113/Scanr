@@ -18,7 +18,7 @@ const fmtWhen = (value) => {
   });
 };
 
-export default function BotPerformance({ trades = [], strategies = [], onViewAll = null }) {
+export default function BotPerformance({ trades = [], strategies = [], onViewAll = null, showFilter = true }) {
   const [selectedId, setSelectedId] = useState('all');
 
   const strategyMap = useMemo(() => {
@@ -139,8 +139,10 @@ export default function BotPerformance({ trades = [], strategies = [], onViewAll
   }, [closed]);
 
   const positive = stats.net >= 0;
-  const isAll = selectedId === 'all';
-  const selectedName = isAll ? 'All strategies' : (strategyMap.get(selectedId) || 'Strategy');
+  const isAll = showFilter && selectedId === 'all';
+  const selectedName = showFilter
+    ? (isAll ? 'All strategies' : (strategyMap.get(selectedId) || 'Strategy'))
+    : (strategies[0]?.name || 'This bot');
 
   return (
     <section className="bots-panel bots-performance">
@@ -149,20 +151,22 @@ export default function BotPerformance({ trades = [], strategies = [], onViewAll
           <h3>Bot performance</h3>
           <p>{selectedName} · {stats.trades} closed trade{stats.trades === 1 ? '' : 's'} · {fmtSigned(stats.net)}</p>
         </div>
-        <div className="bots-select-wrap bots-perf-select">
-          <select
-            className="bots-select"
-            value={selectedId}
-            onChange={(event) => setSelectedId(event.target.value)}
-            aria-label="Bot performance strategy"
-          >
-            <option value="all">All strategies ({closedTradeCount})</option>
-            {options.map((option) => (
-              <option key={option.id} value={option.id}>{option.name} ({option.count})</option>
-            ))}
-          </select>
-          <i className="fa-solid fa-chevron-down" />
-        </div>
+        {showFilter && (
+          <div className="bots-select-wrap bots-perf-select">
+            <select
+              className="bots-select"
+              value={selectedId}
+              onChange={(event) => setSelectedId(event.target.value)}
+              aria-label="Bot performance strategy"
+            >
+              <option value="all">All strategies ({closedTradeCount})</option>
+              {options.map((option) => (
+                <option key={option.id} value={option.id}>{option.name} ({option.count})</option>
+              ))}
+            </select>
+            <i className="fa-solid fa-chevron-down" />
+          </div>
+        )}
       </div>
 
       {filtered.length ? (
@@ -305,8 +309,8 @@ export default function BotPerformance({ trades = [], strategies = [], onViewAll
       ) : (
         <div className="bots-empty compact">
           <i className="fa-solid fa-chart-simple" />
-          <strong>No bot trades yet</strong>
-          <span>Deploy a strategy and its closed trades will build this performance view.</span>
+          <strong>No closed trades yet</strong>
+          <span>{showFilter ? 'Deploy a strategy and its closed trades will build this performance view.' : 'Closed trades will build this performance view.'}</span>
         </div>
       )}
     </section>

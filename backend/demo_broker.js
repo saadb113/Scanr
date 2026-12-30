@@ -219,8 +219,10 @@ function _positionView(pos, mark) {
 async function _processUnlocked(userId) {
     const account = await DemoAccount.findOne({ userId }).lean();
     if (!account) return null;
-    const positions = await DemoPosition.find({ userId }).lean();
-    const orders = await DemoOrder.find({ userId, status: 'open' }).sort({ createdAt: 1 }).lean();
+    // Spot-grid bot orders share the DemoOrder collection but belong to the grid engine's
+    // own paper wallet (spotWallet); the Terminal demo account must never fill or delete them.
+    const positions = await DemoPosition.find({ userId, source: { $ne: 'gridbot' } }).lean();
+    const orders = await DemoOrder.find({ userId, status: 'open', source: { $ne: 'gridbot' } }).sort({ createdAt: 1 }).lean();
     if (!positions.length && !orders.length) {
         return { account, positions: [], orders: [], prices: new Map() };
     }
@@ -291,7 +293,7 @@ async function _processUnlocked(userId) {
 
     if (balanceDelta !== 0) await DemoAccount.updateOne({ userId }, { $inc: { balance: balanceDelta } });
     const freshAccount = balanceDelta !== 0 ? await DemoAccount.findOne({ userId }).lean() : account;
-    const openOrders = await DemoOrder.find({ userId, status: 'open' }).sort({ createdAt: 1 }).lean();
+    const openOrders = await DemoOrder.find({ userId, status: 'open', source: { $ne: 'gridbot' } }).sort({ createdAt: 1 }).lean();
     return { account: freshAccount, positions: openPositions, orders: openOrders, prices };
 }
 
@@ -308,6 +310,9 @@ async function createOrReset(userId, { reset = false } = {}) {
             ]);
             doc.balance = Number(doc.startingBalance) || STARTING_BALANCE;
             doc.startingBalance = Number(doc.startingBalance) || STARTING_BALANCE;
+            doc.spotWallet = null;
+            doc.dcaWallet = null;
+            doc.forexWallet = null;
             doc.resetAt = new Date();
             await doc.save();
         } else if (!doc) {

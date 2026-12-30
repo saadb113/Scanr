@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import OrderForm from '../components/trading/OrderForm';
-import TerminalChart from '../components/trading/TerminalChart';
-import TradingViewChart from '../components/trading/TradingViewChart';
+import ScanrChart from '../components/chart/ScanrChart';
 import PositionsList from '../components/trading/PositionsList';
 import OrdersList from '../components/trading/OrdersList';
 import AssetsList from '../components/trading/AssetsList';
@@ -110,9 +109,6 @@ function TerminalContent({ isForex = false }) {
   const [tickerLoaded, setTickerLoaded] = useState(false);
   const [livePositions, setLivePositions] = useState([]);
   const [liveRefresh, setLiveRefresh] = useState(0);
-  const [chartMode, setChartMode] = useState(() => {
-    try { return localStorage.getItem('scanr-chart-mode') || 'scanr'; } catch { return 'scanr'; }
-  });
   const [sideTab, setSideTab] = useState('trade');
   const [mobileTradeOpen, setMobileTradeOpen] = useState(false);
   const [bottomOpen, setBottomOpen] = useState(false);
@@ -254,10 +250,6 @@ function TerminalContent({ isForex = false }) {
     const id = setInterval(load, isForex ? 8000 : 5000);
     return () => { cancelled = true; clearInterval(id); };
   }, [exchange, category, binanceConnected, creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, liveRefresh, isForex, oandaConnected, demo, activeAccountId]);
-
-  useEffect(() => {
-    try { localStorage.setItem('scanr-chart-mode', chartMode); } catch { /* ignore */ }
-  }, [chartMode]);
 
   useEffect(() => {
     const refresh = () => setLiveRefresh((value) => value + 1);
@@ -717,38 +709,24 @@ function TerminalContent({ isForex = false }) {
       </div>
 
       <div className="term-top-layout">
-        <div className="term-chart-col">
-          <div className="term-chart-modebar">
-            <div className="term-chart-mode" role="group" aria-label="Chart mode">
-              <button type="button" className={chartMode === 'scanr' ? 'active' : ''} onClick={() => setChartMode('scanr')}>Scanr</button>
-              <button type="button" className={chartMode === 'tradingview' ? 'active' : ''} onClick={() => setChartMode('tradingview')}>TradingView</button>
-            </div>
-          </div>
-          {chartMode === 'scanr' ? (
-            <TerminalChart
-              symbol={symbol}
-              exchange={exchange}
-              category={category}
-              testnet={false}
-              position={chartPosition}
-              onUpdateProtection={updateChartProtection}
-            />
-          ) : (
-            <TradingViewChart symbol={symbol} exchange={exchange} category={category} />
-          )}
+        <div className="term-chart-col sc-host">
+          <ScanrChart
+            symbol={symbol}
+            exchange={exchange}
+            category={category}
+            testnet={false}
+            position={chartPosition}
+            onUpdateProtection={updateChartProtection}
+          />
           {demo ? (
             <div className="term-demo-note">
               <i className="fa-solid fa-circle-info" />
-              {chartMode === 'tradingview'
-                ? 'TradingView shows live market data. Scanr Demo orders are simulated with virtual funds.'
-                : 'Live market data on a Scanr Demo account — orders are simulated with virtual funds.'}
+              Live market data on a Scanr Demo account - orders are simulated with virtual funds.
             </div>
           ) : isForex && (
             <div className="term-demo-note">
               <i className="fa-solid fa-circle-info" />
-              {chartMode === 'tradingview'
-                ? 'TradingView shows live OANDA market data. Orders execute on your OANDA live account.'
-                : 'Charts and prices use free forex data (Yahoo Finance). Orders execute on your OANDA live account.'}
+              Charts and prices use free forex data (Yahoo Finance). Orders execute on your OANDA live account.
             </div>
           )}
         </div>

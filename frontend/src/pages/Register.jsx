@@ -13,6 +13,8 @@ export default function Register() {
   const plan = params.get('plan');
   const redirect = params.get('redirect');
   const refFromLink = (params.get('ref') || '').trim();
+  const affFromLink = (params.get('aff') || '').trim().toLowerCase().slice(0, 30);
+  const [affInfo, setAffInfo] = useState(null);
   const redirectUrl = plan && redirect === 'payment' ? `/payment?plan=${plan}` : '/dashboard';
 
   const [firstName, setFirstName] = useState('');
@@ -27,6 +29,16 @@ export default function Register() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [msg, setMsg] = useState(null); // { text, ok }
+
+  // Invite from an approved affiliate partner link (/r/<slug> → /register?aff=<slug>).
+  useEffect(() => {
+    if (!affFromLink) { setAffInfo(null); return undefined; }
+    let alive = true;
+    api.get(`/api/public/affiliate/slug/${encodeURIComponent(affFromLink)}`)
+      .then((d) => { if (alive) setAffInfo(d?.valid ? d : null); })
+      .catch(() => { if (alive) setAffInfo(null); });
+    return () => { alive = false; };
+  }, [affFromLink]);
 
   // Count the visit on the referrer's link once per browser session.
   useEffect(() => {
@@ -92,9 +104,11 @@ export default function Register() {
         password,
         deviceFingerprint: getDeviceFingerprint(),
         ref: refCode.trim() || undefined,
+        aff: affFromLink || undefined,
       });
       const savedPct = res?.referral?.applied ? res.referral.discountPct : 0;
-      setMsg({ text: savedPct ? `Account created! Your ${savedPct}% referral discount is saved.` : 'Account created! Redirecting...', ok: true });
+      const affPct = res?.affiliate?.applied ? res.affiliate.discountPct : 0;
+      setMsg({ text: savedPct ? `Account created! Your ${savedPct}% referral discount is saved.` : affPct ? `Account created! Your ${affPct}% partner discount is saved.` : 'Account created! Redirecting...', ok: true });
       setTimeout(() => {
         if (redirectUrl.startsWith('/payment')) window.location.href = redirectUrl; // not migrated yet
         else navigate(redirectUrl, { replace: true });
@@ -134,7 +148,14 @@ export default function Register() {
           <div className="brand brand-lockup">Scanr<i className="brand-dot" aria-hidden="true" /></div>
 
           <h1>Create your account</h1>
-          <p className="sub">Get started — it only takes a minute</p>
+          <p className="sub">Get started - it only takes a minute</p>
+
+          {affFromLink && affInfo?.valid && (
+            <div className="ref-invite ok" role="status" style={{ marginBottom: 14 }}>
+              <i className="fa-solid fa-handshake" aria-hidden="true" />
+              <span>Invited by <b>{affInfo.name}</b> — you&apos;ll get <b>{affInfo.discountPct}% off</b> your first paid plan.</span>
+            </div>
+          )}
 
           <form className="auth-form" onSubmit={handleSubmit}>
             <div className="auth-row-2">

@@ -154,12 +154,31 @@
 .tsm-btn i { font-size: 12px; }
 .tsm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .tsm-actions .tsm-btn { flex: 1 1 calc(50% - 4px); }
+.tsm-social-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.tsm-social-btn {
+  display: inline-flex; align-items: center; justify-content: flex-start; gap: 8px;
+  height: 36px; padding: 0 11px; border-radius: 8px; border: 1px solid #303036;
+  background: #202025; color: #f4f4f5; font: 600 12.5px var(--font-ui, 'Inter', system-ui, sans-serif);
+  cursor: pointer; white-space: nowrap; text-align: left;
+  transition: background .12s ease, border-color .12s ease, opacity .12s ease;
+}
+.tsm-social-btn:hover:not(:disabled) { background: #2b2b33; border-color: #454550; }
+.tsm-social-btn:disabled { opacity: .55; cursor: wait; }
+.tsm-social-btn i { flex: 0 0 17px; width: 17px; text-align: center; font-size: 14px; }
+.tsm-social-btn.x i { color: #f4f4f5; }
+.tsm-social-btn.facebook i { color: #4a8cff; }
+.tsm-social-btn.instagram i { color: #ff5c8a; }
+.tsm-social-btn.linkedin i { color: #4b9cff; }
+.tsm-social-btn.whatsapp i { color: #3ddc84; }
+.tsm-social-btn.telegram i { color: #45b6f7; }
+.tsm-social-btn.reddit i { color: #ff6a33; }
 .tsm-note { font-size: 11.5px; line-height: 1.5; color: #8f8f99; margin: 0; }
 .tsm-msg { display: flex; align-items: flex-start; gap: 7px; margin-top: 10px; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.4; }
 .tsm-msg.ok { background: rgba(35, 165, 90, .14); color: #7ee2a8; border: 1px solid rgba(35, 165, 90, .3); }
 .tsm-msg.err { background: rgba(242, 63, 67, .12); color: #ff9ca0; border: 1px solid rgba(242, 63, 67, .3); }
 .tsm-caption {
   width: 100%; min-height: 122px; resize: vertical; padding: 9px 10px; border-radius: 8px;
+  margin-top: 10px;
   background: #141417; color: #d4d4d8; border: 1px solid #2c2c33;
   font: 500 12px/1.5 var(--font-ui, 'Inter', system-ui, sans-serif); outline: none;
 }

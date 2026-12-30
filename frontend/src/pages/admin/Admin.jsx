@@ -5,6 +5,7 @@ import { api } from '../../api/client';
 import AdminLicenses from './AdminLicenses';
 import AdminUsers from './AdminUsers';
 import AdminRevenue from './AdminRevenue';
+import AdminAffiliates from './AdminAffiliates';
 import AdminSettings from './AdminSettings';
 import AdminContacts from './AdminContacts';
 import AdminCalendar from './AdminCalendar';
@@ -21,6 +22,7 @@ const TABS = [
   { key: 'licenses', label: '🗝️ Licenses' },
   { key: 'users', label: '👥 Users' },
   { key: 'revenue', label: '💰 Revenue' },
+  { key: 'affiliates', label: '🤝 Affiliates' },
   { key: 'settings', label: '⚙️ Settings' },
   { key: 'contacts', label: '📬 Contacts' },
 ];
@@ -71,6 +73,7 @@ export default function Admin() {
         {tab === 'licenses' && <AdminLicenses />}
         {tab === 'users' && <AdminUsers />}
         {tab === 'revenue' && <AdminRevenue />}
+        {tab === 'affiliates' && <AdminAffiliates />}
         {tab === 'settings' && <AdminSettings />}
         {tab === 'contacts' && <AdminContacts onUnreadChange={setUnreadContacts} />}
       </div>

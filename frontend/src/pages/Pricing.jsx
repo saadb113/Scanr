@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import MarketingLayout from '../components/MarketingLayout';
 import FadeIn from '../components/FadeIn';
 import { useLifetimePrice } from '../hooks/useLifetimePrice';
@@ -8,14 +8,73 @@ import './Pricing.css';
 export default function Pricing() {
   const { lifetime, discountLabel } = useLifetimePrice();
   const [refDiscount, setRefDiscount] = useState(null);
+  const [promoInput, setPromoInput] = useState('');
+  const [promo, setPromo] = useState(null); // { code, discountPct, affiliateName, pendingAuth? }
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [promoMsg, setPromoMsg] = useState(null); // { kind: 'ok'|'err', text }
+  const autoTried = useRef(false);
 
   // Signed-in users who signed up through a referral link see their welcome
   // 20%-off discount here until it is used on their first purchase.
   useEffect(() => {
     api.get('/api/referrals/discount')
       .then((d) => { if (d?.eligible && d.pct > 0) setRefDiscount(d); })
-      .catch(() => { /* not signed in — no banner */ });
+      .catch(() => { /* not signed in - no banner */ });
   }, []);
+
+  // Affiliate programme: an applied partner code / existing link attribution
+  // shows its discount here. A code saved while signed out is applied as soon
+  // as the visitor is signed in.
+  useEffect(() => {
+    api.get('/api/affiliates/me').then((d) => {
+      if (d?.attributed && d.status === 'pending' && d.discountPct > 0) {
+        setPromo((prev) => prev || { code: d.code || '', discountPct: d.discountPct, affiliateName: d.affiliateName, source: d.source });
+        if (d.code) setPromoInput(d.code);
+      }
+    }).catch(() => { /* not signed in */ });
+    let saved = '';
+    try { saved = localStorage.getItem('scanr_promo_code') || ''; } catch { /* ignore */ }
+    if (saved && !autoTried.current) {
+      autoTried.current = true;
+      setPromoInput(saved);
+      applyPromo(saved);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function applyPromo(raw) {
+    const code = String(raw ?? promoInput).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!code || promoBusy) return;
+    setPromoBusy(true); setPromoMsg(null);
+    try {
+      const res = await api.post('/api/affiliates/coupon/apply', { code });
+      setPromo({ code: res.code, discountPct: res.discountPct, affiliateName: res.affiliateName });
+      setPromoInput(res.code);
+      try { localStorage.removeItem('scanr_promo_code'); } catch { /* ignore */ }
+      setPromoMsg({ kind: 'ok', text: `${res.discountPct}% off applied with code ${res.code}.` });
+    } catch (e) {
+      if (e.status === 401) {
+        try {
+          const v = await api.get(`/api/public/affiliate/coupon?code=${encodeURIComponent(code)}`);
+          if (v.valid) {
+            setPromo({ code: v.code, discountPct: v.discountPct, affiliateName: v.affiliateName, pendingAuth: true });
+            setPromoInput(v.code);
+            try { localStorage.setItem('scanr_promo_code', v.code); } catch { /* ignore */ }
+            setPromoMsg({ kind: 'ok', text: `${v.discountPct}% off with code ${v.code}. Sign in or create an account to lock it in.` });
+          } else {
+            setPromoMsg({ kind: 'err', text: v.error || 'That promo code is not valid.' });
+          }
+        } catch { setPromoMsg({ kind: 'err', text: 'Could not check that promo code.' }); }
+      } else {
+        setPromoMsg({ kind: 'err', text: e.message || 'Could not apply that promo code.' });
+      }
+    } finally { setPromoBusy(false); }
+  }
+
+  function handlePromoSignIn() {
+    try { if (promo?.code) localStorage.setItem('scanr_promo_code', promo.code); } catch { /* ignore */ }
+    window.location.href = '/login';
+  }
 
   async function handleUpgradeClick() {
     try {
@@ -32,6 +91,15 @@ export default function Pricing() {
 
   const display = Number(lifetime.displayPrice || lifetime.original || 49);
   const hasDiscount = lifetime.discounted !== null && lifetime.discountPct !== null;
+  // A partner/referral discount applies to the first paid plan. If both a
+  // referral discount and an affiliate-code discount exist, the larger wins.
+  const refPct = refDiscount?.pct > 0 ? refDiscount.pct : 0;
+  const promoPct = promo?.discountPct > 0 ? promo.discountPct : 0;
+  const effectivePct = Math.max(refPct, promoPct);
+  const hasEffective = effectivePct > 0;
+  const finalDisplay = hasEffective ? Math.max(0, display * (1 - effectivePct / 100)) : display;
+  const priceText = Number.isInteger(finalDisplay) ? String(finalDisplay) : finalDisplay.toFixed(2);
+  const saleBadgePct = hasEffective ? effectivePct : lifetime.discountPct;
 
   return (
     <MarketingLayout>
@@ -42,15 +110,49 @@ export default function Pricing() {
       </FadeIn>
 
       <div className="pricing-wrap">
-        {refDiscount && (
+        {refDiscount && !(promoPct >= refPct && promoPct > 0) && (
           <div className="pc-ref-banner" role="status">
             <span className="pc-ref-icon"><i className="fa-solid fa-gift" aria-hidden="true" /></span>
             <div>
               <strong>You have {refDiscount.pct}% off your first paid plan</strong>
-              <span>Invited by {refDiscount.referrerName || 'a Scanr user'} — your price: <b>${Math.max(0, display * (1 - refDiscount.pct / 100)).toFixed(2)}</b> instead of ${display}. Applies to any plan on your first purchase.</span>
+              <span>Invited by {refDiscount.referrerName || 'a Scanr user'} - your price: <b>${Math.max(0, display * (1 - refDiscount.pct / 100)).toFixed(2)}</b> instead of ${display}. Applies to any plan on your first purchase.</span>
             </div>
           </div>
         )}
+
+        <div className="pc-promo" aria-label="Promo code">
+          {promo && promoPct > 0 && (
+            <div className="pc-promo-active" role="status">
+              <span className="pc-promo-ico"><i className="fa-solid fa-ticket" aria-hidden="true" /></span>
+              <div>
+                <strong>{promo.code ? `${promo.discountPct}% off applied — code ${promo.code}` : `Partner discount active — ${promo.discountPct}% off`}</strong>
+                <span>
+                  {promo.code ? `Partner: ${promo.affiliateName}. ` : ''}
+                  {promo.pendingAuth ? 'Sign in or create an account to lock this discount to your account.' : 'Saved to your account for your first paid plan.'}
+                </span>
+              </div>
+              {promo.pendingAuth && <button type="button" className="pc-promo-signin" onClick={handlePromoSignIn}>Sign in to apply</button>}
+            </div>
+          )}
+          <form className="pc-promo-form" onSubmit={(e) => { e.preventDefault(); applyPromo(); }}>
+            <label htmlFor="pc-promo-input"><i className="fa-solid fa-ticket" aria-hidden="true" /> Promo code</label>
+            <div className="pc-promo-row">
+              <input
+                id="pc-promo-input"
+                type="text"
+                value={promoInput}
+                onChange={(e) => setPromoInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                placeholder="e.g. TRADEWITHALI20"
+                maxLength={30}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <button type="submit" disabled={promoBusy || !promoInput.trim()}>{promoBusy ? 'Checking…' : 'Apply code'}</button>
+            </div>
+          </form>
+          {promoMsg && <div className={`pc-promo-msg ${promoMsg.kind}`} role="status">{promoMsg.text}</div>}
+        </div>
+
         <div className="pricing-grid">
           {/* FREE TIER */}
           <FadeIn className="pricing-card free">
@@ -75,13 +177,13 @@ export default function Pricing() {
           <FadeIn className="pricing-card premium">
             <div className="pc-popular">★ POPULAR</div>
             <div className="pc-badge">Lifetime Access</div>
-            {hasDiscount && <div className="pc-discount-badge">{lifetime.discountPct}% OFF</div>}
-            {hasDiscount && <div className="pc-original">${Number(lifetime.original).toFixed(2)}</div>}
+            {(hasEffective || hasDiscount) && <div className="pc-discount-badge">{saleBadgePct}% OFF</div>}
+            {(hasEffective || hasDiscount) && <div className="pc-original">${hasEffective ? display.toFixed(2) : Number(lifetime.original).toFixed(2)}</div>}
             <div className="pc-price-row">
               <span className="pc-currency">$</span>
-              <span className="pc-amount">{display}</span>
+              <span className="pc-amount">{hasEffective ? priceText : display}</span>
             </div>
-            {hasDiscount && <div className="pc-sale-label">{discountLabel}</div>}
+            {hasEffective ? <div className="pc-sale-label">{promoPct >= refPct && promoPct > 0 ? 'Promo code discount applied' : 'Referral discount applied'}</div> : (hasDiscount && <div className="pc-sale-label">{discountLabel}</div>)}
             <p className="pc-period">one time payment</p>
             <hr className="pc-divider" />
             <ul className="pc-features">
@@ -100,6 +202,7 @@ export default function Pricing() {
         </div>
 
         <FadeIn className="pricing-below">
+          <div className="pc-note pc-aff-note">Are you a creator or educator? <a href="/affiliates">Join the Scanr Affiliate Program</a> — share Scanr with your audience and earn recurring commission on every payment.</div>
           <p className="pc-signin">Already have a license key? <a href="/login">Sign in →</a></p>
           <div className="pc-note">Have questions before purchasing? Email us at support@scanr.me — we're happy to help.</div>
         </FadeIn>

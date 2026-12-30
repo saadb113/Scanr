@@ -1,0 +1,2439 @@
+// Scanr Chart — the pro chart module used on the Terminal.
+//
+// Pixel-matched to Altrady's chart window (Altrady Charts):
+//   - Chart top bar: toggle drawing toolbar, symbol, compare, quick timeframes
+//     + more, chart type, Indicators, custom formula, undo / redo, templates,
+//     replay, layout, full screen, screenshot. 40px tall, #0c0c0d, 1px #303036
+//     bottom border, Roboto 12/14px.
+//   - Left drawing rail (49px): Altrady tool groups (Cursor, Trend line, Gann &
+//     Fibonacci, Patterns, Forecasting & measurement, Geometric shapes,
+//     Annotations, Emoji), Measure, Zoom In, Magnet, Lock, Hide, Delete All and
+//     the pinned bottom tools — each 32px icon button with a 12px flyout caret.
+//   - Chart legend top-left: 16px symbol • interval • exchange, 12px o/h/l/c +
+//     change + volume, then 22px indicator rows (name + params + coloured
+//     values) and the collapse pill.
+//   - Plot: #0c0c0d, #24292f grid, #8b8d92 axis text, #37cb95 / #f15959
+//     candles, #faaf31 dashed last-price line with amber axis tag, pane
+//     controls (top right) and A / L price-scale controls (bottom right).
+//   - Bottom bar (38px): 1D 5D 1M 3M 6M YTD 1Y 5Y All, Go to date, price scale
+//     settings and the UTC clock.
+//   - Every Strategy Builder indicator (24 built-ins + Indicator Builder's
+//     custom indicators), drawings per user/symbol/timeframe, prefs, SL/TP
+//     drag rows, live polling and automatic history up to 20,000 candles.
+
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createChart, CandlestickSeries, HistogramSeries, LineSeries,
+  ColorType, CrosshairMode, LineStyle, PriceScaleMode,
+} from 'lightweight-charts';
+import { api } from '../../api/client';
+import {
+  CHART_TIMEFRAMES, timeframeSpec, fetchInitialCandles, pollLatestCandles, mergeCandleSets,
+  INITIAL_HISTORY, OLDER_PAGE, MAX_HISTORY,
+} from './chartData';
+import {
+  CHART_INDICATORS, CHART_INDICATOR_IDS, CHART_INDICATOR_GROUPS, DEFAULT_INDICATORS,
+  buildChartIndicator, withAlpha, createZonePrimitive, numericRange, candlePriceRange, overlapsPriceRange,
+} from './chartIndicators';
+import useDrawingLayer from './useDrawingLayer';
+import { ALT_DRAW_GROUPS, TOOL_SPECS, isCursorTool } from './drawingTemplates';
+import ChartIcon, { AdcIcon, ToolIcon, ChartTypeIcon } from './ChartIcons';
+import ChartTypeMenu from './ChartTypeMenu';
+import {
+  buildSeriesData, createMainSeries, lastDisplayCandle, ALT_CHART_TYPES,
+  isChartType, DEFAULT_CHART_TYPE, DEFAULT_CHART_FAVORITES,
+} from './chartTypes';
+import './ScanrChart.css';
+
+const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
+const HEX_RE = /^#[0-9a-f]{6}$/i;
+const PREFS_KEY = 'scanr-chart-prefs';
+
+// Altrady Charts dark-theme tokens (from the live chart's computed CSS variables).
+const ADC = {
+  bg: '#0c0c0d',
+  border: '#303036',
+  border2: '#242428',
+  text: '#f4f4f5',
+  text2: '#cacace',
+  text3: '#a2a2aa',
+  disabled: '#7a7a85',
+  up: '#37cb95',
+  down: '#f15959',
+  positive: '#05df72',
+  negative: '#ff637e',
+  last: '#faaf31',
+  grid: '#24292f',
+  axisText: '#8b8d92',
+  crosshair: '#7a7a85',
+  hover: '#242428',
+  active: '#494950',
+  brand: '#51a2ff',
+};
+const FONT = "Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+
+// Drawing colour palette (Altrady drawing / series colours) + line widths.
+const DRAW_COLORS = ['#155dfc', '#ff8904', '#05df72', '#ff637e', '#fb64b6', '#f4f4f5', '#fdc700', '#00d3f3'];
+const DRAW_TOOLS = [
+  { id: 'cursor', label: 'Crosshair', hint: 'Click a drawing to select it · drag to move · Delete removes it' },
+  { id: 'trend', label: 'Trend Line', hint: 'Trend Line · click two points (or click-drag)' },
+  { id: 'fib', label: 'Fib Retracement', hint: 'Fib Retracement · click the swing start then the swing end' },
+  { id: 'ray', label: 'Ray', hint: 'Ray · click the start then a point in the direction it extends' },
+  { id: 'brush', label: 'Brush', hint: 'Brush · click-drag to draw freehand' },
+  { id: 'rect', label: 'Rectangle', hint: 'Rectangle · click two corners (or click-drag)' },
+  { id: 'hline', label: 'Horizontal Line', hint: 'Horizontal Line · click a price level' },
+  { id: 'vline', label: 'Vertical Line', hint: 'Vertical Line · click a time' },
+  { id: 'text', label: 'Text', hint: 'Text · click where you want the note' },
+  { id: 'measure', label: 'Measure', hint: 'Measure · drag between two points to see change, % and bars' },
+];
+
+const CHART_RANGES = [
+  { key: '1D', label: '1D', seconds: 86400 },
+  { key: '5D', label: '5D', seconds: 5 * 86400 },
+  { key: '1M', label: '1M', seconds: 30 * 86400 },
+  { key: '3M', label: '3M', seconds: 90 * 86400 },
+  { key: '6M', label: '6M', seconds: 180 * 86400 },
+  { key: 'YTD', label: 'YTD', seconds: null },
+  { key: '1Y', label: '1Y', seconds: 365 * 86400 },
+  { key: '5Y', label: '5Y', seconds: 5 * 365 * 86400 },
+  { key: 'ALL', label: 'All', seconds: null },
+];
+const DEFAULT_TF_FAVORITES = ['1m', '5m', '15m', '1h', '4h', '1d'];
+// Timeframe sheet sections (Altrady groups its timeframe dropdown; Scanr lists the intervals its feed supports).
+const TF_SECTIONS = [
+  { id: 'minutes', title: 'Minutes', labels: ['1m', '5m', '15m', '30m'] },
+  { id: 'hours', title: 'Hours', labels: ['1h', '4h'] },
+  { id: 'days', title: 'Days', labels: ['1d'] },
+];
+function normalizeTfFavorites(list) {
+  const allowed = new Set(CHART_TIMEFRAMES.map((t) => t.label));
+  return [...new Set((Array.isArray(list) ? list : []).filter((l) => allowed.has(l)))].slice(0, 12);
+}
+
+const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+function readLocalPrefs() {
+  try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {}; } catch { return {}; }
+}
+
+function fmtSmartPrice(value, isForex, fxPrecision) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  if (isForex) return n.toFixed(fxPrecision);
+  const abs = Math.abs(n);
+  // Sub-cent coins (PEPE, etc.) need enough decimals to stay meaningful.
+  const subDec = abs >= 0.01 ? 5 : Math.min(12, Math.max(7, -Math.floor(Math.log10(abs)) + 3));
+  const maxDec = abs >= 1000 ? 2 : abs >= 100 ? 3 : abs >= 1 ? 4 : subDec;
+  return n.toLocaleString('en-US', { minimumFractionDigits: Math.min(2, maxDec), maximumFractionDigits: maxDec });
+}
+
+// Altrady-style compact volume ("6.21 K", "125.05 M", "1.20 B").
+function fmtCompactVol(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  const abs = Math.abs(n);
+  if (abs >= 1e9) return `${(n / 1e9).toFixed(2)} B`;
+  if (abs >= 1e6) return `${(n / 1e6).toFixed(2)} M`;
+  if (abs >= 1e3) return `${(n / 1e3).toFixed(2)} K`;
+  return abs >= 100 ? n.toFixed(0) : n.toFixed(2);
+}
+
+// Indicator readout formatting for the legend rows.
+function fmtIndValue(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  const abs = Math.abs(n);
+  const dec = abs >= 1000 ? 2 : abs >= 1 ? 2 : abs >= 0.01 ? 4 : 6;
+  return n.toLocaleString('en-US', { minimumFractionDigits: Math.min(2, dec), maximumFractionDigits: dec });
+}
+
+// "EMA 20" -> { name: "EMA", params: "20" }, "BB 20 2" -> { name: "BB", params: "20 2" }
+function legendNameParts(reg) {
+  const short = reg.short || reg.label || reg.id;
+  const idx = short.indexOf(' ');
+  return idx < 0 ? { name: short, params: '' } : { name: short.slice(0, idx), params: short.slice(idx + 1) };
+}
+
+function timeToUnix(t) {
+  if (typeof t === 'number') return t;
+  if (t && typeof t === 'object' && t.year != null) {
+    return Math.floor(Date.UTC(t.year, (t.month || 1) - 1, t.day || 1) / 1000);
+  }
+  return null;
+}
+
+// Binary search: index of the candle closest to unix time t (-1 when empty).
+function findNearestIndex(candles, t) {
+  if (!candles?.length) return -1;
+  let lo = 0; let hi = candles.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].time < t) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+function fmtDateInput(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${mm}-${dd}`;
+}
+
+// Favourite star used in the timeframe dropdown rows (same glyph as the chart-type menu).
+function StarGlyph({ filled }) {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" fill={filled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 3.5l2.6 5.3 5.9.85-4.25 4.15 1 5.85L12 16.9l-5.25 2.75 1-5.85L3.5 9.65l5.9-.85z" />
+    </svg>
+  );
+}
+
+export default function ScanrChart({
+  symbol,
+  exchange = 'bybit',
+  category = 'linear',
+  testnet = false,
+  position = null,
+  onUpdateProtection = null,
+  gridOverlay = null,
+  onGridLevelChange = null,
+  pickPrice = false,
+  onPickPrice = null,
+  forcedTimeframe = null,
+}) {
+  const rootRef = useRef(null);
+  const containerRef = useRef(null);
+  const stageRef = useRef(null);
+  const svgRef = useRef(null);
+  const sideRef = useRef(null);
+  const chartRef = useRef(null);
+  const candlesSeriesRef = useRef(null);
+  const mainTypeRef = useRef(DEFAULT_CHART_TYPE);
+  const ctypeRef = useRef(null);
+  const volumeRef = useRef(null);
+  const lastPriceLineRef = useRef(null);
+  const gridHandleRefs = useRef({});
+  const gridDragRef = useRef(null);
+  const tradeArrowRefs = useRef({});
+  const gridLinesRef = useRef([]);
+  const builtinSeriesRef = useRef(new Map());
+  const priceLinesRef = useRef([]);
+  const slRowRef = useRef(null);
+  const tpRowRef = useRef(null);
+  const levelDragRef = useRef(null);
+  const indicatorMenuRef = useRef(null);
+  const tfMenuRef = useRef(null);
+  const gotoRef = useRef(null);
+  const scaleRef = useRef(null);
+  const customSeriesRef = useRef(new Map());
+  const customCandlesRef = useRef([]);
+  const customReqRef = useRef(0);
+  const customSigRef = useRef('');
+  const candlesDataRef = useRef([]);
+  const hasMoreRef = useRef(true);
+  const loadingOlderRef = useRef(false);
+  const loadOlderRef = useRef(null);
+  const rangeLoadingRef = useRef(false);
+  const autoLoadArmedRef = useRef(false);
+  const armTimerRef = useRef(null);
+  const panesCollapsedRef = useRef(false);
+
+  const localPrefs = useMemo(() => readLocalPrefs(), []);
+  const forcedTf = forcedTimeframe && CHART_TIMEFRAMES.some((t) => t.label === forcedTimeframe) ? forcedTimeframe : null;
+  const savedTimeframeRef = useRef(CHART_TIMEFRAMES.some((t) => t.label === localPrefs.timeframe) ? localPrefs.timeframe : null);
+  const [timeframe, setTimeframe] = useState(() => (
+    forcedTf || (CHART_TIMEFRAMES.some((t) => t.label === localPrefs.timeframe) ? localPrefs.timeframe : '5m')
+  ));
+  const [loading, setLoading] = useState(true);
+  const [chartError, setChartError] = useState('');
+  const [activeIndicators, setActiveIndicators] = useState(() => (
+    Array.isArray(localPrefs.indicators)
+      ? localPrefs.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:'))
+      : DEFAULT_INDICATORS
+  ));
+  const [indicatorsOpen, setIndicatorsOpen] = useState(false);
+  const [indicatorQuery, setIndicatorQuery] = useState('');
+  const [tfMenuOpen, setTfMenuOpen] = useState(false);
+  const [ctypeOpen, setCtypeOpen] = useState(false);
+  const [chartType, setChartType] = useState(() => (isChartType(localPrefs.chartType) ? localPrefs.chartType : DEFAULT_CHART_TYPE));
+  const [chartFavorites, setChartFavorites] = useState(() => (
+    Array.isArray(localPrefs.chartFavorites)
+      ? [...new Set(localPrefs.chartFavorites.filter(isChartType))].slice(0, 16)
+      : DEFAULT_CHART_FAVORITES
+  ));
+  const [tfFavorites, setTfFavorites] = useState(() => (
+    Array.isArray(localPrefs.tfFavorites) ? normalizeTfFavorites(localPrefs.tfFavorites) : DEFAULT_TF_FAVORITES
+  ));
+  const [railOpen, setRailOpen] = useState(null);
+  const [groupTools, setGroupTools] = useState({});
+  const [stylePop, setStylePop] = useState(null); // 'color' | 'text' | null
+  const [railMenuPos, setRailMenuPos] = useState({ top: 0, left: 0, maxH: 400 });
+  const [railHidden, setRailHidden] = useState(false);
+  const [legendCollapsed, setLegendCollapsed] = useState(false);
+  const [legendRows, setLegendRows] = useState([]);
+  const [customRows, setCustomRows] = useState([]);
+  const [customIndicators, setCustomIndicators] = useState([]);
+  const [candlesRev, setCandlesRev] = useState(0);
+  const [historyStats, setHistoryStats] = useState({ count: 0, oldest: null, newest: null });
+  const [hoverCandle, setHoverCandle] = useState(null);
+  const [levels, setLevels] = useState({ sl: 0, tp: 0 });
+  const [savingProtection, setSavingProtection] = useState(false);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const [drawTool, setDrawTool] = useState('cursor');
+  const [drawColor, setDrawColor] = useState(() => (HEX_RE.test(localPrefs.drawColor || '') ? localPrefs.drawColor : '#155dfc'));
+  const [drawWidth, setDrawWidth] = useState(() => (Number.isFinite(Number(localPrefs.drawWidth)) ? clampNum(Math.round(Number(localPrefs.drawWidth)), 1, 4) : 1));
+  const [drawingsHidden, setDrawingsHidden] = useState(() => localPrefs.drawingsVisible === false);
+  const [drawingsLocked, setDrawingsLocked] = useState(() => localPrefs.drawingsLocked === true);
+  const [magnet, setMagnet] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [activeRange, setActiveRange] = useState(null);
+  const [olderBusy, setOlderBusy] = useState(false);
+  const [clockUtc, setClockUtc] = useState(() => new Date().toISOString().slice(11, 19));
+  const [clockLocal, setClockLocal] = useState(() => new Date().toLocaleTimeString('en-GB', { hour12: false }));
+  const [tzMode, setTzMode] = useState('utc');
+  const [axisW, setAxisW] = useState(56);
+  const [autoScaleOn, setAutoScaleOn] = useState(true);
+  const [logScale, setLogScale] = useState(false);
+  const [panesCollapsed, setPanesCollapsed] = useState(false);
+  const [gotoOpen, setGotoOpen] = useState(false);
+  const [gotoDate, setGotoDate] = useState(() => fmtDateInput(Math.floor(Date.now() / 1000)));
+  const [gotoError, setGotoError] = useState('');
+  const [scaleSettingsOpen, setScaleSettingsOpen] = useState(false);
+  const levelsRef = useRef(levels);
+  levelsRef.current = levels;
+
+  const isForex = exchange === 'oanda' || exchange === 'forex';
+  const venue = isForex
+    ? 'Yahoo Finance'
+    : (exchange === 'binance' ? (testnet ? 'Binance Demo' : 'Binance') : (testnet ? 'Bybit Demo' : 'Bybit'));
+  const displaySymbol = isForex ? String(symbol || '').replace('_', '/') : String(symbol || '').toUpperCase();
+  const marketBadge = isForex ? 'FX' : (category === 'spot' ? 'S' : 'F');
+  const venueLine = `${venue}${!isForex ? (category === 'spot' ? ' Spot' : ' Futures') : ''}`;
+  const fxPrecision = /_JPY$/.test(String(symbol || '').toUpperCase()) ? 3
+    : /^(XAU_)/.test(String(symbol || '').toUpperCase()) ? 2
+      : /^(XAG_)/.test(String(symbol || '').toUpperCase()) ? 3 : 5;
+  const timeframeMinutes = timeframeSpec(timeframe).minutes;
+  const clock = tzMode === 'utc' ? clockUtc : clockLocal;
+  // Header quick timeframes = starred favourites ∪ the active timeframe, in the
+  // standard Altrady order (1m 5m 15m 30m 1h 4h 1d).
+  const quickTfs = useMemo(() => {
+    const labels = CHART_TIMEFRAMES.map((t) => t.label);
+    const favs = normalizeTfFavorites(tfFavorites).filter((l) => labels.includes(l));
+    return [...new Set([...favs, timeframe])].sort((a, b) => labels.indexOf(a) - labels.indexOf(b));
+  }, [tfFavorites, timeframe]);
+
+  const formatPrice = useCallback((v) => fmtSmartPrice(v, isForex, fxPrecision), [isForex, fxPrecision]);
+  const activeCursorMode = isCursorTool(drawTool) ? (TOOL_SPECS[drawTool]?.cursor || 'cross') : 'cross';
+  const layerTool = isCursorTool(drawTool) ? 'cursor' : drawTool;
+
+  const layer = useDrawingLayer({
+    stageRef, svgRef, chartRef, seriesRef: candlesSeriesRef, candlesRef: candlesDataRef,
+    symbol, timeframe, timeframeMinutes,
+    tool: layerTool,
+    setTool: (next) => { if (next === 'cursor' && isCursorTool(drawTool)) return; setDrawTool(next); },
+    color: drawColor, width: drawWidth,
+    hidden: drawingsHidden, locked: drawingsLocked, magnet, cursorMode: activeCursorMode,
+    formatPrice,
+  });
+  const {
+    drawings, selectedId, select, count: drawingCount, canUndo, canRedo, undo, redo,
+    clearAll, applyStyleToSelected, bringToFront, deleteSelected, syncState, dragging, textEditor,
+    setTextEditorValue, commitTextEditor, cancelTextEditor,
+  } = layer;
+
+  const updateAxisW = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    try {
+      const w = chart.priceScale('right').width();
+      if (Number.isFinite(w) && w > 0) setAxisW((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
+    } catch { /* scale unavailable */ }
+  }, []);
+
+  const balancePanes = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    try {
+      const panes = chart.panes();
+      const extra = panes.length - 1;
+      if (extra <= 0) return;
+      const collapsed = panesCollapsedRef.current;
+      panes[0].setStretchFactor(collapsed ? 14 : Math.max(4, 2.6 + 0.55 * extra));
+      for (let i = 1; i < panes.length; i += 1) panes[i].setStretchFactor(collapsed ? 0.32 : 1);
+    } catch { /* panes unavailable */ }
+  }, []);
+
+  // ── chart creation ──────────────────────────────────────────────────────────
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return undefined;
+
+    const chart = createChart(element, {
+      autoSize: true,
+      layout: {
+        background: { type: ColorType.Solid, color: ADC.bg },
+        textColor: ADC.axisText,
+        fontFamily: FONT,
+        fontSize: 12,
+        attributionLogo: false,
+      },
+      grid: {
+        vertLines: { color: ADC.grid },
+        horzLines: { color: ADC.grid },
+      },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: { color: ADC.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: ADC.border },
+        horzLine: { color: ADC.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: ADC.border },
+      },
+      rightPriceScale: { borderColor: ADC.grid, scaleMargins: { top: 0.08, bottom: 0.24 } },
+      timeScale: {
+        borderColor: ADC.grid, timeVisible: true, secondsVisible: false,
+        rightOffset: 7, barSpacing: 7, minBarSpacing: 0.35,
+      },
+      handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+      handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
+    });
+
+    const initType = isChartType(chartType) ? chartType : DEFAULT_CHART_TYPE;
+    mainTypeRef.current = initType;
+    candlesSeriesRef.current = createMainSeries(chart, initType);
+
+    volumeRef.current = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'volume',
+      lastValueVisible: false,
+      priceLineVisible: false,
+      crosshairMarkerVisible: false,
+    });
+    volumeRef.current.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+
+    chartRef.current = chart;
+
+    chart.subscribeCrosshairMove((param) => {
+      const series = candlesSeriesRef.current;
+      if (!param?.time || !series || !param.seriesData) { setHoverCandle(null); return; }
+      const t = timeToUnix(param.time);
+      if (t == null) { setHoverCandle(null); return; }
+      const list = candlesDataRef.current;
+      const near = findNearestIndex(list, t);
+      const full = near >= 0 && list[near] && list[near].time === t ? list[near] : null;
+      // Candlestick-like series return OHLC (candles, bars, Heikin Ashi). Line/Area/custom
+      // chart types only carry a value, so fall back to the raw candle for the legend readout.
+      const d = param.seriesData.get(series);
+      const hasOhlc = d && [d.open, d.high, d.low, d.close].every((v) => Number.isFinite(Number(v)));
+      const src = hasOhlc ? d : full;
+      if (!src) { setHoverCandle(null); return; }
+      const next = {
+        time: t, open: Number(src.open), high: Number(src.high), low: Number(src.low), close: Number(src.close),
+        volume: full ? Number(full.volume) || 0 : null,
+      };
+      if (![next.open, next.high, next.low, next.close].every(Number.isFinite)) { setHoverCandle(null); return; }
+      setHoverCandle((prev) => (prev && prev.time === next.time && prev.close === next.close && prev.high === next.high && prev.low === next.low && prev.volume === next.volume ? prev : next));
+    });
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      // Only a user pan close to the left edge should fetch older history —
+      // not the transient range changes while data is being replaced.
+      if (range && range.from < 14 && autoLoadArmedRef.current && !rangeLoadingRef.current) loadOlderRef.current?.();
+    });
+
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        const c = chartRef.current;
+        if (!c) return;
+        try {
+          const w = c.priceScale('right').width();
+          if (Number.isFinite(w) && w > 0) setAxisW((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
+        } catch { /* ignore */ }
+      });
+      ro.observe(element);
+    }
+
+    return () => {
+      if (ro) ro.disconnect();
+      chart.remove();
+      if (armTimerRef.current) { clearTimeout(armTimerRef.current); armTimerRef.current = null; }
+      chartRef.current = null;
+      candlesSeriesRef.current = null;
+      volumeRef.current = null;
+      lastPriceLineRef.current = null;
+      builtinSeriesRef.current = new Map();
+      customSeriesRef.current = new Map();
+      priceLinesRef.current = [];
+    };
+  }, []);
+
+  // ── chart type switching (Altrady chart types) ───────────────────────────────
+  // Swaps the main price series for the selected chart type, keeping the price
+  // format, visible range, drawings, indicators, volume and last-price line.
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const type = isChartType(chartType) ? chartType : DEFAULT_CHART_TYPE;
+    if (mainTypeRef.current === type) return;
+    const old = candlesSeriesRef.current;
+    let prevPriceFormat = null;
+    try { prevPriceFormat = old?.options?.().priceFormat || null; } catch { /* ignore */ }
+    if (lastPriceLineRef.current && old) {
+      try { old.removePriceLine(lastPriceLineRef.current); } catch { /* already gone */ }
+      lastPriceLineRef.current = null;
+    }
+    try { if (old) chart.removeSeries(old); } catch { /* already gone */ }
+    let next = null;
+    try { next = createMainSeries(chart, type); } catch { next = null; }
+    if (!next) return;
+    if (prevPriceFormat) { try { next.applyOptions({ priceFormat: prevPriceFormat }); } catch { /* ignore */ } }
+    candlesSeriesRef.current = next;
+    mainTypeRef.current = type;
+    const list = candlesDataRef.current;
+    if (list.length) {
+      try { next.setData(buildSeriesData(type, list)); } catch { /* ignore */ }
+      const shownLast = lastDisplayCandle(type, list);
+      if (shownLast) {
+        try {
+          lastPriceLineRef.current = next.createPriceLine({
+            price: shownLast.close, color: ADC.last, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: '',
+          });
+        } catch { /* ignore */ }
+      }
+    }
+    setHoverCandle(null);
+    // Re-run indicator effects (re-attaches custom indicator zones to the new
+    // series) and re-read the legend for Heikin Ashi values.
+    setCandlesRev((v) => v + 1);
+  }, [chartType]);
+
+  // Saved custom indicators from the Indicator Builder
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/api/indicators')
+      .then((d) => { if (!cancelled) setCustomIndicators(d?.indicators || []); })
+      .catch(() => { /* no custom indicators */ });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Chart preferences: local mirror first, server copy wins when present.
+  useEffect(() => {
+    let alive = true;
+    const applyPrefs = (p) => {
+      if (!p || typeof p !== 'object') return;
+      if (Array.isArray(p.indicators)) {
+        setActiveIndicators(p.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 40));
+      }
+      if (CHART_TIMEFRAMES.some((t) => t.label === p.timeframe)) { savedTimeframeRef.current = p.timeframe; if (!forcedTf) setTimeframe(p.timeframe); }
+      if (HEX_RE.test(p.drawColor || '')) setDrawColor(p.drawColor);
+      if (Number.isFinite(Number(p.drawWidth))) setDrawWidth(clampNum(Math.round(Number(p.drawWidth)), 1, 4));
+      if (typeof p.drawingsVisible === 'boolean') setDrawingsHidden(!p.drawingsVisible);
+      if (typeof p.drawingsLocked === 'boolean') setDrawingsLocked(p.drawingsLocked);
+      if (isChartType(p.chartType)) setChartType(p.chartType);
+      if (Array.isArray(p.chartFavorites)) setChartFavorites([...new Set(p.chartFavorites.filter(isChartType))].slice(0, 16));
+      if (Array.isArray(p.tfFavorites)) setTfFavorites(normalizeTfFavorites(p.tfFavorites));
+    };
+    try { applyPrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* ignore */ }
+    api.get('/api/chart/prefs')
+      .then((d) => { if (!alive) return; if (d?.prefs && Object.keys(d.prefs).length) applyPrefs(d.prefs); setPrefsLoaded(true); })
+      .catch(() => { if (alive) setPrefsLoaded(true); });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!prefsLoaded) return undefined;
+    const prefs = {
+      indicators: activeIndicators, timeframe: forcedTf ? (savedTimeframeRef.current || '5m') : timeframe, drawColor, drawWidth,
+      drawingsVisible: !drawingsHidden, drawingsLocked, historyCandles: INITIAL_HISTORY,
+      chartType, chartFavorites, tfFavorites,
+    };
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
+    const id = setTimeout(() => { api.put('/api/chart/prefs', { prefs }).catch(() => {}); }, 450);
+    return () => clearTimeout(id);
+  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites]);
+
+  // Every tool belongs to a rail group; selecting a tool from a flyout makes it
+  // that group's active face (Altrady behaviour: the main icon becomes the tool).
+  useEffect(() => {
+    const grp = ALT_DRAW_GROUPS.find((g) => g.sections.some((sec) => sec.tools.some((tl) => tl.id === drawTool)));
+    if (!grp) return;
+    setGroupTools((prev) => (prev[grp.id] === drawTool ? prev : { ...prev, [grp.id]: drawTool }));
+  }, [drawTool]);
+
+  useEffect(() => { setStylePop(null); }, [selectedId]);
+
+  useEffect(() => {
+    const onFs = () => setFullscreen(document.fullscreenElement === rootRef.current);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      const now = new Date();
+      setClockUtc(now.toISOString().slice(11, 19));
+      setClockLocal(now.toLocaleTimeString('en-GB', { hour12: false }));
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Close popovers on outside click / Escape.
+  useEffect(() => {
+    const onDown = (event) => {
+      const t = event.target;
+      if (indicatorMenuRef.current && !indicatorMenuRef.current.contains(t)) setIndicatorsOpen(false);
+      if (tfMenuRef.current && !tfMenuRef.current.contains(t)) setTfMenuOpen(false);
+      if (ctypeRef.current && !ctypeRef.current.contains(t)) setCtypeOpen(false);
+      if (sideRef.current && !sideRef.current.contains(t)) setRailOpen(null);
+      if (gotoRef.current && !gotoRef.current.contains(t)) setGotoOpen(false);
+      if (scaleRef.current && !scaleRef.current.contains(t)) setScaleSettingsOpen(false);
+      if (t && typeof t.closest === 'function' && !t.closest('.sc-sel-toolbar')) setStylePop((cur) => (cur ? null : cur));
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return;
+      if (indicatorsOpen) { setIndicatorsOpen(false); return; }
+      if (tfMenuOpen) { setTfMenuOpen(false); return; }
+      if (ctypeOpen) { setCtypeOpen(false); return; }
+      if (railOpen) { setRailOpen(null); return; }
+      if (gotoOpen) { setGotoOpen(false); return; }
+      if (scaleSettingsOpen) { setScaleSettingsOpen(false); return; }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen]);
+
+  // Price scale mode (A = auto fit, L = logarithmic).
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    try {
+      chart.priceScale('right').applyOptions({
+        autoScale: autoScaleOn,
+        mode: logScale ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal,
+      });
+    } catch { /* ignore */ }
+  }, [autoScaleOn, logScale]);
+
+  // Collapsed / restored indicator panes.
+  useEffect(() => {
+    panesCollapsedRef.current = panesCollapsed;
+    balancePanes();
+  }, [panesCollapsed, balancePanes]);
+
+  // ── built-in indicators (all Strategy Builder indicator types) ─────────────
+  const applyBuiltinIndicators = useCallback(() => {
+    const chart = chartRef.current;
+    const candles = candlesDataRef.current;
+    if (!chart || !candles?.length) return;
+    const wanted = activeIndicators.filter((id) => CHART_INDICATOR_IDS.has(id) && id !== 'volume');
+    for (const [id, entry] of [...builtinSeriesRef.current.entries()]) {
+      if (wanted.includes(id)) continue;
+      entry.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
+      builtinSeriesRef.current.delete(id);
+    }
+    const readout = {};
+    for (const id of wanted) {
+      const spec = buildChartIndicator(id, candles);
+      if (!spec) continue;
+      const prev = builtinSeriesRef.current.get(id);
+      if (!prev || prev.pane !== !!spec.pane) {
+        if (prev) prev.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
+        let paneApi = null;
+        if (spec.pane) {
+          try { paneApi = chart.addPane(); } catch { paneApi = null; continue; }
+        }
+        const series = [];
+        for (const s of spec.series) {
+          const kind = s.kind === 'hist' ? HistogramSeries : LineSeries;
+          const opts = { priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, ...s.options };
+          let ser;
+          try { ser = paneApi ? paneApi.addSeries(kind, opts) : chart.addSeries(kind, opts); } catch { continue; }
+          if (s.data) { try { ser.setData(s.data); } catch { /* skip malformed series */ } }
+          series.push(ser);
+        }
+        if (!series.length) continue;
+        if (spec.guides) {
+          for (const price of spec.guides) {
+            try {
+              series[0].createPriceLine({ price, color: 'rgba(255,255,255,0.16)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
+            } catch { /* ignore guide */ }
+          }
+        }
+        if (spec.range) { try { series[0].applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
+        if (spec.margins) { try { series[0].priceScale().applyOptions({ scaleMargins: spec.margins }); } catch { /* ignore */ } }
+        builtinSeriesRef.current.set(id, { series, pane: !!spec.pane });
+      } else {
+        spec.series.forEach((s, i) => { try { prev.series[i]?.setData(s.data); } catch { /* ignore */ } });
+      }
+      // Legend readout: last finite value of each series, coloured like the line.
+      const reg = CHART_INDICATORS.find((i) => i.id === id);
+      const parts = legendNameParts(reg || { id });
+      const values = spec.series.map((s) => {
+        let val = null;
+        for (let k = s.data.length - 1; k >= 0; k -= 1) {
+          const p = s.data[k];
+          if (p && Number.isFinite(p.value)) { val = p.value; break; }
+        }
+        return { color: s.options?.color || reg?.color || ADC.brand, text: fmtIndValue(val) };
+      });
+      readout[id] = { id, name: parts.name, params: parts.params, values, title: reg?.label || id };
+    }
+    const nextRows = [];
+    if (activeIndicators.includes('volume')) {
+      const lastC = candles[candles.length - 1];
+      const up = lastC.close >= lastC.open;
+      nextRows.push({
+        id: 'volume', name: 'Volume', params: '', title: 'Volume',
+        values: [{ color: up ? 'rgba(55,203,149,0.5)' : 'rgba(241,89,89,0.5)', text: fmtCompactVol(lastC.volume) }],
+      });
+    }
+    for (const reg of CHART_INDICATORS) {
+      if (reg.id === 'volume') continue;
+      if (readout[reg.id]) nextRows.push(readout[reg.id]);
+    }
+    setLegendRows((prev) => (JSON.stringify(prev) === JSON.stringify(nextRows) ? prev : nextRows));
+    balancePanes();
+    updateAxisW();
+  }, [activeIndicators, balancePanes, updateAxisW]);
+
+  useEffect(() => { applyBuiltinIndicators(); }, [applyBuiltinIndicators, candlesRev]);
+
+  // Volume visibility (kept as its own bottom histogram overlay)
+  useEffect(() => {
+    volumeRef.current?.applyOptions({ visible: activeIndicators.includes('volume') });
+  }, [activeIndicators]);
+
+  // ── custom indicators (Indicator Builder) ────────────────────────────────────
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return undefined;
+    const activeIds = activeIndicators
+      .filter((id) => typeof id === 'string' && id.startsWith('custom:'))
+      .map((id) => id.slice(7));
+    const removeEntry = (id) => {
+      const old = customSeriesRef.current.get(id);
+      if (!old) return;
+      if (old.zonePrimitives && candlesSeriesRef.current) {
+        old.zonePrimitives.forEach((p) => { try { candlesSeriesRef.current.detachPrimitive(p); } catch { /* already detached */ } });
+      }
+      old.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
+      customSeriesRef.current.delete(id);
+      setCustomRows((prev) => prev.filter((r) => r.id !== `custom:${id}`));
+      balancePanes();
+    };
+    for (const [id] of [...customSeriesRef.current.entries()]) {
+      if (!activeIds.includes(id) || !customIndicators.some((x) => String(x._id) === id)) removeEntry(id);
+    }
+    if (!activeIds.length) { setCustomRows((prev) => (prev.length ? [] : prev)); return undefined; }
+    const candles = customCandlesRef.current;
+    if (!candles?.length) return undefined;
+    const list = customIndicators.filter((ind) => activeIds.includes(String(ind._id)));
+    if (!list.length) return undefined;
+    let cancelled = false;
+    const req = ++customReqRef.current;
+    const priceRange = candlePriceRange(candles);
+
+    const draw = (ind, result) => {
+      const id = String(ind._id);
+      removeEntry(id);
+      const meta = result.meta || {};
+      const color = meta.color || ind.output?.color || '#2b7fff';
+      const lineWidth = Math.max(1, Math.min(4, Number(meta.thickness) || 2));
+      const lineStyle = LW_LINE_STYLE[meta.lineStyle] || LineStyle.Solid;
+      const style = result.style || 'line';
+      const rowName = ind.output?.label || ind.name || 'Custom';
+      const pushRow = (valueText, vColor) => {
+        setCustomRows((prev) => {
+          const rest = prev.filter((r) => r.id !== `custom:${id}`);
+          return [...rest, { id: `custom:${id}`, name: rowName, params: '', title: ind.name || rowName, values: [{ color: vColor || color, text: valueText }] }];
+        });
+      };
+      const lastValueOf = (points) => {
+        for (let k = (points || []).length - 1; k >= 0; k -= 1) {
+          const p = points[k];
+          if (p && Number.isFinite(Number(p.value))) return Number(p.value);
+        }
+        return null;
+      };
+      if (style === 'zone') {
+        const target = candlesSeriesRef.current;
+        if (!target) return;
+        const primitive = createZonePrimitive(result.zones || [], candles[candles.length - 1]?.time);
+        try { target.attachPrimitive(primitive); } catch { return; }
+        customSeriesRef.current.set(id, { series: [], style: 'zone', meta, zonePrimitives: [primitive] });
+        pushRow('—', color);
+        return;
+      }
+      const isBool = Boolean(result.isBoolean || meta.isBoolean);
+      const series = [];
+      const baseOpts = { color, lineWidth, lineStyle, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
+      const toPoints = (points) => (points || [])
+        .filter((p) => p && Number.isFinite(Number(p.value)))
+        .map((p) => ({ time: p.time, value: Number(p.value) }));
+      const upperPoints = toPoints(result.band?.upper?.series);
+      const lowerPoints = toPoints(result.band?.lower?.series);
+      const mainPoints = toPoints(result.series);
+      const valueRange = numericRange(style === 'band'
+        ? [...upperPoints.map((p) => p.value), ...lowerPoints.map((p) => p.value)]
+        : mainPoints.map((p) => p.value));
+      if (!valueRange) return;
+      const inPane = isBool || style === 'oscillator' || style === 'histogram'
+        || result.autoPane === true || !overlapsPriceRange(valueRange, priceRange);
+
+      if (!inPane) {
+        if (style === 'band') {
+          const upper = chart.addSeries(LineSeries, baseOpts); upper.setData(upperPoints);
+          const lower = chart.addSeries(LineSeries, baseOpts); lower.setData(lowerPoints);
+          series.push(upper, lower);
+        } else {
+          const s = chart.addSeries(LineSeries, baseOpts); s.setData(mainPoints);
+          series.push(s);
+        }
+        customSeriesRef.current.set(id, { series, style, meta });
+        pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color);
+        return;
+      }
+
+      const pane = chart.addPane();
+      const paneOpts = { ...baseOpts, lastValueVisible: style !== 'histogram' };
+      if (style === 'histogram') {
+        const barColor = withAlpha(color, 0.85);
+        const s = pane.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, base: 0 });
+        s.setData(mainPoints.map((p) => ({ time: p.time, value: p.value, color: barColor })));
+        series.push(s);
+      } else if (style === 'band') {
+        const upper = pane.addSeries(LineSeries, paneOpts); upper.setData(upperPoints);
+        const lower = pane.addSeries(LineSeries, paneOpts); lower.setData(lowerPoints);
+        series.push(upper, lower);
+      } else {
+        const min = Number(meta.min); const max = Number(meta.max);
+        let bounds = null;
+        if (isBool) bounds = { minValue: -0.08, maxValue: 1.08 };
+        else if (style === 'oscillator' && Number.isFinite(min) && Number.isFinite(max) && max > min) bounds = { minValue: min, maxValue: max };
+        const s = pane.addSeries(LineSeries, bounds ? { ...paneOpts, autoscaleInfoProvider: () => ({ priceRange: bounds }) } : paneOpts);
+        s.setData(mainPoints);
+        const guides = isBool ? [0, 1] : (bounds ? [min, max] : []);
+        for (const price of [...new Set(guides)]) {
+          try {
+            s.createPriceLine({ price, color: 'rgba(255,255,255,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
+          } catch { /* ignore price lines */ }
+        }
+        series.push(s);
+      }
+      try { series[0].priceScale().applyOptions({ scaleMargins: { top: 0.16, bottom: 0.1 } }); } catch { /* ignore */ }
+      balancePanes();
+      customSeriesRef.current.set(id, { series, style, meta, pane: pane.paneIndex() });
+      pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color);
+    };
+
+    (async () => {
+      for (const ind of list) {
+        try {
+          const d = await api.post('/api/indicators/preview', { name: ind.name, steps: ind.steps, candles, allowLookAhead: false });
+          if (cancelled || req !== customReqRef.current) return;
+          if (d?.result) draw(ind, d.result);
+        } catch { /* skip this custom indicator */ }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeIndicators, customIndicators, candlesRev, balancePanes]);
+
+  // ── apply candles to chart ────────────────────────────────────────────────────
+  const visibleBarsForWidth = useCallback(() => {
+    const chart = chartRef.current;
+    const pane = chart?.paneSize(0);
+    const w = pane?.width || stageRef.current?.clientWidth || 800;
+    return Math.max(48, Math.min(260, Math.round(w / 7.2)));
+  }, []);
+
+  const applyCandles = useCallback((nextCandles, { resetView = false } = {}) => {
+    const chart = chartRef.current;
+    if (!chart || !candlesSeriesRef.current) return;
+    const prevRange = chart.timeScale().getVisibleLogicalRange();
+    // Don't let setData's transient scroll events auto-load older history.
+    autoLoadArmedRef.current = false;
+    if (armTimerRef.current) { clearTimeout(armTimerRef.current); armTimerRef.current = null; }
+    candlesDataRef.current = nextCandles;
+    customCandlesRef.current = nextCandles;
+    const last = nextCandles[nextCandles.length - 1];
+    const first = nextCandles[0];
+    // Crypto price precision follows the traded price (2 decimals for BTC,
+    // 5–6 for SOL/DOGE, 9–10 for micro-price coins like PEPE) so the axis,
+    // last-price tag and grid TP/SL labels never collapse to 0.00.
+    if (!isForex && last && Number(last.close) > 0) {
+      const px = Math.abs(Number(last.close));
+      const precision = px >= 1 ? 2 : px >= 0.1 ? 4 : Math.min(12, Math.max(5, -Math.floor(Math.log10(px)) + 3));
+      try {
+        const curFmt = candlesSeriesRef.current.options?.()?.priceFormat || null;
+        if (!curFmt || curFmt.precision !== precision) {
+          candlesSeriesRef.current.applyOptions({ priceFormat: { type: 'price', precision, minMove: 10 ** -precision } });
+        }
+      } catch { /* ignore */ }
+    }
+    const sig = last ? `${nextCandles.length}:${first?.time}:${last.time}:${last.close}` : '';
+    if (sig !== customSigRef.current) {
+      customSigRef.current = sig;
+      setCandlesRev((v) => v + 1);
+    }
+    try {
+      candlesSeriesRef.current.setData(buildSeriesData(mainTypeRef.current, nextCandles));
+    } catch { /* ignore malformed series data */ }
+    volumeRef.current?.setData(nextCandles.map((c) => ({
+      time: c.time, value: Number(c.volume) || 0,
+      color: c.close >= c.open ? 'rgba(55,203,149,0.32)' : 'rgba(241,89,89,0.32)',
+    })));
+    // Amber dashed last-price line + axis tag (Altrady-style).
+    if (lastPriceLineRef.current) {
+      try { candlesSeriesRef.current.removePriceLine(lastPriceLineRef.current); } catch { /* already gone */ }
+      lastPriceLineRef.current = null;
+    }
+    const shownLast = last ? lastDisplayCandle(mainTypeRef.current, nextCandles) : null;
+    if (shownLast) {
+      try {
+        lastPriceLineRef.current = candlesSeriesRef.current.createPriceLine({
+          price: shownLast.close, color: ADC.last, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: '',
+        });
+      } catch { /* ignore */ }
+    }
+    const n = nextCandles.length;
+    if (resetView && n) {
+      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - visibleBarsForWidth()), to: n + 6 });
+    } else if (prevRange) {
+      chart.timeScale().setVisibleLogicalRange(prevRange);
+    }
+    setHistoryStats((prev) => (
+      prev.count === n && prev.oldest === (first?.time || null) && prev.newest === (last?.time || null)
+        ? prev : { count: n, oldest: first?.time || null, newest: last?.time || null }
+    ));
+    updateAxisW();
+    armTimerRef.current = setTimeout(() => { autoLoadArmedRef.current = true; }, 650);
+  }, [visibleBarsForWidth, updateAxisW]);
+
+  // Initial history load (deep) + live poll that keeps older bars intact.
+  useEffect(() => {
+    if (!symbol) return undefined;
+    let cancelled = false;
+    setLoading(true);
+    setChartError('');
+    setActiveRange(null);
+    setOlderBusy(false);
+    hasMoreRef.current = true;
+    loadingOlderRef.current = false;
+    rangeLoadingRef.current = false;
+    customSigRef.current = '';
+
+    (async () => {
+      try {
+        const { candles, hasMore: more } = await fetchInitialCandles({
+          exchange, category, testnet, symbol, timeframe, count: INITIAL_HISTORY,
+        });
+        if (cancelled || !candlesSeriesRef.current) return;
+        hasMoreRef.current = !!more;
+        if (isForex) {
+          candlesSeriesRef.current.applyOptions({ priceFormat: { type: 'price', precision: fxPrecision, minMove: 10 ** -fxPrecision } });
+        }
+        applyCandles(candles || [], { resetView: true });
+        setLoading(false);
+        setChartError('');
+      } catch (error) {
+        if (cancelled) return;
+        setLoading(false);
+        setChartError(error.message || 'Chart unavailable');
+      }
+    })();
+
+    const timer = setInterval(async () => {
+      if (cancelled || loadingOlderRef.current || rangeLoadingRef.current) return;
+      try {
+        const latest = await pollLatestCandles({ exchange, category, testnet, symbol, timeframe, limit: 300 });
+        if (cancelled || !latest.length || !candlesSeriesRef.current) return;
+        const existing = candlesDataRef.current;
+        const lastExisting = existing[existing.length - 1];
+        const lastNew = latest[latest.length - 1];
+        if (lastExisting && lastNew && lastExisting.time === lastNew.time
+          && lastExisting.close === lastNew.close && lastExisting.high === lastNew.high
+          && lastExisting.low === lastNew.low && lastExisting.volume === lastNew.volume
+          && existing.length >= latest.length) return;
+        const merged = mergeCandleSets(existing, latest);
+        if (merged.length === existing.length && lastExisting && lastNew
+          && lastExisting.time === lastNew.time && lastExisting.close === lastNew.close
+          && lastExisting.high === lastNew.high && lastExisting.low === lastNew.low) return;
+        applyCandles(merged);
+      } catch { /* keep showing the last good candles */ }
+    }, 6000);
+
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision, applyCandles]);
+
+  // Load one older page (1,000 bars) while preserving the visible window.
+  // Hard cap: 20,000 candles per chart.
+  const loadOlderHistory = useCallback(async () => {
+    const chart = chartRef.current;
+    const current = candlesDataRef.current;
+    if (loadingOlderRef.current || !hasMoreRef.current || current.length >= MAX_HISTORY || !chart) return 0;
+    const wantCount = Math.min(OLDER_PAGE, MAX_HISTORY - current.length);
+    loadingOlderRef.current = true;
+    setOlderBusy(true);
+    try {
+      const oldest = current[0];
+      const { candles: olderRaw, hasMore: morePage } = await fetchInitialCandles({
+        exchange, category, testnet, symbol, timeframe, count: wantCount, before: oldest.time,
+      });
+      const older = (olderRaw || []).filter((c) => c.time < oldest.time);
+      if (!older.length) {
+        hasMoreRef.current = false;
+        return 0;
+      }
+      const range = chart.timeScale().getVisibleLogicalRange();
+      const merged = mergeCandleSets(older, candlesDataRef.current);
+      const added = merged.length - current.length;
+      if (added <= 0) { hasMoreRef.current = false; return 0; }
+      applyCandles(merged);
+      if (range) chart.timeScale().setVisibleLogicalRange({ from: range.from + added, to: range.to + added });
+      hasMoreRef.current = !!morePage && merged.length < MAX_HISTORY && older.length >= 10;
+      return added;
+    } catch { return 0; } finally {
+      loadingOlderRef.current = false;
+      setOlderBusy(false);
+    }
+  }, [symbol, timeframe, exchange, category, testnet, applyCandles]);
+  loadOlderRef.current = loadOlderHistory;
+
+  // Altrady-style bottom range shortcuts. Loads older history when needed
+  // (up to 20,000 candles) then frames the requested window.
+  async function applyRange(key) {
+    const chart = chartRef.current;
+    if (!chart || !candlesDataRef.current.length || rangeLoadingRef.current) return;
+    setActiveRange(key);
+    rangeLoadingRef.current = true;
+    try {
+      if (key === 'ALL') {
+        let guard = 0;
+        while (hasMoreRef.current && candlesDataRef.current.length < MAX_HISTORY && guard < 26) {
+          // eslint-disable-next-line no-await-in-loop
+          const added = await loadOlderHistory();
+          guard += 1;
+          if (!added) break;
+        }
+        const n = candlesDataRef.current.length;
+        chart.timeScale().setVisibleLogicalRange({ from: 0, to: n + 2 });
+        return;
+      }
+      const def = CHART_RANGES.find((r) => r.key === key);
+      if (!def) return;
+      const sec = key === 'YTD'
+        ? Math.max(86400, (Date.now() - Date.UTC(new Date().getUTCFullYear(), 0, 1)) / 1000)
+        : def.seconds;
+      const bars = Math.ceil(sec / (timeframeMinutes * 60));
+      const target = Math.min(MAX_HISTORY, bars + 2);
+      let guard = 0;
+      while (candlesDataRef.current.length < target && hasMoreRef.current && guard < 26) {
+        // eslint-disable-next-line no-await-in-loop
+        const added = await loadOlderHistory();
+        guard += 1;
+        if (!added) break;
+      }
+      const n = candlesDataRef.current.length;
+      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - bars), to: n + 6 });
+    } finally {
+      rangeLoadingRef.current = false;
+    }
+  }
+
+  // ── position entry/SL/TP price lines + draggable SL/TP handles ─────────────
+  useEffect(() => {
+    const series = candlesSeriesRef.current;
+    if (!series) return;
+    for (const line of priceLinesRef.current) {
+      try { series.removePriceLine(line); } catch { /* already removed */ }
+    }
+    priceLinesRef.current = [];
+    const entry = Number(position?.avgPrice ?? position?.entryPrice) || 0;
+    const addLine = (price, color, title, style) => {
+      if (!(price > 0)) return;
+      priceLinesRef.current.push(series.createPriceLine({ price, color, lineWidth: 1, lineStyle: style, axisLabelVisible: false, title }));
+    };
+    addLine(entry, '#2b7fff', 'ENTRY', LineStyle.Solid);
+    addLine(levels.sl, '#ef5350', 'SL', LineStyle.Dashed);
+    addLine(levels.tp, '#26a69a', 'TP', LineStyle.Dashed);
+  }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp]);
+
+  // ── Spot Grid overlays (buy/sell levels + TP/SL) on top of the Terminal chart ──
+  const gridOverlayKey = useMemo(() => {
+    if (!gridOverlay) return '';
+    return JSON.stringify({
+      g: gridOverlay.showGrids !== false,
+      l: (gridOverlay.levels || []).map((l) => [Number(l.price), String(l.side || '')]),
+      tp: Number(gridOverlay.tp) || 0, sl: Number(gridOverlay.sl) || 0,
+      up: Number(gridOverlay.upper) || 0, lo: Number(gridOverlay.lower) || 0,
+      tr: (gridOverlay.trades || []).slice(-300).map((t) => [Number(t.time) || 0, String(t.side || 'sell')]),
+    });
+  }, [gridOverlay]);
+  useEffect(() => {
+    const series = candlesSeriesRef.current;
+    if (!series) return;
+    for (const line of gridLinesRef.current) { try { series.removePriceLine(line); } catch { /* already gone */ } }
+    gridLinesRef.current = [];
+    if (!gridOverlay) {
+      try { series.applyOptions({ autoscaleInfoProvider: undefined }); } catch { /* ignore */ }
+      return;
+    }
+    const add = (price, color, title, style, axisLabelVisible = false) => {
+      if (!(Number(price) > 0)) return;
+      try { gridLinesRef.current.push(series.createPriceLine({ price: Number(price), color, lineWidth: 1, lineStyle: style, axisLabelVisible, title })); } catch { /* ignore */ }
+    };
+    if (gridOverlay.showGrids !== false) {
+      for (const l of (gridOverlay.levels || [])) add(Number(l.price), String(l.side) === 'buy' ? '#37cb95' : '#f15959', '', LineStyle.Solid, false);
+    }
+    if (Number(gridOverlay.upper) > 0) add(Number(gridOverlay.upper), '#2b7fff', 'UPPER', LineStyle.Dashed, true);
+    if (Number(gridOverlay.lower) > 0) add(Number(gridOverlay.lower), '#2b7fff', 'LOWER', LineStyle.Dashed, true);
+    if (Number(gridOverlay.tp) > 0) add(Number(gridOverlay.tp), '#37cb95', 'TP', LineStyle.Dashed, true);
+    if (Number(gridOverlay.sl) > 0) add(Number(gridOverlay.sl), '#f15959', 'SL', LineStyle.Dashed, true);
+    // Let the price scale frame the whole ladder (all grid levels + TP/SL) with
+    // the candles, the way Altrady's grid setup chart does.
+    const overlayPrices = [
+      ...(gridOverlay.showGrids !== false ? (gridOverlay.levels || []).map((l) => Number(l.price)) : []),
+      Number(gridOverlay.upper) || 0, Number(gridOverlay.lower) || 0,
+      Number(gridOverlay.tp) || 0, Number(gridOverlay.sl) || 0,
+    ].filter((v) => Number.isFinite(v) && v > 0);
+    try {
+      if (overlayPrices.length) {
+        const minO = Math.min(...overlayPrices); const maxO = Math.max(...overlayPrices);
+        series.applyOptions({
+          autoscaleInfoProvider: (original) => {
+            let res = null;
+            try { res = original ? original() : null; } catch { res = null; }
+            let lo = minO; let hi = maxO;
+            if (res?.priceRange) {
+              lo = Math.min(lo, Number(res.priceRange.minValue)); hi = Math.max(hi, Number(res.priceRange.maxValue));
+            }
+            if (!(hi > lo)) return res;
+            return { ...(res || {}), priceRange: { minValue: lo, maxValue: hi } };
+          },
+        });
+      } else {
+        series.applyOptions({ autoscaleInfoProvider: undefined });
+      }
+    } catch { /* autoscale hint is best-effort */ }
+  }, [gridOverlayKey, candlesRev]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Eyedropper: when armed, the next click on the Terminal chart reports the
+  // clicked price (series.coordinateToPrice) back to the Spot Grid setup form.
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!pickPrice || !onPickPrice || !chart) return undefined;
+    const handler = (param) => {
+      try {
+        const series = candlesSeriesRef.current;
+        if (!series || !param || !param.point) return;
+        const price = series.coordinateToPrice(param.point.y);
+        if (Number.isFinite(price) && price > 0) onPickPrice(price);
+      } catch { /* ignore */ }
+    };
+    let unsub = null;
+    try { unsub = chart.subscribeClick(handler); } catch { /* older chart */ }
+    return () => { try { if (typeof unsub === 'function') unsub(); } catch { /* ignore */ } };
+  }, [pickPrice, onPickPrice, candlesRev]);
+
+  useEffect(() => {
+    setLevels({
+      sl: Number(position?.stopLoss ?? position?.sl) || 0,
+      tp: Number(position?.takeProfit ?? position?.tp) || 0,
+    });
+  }, [position?.symbol, position?.stopLoss, position?.sl, position?.takeProfit, position?.tp]);
+
+  useEffect(() => {
+    let frame = 0;
+    const place = () => {
+      const series = candlesSeriesRef.current;
+      const drag = levelDragRef.current;
+      const rows = [{ type: 'sl', price: levels.sl, node: slRowRef.current }, { type: 'tp', price: levels.tp, node: tpRowRef.current }];
+      for (const { type, price, node } of rows) {
+        if (!node) continue;
+        if (!(price > 0) || drag?.type === type) continue;
+        const y = series?.priceToCoordinate(price);
+        if (y == null) { node.style.display = 'none'; continue; }
+        node.style.display = 'block';
+        node.style.transform = `translateY(${Math.round(y - node.offsetHeight / 2)}px)`;
+      }
+      frame = window.requestAnimationFrame(place);
+    };
+    frame = window.requestAnimationFrame(place);
+    return () => window.cancelAnimationFrame(frame);
+  }, [levels, position]);
+
+  function beginDrag(type, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const node = type === 'sl' ? slRowRef.current : tpRowRef.current;
+    const rect = stageRef.current?.getBoundingClientRect();
+    const price = levelsRef.current[type];
+    if (!node || !rect || !(price > 0) || !position) return;
+    levelDragRef.current = { type, node, price, rect };
+    node.classList.add('dragging');
+    try { node.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+  }
+  function moveDrag(event) {
+    const drag = levelDragRef.current;
+    if (!drag) return;
+    event.preventDefault();
+    const series = candlesSeriesRef.current;
+    if (!series || !position) return;
+    const y = Math.max(0, Math.min(drag.rect.height - 28, event.clientY - drag.rect.top));
+    let price = series.coordinateToPrice(y);
+    if (price == null) return;
+    const entry = Number(position.avgPrice ?? position.entryPrice) || 0;
+    const long = /buy|long/i.test(String(position.side || ''));
+    const eps = Math.max(Math.abs(entry) * 0.000005, 0.000001);
+    if (drag.type === 'sl') price = long ? Math.min(price, entry - eps) : Math.max(price, entry + eps);
+    else price = long ? Math.max(price, entry + eps) : Math.min(price, entry - eps);
+    drag.price = price;
+    drag.node.style.transform = `translateY(${Math.round(y - drag.node.offsetHeight / 2)}px)`;
+    setLevels((current) => ({ ...current, [drag.type]: price }));
+  }
+  async function endDrag(event) {
+    const drag = levelDragRef.current;
+    if (!drag) return;
+    levelDragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    const next = { sl: drag.type === 'sl' ? drag.price : levelsRef.current.sl, tp: drag.type === 'tp' ? drag.price : levelsRef.current.tp };
+    if (!(next.sl > 0) && !(next.tp > 0)) return;
+    if (!onUpdateProtection) return;
+    setSavingProtection(true);
+    try { await onUpdateProtection(next); } catch {
+      setLevels({ sl: Number(position?.stopLoss ?? position?.sl) || 0, tp: Number(position?.takeProfit ?? position?.tp) || 0 });
+    } finally { setSavingProtection(false); }
+  }
+  function cancelLevelDrag(event) {
+    const drag = levelDragRef.current;
+    if (!drag) return;
+    levelDragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    setLevels({ sl: Number(position?.stopLoss ?? position?.sl) || 0, tp: Number(position?.takeProfit ?? position?.tp) || 0 });
+  }
+
+  // ── UI helpers ──────────────────────────────────────────────────────────────
+  // ── Spot Grid execution arrows: green up for buys, red down for sells ──
+  const gridTradeArrows = useMemo(() => (
+    (gridOverlay?.trades || []).slice(-120).map((t, idx) => ({
+      ...t, idx, key: `${idx}:${String(t.side || 'sell')}:${Number(t.time) || 0}`,
+      side: String(t.side || 'sell') === 'buy' ? 'buy' : 'sell',
+    }))
+  ), [gridOverlayKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!gridTradeArrows.length) return undefined;
+    let frame;
+    const place = () => {
+      const chart = chartRef.current; const series = candlesSeriesRef.current; const list = candlesDataRef.current;
+      if (!chart || !series || !list.length) { frame = window.requestAnimationFrame(place); return; }
+      for (const a of gridTradeArrows) {
+        const node = tradeArrowRefs.current[a.key]; if (!node) continue;
+        const ts = Number(a.time) || 0;
+        let lo = 0; let hi = list.length - 1;
+        while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (Number(list[mid].time) <= ts) lo = mid; else hi = mid; }
+        let idx = lo;
+        if (Math.abs(Number(list[hi].time) - ts) < Math.abs(ts - Number(list[lo].time))) idx = hi;
+        const candle = list[idx];
+        const x = chart.timeScale().timeToCoordinate(candle.time);
+        const edge = a.side === 'buy' ? Number(candle.low) : Number(candle.high);
+        const y0 = Number.isFinite(edge) ? series.priceToCoordinate(edge) : series.priceToCoordinate(Number(a.price) || 0);
+        if (x == null || y0 == null) { node.style.display = 'none'; continue; }
+        node.style.display = 'block';
+        node.style.left = `${Math.round(x)}px`;
+        node.style.top = `${Math.round(a.side === 'buy' ? y0 + 4 : y0 - 4)}px`;
+      }
+      frame = window.requestAnimationFrame(place);
+    };
+    frame = window.requestAnimationFrame(place);
+    return () => window.cancelAnimationFrame(frame);
+  }, [gridTradeArrows, candlesRev]);
+
+  // Spot Grid overlay handles: drag TP / Upper / Lower / SL on the chart.
+  const gridHandleRows = gridOverlay && onGridLevelChange ? [
+    { type: 'tp', label: 'TAKE PROFIT', price: Number(gridOverlay.tp) || 0 },
+    { type: 'upper', label: 'UPPER PRICE', price: Number(gridOverlay.upper) || 0 },
+    { type: 'lower', label: 'LOWER PRICE', price: Number(gridOverlay.lower) || 0 },
+    { type: 'sl', label: 'STOP LOSS', price: Number(gridOverlay.sl) || 0 },
+  ].filter((r) => r.price > 0) : [];
+  useEffect(() => {
+    const rows = gridOverlay && onGridLevelChange ? [['tp', gridOverlay.tp], ['upper', gridOverlay.upper], ['lower', gridOverlay.lower], ['sl', gridOverlay.sl]] : [];
+    if (!rows.length) return undefined;
+    let frame;
+    const place = () => {
+      const series = candlesSeriesRef.current; const drag = gridDragRef.current; const stageH = stageRef.current?.clientHeight || 0;
+      const visible = [];
+      for (const [type, raw] of rows) {
+        const node = gridHandleRefs.current[type];
+        if (!node) continue;
+        const price = Number(raw) || 0;
+        if (!(price > 0)) { node.style.display = 'none'; continue; }
+        if (drag?.type === type) continue;
+        const y = series?.priceToCoordinate(price);
+        if (y == null || (stageH && (y < -8 || y > stageH + 8))) { node.style.display = 'none'; continue; }
+        node.style.display = 'block';
+        visible.push({ node, y });
+      }
+      // Resolve label collisions like Altrady: keep each pill on its line when
+      // possible, but push close pills apart so every handle stays grabbable.
+      visible.sort((a, b) => a.y - b.y);
+      let bottom = -Infinity;
+      for (const item of visible) {
+        const h = item.node.offsetHeight || 26; const half = h / 2;
+        let cy = item.y;
+        if (cy - half < bottom + 2) cy = bottom + 2 + half;
+        item.node.style.transform = `translateY(${Math.round(cy - half)}px)`;
+        bottom = cy + half;
+      }
+      frame = window.requestAnimationFrame(place);
+    };
+    frame = window.requestAnimationFrame(place);
+    return () => window.cancelAnimationFrame(frame);
+  }, [gridOverlayKey, onGridLevelChange, candlesRev]); // eslint-disable-line react-hooks/exhaustive-deps
+  function beginGridDrag(type, event) {
+    event.preventDefault(); event.stopPropagation();
+    if (!gridOverlay || !onGridLevelChange) return;
+    const node = gridHandleRefs.current[type]; const rect = stageRef.current?.getBoundingClientRect();
+    const price = Number(gridOverlay[type]) || 0;
+    if (!node || !rect || !(price > 0)) return;
+    gridDragRef.current = { type, node, price, rect };
+    node.classList.add('dragging');
+    try { node.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+  }
+  function moveGridDrag(event) {
+    const drag = gridDragRef.current; if (!drag || !gridOverlay || !onGridLevelChange) return;
+    event.preventDefault(); event.stopPropagation();
+    const series = candlesSeriesRef.current; if (!series) return;
+    const y = Math.max(0, Math.min(drag.rect.height - 20, event.clientY - drag.rect.top));
+    let price = series.coordinateToPrice(y); if (price == null || !Number.isFinite(price)) return;
+    const live = Number(gridOverlay.price) || 0;
+    const tick = Number(gridOverlay.tickSize) || 0;
+    const eps = Math.max(tick > 0 ? tick : 0, Math.abs(price) * 1e-7, 1e-12);
+    const upper = Number(gridOverlay.upper) || 0; const lower = Number(gridOverlay.lower) || 0;
+    const tp = Number(gridOverlay.tp) || 0; const sl = Number(gridOverlay.sl) || 0;
+    if (drag.type === 'upper') {
+      price = Math.max(price, Math.max(lower + eps, live > 0 ? live + eps : 0));
+      if (tp > 0) price = Math.min(price, Math.max(tp - eps, lower + eps));
+    } else if (drag.type === 'lower') {
+      price = Math.min(price, Math.min(upper - eps, live > 0 ? live - eps : Infinity));
+      if (sl > 0) price = Math.max(price, sl + eps);
+    } else if (drag.type === 'tp') {
+      price = Math.max(price, Math.max(upper + eps, eps));
+    } else if (drag.type === 'sl') {
+      price = Math.max(eps, Math.min(price, lower > 0 ? lower - eps : price));
+    }
+    if (!(price > 0)) return;
+    drag.price = price;
+    drag.node.style.transform = `translateY(${Math.round(y - drag.node.offsetHeight / 2)}px)`;
+    onGridLevelChange(drag.type, price);
+  }
+  function endGridDrag(event) {
+    const drag = gridDragRef.current; if (!drag) return;
+    gridDragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    if (onGridLevelChange) onGridLevelChange(drag.type, drag.price);
+  }
+  function cancelGridDrag(event) {
+    const drag = gridDragRef.current; if (!drag) return;
+    gridDragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+  }
+
+  function toggleIndicator(id) {
+    setActiveIndicators((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
+  }
+  function toggleIndicatorsMenu() {
+    setIndicatorsOpen((open) => { const next = !open; if (next) setIndicatorQuery(''); return next; });
+    setTfMenuOpen(false);
+    setRailOpen(null);
+  }
+  function toggleTfMenu() {
+    setTfMenuOpen((open) => !open);
+    setIndicatorsOpen(false);
+    setCtypeOpen(false);
+    setRailOpen(null);
+  }
+  function toggleCtypeMenu() {
+    setCtypeOpen((open) => !open);
+    setTfMenuOpen(false);
+    setIndicatorsOpen(false);
+    setRailOpen(null);
+  }
+  function pickChartType(value) {
+    if (!isChartType(value)) return;
+    setChartType(value);
+    setCtypeOpen(false);
+  }
+  function toggleChartFavorite(value) {
+    setChartFavorites((prev) => (prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value].slice(0, 16)));
+  }
+  function toggleTfFavorite(label) {
+    if (!CHART_TIMEFRAMES.some((t) => t.label === label)) return;
+    setTfFavorites((prev) => (prev.includes(label) ? prev.filter((v) => v !== label) : normalizeTfFavorites([...prev, label])));
+  }
+  function toggleRailMenu(id, event) {
+    if (railOpen === id) { setRailOpen(null); return; }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const root = rootRef.current?.getBoundingClientRect();
+    const top0 = root ? root.top : 8;
+    const bot0 = root ? root.bottom : (window.innerHeight || 800);
+    const left0 = root ? root.left : 0;
+    const right0 = root ? root.right : (window.innerWidth || 1200);
+    let estH = 130;
+    if (id.startsWith('group-')) {
+      const g = ALT_DRAW_GROUPS.find((x) => `group-${x.id}` === id);
+      const count = g ? g.sections.reduce((n, s) => n + s.tools.length, 0) : 10;
+      const secs = g ? g.sections.length : 1;
+      estH = 24 + count * 32 + secs * 24 + (g && g.id === 'cursor' ? 76 : 8);
+    }
+    const maxH = Math.max(140, Math.floor(bot0 - top0 - 8));
+    const h = Math.min(estH, maxH);
+    setRailMenuPos({
+      top: Math.round(Math.max(top0 + 4, Math.min(rect.top, bot0 - h - 4))),
+      left: Math.round(Math.max(left0 + 4, Math.min(rect.right + 2, right0 - 252))),
+      maxH,
+    });
+    setRailOpen(id);
+  }
+  function pickColor(color) {
+    setDrawColor(color);
+    if (selectedId) applyStyleToSelected({ color });
+  }
+  function pickWidth(w) {
+    setDrawWidth(w);
+    if (selectedId) applyStyleToSelected({ width: w });
+  }
+  function zoomBy(factor) {
+    const ts = chartRef.current?.timeScale();
+    const r = ts?.getVisibleLogicalRange();
+    if (!r) return;
+    setActiveRange(null);
+    const center = (r.from + r.to) / 2;
+    const half = Math.max(6, ((r.to - r.from) * factor) / 2);
+    ts.setVisibleLogicalRange({ from: center - half, to: center + half });
+  }
+  function resetZoom() {
+    const chart = chartRef.current;
+    const n = candlesDataRef.current.length;
+    if (!chart || !n) return;
+    setActiveRange(null);
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - visibleBarsForWidth()), to: n + 6 });
+  }
+  function restorePanes() {
+    setPanesCollapsed(false);
+    resetZoom();
+  }
+  function toggleFullscreen() {
+    const el = rootRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+    else el.requestFullscreen?.().catch(() => {});
+  }
+  function downloadScreenshot() {
+    const chart = chartRef.current;
+    if (!chart) return;
+    try {
+      const canvas = chart.takeScreenshot();
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${displaySymbol}_${timeframe}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+      }, 'image/png');
+    } catch { /* screenshot unavailable */ }
+  }
+  function jumpToDate() {
+    const chart = chartRef.current;
+    const list = candlesDataRef.current;
+    if (!chart || !list.length) return;
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(gotoDate || ''));
+    if (!m) { setGotoError('Pick a date first.'); return; }
+    const t = Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 1000);
+    if (t < list[0].time) { setGotoError(`That date is before the loaded history (starts ${fmtDateInput(list[0].time)} UTC). Load more with All first.`); return; }
+    if (t > list[list.length - 1].time + 86400) { setGotoError('That date is in the future.'); return; }
+    const idx = findNearestIndex(list, t);
+    const span = Math.max(40, Math.round(visibleBarsForWidth() * 0.9));
+    const half = span / 2;
+    setActiveRange(null);
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, idx - half), to: idx + half });
+    setGotoError('');
+    setGotoOpen(false);
+  }
+
+  const entry = Number(position?.avgPrice ?? position?.entryPrice) || 0;
+  const pnl = Number(position?.unrealisedPnl) || 0;
+  const size = Number(position?.size) || 0;
+  const leverage = Number(position?.leverage) || 1;
+  const margin = Number(position?.positionIM) || (entry * size / leverage) || 0;
+  const roe = margin > 0 ? (pnl / margin) * 100 : null;
+  const isLong = /buy|long/i.test(String(position?.side || ''));
+  const pnlAt = (price) => (isLong ? (price - entry) : (entry - price)) * size;
+  const fmtLevel = (value) => fmtSmartPrice(value, isForex, fxPrecision);
+
+  // Last-bar legend readout follows the chart type (Heikin Ashi shows its HA values).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const lastCandle = useMemo(() => lastDisplayCandle(chartType, candlesDataRef.current), [chartType, candlesRev]);
+  const currentChartType = ALT_CHART_TYPES.find((t) => t.value === chartType) || ALT_CHART_TYPES[1];
+  // Pinned chart-type buttons in the header: starred favourites in menu order, plus the
+  // active type when it is not starred (so the current chart type is always shown).
+  const pinnedChartTypes = (() => {
+    const favs = [...new Set(chartFavorites)].filter(isChartType)
+      .sort((a, b) => ALT_CHART_TYPES.findIndex((t) => t.value === a) - ALT_CHART_TYPES.findIndex((t) => t.value === b));
+    return favs.includes(chartType) ? favs : [...favs, chartType];
+  })();
+  const legendCandle = hoverCandle || lastCandle;
+  // Altrady colours OHLC + change by the candle's own direction, and shows
+  // change = close - open.
+  const legendDiff = legendCandle ? legendCandle.close - legendCandle.open : 0;
+  const legendPct = legendCandle && legendCandle.open ? (legendDiff / legendCandle.open) * 100 : 0;
+  const legendUp = legendDiff >= 0;
+  const legendVol = legendCandle?.volume ?? null;
+  const legendVolUp = legendUp;
+
+  const customLabelCounts = {};
+  for (const ind of customIndicators) {
+    const key = ind.output?.label || ind.name;
+    customLabelCounts[key] = (customLabelCounts[key] || 0) + 1;
+  }
+  const customMenuLabel = (ind) => {
+    const base = ind.output?.label || ind.name;
+    return customLabelCounts[base] > 1 && ind.name && ind.name !== base ? `${base} · ${ind.name}` : base;
+  };
+  const activeTool = DRAW_TOOLS.find((t) => t.id === drawTool) || { hint: TOOL_SPECS[drawTool]?.hint || TOOL_SPECS[drawTool]?.label || '' };
+  const query = indicatorQuery.trim().toLowerCase();
+  const matchesQuery = (label) => !query || String(label).toLowerCase().includes(query);
+  const customMatches = customIndicators.filter((ind) => matchesQuery(customMenuLabel(ind)) || matchesQuery(ind.name));
+  const syncTitle = syncState === 'saving' ? 'Saving drawings…'
+    : syncState === 'error' ? 'Drawings could not be saved — retry with your next edit'
+      : syncState === 'saved' ? `Drawings saved · ${drawingCount} on ${displaySymbol} ${timeframe}`
+        : `${drawingCount} drawing${drawingCount === 1 ? '' : 's'} on ${displaySymbol} ${timeframe} · saved automatically`;
+  const selectedDrawing = drawings.find((d) => d.id === selectedId) || null;
+  const showSelToolbar = !!selectedDrawing && !drawingsLocked && !drawingsHidden;
+  const curColor = selectedDrawing?.color || drawColor;
+  const curWidth = Math.max(1, Math.min(4, Number(selectedDrawing?.width) || 1));
+  const curLineStyle = selectedDrawing?.lineStyle || 'solid';
+  const curTextColor = selectedDrawing?.textColor || '#f4f4f5';
+  const curFont = Math.max(9, Math.min(32, Math.round(Number(selectedDrawing?.fontSize) || 14)));
+  const TEXT_COLORS = ['#f4f4f5', '#fdc700', '#fb64b6', '#05df72', '#51a2ff', '#ff637e'];
+  const hasLegendRows = legendRows.length > 0 || customRows.length > 0;
+
+  // Style picker shown at the bottom of every drawing-group flyout.
+  const stylePicker = (
+    <div className="sc-style-picker">
+      <span className="sc-palette-label">{selectedId ? 'Selected drawing' : 'Drawing colour'}</span>
+      <div className="sc-palette-colors">
+        {DRAW_COLORS.map((c) => (
+          <button
+            key={c}
+            type="button"
+            className={`sc-swatch${drawColor.toLowerCase() === c.toLowerCase() ? ' active' : ''}`}
+            style={{ background: c }}
+            title={c}
+            aria-label={`Colour ${c}`}
+            aria-pressed={drawColor.toLowerCase() === c.toLowerCase()}
+            onClick={() => pickColor(c)}
+          />
+        ))}
+      </div>
+      <span className="sc-palette-label">Line width</span>
+      <div className="sc-palette-widths">
+        {[1, 2, 3].map((w) => (
+          <button key={w} type="button" className={`sc-width-btn${drawWidth === w ? ' active' : ''}`} aria-label={`Line width ${w}`} aria-pressed={drawWidth === w} onClick={() => pickWidth(w)}>
+            <span style={{ height: w === 1 ? 1.5 : w === 2 ? 2.5 : 3.5 }} />
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      className={`sc-chart term-chart${fullscreen ? ' is-fullscreen' : ''}${pickPrice ? ' is-pick-price' : ''}`}
+      ref={rootRef}
+      data-chart-module="scanr"
+      data-candles={historyStats.count}
+      data-oldest={historyStats.oldest || ''}
+      data-max-candles={MAX_HISTORY}
+      data-sync={syncState}
+      data-drawings={drawingCount}
+      data-tool={drawTool}
+      data-axis-width={Math.round(axisW)}
+      data-chart-type={chartType}
+      data-grid-levels={gridOverlay && gridOverlay.showGrids !== false ? (gridOverlay.levels || []).length : 0}
+      data-grid-trades={gridOverlay ? (gridOverlay.trades || []).length : 0}
+    >
+      {/* ── Altrady chart top bar ── */}
+      <div className="sc-topbar ds-root" role="toolbar" aria-label="Chart top bar">
+        <div className="sc-topbar-left">
+          <button
+            type="button"
+            className="sc-tb-btn sc-tb-icon"
+            aria-label="Toggle drawing toolbar"
+            title={railHidden ? 'Show drawing toolbar' : 'Hide drawing toolbar'}
+            aria-pressed={!railHidden}
+            onClick={() => { setRailHidden((v) => !v); setRailOpen(null); }}
+          >
+            <AdcIcon name="toggleToolbar" />
+          </button>
+          <button type="button" className="sc-tb-symbol" title={`${displaySymbol} · ${venueLine}`} tabIndex={-1} aria-label={`Symbol ${displaySymbol}`}>
+            {displaySymbol}
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Compare or Add Symbol" title="Compare or Add Symbol — use the Terminal market selector to switch symbol" disabled>
+            <AdcIcon name="compare" />
+          </button>
+          <span className="sc-top-div" aria-hidden="true" />
+          <div className="sc-tfs term-chart-tfs" role="group" aria-label="Timeframe">
+            {quickTfs.map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                data-tf={tf}
+                className={`sc-tf-btn${timeframe === tf ? ' active' : ''}`}
+                aria-pressed={timeframe === tf}
+                onClick={() => { setTimeframe(tf); setTfMenuOpen(false); }}
+              >
+                {tf}
+              </button>
+            ))}
+          </div>
+          <div className="sc-tf-wrap" ref={tfMenuRef}>
+            <button
+              type="button"
+              className={`sc-tb-caret sc-tf-more${tfMenuOpen ? ' active' : ''}`}
+              aria-label={`Change Period (${timeframe})`}
+              title="Change Period"
+              aria-haspopup="listbox"
+              aria-expanded={tfMenuOpen}
+              onClick={toggleTfMenu}
+            >
+              <AdcIcon name="caret" />
+              <span className="sc-tf-compact-label">{timeframe}</span>
+            </button>
+            {tfMenuOpen && (
+              <div className="sc-tf-menu sc-tf-sheet" role="menu" aria-label="Timeframe">
+                {TF_SECTIONS.map((sec, si) => (
+                  <Fragment key={sec.id}>
+                    {si > 0 && <div className="sc-tf-sep" role="separator" />}
+                    <div className="sc-tf-sec-title">{sec.title}</div>
+                    {sec.labels.map((label) => {
+                      const active = timeframe === label;
+                      const fav = tfFavorites.includes(label);
+                      return (
+                        <div key={label} className={`sc-tf-row${active ? ' active' : ''}`} data-tf-row={label}>
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            data-tf={label}
+                            className={`sc-tf-pick${active ? ' active' : ''}`}
+                            onClick={() => { setTimeframe(label); setTfMenuOpen(false); }}
+                          >
+                            {label}
+                          </button>
+                          <button
+                            type="button"
+                            className={`sc-ct-star sc-tf-star${fav ? ' on' : ''}`}
+                            aria-label={`${fav ? 'Remove' : 'Add'} ${label} ${fav ? 'from' : 'to'} favourites`}
+                            aria-pressed={fav}
+                            title={fav ? `Remove ${label} from favourites` : `Pin ${label} to the header`}
+                            onClick={(e) => { e.stopPropagation(); toggleTfFavorite(label); }}
+                          >
+                            <StarGlyph filled={fav} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </Fragment>
+                ))}
+              </div>
+            )}
+          </div>
+          <span className="sc-top-div" aria-hidden="true" />
+          <div className="sc-ctype-group sc-ctype-wrap" ref={ctypeRef}>
+            {pinnedChartTypes.map((v) => {
+              const meta = ALT_CHART_TYPES.find((t) => t.value === v);
+              const label = meta ? meta.label : v;
+              const active = chartType === v;
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  data-pinned-chart-type={v}
+                  className={`sc-tb-btn sc-tb-icon sc-ctype-pin${active ? ' active' : ''}`}
+                  aria-label={`Chart type: ${label}`}
+                  aria-pressed={active}
+                  title={`${label} chart`}
+                  onClick={() => { if (active) toggleCtypeMenu(); else pickChartType(v); }}
+                >
+                  <ChartTypeIcon id={v} />
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className={`sc-tb-caret sc-ctype-caret${ctypeOpen ? ' active' : ''}`}
+              aria-label="More chart types"
+              title={`Chart type: ${currentChartType.label}`}
+              aria-haspopup="menu"
+              aria-expanded={ctypeOpen}
+              onClick={toggleCtypeMenu}
+            >
+              <AdcIcon name="caret" />
+            </button>
+            {ctypeOpen && (
+              <ChartTypeMenu
+                value={chartType}
+                favorites={chartFavorites}
+                onSelect={pickChartType}
+                onToggleFavorite={toggleChartFavorite}
+              />
+            )}
+          </div>
+          <span className="sc-top-div" aria-hidden="true" />
+          <button
+            type="button"
+            className={`sc-tb-btn sc-tb-icon${indicatorsOpen ? ' active' : ''}`}
+            aria-label="Indicator"
+            title="Indicators"
+            aria-expanded={indicatorsOpen}
+            aria-haspopup="dialog"
+            onClick={toggleIndicatorsMenu}
+          >
+            <AdcIcon name="indicator" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Custom formula" title="Custom indicators (Indicator Builder)" onClick={() => { setIndicatorsOpen(true); setIndicatorQuery(''); setRailOpen(null); }}>
+            <AdcIcon name="customFormula" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Undo" title={canUndo ? 'Undo drawing (Ctrl+Z)' : 'Undo'} disabled={!canUndo} onClick={undo}>
+            <AdcIcon name="undo" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Redo" title={canRedo ? 'Redo drawing (Ctrl+Shift+Z)' : 'Redo'} disabled={!canRedo} onClick={redo}>
+            <AdcIcon name="redo" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Indicator templates" title="Indicator templates — not available in Scanr yet" disabled>
+            <AdcIcon name="templates" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Pick replay start-time" title="Replay — not available in Scanr yet" disabled>
+            <AdcIcon name="replay" />
+          </button>
+        </div>
+        <div className="sc-topbar-right">
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Chart layout" title="Chart layout — not available in Scanr yet" disabled>
+            <AdcIcon name="chartLayout" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Layout menu" title="Chart layout menu — not available in Scanr yet" disabled>
+            <AdcIcon name="layoutMenu" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Full Screen" title={fullscreen ? 'Exit full screen' : 'Full Screen'} onClick={toggleFullscreen}>
+            <AdcIcon name="fullscreen" />
+          </button>
+          <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Screenshot" title="Save chart screenshot (.png)" onClick={downloadScreenshot}>
+            <AdcIcon name="screenshot" />
+          </button>
+        </div>
+
+        {indicatorsOpen && (
+          <div className="term-chart-ind-menu sc-ind-wrap sc-ind-menu" ref={indicatorMenuRef} role="dialog" aria-label="Indicators">
+            <div className="sc-ind-search-wrap">
+              <ChartIcon name="search" size={13} />
+              <input
+                className="sc-ind-search"
+                type="search"
+                placeholder="Search indicators"
+                aria-label="Search indicators"
+                value={indicatorQuery}
+                autoFocus
+                onChange={(e) => setIndicatorQuery(e.target.value)}
+              />
+            </div>
+            <div className="sc-ind-scroll">
+              {CHART_INDICATOR_GROUPS.map((group) => {
+                const items = CHART_INDICATORS.filter((ind) => ind.group === group && matchesQuery(ind.label));
+                if (!items.length) return null;
+                return (
+                  <div key={group} className="sc-ind-group">
+                    <div className="sc-ind-group-title">{group}</div>
+                    {items.map((option) => {
+                      const on = activeIndicators.includes(option.id);
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          data-ind-id={option.id}
+                          className={on ? 'active' : ''}
+                          aria-pressed={on}
+                          onClick={() => toggleIndicator(option.id)}
+                        >
+                          <span className="dot" style={{ background: option.color }} />
+                          <span className="sc-ind-label">{option.label}</span>
+                          {on && <ChartIcon name="check" size={13} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+              {customMatches.length > 0 && (
+                <div className="sc-ind-group">
+                  <div className="sc-ind-group-title sc-ind-subhead"><span>Custom · Indicator Builder</span></div>
+                  {customMatches.map((ind) => {
+                    const id = `custom:${ind._id}`;
+                    const on = activeIndicators.includes(id);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        data-ind-id={id}
+                        className={on ? 'active' : ''}
+                        aria-pressed={on}
+                        onClick={() => toggleIndicator(id)}
+                        title={ind.description || ind.name}
+                      >
+                        <span className="dot" style={{ background: ind.output?.color || '#2b7fff' }} />
+                        <span className="sc-ind-label">{customMenuLabel(ind)}</span>
+                        {on && <ChartIcon name="check" size={13} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {query && !CHART_INDICATORS.some((i) => matchesQuery(i.label)) && !customMatches.length && (
+                <div className="sc-ind-none">No indicators match “{indicatorQuery}”</div>
+              )}
+            </div>
+            <div className="sc-ind-foot">
+              <button type="button" onClick={() => setActiveIndicators(['volume'])}>Remove all</button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className={`sc-body${dragging ? ' is-dragging' : ''}`}>
+        {/* ── Altrady drawing rail ── */}
+        {!railHidden && (
+          <aside className="sc-side ds-root" ref={sideRef} aria-label="Drawing tools">
+            <div className="sc-side-toolbar" role="toolbar" aria-label="Drawing tools" aria-orientation="vertical">
+              {ALT_DRAW_GROUPS.map((g) => {
+                const groupActive = g.id === 'cursor' ? isCursorTool(drawTool) : g.sections.some((sec) => sec.tools.some((tl) => tl.id === drawTool));
+                const faceTool = groupTools[g.id] || g.defaultTool;
+                const isOpen = railOpen === `group-${g.id}`;
+                return (
+                  <div className={`sc-tool-row${isOpen ? ' is-open' : ''}`} key={g.id}>
+                    <button
+                      type="button"
+                      className={`sc-rail-btn${groupActive ? ' active' : ''}`}
+                      data-group={g.id}
+                      data-face-tool={faceTool}
+                      aria-label={g.label}
+                      title={`${g.label} · ${(TOOL_SPECS[faceTool] || {}).label || faceTool}`}
+                      aria-pressed={groupActive}
+                      onClick={() => { setDrawTool(faceTool); setRailOpen(null); }}
+                    >
+                      {g.id === 'emoji' ? <AdcIcon name="emoji" /> : <ToolIcon id={faceTool} />}
+                    </button>
+                    <button
+                      type="button"
+                      className={`sc-rail-more${isOpen ? ' active' : ''}`}
+                      aria-label={`${g.label}: more tools`}
+                      title={`${g.label}: more tools`}
+                      aria-haspopup="menu"
+                      aria-expanded={isOpen}
+                      onClick={(e) => toggleRailMenu(`group-${g.id}`, e)}
+                    >
+                      <AdcIcon name="caret" />
+                    </button>
+                    {isOpen && (
+                      <div className="sc-rail-menu" role="menu" aria-label={`${g.label} tools`} data-rail-menu={g.id} style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
+                        {g.id === 'cursor' ? (
+                          g.sections[0].tools.map((tl) => {
+                            const on = drawTool === tl.id;
+                            return (
+                              <button
+                                key={tl.id}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={on}
+                                data-rail-tool={tl.id}
+                                className={`sc-rail-item${on ? ' active' : ''}`}
+                                onClick={() => { setDrawTool(tl.id); setRailOpen(null); }}
+                              >
+                                <AdcIcon name="cursor" className="sc-rail-item-ico" />
+                                <span>{tl.label}</span>
+                                {on && <ChartIcon name="check" size={14} />}
+                              </button>
+                            );
+                          })
+                        ) : (
+                          <>
+                            {g.sections.map((sec) => (
+                              <div key={sec.title} className="sc-rail-sec">
+                                {sec.title ? <div className="sc-rail-sec-title">{sec.title}</div> : null}
+                                {sec.tools.map((tl) => {
+                                  const on = drawTool === tl.id;
+                                  return (
+                                    <button
+                                      key={tl.id}
+                                      type="button"
+                                      role="menuitemradio"
+                                      aria-checked={on}
+                                      data-rail-tool={tl.id}
+                                      className={`sc-rail-item${on ? ' active' : ''}`}
+                                      title={(TOOL_SPECS[tl.id] || {}).hint || tl.label}
+                                      onClick={() => { setDrawTool(tl.id); setRailOpen(null); }}
+                                    >
+                                      {g.id === 'emoji' ? (
+                                        <span className="sc-rail-emoji" aria-hidden="true">{(TOOL_SPECS[tl.id] || {}).glyph}</span>
+                                      ) : (
+                                        <ToolIcon id={tl.id} className="sc-rail-item-ico" />
+                                      )}
+                                      <span>{tl.label}</span>
+                                      {on && <ChartIcon name="check" size={14} />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="sc-rail-div" aria-hidden="true" />
+
+              <div className="sc-tool-row">
+                <button
+                  type="button"
+                  className={`sc-rail-btn${drawTool === 'measure' ? ' active' : ''}`}
+                  data-rail-tool="measure"
+                  aria-label="Measure"
+                  title="Measure — drag between two points to see change, % and bars"
+                  aria-pressed={drawTool === 'measure'}
+                  onClick={() => { setDrawTool('measure'); setRailOpen(null); }}
+                >
+                  <AdcIcon name="measure" />
+                </button>
+              </div>
+              <div className="sc-tool-row">
+                <button type="button" className="sc-rail-btn" data-rail-tool="zoomIn" aria-label="Zoom In" title="Zoom In" onClick={() => zoomBy(0.78)}>
+                  <AdcIcon name="zoomIn" />
+                </button>
+              </div>
+
+              <div className="sc-rail-div" aria-hidden="true" />
+
+              <div className={`sc-tool-row${railOpen === 'magnet' ? ' is-open' : ''}`}>
+                <button
+                  type="button"
+                  className={`sc-rail-btn${magnet ? ' active' : ''}`}
+                  aria-label="Magnet"
+                  title="Magnet — snap to OHLC prices"
+                  aria-pressed={magnet}
+                  onClick={() => setMagnet((v) => !v)}
+                >
+                  <AdcIcon name="magnet" />
+                </button>
+                <button
+                  type="button"
+                  className={`sc-rail-more${railOpen === 'magnet' ? ' active' : ''}`}
+                  aria-label="Magnet: more tools"
+                  title="Magnet: more tools"
+                  aria-haspopup="menu"
+                  aria-expanded={railOpen === 'magnet'}
+                  onClick={(e) => toggleRailMenu('magnet', e)}
+                >
+                  <AdcIcon name="caret" />
+                </button>
+                {railOpen === 'magnet' && (
+                  <div className="sc-rail-menu sc-rail-menu-sm" role="menu" aria-label="Magnet tools" data-rail-menu="magnet" style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
+                    {['Weak Magnet', 'Strong Magnet'].map((label) => (
+                      <button
+                        key={label}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={magnet}
+                        className={`sc-rail-item${magnet ? ' active' : ''}`}
+                        onClick={() => { setMagnet(true); setRailOpen(null); }}
+                      >
+                        <AdcIcon name="magnet" className="sc-rail-item-ico" />
+                        <span>{label}</span>
+                        {magnet && <ChartIcon name="check" size={14} />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="sc-tool-row">
+                <button type="button" className="sc-rail-btn" aria-label="Stay in Drawing Mode: Off" title="Stay in Drawing Mode — not available in Scanr yet" disabled>
+                  <AdcIcon name="stayDrawing" />
+                </button>
+              </div>
+
+              <div className="sc-tool-row">
+                <button
+                  type="button"
+                  className={`sc-rail-btn${drawingsLocked ? ' active' : ''}`}
+                  aria-label={drawingsLocked ? 'Unlock All Drawings' : 'Lock All Drawings'}
+                  title={drawingsLocked ? 'Unlock all drawings' : 'Lock all drawings — protect them from selection and editing'}
+                  aria-pressed={drawingsLocked}
+                  onClick={() => { setDrawingsLocked((v) => !v); if (!drawingsLocked) select(null); setRailOpen(null); }}
+                >
+                  <AdcIcon name="lockAll" />
+                </button>
+              </div>
+
+              <div className={`sc-tool-row${railOpen === 'hideAll' ? ' is-open is-low' : ''}`}>
+                <button
+                  type="button"
+                  className={`sc-rail-btn${drawingsHidden ? ' active' : ''}`}
+                  aria-label="Hide all"
+                  title={drawingsHidden ? 'Show all drawings' : 'Hide all drawings'}
+                  aria-pressed={drawingsHidden}
+                  onClick={() => { setDrawingsHidden((v) => !v); if (!drawingsHidden) select(null); }}
+                >
+                  <AdcIcon name="hideAll" />
+                </button>
+                <button
+                  type="button"
+                  className={`sc-rail-more${railOpen === 'hideAll' ? ' active' : ''}`}
+                  aria-label="Hide all: more tools"
+                  title="Hide all: more tools"
+                  aria-haspopup="menu"
+                  aria-expanded={railOpen === 'hideAll'}
+                  onClick={(e) => toggleRailMenu('hideAll', e)}
+                >
+                  <AdcIcon name="caret" />
+                </button>
+                {railOpen === 'hideAll' && (
+                  <div className="sc-rail-menu sc-rail-menu-sm" role="menu" aria-label="Hide tools" data-rail-menu="hideAll" style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={drawingsHidden}
+                      className={`sc-rail-item${drawingsHidden ? ' active' : ''}`}
+                      onClick={() => { setDrawingsHidden(true); select(null); setRailOpen(null); }}
+                    >
+                      <span>Hide drawings</span>
+                      {drawingsHidden && <ChartIcon name="check" size={14} />}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={!drawingsHidden}
+                      className={`sc-rail-item${!drawingsHidden ? ' active' : ''}`}
+                      onClick={() => { setDrawingsHidden(false); setRailOpen(null); }}
+                    >
+                      <span>Show drawings</span>
+                      {!drawingsHidden && <ChartIcon name="check" size={14} />}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="sc-rail-div" aria-hidden="true" />
+
+              <div className="sc-tool-row">
+                <button
+                  type="button"
+                  className="sc-rail-btn sc-rail-danger"
+                  data-rail-tool="deleteAll"
+                  aria-label="Delete All Drawings"
+                  title="Delete all drawings on this symbol & timeframe"
+                  disabled={!drawingCount}
+                  onClick={clearAll}
+                >
+                  <AdcIcon name="deleteAll" />
+                </button>
+              </div>
+
+              <div className="sc-rail-spacer" />
+
+              <div className="sc-rail-div" aria-hidden="true" />
+
+              <div className="sc-tool-row">
+                <button type="button" className="sc-rail-btn" aria-label="Hide favourites bar" title="Favourites bar — not available in Scanr yet" disabled>
+                  <AdcIcon name="favBar" />
+                </button>
+              </div>
+              <div className="sc-tool-row">
+                <button type="button" className="sc-rail-btn" aria-label="Flywheel (`)" title="Flywheel — not available in Scanr yet" disabled>
+                  <AdcIcon name="flywheel" />
+                </button>
+              </div>
+              <div className="sc-tool-row">
+                <button type="button" className="sc-rail-btn" aria-label="Object tree" title="Object tree — not available in Scanr yet" disabled>
+                  <AdcIcon name="objectTree" />
+                </button>
+              </div>
+            </div>
+          </aside>
+        )}
+
+        {/* ── chart plot + bottom range bar ── */}
+        <div className="sc-plot-wrap">
+          <div ref={stageRef} className={`sc-stage term-chart-stage${drawTool !== 'cursor' ? ' draw-mode' : ''}`} data-tool={drawTool} data-cursor={activeCursorMode}>
+            <div ref={containerRef} className="sc-canvas term-chart-canvas" />
+            <svg ref={svgRef} className="sc-draw-svg" aria-hidden="true" />
+            {textEditor && (
+              <input
+                className="sc-text-editor"
+                style={{ left: Math.min(Math.max(6, textEditor.x), (stageRef.current?.clientWidth || 300) - 150), top: Math.max(6, textEditor.y - 10) }}
+                value={textEditor.value}
+                autoFocus
+                maxLength={240}
+                aria-label="Drawing text"
+                onFocus={(e) => e.target.select()}
+                onChange={(e) => setTextEditorValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') { e.preventDefault(); commitTextEditor(textEditor.value); }
+                  else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelTextEditor(); }
+                }}
+                onBlur={() => commitTextEditor(textEditor.value)}
+              />
+            )}
+
+            {/* Altrady legend */}
+            <div className="sc-legend ds-root" aria-live="off">
+              <div className="sc-legend-col">
+                <div className="sc-legend-top">
+                  <div className="sc-legend-head">
+                    <span className="sc-legend-sym">{displaySymbol}</span>
+                    <span className="sc-legend-dot">•</span>
+                    <span className="sc-legend-tf">{timeframe}</span>
+                    <span className="sc-legend-dot">•</span>
+                    <span className="sc-legend-venue">{venueLine}</span>
+                  </div>
+                  {legendCandle && (
+                    <div className={`sc-legend-ohlc ${legendUp ? 'is-up' : 'is-down'}`}>
+                      <div className="sc-legend-ohlc-group">
+                        <span><i>o</i><b>{fmtSmartPrice(legendCandle.open, isForex, fxPrecision)}</b></span>
+                        <span><i>h</i><b>{fmtSmartPrice(legendCandle.high, isForex, fxPrecision)}</b></span>
+                        <span><i>l</i><b>{fmtSmartPrice(legendCandle.low, isForex, fxPrecision)}</b></span>
+                        <span><i>c</i><b>{fmtSmartPrice(legendCandle.close, isForex, fxPrecision)}</b></span>
+                      </div>
+                      <span>{legendDiff >= 0 ? '+' : '-'}{fmtSmartPrice(Math.abs(legendDiff), isForex, fxPrecision)}</span>
+                      <span>({legendDiff >= 0 ? '+' : '-'}{Math.abs(legendPct).toFixed(2)}%)</span>
+                      {legendVol != null && (
+                        <span className={`sc-legend-vol ${legendVolUp ? 'is-up' : 'is-down'}`}><i>Vol</i><b>{fmtCompactVol(legendVol)}</b></span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {!legendCollapsed && hasLegendRows && (
+                  <div className="sc-legend-rows">
+                    {legendRows.map((row) => (
+                      <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
+                        <span className="sc-legend-name">{row.name}{row.params ? <em> {row.params}</em> : null}</span>
+                        <span className="sc-legend-vals">
+                          {row.values.map((v, i) => <span key={i} style={{ color: v.color }}>{v.text}</span>)}
+                        </span>
+                      </div>
+                    ))}
+                    {customRows.map((row) => (
+                      <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
+                        <span className="sc-legend-name">{row.name}</span>
+                        <span className="sc-legend-vals">
+                          {row.values.map((v, i) => <span key={i} style={{ color: v.color }}>{v.text}</span>)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {hasLegendRows && (
+                  <button
+                    type="button"
+                    className="sc-legend-collapse"
+                    aria-label={legendCollapsed ? 'Show indicators' : 'Hide indicators'}
+                    aria-expanded={!legendCollapsed}
+                    title={legendCollapsed ? 'Show indicators' : 'Hide indicators'}
+                    onClick={() => setLegendCollapsed((v) => !v)}
+                  >
+                    <AdcIcon name="chevronUp" className={legendCollapsed ? 'is-collapsed' : ''} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Altrady floating drawing options bar (shown when a drawing is selected) */}
+            {showSelToolbar && (
+              <div className="sc-sel-toolbar" role="toolbar" aria-label="Drawing options" onPointerDown={(e) => e.stopPropagation()}>
+                <span className="sc-sel-grip" title="Drag the drawing on the chart to move it" aria-hidden="true">
+                  <svg width="14" height="16" viewBox="0 0 14 16" fill="currentColor"><circle cx="3" cy="3" r="1.4" /><circle cx="7" cy="3" r="1.4" /><circle cx="11" cy="3" r="1.4" /><circle cx="3" cy="8" r="1.4" /><circle cx="7" cy="8" r="1.4" /><circle cx="11" cy="8" r="1.4" /><circle cx="3" cy="13" r="1.4" /><circle cx="7" cy="13" r="1.4" /><circle cx="11" cy="13" r="1.4" /></svg>
+                </span>
+                <button type="button" className="sc-sel-btn" title="Bring to front" aria-label="Bring to front" onClick={() => bringToFront(selectedDrawing.id)}>
+                  <AdcIcon name="templates" />
+                </button>
+                <span className="sc-sel-wrap">
+                  <button type="button" className={`sc-sel-btn sc-sel-under${stylePop === 'color' ? ' active' : ''}`} title="Line colour" aria-label="Line colour" aria-expanded={stylePop === 'color'} onClick={() => setStylePop((s) => (s === 'color' ? null : 'color'))}>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z" /><path d="M13.5 7.5l3 3" /></svg>
+                    <i style={{ background: curColor }} />
+                  </button>
+                  {stylePop === 'color' && (
+                    <div className="sc-sel-pop" role="dialog" aria-label="Line colour">
+                      {DRAW_COLORS.map((c) => (
+                        <button key={c} type="button" className={`sc-swatch${curColor.toLowerCase() === c.toLowerCase() ? ' active' : ''}`} style={{ background: c }} title={c} aria-label={`Colour ${c}`} onClick={() => { applyStyleToSelected({ color: c }); setDrawColor(c); setStylePop(null); }} />
+                      ))}
+                    </div>
+                  )}
+                </span>
+                <span className="sc-sel-wrap">
+                  <button type="button" className={`sc-sel-btn sc-sel-under${stylePop === 'text' ? ' active' : ''}`} title="Text colour" aria-label="Text colour" aria-expanded={stylePop === 'text'} onClick={() => setStylePop((s) => (s === 'text' ? null : 'text'))}>
+                    <span className="sc-sel-A">A</span>
+                    <i style={{ background: curTextColor }} />
+                  </button>
+                  {stylePop === 'text' && (
+                    <div className="sc-sel-pop" role="dialog" aria-label="Text colour">
+                      {TEXT_COLORS.map((c) => (
+                        <button key={c} type="button" className={`sc-swatch${curTextColor.toLowerCase() === c.toLowerCase() ? ' active' : ''}`} style={{ background: c }} title={c} aria-label={`Text colour ${c}`} onClick={() => { applyStyleToSelected({ textColor: c }); setStylePop(null); }} />
+                      ))}
+                    </div>
+                  )}
+                </span>
+                <button type="button" className="sc-sel-btn sc-sel-font" title="Font size (click to change)" aria-label="Font size" onClick={() => { const sizes = [11, 13, 14, 16, 18, 24]; const i = sizes.indexOf(curFont); applyStyleToSelected({ fontSize: sizes[(i + 1) % sizes.length] }); }}>{curFont}</button>
+                <button type="button" className="sc-sel-btn" title={`Line width ${curWidth}px (click to change)`} aria-label="Line width" onClick={() => applyStyleToSelected({ width: curWidth >= 4 ? 1 : curWidth + 1 })}>
+                  <span className="sc-sel-line" style={{ height: Math.max(1, curWidth) }} />
+                </button>
+                <button type="button" className="sc-sel-btn" title={`Line style: ${curLineStyle} (click to change)`} aria-label="Line style" onClick={() => applyStyleToSelected({ lineStyle: curLineStyle === 'solid' ? 'dashed' : curLineStyle === 'dashed' ? 'dotted' : 'solid' })}>
+                  <span className={`sc-sel-dash ${curLineStyle}`} />
+                </button>
+                <button type="button" className="sc-sel-btn" title="Alert on drawing — coming soon" aria-label="Add alert on drawing" disabled>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><circle cx="11.5" cy="13" r="7" /><path d="M11.5 9.5v3.5l2.2 1.6M19.5 4v5M17 6.5h5" /></svg>
+                </button>
+                <button type="button" className="sc-sel-btn" title="Reset drawing style" aria-label="Reset drawing style" onClick={() => { applyStyleToSelected({ color: '#155dfc', width: 1, reset: true }); setDrawColor('#155dfc'); }}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" aria-hidden="true"><path d="M12 2.8l8 4.6v9.2l-8 4.6-8-4.6V7.4z" /><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" /></svg>
+                </button>
+                <button type="button" className="sc-sel-btn" title="Lock drawings" aria-label="Lock drawings" onClick={() => { setDrawingsLocked(true); select(null); setStylePop(null); }}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2" /><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" strokeLinecap="round" /></svg>
+                </button>
+                <button type="button" className="sc-sel-btn sc-sel-del" title="Delete drawing (Del)" aria-label="Delete drawing" onClick={() => { deleteSelected(); setStylePop(null); }}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4.5 7h15M9.5 7V4.6h5V7M6.5 7l.8 12.2h9.4L17.5 7M10 11v5M14 11v5" /></svg>
+                </button>
+              </div>
+            )}
+
+            {/* Altrady pane controls (top-right of plot) */}
+            <div className="sc-pane-controls" role="group" aria-label="Pane controls" style={{ right: axisW + 4 }}>
+              <button type="button" title="Move pane down — not available in Scanr yet" aria-label="Move pane down" disabled>
+                <AdcIcon name="paneDown" />
+              </button>
+              <button type="button" title="Collapse pane" aria-label="Collapse pane" aria-pressed={panesCollapsed} className={panesCollapsed ? 'active' : ''} onClick={() => setPanesCollapsed(true)}>
+                <AdcIcon name="chevronUp" />
+              </button>
+              <button type="button" title="Restore pane" aria-label="Restore pane" onClick={restorePanes}>
+                <AdcIcon name="paneRestore" />
+              </button>
+            </div>
+
+            {/* Altrady price-scale controls A / L (bottom of price axis) */}
+            <div className="sc-scale-controls" role="group" aria-label="Price scale" style={{ right: Math.max(2, axisW - 48) }}>
+              <button
+                type="button"
+                title="Auto (fit data to scale)"
+                aria-label="Auto (fit data to scale)"
+                aria-pressed={autoScaleOn}
+                className={autoScaleOn ? 'active' : ''}
+                onClick={() => setAutoScaleOn(true)}
+              >A</button>
+              <button
+                type="button"
+                title="Logarithmic scale"
+                aria-label="Logarithmic scale"
+                aria-pressed={logScale}
+                className={logScale ? 'active' : ''}
+                onClick={() => { setLogScale((v) => !v); setAutoScaleOn(true); }}
+              >L</button>
+            </div>
+
+            {gridTradeArrows.map((t) => (
+              <span
+                key={t.key}
+                ref={(node) => { if (node) tradeArrowRefs.current[t.key] = node; else delete tradeArrowRefs.current[t.key]; }}
+                className={`term-trade-arrow ${t.side}`}
+                data-trade-arrow={t.side}
+                data-trade-price={Number(t.price) || ''}
+                title={`${t.side === 'buy' ? 'Buy' : 'Sell'} fill${Number(t.price) > 0 ? ` @ ${Number(t.price)}` : ''}`}
+                style={{ display: 'none' }}
+              />
+            ))}
+            {gridHandleRows.map(({ type, label }) => (
+              <div
+                key={type}
+                ref={(node) => { if (node) gridHandleRefs.current[type] = node; else delete gridHandleRefs.current[type]; }}
+                className={`term-grid-handle ${type}`}
+                data-grid-handle={type}
+                role="slider"
+                aria-label={`Drag ${label.toLowerCase()}`}
+                aria-valuenow={Math.round((Number(gridOverlay[type]) || 0) * 1e8) / 1e8}
+                title={`Drag to move ${label.toLowerCase()}`}
+                onPointerDown={(event) => beginGridDrag(type, event)}
+                onPointerMove={moveGridDrag}
+                onPointerUp={endGridDrag}
+                onPointerCancel={cancelGridDrag}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="term-grid-pill"><span>{label}</span></div>
+              </div>
+            ))}
+            {position && levels.sl > 0 && (
+              <div
+                ref={slRowRef}
+                className="term-level-row sl"
+                title="Drag to move stop loss"
+                onPointerDown={(event) => beginDrag('sl', event)}
+                onPointerMove={moveDrag}
+                onPointerUp={endDrag}
+                onPointerCancel={cancelLevelDrag}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="term-level-pill sl"><span className="k">SL</span><b>{fmtLevel(levels.sl)}</b><small className={pnlAt(levels.sl) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.sl)).toFixed(2)}</small></div>
+              </div>
+            )}
+            {position && levels.tp > 0 && (
+              <div
+                ref={tpRowRef}
+                className="term-level-row tp"
+                title="Drag to move take profit"
+                onPointerDown={(event) => beginDrag('tp', event)}
+                onPointerMove={moveDrag}
+                onPointerUp={endDrag}
+                onPointerCancel={cancelLevelDrag}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="term-level-pill tp"><span className="k">TP</span><b>{fmtLevel(levels.tp)}</b><small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small></div>
+              </div>
+            )}
+            {position && (
+              <div className="term-chart-position sc-position-chip">
+                <div className="term-chart-position-top">
+                  <span className={`term-chart-side ${isLong ? 'long' : 'short'}`}>{isLong ? 'LONG' : 'SHORT'} · {leverage}x</span>
+                  <strong>{symbol}</strong>
+                  <span className={`term-chart-pos-pnl ${pnl >= 0 ? 'up' : 'down'}`}>
+                    {pnl >= 0 ? '+' : '-'}${Math.abs(pnl).toFixed(2)}
+                    {roe != null && <small>{roe >= 0 ? '+' : ''}{roe.toFixed(2)}%</small>}
+                  </span>
+                </div>
+                <div className="term-chart-levels">
+                  <span className="entry">Entry <b>{fmtLevel(entry)}</b></span>
+                  {levels.sl > 0 && <span className="sl">SL <b>{fmtLevel(levels.sl)}</b></span>}
+                  {levels.tp > 0 && <span className="tp">TP <b>{fmtLevel(levels.tp)}</b></span>}
+                  <span className="term-chart-drag-hint">{savingProtection ? 'Saving…' : 'drag SL/TP on chart'}</span>
+                </div>
+              </div>
+            )}
+
+            {loading && <div className="sc-loading"><i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Loading {displaySymbol} {timeframe}…</div>}
+            {chartError && !loading && <div className="sc-error term-chart-error"><i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {chartError}</div>}
+          </div>
+
+          {/* Altrady bottom bar: range presets, go-to-date, price scale settings, UTC clock */}
+          <div className="sc-bottombar ds-root">
+            <div className="sc-ranges sc-bottom-bar-presets" role="group" aria-label="Chart range">
+              {CHART_RANGES.map((r) => (
+                <button
+                  key={r.key}
+                  type="button"
+                  data-range={r.key}
+                  className={activeRange === r.key ? 'active' : ''}
+                  disabled={rangeLoadingRef.current && activeRange === r.key}
+                  onClick={() => applyRange(r.key)}
+                  title={r.key === 'ALL' ? 'Show all loaded history (loads older candles up to 20,000)' : `Show the last ${r.label}`}
+                >
+                  <span>{r.label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="sc-bb-wrap sc-goto-wrap" ref={gotoRef}>
+              <button
+                type="button"
+                className="sc-bb-btn"
+                aria-label="Go to date"
+                title="Go to date"
+                aria-haspopup="dialog"
+                aria-expanded={gotoOpen}
+                onClick={() => { setGotoOpen((o) => !o); setGotoError(''); setScaleSettingsOpen(false); }}
+              >
+                <AdcIcon name="goToDate" />
+              </button>
+              {gotoOpen && (
+                <div className="sc-bb-pop sc-goto-pop" role="dialog" aria-label="Go to date">
+                  <label htmlFor="sc-goto-date">Go to date (UTC)</label>
+                  <input
+                    id="sc-goto-date"
+                    type="date"
+                    value={gotoDate}
+                    min={historyStats.oldest ? fmtDateInput(historyStats.oldest) : undefined}
+                    max={fmtDateInput(Math.floor(Date.now() / 1000))}
+                    onChange={(e) => { setGotoDate(e.target.value); setGotoError(''); }}
+                  />
+                  {gotoError && <small className="sc-bb-pop-err">{gotoError}</small>}
+                  <button type="button" className="sc-bb-pop-go" onClick={jumpToDate}>Go to date</button>
+                </div>
+              )}
+            </div>
+
+            <div className="sc-bottom-right">
+              <div className="sc-bb-wrap" ref={scaleRef}>
+                <button
+                  type="button"
+                  className="sc-bb-btn"
+                  aria-label="Price scale settings"
+                  title="Price scale settings"
+                  aria-haspopup="dialog"
+                  aria-expanded={scaleSettingsOpen}
+                  onClick={() => { setScaleSettingsOpen((o) => !o); setGotoOpen(false); }}
+                >
+                  <AdcIcon name="priceScaleSettings" />
+                </button>
+                {scaleSettingsOpen && (
+                  <div className="sc-bb-pop sc-scale-pop" role="dialog" aria-label="Price scale settings">
+                    <label>
+                      <input type="checkbox" checked={autoScaleOn} onChange={(e) => setAutoScaleOn(e.target.checked)} />
+                      <span>Auto scale (fit data)</span>
+                    </label>
+                    <label>
+                      <input type="checkbox" checked={logScale} onChange={(e) => { setLogScale(e.target.checked); if (e.target.checked) setAutoScaleOn(true); }} />
+                      <span>Logarithmic scale</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className="sc-tz-launcher"
+                aria-label={`Timezone: ${tzMode === 'utc' ? 'UTC' : 'Local time'}`}
+                title={`Timezone: ${tzMode === 'utc' ? 'UTC' : 'Local time'} — click to switch`}
+                onClick={() => setTzMode((m) => (m === 'utc' ? 'local' : 'utc'))}
+              >
+                <span className="sc-tz-inner">
+                  <span className="sc-tz-clock">{clock}</span>
+                  {tzMode === 'utc' ? 'UTC' : 'Local'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <span className="sc-sr-only" role="status" aria-live="polite" title={syncTitle}>
+        {syncState === 'saving' ? 'Saving drawings…' : syncState === 'error' ? 'Drawings could not be saved' : ''}
+      </span>
+      {olderBusy && <span className="sc-sr-only">Loading older candles…</span>}
+    </div>
+  );
+}

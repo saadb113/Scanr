@@ -11,6 +11,8 @@
       "continue": true
     },
     { "src": "/api/(.*)", "dest": "http://137.23.55.139:3000/api/$1" },
+    { "src": "/s/(.*)", "dest": "http://137.23.55.139:3000/s/$1" },
+    { "src": "/r/(.*)", "dest": "http://137.23.55.139:3000/r/$1" },
     { "src": "/payment", "dest": "http://137.23.55.139:3000/payment" },
     { "src": "/payment/(.*)", "dest": "http://137.23.55.139:3000/payment/$1" },
     { "handle": "filesystem" },

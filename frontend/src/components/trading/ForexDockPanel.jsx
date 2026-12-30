@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import { useConfirm } from '../ConfirmDialog';
 import { buildHistoryTrade, buildPositionTrade } from '../../utils/tradeShare';
@@ -304,7 +304,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
                             if (card) onShareTrade(card);
                           }}
                         >
-                          <i className="fa-solid fa-share-nodes" aria-hidden="true" /> Share P&amp;L
+                          <i className="fa-solid fa-share-nodes" aria-hidden="true" /> Share
                         </button>
                       </td>
                     )}

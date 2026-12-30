@@ -10,9 +10,109 @@
 // so the journal page draws entry and exit chart screenshots exactly as it
 // does for terminal trades.
 
-const { BotTrade, JournalTrade, JournalDismissal, Strategy, BinanceStore, BybitStore } = require('./models');
+const { BotTrade, JournalTrade, JournalDismissal, Strategy, BinanceStore, BybitStore, DcaBot, DcaDeal, GridBot, GridFill } = require('./models');
 const charts = require('./journal_charts');
 const journalSync = require('./journal_sync');
+
+// DCA deal closures and Grid fill cycles are mirrored into the same Journal
+// (source: 'bot') as strategy-bot trades, one entry per closed deal / cycle.
+async function syncDerivedBotJournal(userId) {
+    let created = 0; let updated = 0;
+    const since = new Date(Date.now() - WINDOW_MS);
+    const isFx = (sym) => /^[A-Z]{3}_[A-Z]{3}$/.test(String(sym || '').toUpperCase());
+    const upsertEntry = async (botTradeId, fields) => {
+        let doc = await JournalTrade.findOne({ userId, botTradeId });
+        if (doc) return false;
+        const dismissed = await JournalDismissal.exists({ userId, kind: 'bot', refId: botTradeId }).catch(() => null);
+        if (dismissed) return false;
+        try {
+            doc = await JournalTrade.findOneAndUpdate(
+                { userId, botTradeId },
+                { $setOnInsert: { userId, source: 'bot', botTradeId, ...fields } },
+                { new: true, upsert: true, setDefaultsOnInsert: true },
+            );
+        } catch (error) {
+            if (error.code !== 11000) throw error;
+            doc = await JournalTrade.findOne({ userId, botTradeId });
+        }
+        if (!doc) return false;
+        try { await charts.ensureChart(doc, 'entry'); } catch (_) {}
+        if (fields.exitPrice) { try { await charts.ensureChart(doc, 'exit'); } catch (_) {} }
+        return true;
+    };
+
+    // ── DCA closed deals ────────────────────────────────────────────────────
+    try {
+        const deals = await DcaDeal.find({ userId, status: 'completed', closedAt: { $gte: since } }).sort({ closedAt: 1 }).limit(300).lean();
+        if (deals.length) {
+            const botIds = [...new Set(deals.map((d) => String(d.dcaBotId)))];
+            const bots = await DcaBot.find({ _id: { $in: botIds } }).select('name venue leverage exchangeAccount').lean().catch(() => []);
+            const botMap = new Map(bots.map((b) => [String(b._id), b]));
+            for (const deal of deals) {
+                try {
+                    const bot = botMap.get(String(deal.dcaBotId));
+                    const fx = isFx(deal.symbol);
+                    // Scanr Demo (demo:paper) deals are paper trades and must not be labelled live.
+                    const dcaVenue = String(bot?.exchangeAccount || '').startsWith('demo') ? 'demo' : 'live';
+                    const side = deal.direction === 'short' ? 'SHORT' : 'LONG';
+                    const made = await upsertEntry(`dca:${deal._id}`, {
+                        symbol: String(deal.symbol).toUpperCase(), side,
+                        market: fx ? 'forex' : 'futures', assetClass: fx ? 'forex' : 'crypto',
+                        accountCurrency: fx ? 'USD' : 'USDT', orderType: 'Market', status: 'closed',
+                        exchange: fx ? 'oanda' : 'binance', venue: dcaVenue, timeframe: '5m',
+                        entryPrice: Number(deal.averageEntryPrice) || 0, exitPrice: Number(deal.exitPrice) || 0,
+                        quantity: Number(deal.totalQty) || 0, leverage: Math.max(1, Number(bot?.leverage) || 1),
+                        stopLoss: Number(deal.stopLossPrice) || 0, takeProfit: Number(deal.takeProfitPrice) || 0,
+                        openedAt: deal.openedAt || deal.createdAt || new Date(), filledAt: deal.openedAt || deal.createdAt || new Date(),
+                        closedAt: deal.closedAt || new Date(), pnl: Number(deal.realizedPnl) || 0, fees: Number(deal.fees) || 0,
+                        closeReason: deal.closeReason || 'TP',
+                        setup: `DCA · ${bot?.name || 'DCA Bot'}`,
+                        notes: `Auto-journaled DCA deal (${side.toLowerCase()}): base order ${deal.baseOrderQty} @ ${deal.baseOrderPrice} + ${deal.safetyOrdersFilled || 0} safety order(s) → blended average ${Number(deal.averageEntryPrice).toFixed(6)}, closed ${deal.closeReason || 'TP'} @ ${deal.exitPrice}.`,
+                        orderId: String(deal.baseOrderId || ''),
+                    });
+                    if (made) created += 1;
+                } catch (error) { console.warn(`[journal-bot] dca ${deal.symbol}: ${error.message}`); }
+            }
+        }
+    } catch (error) { console.warn(`[journal-bot] dca sync: ${error.message}`); }
+
+    // ── Grid completed cycles ────────────────────────────────────────────────
+    try {
+        const fills = await GridFill.find({ userId, filledAt: { $gte: since } }).sort({ filledAt: 1 }).limit(500).lean();
+        if (fills.length) {
+            const botIds = [...new Set(fills.map((f) => String(f.gridBotId)))];
+            const bots = await GridBot.find({ _id: { $in: botIds } }).select('name venue leverage symbol exchangeAccount').lean().catch(() => []);
+            const botMap = new Map(bots.map((b) => [String(b._id), b]));
+            for (const fill of fills) {
+                try {
+                    const bot = botMap.get(String(fill.gridBotId));
+                    const sym = String(fill.symbol || bot?.symbol || '').toUpperCase();
+                    const fx = isFx(sym);
+                    const gridVenue = String(bot?.exchangeAccount || '').startsWith('demo') ? 'demo' : 'live';
+                    const short = fill.side === 'short';
+                    const side = short ? 'SHORT' : 'LONG';
+                    const made = await upsertEntry(`grid:${fill._id}`, {
+                        symbol: sym, side, market: fx ? 'forex' : 'futures', assetClass: fx ? 'forex' : 'crypto',
+                        accountCurrency: fx ? 'USD' : 'USDT', orderType: 'Limit', status: 'closed',
+                        exchange: fx ? 'oanda' : 'binance', venue: gridVenue, timeframe: '5m',
+                        entryPrice: short ? Number(fill.sellPrice) : Number(fill.buyPrice),
+                        exitPrice: short ? Number(fill.buyPrice) : Number(fill.sellPrice),
+                        quantity: Number(fill.qty) || 0, leverage: Math.max(1, Number(bot?.leverage) || 1),
+                        stopLoss: 0, takeProfit: 0,
+                        openedAt: fill.filledAt || fill.createdAt || new Date(), filledAt: fill.filledAt || new Date(), closedAt: fill.filledAt || new Date(),
+                        pnl: Number(fill.profit) || 0, fees: Number(fill.fees) || 0, closeReason: 'grid',
+                        setup: `Grid · ${bot?.name || 'Grid Bot'}`,
+                        notes: `Auto-journaled grid cycle: buy @ ${fill.buyPrice} → sell @ ${fill.sellPrice} (${fill.qty}), profit ${fill.profit}.`,
+                        orderId: '',
+                    });
+                    if (made) created += 1;
+                } catch (error) { console.warn(`[journal-bot] grid ${fill.symbol}: ${error.message}`); }
+            }
+        }
+    } catch (error) { console.warn(`[journal-bot] grid sync: ${error.message}`); }
+
+    return { created, updated };
+}
 
 const running = new Set();
 let syncingAll = false;
@@ -44,12 +144,13 @@ async function syncUserBotJournal(userId) {
     if (!userId || running.has(userId)) return { created: 0, updated: 0 };
     running.add(userId);
     try {
+        const derived = await syncDerivedBotJournal(userId).catch(() => ({ created: 0, updated: 0 }));
         const since = new Date(Date.now() - WINDOW_MS);
         const trades = await BotTrade.find({
             userId,
             $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }],
         }).sort({ openedAt: 1 }).limit(200).lean();
-        if (!trades.length) return { created: 0, updated: 0 };
+        if (!trades.length) return derived;
 
         const strategyIds = [...new Set(trades.map((t) => String(t.strategyId)))];
         const strategies = await Strategy.find({ _id: { $in: strategyIds } })
@@ -180,7 +281,7 @@ async function syncUserBotJournal(userId) {
             }
         }
 
-        return { created, updated };
+        return { created: created + derived.created, updated: updated + derived.updated };
     } finally {
         running.delete(userId);
     }
@@ -193,7 +294,10 @@ async function syncAllBotUsers() {
         let userIds = [];
         try {
             const since = new Date(Date.now() - WINDOW_MS);
-            userIds = await BotTrade.distinct('userId', { $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }] });
+            const baseIds = await BotTrade.distinct('userId', { $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }] });
+            const dcaIds = await DcaDeal.distinct('userId', { status: 'completed', closedAt: { $gte: since } }).catch(() => []);
+            const gridIds = await GridFill.distinct('userId', { filledAt: { $gte: since } }).catch(() => []);
+            userIds = [...new Set([...baseIds, ...dcaIds, ...gridIds].map(String))];
         } catch (_) {
             return;
         }
@@ -220,4 +324,4 @@ function startBotJournalSync(intervalMs = 20000) {
     return timer;
 }
 
-module.exports = { syncUserBotJournal, syncAllBotUsers, startBotJournalSync };
+module.exports = { syncUserBotJournal, syncAllBotUsers, startBotJournalSync, syncDerivedBotJournal };
