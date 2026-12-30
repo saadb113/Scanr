@@ -182,7 +182,7 @@ async function assertNoConflict(userId, symbol, venue, exchangeAccount, excludeI
     const gridClash = await GridBot.findOne({
         userId: String(userId), symbol: String(symbol || '').toUpperCase(),
         exchangeAccount: String(exchangeAccount || (v === 'oanda' ? 'oanda:live' : 'binance:mainnet')),
-        status: { $in: ['running', 'paused', 'error'] },
+        status: { $in: ['starting', 'running', 'paused', 'error'] },
     }).select('_id name').lean();
     if (gridClash) throw new Error(`You already have an active grid bot for ${String(symbol || '').toUpperCase()} on this account. Stop or delete "${gridClash.name || 'your grid bot'}" before starting a DCA bot.`);
 }

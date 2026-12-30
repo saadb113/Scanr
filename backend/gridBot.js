@@ -13,6 +13,7 @@
 const { GridBot, GridLevel, GridFill, BotLog, DcaBot } = require('./models');
 const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
+const gridSlot = require('./utils/gridSlot');
 
 let _io = null;
 let brokerOverride = null;
@@ -130,7 +131,7 @@ async function assertNoConflict(userId, symbol, exchangeAccount, excludeId = nul
     const sym = String(symbol || '').toUpperCase();
     const query = {
         userId: String(userId), symbol: sym, exchangeAccount: account,
-        status: { $in: ['running', 'paused', 'error'] },
+        status: { $in: ['starting', 'running', 'paused', 'error'] },
     };
     if (excludeId) query._id = { $ne: excludeId };
     const clash = await GridBot.findOne(query).select('_id name').lean();
@@ -268,7 +269,7 @@ async function closeGridLegacy(bot, broker, filters, levels, price, reason, beha
     const closedAt = new Date(nowMs);
     bot.status = 'stopped'; bot.stoppedAt = closedAt; bot.closedAt = closedAt; bot.closeReason = reason; bot.autoCloseAt = null;
     await saveBot(bot, {
-        status: 'stopped', stoppedAt: closedAt, closedAt, closeReason: reason, autoCloseAt: null,
+        status: 'stopped', activeSlot: null, stoppedAt: closedAt, closedAt, closeReason: reason, autoCloseAt: null,
         inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost,
         realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles,
         lastPollAt: closedAt,
@@ -685,8 +686,20 @@ async function startBotUnlocked(userId, botId) {
         autoCloseAt, takeProfitPrice: tpPrice, stopLossPrice: slPrice,
     };
     // Atomic stopped → starting claim: concurrent starts cannot both pass. Any
-    // failure resets the claim to stopped with the error surfaced.
-    const claim = await GridBot.findOneAndUpdate({ _id: bot._id, userId, status: 'stopped' }, { $set: { status: 'starting' } }, { new: true }).lean();
+    // failure resets the claim to stopped with the error surfaced. GRID-29: the
+    // claim also takes the unique active slot so two DIFFERENT bots of the same
+    // account+symbol cannot both start concurrently (duplicate key → conflict).
+    let claim = null;
+    try {
+        claim = await GridBot.findOneAndUpdate(
+            { _id: bot._id, userId, status: 'stopped' },
+            { $set: { status: 'starting', activeSlot: gridSlot.activeSlotFor(bot) } },
+            { new: true },
+        ).lean();
+    } catch (error) {
+        if (gridSlot.isActiveSlotConflict(error)) throw new Error(gridSlot.activeConflictMessage(bot.symbol));
+        throw error;
+    }
     if (!claim) throw new Error('This grid bot is already active. Stop it before starting a new run.');
     try {
         await GridBot.updateOne({ _id: bot._id }, { $set: { ...patch, status: 'running' } });
@@ -711,7 +724,7 @@ async function startBotUnlocked(userId, botId) {
         }
         if (!cancelFailed.length) {
             await GridLevel.deleteMany({ gridBotId: String(bot._id) }).catch(() => {});
-            await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: `Start failed: ${errMsg}` } }).catch(() => {});
+            await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', activeSlot: null, stoppedAt: new Date(), lastError: `Start failed: ${errMsg}` } }).catch(() => {});
             await addLog(bot, 'error', `Could not start grid: ${errMsg}. Placed orders were cancelled.`).catch(() => {});
             throw e;
         }
@@ -770,7 +783,7 @@ async function stopBotUnlocked(userId, botId, { closePosition = false } = {}) {
         try { await closeAllLots(bot, levels, broker, filters, price, { reason: 'bot stop' }); } catch (e) { await addLog(bot, 'warn', `Could not close inventory at stop: ${e.message}`); }
     }
     refreshInventory(bot, levels);
-    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees } });
+    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', activeSlot: null, stoppedAt: new Date(), inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees } });
     await addLog(bot, 'info', `Grid bot stopped — all resting orders cancelled${closePosition ? ' and open inventory closed at market' : ''}.`);
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }

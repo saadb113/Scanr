@@ -29,6 +29,7 @@
 
 const { GridBot, GridLevel, GridFill, BotLog, DcaBot } = require('./models');
 const brokerLib = require('./botBroker');
+const gridSlot = require('./utils/gridSlot');
 
 let _io = null;
 let brokerOverride = null;
@@ -276,7 +277,7 @@ async function assertNoConflict(userId, symbol, exchangeAccount, excludeId = nul
     const sym = String(symbol || '').toUpperCase();
     const query = {
         userId: String(userId), symbol: sym,
-        exchangeAccount: account, status: { $in: ['running', 'paused', 'error'] },
+        exchangeAccount: account, status: { $in: ['starting', 'running', 'paused', 'error'] },
     };
     if (excludeId) query._id = { $ne: excludeId };
     const clash = await GridBot.findOne(query).select('_id name').lean();
@@ -695,7 +696,7 @@ async function closeGrid(bot, broker, filters, levels, price, reason, behavior, 
     bot.realizedProfit = r8(bot.realizedProfit); bot.totalFees = r8(bot.totalFees);
     await maybeRecordPnl(bot, levels, price, nowMs, true);
     await saveBot(bot, {
-        status: 'stopped', stoppedAt: closedAt, closedAt, closeReason: reason, inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost,
+        status: 'stopped', activeSlot: null, stoppedAt: closedAt, closedAt, closeReason: reason, inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost,
         realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles, fillsCount: bot.fillsCount,
         buysCount: bot.buysCount, sellsCount: bot.sellsCount, feeTopUps: num(bot.feeTopUps, 0), pnlHistory: bot.pnlHistory, quoteBudget: bot.quoteBudget,
     });
@@ -922,8 +923,20 @@ async function startBotUnlocked(userId, botId) {
     if (bot.takeProfitEnabled) bot.takeProfitPrice = tickRound(bot.takeProfitPrice, filters);
     if (bot.stopLossEnabled) bot.stopLossPrice = tickRound(bot.stopLossPrice, filters);
     // Atomic stopped → starting claim: two concurrent starts can never both pass.
-    // Any failure below resets the claim to stopped.
-    const claim = await GridBot.findOneAndUpdate({ _id: bot._id, userId, status: 'stopped' }, { $set: { status: 'starting' } }, { new: true }).lean();
+    // Any failure below resets the claim to stopped. GRID-29: the claim also takes
+    // the unique active slot ("userId:SYMBOL:account") so two DIFFERENT bots of the
+    // same account+symbol cannot both start concurrently (duplicate key → conflict).
+    let claim = null;
+    try {
+        claim = await GridBot.findOneAndUpdate(
+            { _id: bot._id, userId, status: 'stopped' },
+            { $set: { status: 'starting', activeSlot: gridSlot.activeSlotFor(bot) } },
+            { new: true },
+        ).lean();
+    } catch (error) {
+        if (gridSlot.isActiveSlotConflict(error)) throw new Error(gridSlot.activeConflictMessage(bot.symbol));
+        throw error;
+    }
     if (!claim) throw new Error('This grid bot is already active. Stop it before starting a new run.');
     const now = new Date();
     const patch = {
@@ -965,7 +978,7 @@ async function startBotUnlocked(userId, botId) {
         }
         if (!cancelFailed.length && baseReturned) {
             await GridLevel.deleteMany({ gridBotId: String(bot._id) });
-            await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: `Start failed: ${errMsg}` } });
+            await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', activeSlot: null, stoppedAt: new Date(), lastError: `Start failed: ${errMsg}` } });
             await addLog(bot, 'error', `Could not start grid: ${errMsg}. Placed orders were cancelled and any initial base was returned.`);
             throw e;
         }

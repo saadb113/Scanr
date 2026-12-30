@@ -403,7 +403,11 @@ const GridBotSchema = new mongoose.Schema({
     leverage:           { type: Number, default: 1, min: 1, max: 125 },
     trailingUp:         { type: Boolean, default: false },
     trailingDown:       { type: Boolean, default: false },
-    status:             { type: String, enum: ['running', 'paused', 'stopped', 'error'], default: 'stopped', index: true },
+    status:             { type: String, enum: ['starting', 'running', 'paused', 'stopped', 'error'], default: 'stopped', index: true },
+    // GRID-29: "userId:SYMBOL:account" while the bot is starting/running/paused/error,
+    // null when stopped. The unique partial index below makes one active grid bot per
+    // user + symbol + account a database guarantee (concurrent creates cannot both win).
+    activeSlot:         { type: String, default: null },
     startedAt:          { type: Date, default: null },
     stoppedAt:          { type: Date, default: null },
     lastPollAt:         { type: Date, default: null },
@@ -447,6 +451,10 @@ const GridBotSchema = new mongoose.Schema({
 }, { timestamps: true });
 GridBotSchema.index({ status: 1, venue: 1 });
 GridBotSchema.index({ userId: 1, createdAt: -1 });
+GridBotSchema.index(
+    { activeSlot: 1 },
+    { unique: true, partialFilterExpression: { activeSlot: { $type: 'string' } }, name: 'grid_active_slot_unique' },
+);
 
 const GridLevelSchema = new mongoose.Schema({
     gridBotId:      { type: String, required: true, index: true },

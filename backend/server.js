@@ -3464,6 +3464,14 @@ async function checkPriceAlerts() {
 connectDB()
     .then(async () => {
         await ensureSessionIndexes();
+        // GRID-29: backfill the unique active-grid slot on existing grid bots, drop
+        // stale duplicates deterministically, then build the unique partial index.
+        try {
+            const gridSlot = require('./utils/gridSlot');
+            const migrated = await gridSlot.migrateActiveGridSlots();
+            if (migrated.deactivated) console.warn(`[grid] deactivated ${migrated.deactivated} duplicate active grid bot(s) at startup`);
+            await allModels.GridBot.createIndexes().catch((e) => console.warn('[grid] active-slot index:', e.message));
+        } catch (e) { console.warn('[grid] active-slot migration skipped:', e.message); }
         // Drop stale singleton_1 index from AppSettings (leftover from old schema)
         try { await AppSettings.collection.dropIndex('singleton_1'); } catch (_) {}
         // Seed the instrument registry (crypto universe from the frontend lists,

@@ -29,7 +29,7 @@ test('DCA-03: DCA deploy is refused when an active grid (spot or classic) exists
         assert.equal(gridQueries.length, 1);
         assert.equal(gridQueries[0].userId, 'u1');
         assert.equal(gridQueries[0].exchangeAccount, 'demo:paper');
-        assert.deepEqual(gridQueries[0].status.$in, ['running', 'paused', 'error']);
+        assert.deepEqual(gridQueries[0].status.$in, ['starting', 'running', 'paused', 'error']);
     } finally { DcaBot.findOne = origDca; GridBot.findOne = origGrid; }
 });
 
@@ -53,7 +53,7 @@ test('DCA-03: grid start/deploy is refused when an active DCA bot exists on the 
         GridBot.findOne = (q) => { seenFilter = q; return query(null); };
         await gridBot.assertNoConflict('u1', 'BTCUSDT', 'demo:paper', 'g-new');
         assert.deepEqual(seenFilter._id, { $ne: 'g-new' });
-        assert.deepEqual(seenFilter.status.$in, ['running', 'paused', 'error']);
+        assert.deepEqual(seenFilter.status.$in, ['starting', 'running', 'paused', 'error']);
 
         // A different account is not a clash in the query filter.
         await spotGrid.assertNoConflict('u1', 'BTCUSDT', 'binance:mainnet');
