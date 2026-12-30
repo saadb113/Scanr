@@ -206,18 +206,9 @@ async function closePositionScoped(ctx, { symbol, side = '', quantity = null, cl
     return { order, side: target.side, requestedQty: num(qty), executedQty: executed || num(qty), averagePrice: num(order?.avgPrice), cleanupWarnings };
 }
 
-// Parse a protection field from a request body. Absent/blank = keep; null or explicit
-// clear flag = remove; anything else must be a positive finite number or the request is rejected [TERM-12,13, SYS-31].
-function parseProtectionField(body, name, clearFlagName) {
-    if (body && body[clearFlagName] === true) return { mode: 'clear', value: 0 };
-    if (!body || !(name in body)) return { mode: 'keep', value: null };
-    const raw = body[name];
-    if (raw === null) return { mode: 'clear', value: 0 };
-    if (typeof raw === 'string' && raw.trim() === '') return { mode: 'keep', value: null };
-    const n = Number(raw);
-    if (!Number.isFinite(n) || n <= 0) throw new Error(`${name === 'sl' ? 'Stop-loss' : 'Take-profit'} must be a positive number (or left blank to keep the current one).`);
-    return { mode: 'set', value: n };
-}
+// Shared parser [TERM-12/13, SYS-31]: absent/blank = keep; null or explicit clear flag = remove;
+// anything else must be a positive finite number or the request is rejected.
+const { parseProtectionField } = require('./utils/protectionInput');
 
 // Replace protection for one position leg. New legs are placed and verified BEFORE old
 // legs for that same position are cancelled. Nothing is deleted on validation/lookup failure.

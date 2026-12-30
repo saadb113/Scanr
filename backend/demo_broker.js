@@ -636,16 +636,19 @@ async function closePosition(userId, body = {}) {
         const assetClass = assetClassFor(body.symbol, body.assetClass || (body.market === 'forex' ? 'forex' : ''));
         const symbol = normalizeSymbol(body.symbol, assetClass);
         if (!symbol) throw new Error('Symbol is required.');
-        const sideFilter = /buy|sell/i.test(String(body.side || '')) ? (/sell/i.test(String(body.side)) ? 'Sell' : 'Buy') : '';
-        const rawUnits = body.units;
+        // DASH-02: every close must name the side (and account is the signed-in demo wallet).
+        const rawSide = String(body.side || '').trim().toLowerCase();
+        const sideFilter = rawSide === 'buy' || rawSide === 'long' ? 'Buy' : rawSide === 'sell' || rawSide === 'short' ? 'Sell' : '';
+        if (!sideFilter) throw new Error('Close side (Buy/Sell) is required so only the intended demo position is closed.');
+        const rawUnits = body.units ?? body.qty;
         const closeAll = rawUnits === undefined || rawUnits === null || rawUnits === '' || /all/i.test(String(rawUnits));
-        const units = closeAll ? null : Math.abs(Number(rawUnits ?? body.qty ?? 0));
+        const units = closeAll ? null : Math.abs(Number(rawUnits));
         if (!closeAll && !(units > 0)) throw new Error('Units must be ALL or a positive number.');
 
         const allPositions = await DemoPosition.find({
             userId,
             ...(body.symbol ? { symbol } : {}),
-            ...(sideFilter ? { side: sideFilter } : {}),
+            side: sideFilter,
         }).sort({ openedAt: 1, _id: 1 });
         if (!allPositions.length) throw new Error(`No open demo position for ${body.symbol || symbol}.`);
 
@@ -732,19 +735,25 @@ async function setProtection(userId, body = {}) {
         const assetClass = assetClassFor(body.symbol, body.assetClass || (body.market === 'forex' ? 'forex' : ''));
         const symbol = normalizeSymbol(body.symbol, assetClass);
         if (!symbol) throw new Error('Symbol is required.');
-        const sideFilter = /buy|sell/i.test(String(body.side || '')) ? (/sell/i.test(String(body.side)) ? 'Sell' : 'Buy') : '';
-        const positions = await DemoPosition.find({ userId, symbol, ...(sideFilter ? { side: sideFilter } : {}) });
+        // DASH-06/SYS-31/TERM-12/13: side identifies the position; blank = keep, explicit
+        // null/clearSl|clearTp = remove only that leg, invalid = reject with nothing changed.
+        const rawSide = String(body.side || '').trim().toLowerCase();
+        const sideFilter = rawSide === 'buy' || rawSide === 'long' ? 'Buy' : rawSide === 'sell' || rawSide === 'short' ? 'Sell' : '';
+        if (!sideFilter) throw new Error('Position side (Buy/Sell) is required to edit this demo position.');
+        const positions = await DemoPosition.find({ userId, symbol, side: sideFilter });
         if (!positions.length) throw new Error(`No open demo position for ${symbol}.`);
-        const hasSl = Object.prototype.hasOwnProperty.call(body, 'sl');
-        const hasTp = Object.prototype.hasOwnProperty.call(body, 'tp');
-        if (!hasSl && !hasTp) throw new Error('Enter a stop loss or take profit price.');
-        const sl = hasSl ? Number(body.sl) || 0 : undefined;
-        const tp = hasTp ? Number(body.tp) || 0 : undefined;
+        let parsed;
+        try { parsed = require('./utils/protectionInput').parseProtectionBody(body); } catch (e) { throw e; }
+        const sl = parsed.sl.mode === 'keep' ? undefined : parsed.sl.value; // 0 = explicit clear
+        const tp = parsed.tp.mode === 'keep' ? undefined : parsed.tp.value;
         const mark = await getPrice(assetClass, symbol).catch(() => 0);
+        if (!(mark > 0)) throw new Error('Cannot validate SL/TP right now: no current price is available.');
+        // Validate every matching lot BEFORE changing any of them (no partial updates).
         for (const pos of positions) {
-            const ref = mark > 0 ? mark : Number(pos.entryPrice) || 0;
-            if (sl !== undefined) _validateProtection(pos.side, ref, sl, 0);
-            if (tp !== undefined) _validateProtection(pos.side, ref, 0, tp);
+            if (sl !== undefined) _validateProtection(pos.side, mark, sl, 0);
+            if (tp !== undefined) _validateProtection(pos.side, mark, 0, tp);
+        }
+        for (const pos of positions) {
             const update = {};
             if (sl !== undefined) update.sl = sl;
             if (tp !== undefined) update.tp = tp;

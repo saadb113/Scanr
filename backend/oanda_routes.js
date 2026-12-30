@@ -338,13 +338,14 @@ router.post('/oanda/terminal/protection', async (req, res) => {
         assertTradingAllowed(store);
         const symbol = instruments.normalizeForexSymbol(req.body?.symbol);
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
-        const hasSl = req.body?.sl !== undefined && req.body?.sl !== null && req.body?.sl !== '';
-        const hasTp = req.body?.tp !== undefined && req.body?.tp !== null && req.body?.tp !== '';
-        if (!hasSl && !hasTp) return res.status(400).json({ ok: false, error: 'Enter a stop loss or take profit price.' });
+        // TERM-12/13 + DASH-06: blank = keep the stored leg, null/clearSl|clearTp = remove only
+        // that leg, invalid values = 400 before any OANDA call (never coerced to 0/delete).
+        let parsed;
+        try { parsed = require('./utils/protectionInput').parseProtectionBody(req.body || {}); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        const sl = parsed.sl.mode === 'keep' ? undefined : parsed.sl.value; // 0 = explicit clear
+        const tp = parsed.tp.mode === 'keep' ? undefined : parsed.tp.value;
         const result = await oanda.setProtection(store, symbol, {
-            sl: hasSl ? Number(req.body.sl) || 0 : undefined,
-            tp: hasTp ? Number(req.body.tp) || 0 : undefined,
-            side: req.body?.side || '',
+            sl, tp, side: req.body?.side || '',
         });
         readCache.delete(`${req.session.userId}:positions`);
         res.json({ ok: true, ...result });

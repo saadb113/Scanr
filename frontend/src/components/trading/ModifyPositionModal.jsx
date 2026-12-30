@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../api/client';
-import { bybitRequest } from '../../utils/bybit';
 import useFocusTrap from '../../utils/useFocusTrap';
 
 // Ported from bytOpenModify()/bytSubmitModify() (and coin-detail's
 // cdOpenModify/cdSubmitModify, which is functionally identical).
-export default function ModifyPositionModal({ open, position, category, exchange = 'bybit', demo = false, creds, clockOffset, onClose, onSaved, serverSide = false }) {
+export default function ModifyPositionModal({ open, position, exchange = 'bybit', demo = false, onClose, onSaved, serverSide = false }) {
   const [sl, setSl] = useState('');
   const [tp, setTp] = useState('');
   const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
   const boxRef = useRef(null);
   // Tab stays inside the dialog and focus returns to "Modify SL/TP" on close.
   useFocusTrap(boxRef, Boolean(open && position));
@@ -18,6 +18,7 @@ export default function ModifyPositionModal({ open, position, category, exchange
       setSl(parseFloat(position.stopLoss) > 0 ? parseFloat(position.stopLoss) : '');
       setTp(parseFloat(position.takeProfit) > 0 ? parseFloat(position.takeProfit) : '');
       setMsg(null);
+      setBusy(false);
     }
   }, [open, position]);
 
@@ -31,70 +32,30 @@ export default function ModifyPositionModal({ open, position, category, exchange
   if (!open || !position) return null;
 
   async function submit() {
+    if (busy) return;
     if (!sl && !tp) { setMsg({ text: 'Enter SL or TP to update', color: 'var(--accent-amber)' }); return; }
-    if (exchange === 'oanda') {
-      try {
-        const res = await api.post('/api/oanda/terminal/protection', {
-          symbol: position.symbol,
-          side: position.side,
-          sl,
-          tp,
-        });
-        if (res?.ok) {
-          setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
-          setTimeout(() => { onSaved?.(); onClose(); }, 900);
-        } else {
-          setMsg({ text: `✗ ${res?.error || 'Update failed'}`, color: 'var(--accent-red)' });
-        }
-      } catch (e) {
-        setMsg({ text: `✗ ${e.message}`, color: 'var(--accent-red)' });
-      }
-      return;
-    }
-    if (serverSide) {
-      try {
-        const res = await api.post(
-          demo ? '/api/demo/terminal/protection' : (exchange === 'binance' ? '/api/binance/terminal/protection' : '/api/dashboard/protection'),
-          { symbol: position.symbol, sl, tp },
-        );
-        if (res?.ok) {
-          setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
-          setTimeout(() => { onSaved?.(); onClose(); }, 900);
-        } else {
-          setMsg({ text: `✗ ${res?.error || 'Update failed'}`, color: 'var(--accent-red)' });
-        }
-      } catch (e) {
-        setMsg({ text: `✗ ${e.message}`, color: 'var(--accent-red)' });
-      }
-      return;
-    }
-    if (exchange === 'binance' || demo) {
-      try {
-        const res = await api.post(demo ? '/api/demo/terminal/protection' : '/api/binance/terminal/protection', { symbol: position.symbol, sl, tp });
-        if (res?.ok) {
-          setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
-          setTimeout(() => { onSaved?.(); onClose(); }, 900);
-        } else {
-          setMsg({ text: `✗ ${res?.error || 'Update failed'}`, color: 'var(--accent-red)' });
-        }
-      } catch (e) {
-        setMsg({ text: `✗ ${e.message}`, color: 'var(--accent-red)' });
-      }
-      return;
-    }
+    setBusy(true);
     try {
-      const body = { category, symbol: position.symbol, positionIdx: 0 };
-      if (sl) { body.stopLoss = String(sl); body.slTriggerBy = 'MarkPrice'; }
-      if (tp) { body.takeProfit = String(tp); body.tpTriggerBy = 'MarkPrice'; }
-      const res = await bybitRequest(creds, 'POST', '/v5/position/trading-stop', null, body, clockOffset);
-      if (res.retCode === 0) {
-        setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
-        setTimeout(() => { onSaved?.(); onClose(); }, 900);
+      // DASH-01/DASH-06: DEMO is checked FIRST so a demo position is never sent to live
+      // OANDA/Binance when live credentials also exist. Side identifies the exact leg;
+      // blank fields mean "keep current" on every venue.
+      const endpoint = demo ? '/api/demo/terminal/protection'
+        : (exchange === 'oanda' ? '/api/oanda/terminal/protection'
+          : (exchange === 'binance' || serverSide ? '/api/binance/terminal/protection' : '/api/dashboard/protection'));
+      if (endpoint === '/api/dashboard/protection') {
+        // Retired legacy path (Bybit) — kept only for old routes.
+        const res = await api.post(endpoint, { symbol: position.symbol, sl, tp });
+        if (!res?.ok) throw new Error(res?.error || 'Update failed');
       } else {
-        setMsg({ text: `✗ ${res.retMsg}`, color: 'var(--accent-red)' });
+        const res = await api.post(endpoint, { symbol: position.symbol, side: position.side, sl, tp });
+        if (!res?.ok) throw new Error(res?.error || 'Update failed');
       }
+      setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
+      setTimeout(() => { onSaved?.(); onClose(); }, 900);
     } catch (e) {
       setMsg({ text: `✗ ${e.message}`, color: 'var(--accent-red)' });
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -113,7 +74,7 @@ export default function ModifyPositionModal({ open, position, category, exchange
           <label htmlFor="modify-position-tp">Take Profit</label>
           <input id="modify-position-tp" className="trd-input" type="number" step="any" placeholder="Leave blank to keep current" value={tp} onChange={(e) => setTp(e.target.value)} />
         </div>
-        <button type="button" className="trd-modal-save" onClick={submit}>Update Position</button>
+        <button type="button" className="trd-modal-save" onClick={submit} disabled={busy}>{busy ? 'Updating…' : 'Update Position'}</button>
         {msg && <div className="trd-modal-msg" style={{ color: msg.color }}>{msg.text}</div>}
       </div>
     </div>

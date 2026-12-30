@@ -646,11 +646,19 @@ async function closePosition(store, symbol, { side = '', units = 'ALL' } = {}) {
     const body = {};
     const closeUnits = units && units !== 'ALL' ? String(Math.abs(Number(units))) : 'ALL';
     if (side) {
-        const key = /buy|long/i.test(String(side)) ? 'longUnits' : 'shortUnits';
+        const rawSide = String(side).trim().toLowerCase();
+        const key = rawSide === 'buy' || rawSide === 'long' ? 'longUnits' : rawSide === 'sell' || rawSide === 'short' ? 'shortUnits' : '';
+        if (!key) throw new Error('Close side must be buy/long or sell/short.');
         body[key] = closeUnits;
     } else {
-        body.longUnits = closeUnits;
-        body.shortUnits = closeUnits;
+        // DASH-02/TERM-06: never close both hedge legs with one side-less request.
+        // Resolve the single open side; reject when both long and short exist.
+        const open = (await getOpenTradesRaw(store)).filter((t) => t.instrument === symbol && Number(t.currentUnits ?? t.initialUnits) !== 0);
+        const hasLong = open.some((t) => Number(t.currentUnits ?? t.initialUnits) > 0);
+        const hasShort = open.some((t) => Number(t.currentUnits ?? t.initialUnits) < 0);
+        if (!hasLong && !hasShort) throw new Error(`No open OANDA position for ${symbol}.`);
+        if (hasLong && hasShort) throw new Error(`Both long and short OANDA positions exist for ${symbol} — specify side (buy/long or sell/short) to close only one.`);
+        body[hasLong ? 'longUnits' : 'shortUnits'] = closeUnits;
     }
     const data = await request(store, 'PUT', accountPath(store, `/positions/${encodeURIComponent(symbol)}/close`), { body });
     orderFillError(data);
@@ -670,6 +678,12 @@ async function closePosition(store, symbol, { side = '', units = 'ALL' } = {}) {
 }
 
 async function setProtection(store, symbol, { sl, tp, side = '' } = {}) {
+    if (side) {
+        const raw = String(side).trim().toLowerCase();
+        if (!['buy', 'long', 'sell', 'short'].includes(raw)) throw new Error('Side must be buy/long or sell/short.');
+    }
+    if (sl !== undefined && !(Number(sl) >= 0 && Number.isFinite(Number(sl)))) throw new Error('Stop-loss must be a positive number, 0 to clear, or omitted to keep.');
+    if (tp !== undefined && !(Number(tp) >= 0 && Number.isFinite(Number(tp)))) throw new Error('Take-profit must be a positive number, 0 to clear, or omitted to keep.');
     const trades = (await getOpenTradesRaw(store)).filter((t) => t.instrument === symbol).filter((t) => {
         if (!side) return true;
         const isLong = Number(t.currentUnits ?? t.initialUnits) > 0;
@@ -678,12 +692,38 @@ async function setProtection(store, symbol, { sl, tp, side = '' } = {}) {
     if (!trades.length) throw new Error(`No open OANDA trade for ${symbol}.`);
     const instruments = require('./instruments');
     const inst = await instruments.getInstrument(symbol);
-    const results = [];
+    // TERM-11: validate on the executable reference and AFTER rounding, before ANY request.
+    let ref = 0;
+    try {
+        const rows = await getPricing(store, [symbol]);
+        const row = (rows || []).find((r) => r.symbol === symbol) || (rows || [])[0];
+        ref = Number(row?.price ?? row?.mid ?? ((Number(row?.bid) + Number(row?.ask)) / 2)) || 0;
+    } catch (_) { ref = 0; }
+    const prepared = [];
     for (const t of trades) {
+        const isLong = Number(t.currentUnits ?? t.initialUnits) > 0;
+        const tradeRef = ref > 0 ? ref : (Number(t.price) || 0);
         const body = {};
-        if (sl !== undefined) body.stopLoss = Number(sl) > 0 ? { price: formatPrice(sl, inst), timeInForce: 'GTC' } : null;
-        if (tp !== undefined) body.takeProfit = Number(tp) > 0 ? { price: formatPrice(tp, inst), timeInForce: 'GTC' } : null;
-        if (!Object.keys(body).length) continue;
+        if (sl !== undefined) {
+            if (Number(sl) > 0) {
+                if (!(tradeRef > 0)) throw new Error('Cannot validate stop-loss: no current price is available for this instrument.');
+                const px = Number(formatPrice(sl, inst));
+                if (isLong ? !(px < tradeRef) : !(px > tradeRef)) throw new Error(`Stop-loss must be ${isLong ? 'below' : 'above'} the current price (${tradeRef}) after rounding.`);
+                body.stopLoss = { price: formatPrice(sl, inst), timeInForce: 'GTC' };
+            } else body.stopLoss = null;
+        }
+        if (tp !== undefined) {
+            if (Number(tp) > 0) {
+                if (!(tradeRef > 0)) throw new Error('Cannot validate take-profit: no current price is available for this instrument.');
+                const px = Number(formatPrice(tp, inst));
+                if (isLong ? !(px > tradeRef) : !(px < tradeRef)) throw new Error(`Take-profit must be ${isLong ? 'above' : 'below'} the current price (${tradeRef}) after rounding.`);
+                body.takeProfit = { price: formatPrice(tp, inst), timeInForce: 'GTC' };
+            } else body.takeProfit = null;
+        }
+        if (Object.keys(body).length) prepared.push({ trade: t, body });
+    }
+    const results = [];
+    for (const { trade: t, body } of prepared) {
         const data = await request(store, 'PUT', accountPath(store, `/trades/${encodeURIComponent(t.id)}/orders`), { body });
         if (data?.stopLossOrderRejectTransaction || data?.takeProfitOrderRejectTransaction || data?.takeProfitOrderCancelRejectTransaction || data?.stopLossOrderCancelRejectTransaction) {
             throw oandaError({ errorMessage: 'OANDA rejected the SL/TP change.' }, 400);

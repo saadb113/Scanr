@@ -271,7 +271,7 @@ function TerminalContent({ isForex = false }) {
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else if (exchange === 'binance') {
       const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/binance/terminal/protection', {
-        symbol: chartPosition.symbol, sl, tp,
+        symbol: chartPosition.symbol, side: chartPosition.side, sl, tp,
       });
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else {

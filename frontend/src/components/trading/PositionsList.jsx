@@ -97,7 +97,9 @@ export default function PositionsList({
     try { onBeforeClose?.({ symbol: sym, side, qty, label }); } catch { /* journaling is best-effort */ }
     if (exchange === 'binance' || demo) {
       try {
-        const res = await api.post(demo ? '/api/demo/terminal/close' : '/api/binance/terminal/close', label === 'half' ? { symbol: sym, side, units: Math.max(0, qty / 2) } : { symbol: sym });
+        // DASH-02: identify the exact leg and quantity so only the clicked position is closed.
+        const closeQty = label === 'half' ? Math.max(0, Number(qty) / 2) : Number(qty);
+        const res = await api.post(demo ? '/api/demo/terminal/close' : '/api/binance/terminal/close', { symbol: sym, side, units: closeQty, quantity: closeQty });
         if (res?.ok) { onClosed?.('Close order placed'); setTimeout(load, 1200); }
         else onClosed?.(res?.error || 'Close failed', true);
       } catch (e) { onClosed?.(e.message, true); }
