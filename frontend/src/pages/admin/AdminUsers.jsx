@@ -189,8 +189,8 @@ export default function AdminUsers() {
 
   const load = useCallback(async () => {
     try {
-      const data = await api.get('/api/admin/users');
-      setUsers(data);
+      const data = await api.get('/api/admin/users?limit=200');
+      setUsers(Array.isArray(data) ? data : (data.items || []));
       setError('');
     } catch (e) {
       setError(e.message);
@@ -251,10 +251,10 @@ export default function AdminUsers() {
                       {u.suspiciousActivity && <span className="adm-badge adm-badge-warn" title="Suspicious activity detected" style={{ marginLeft: 4 }}>⚠️</span>}
                     </td>
                     <td>{u.email || ''}</td>
-                    <td style={{ fontFamily: 'monospace', fontSize: 12 }}>{u.licenseKey || '—'}</td>
+                    <td style={{ fontFamily: 'monospace', fontSize: 12 }}>{u.licenseKeyMasked || u.licenseKey || '—'}</td>
                     <td><Badge status={u.licenseStatus || 'inactive'} /></td>
                     <td>{fmtDt(u.lastLogin)}</td>
-                    <td style={{ fontSize: 12, color: 'var(--muted)' }}>{u.lastIp || '—'}</td>
+                    <td style={{ fontSize: 12, color: 'var(--muted)' }}>{u.lastIpMasked || u.lastIp || '—'}</td>
                     <td>{u.suspiciousActivity ? <span className="adm-badge adm-badge-warn">⚠️ Flagged</span> : <span style={{ color: 'var(--muted)', fontSize: 12 }}>OK</span>}</td>
                     <td>{fmt(u.createdAt)}</td>
                     <td>

@@ -29,6 +29,7 @@ const secretBox = require('./utils/secretBox');
 const { createTelegramLinkToken } = require('./utils/telegramLink');
 const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
+const adminDtos = require('./utils/adminDtos');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -684,11 +685,19 @@ app.get('/api/license/status', requireAuth, async (req, res) => {
 
 app.get('/api/admin/licenses', requireAdmin, async (req, res) => {
     try {
-        const licenses = await License.find()
-            .populate('activatedByUserId', 'firstName lastName email')
-            .sort({ createdAt: -1 }).lean();
-        res.json(licenses);
-    } catch (e) { res.status(500).json({ error: e.message }); }
+        const { page, limit, skip, search } = adminDtos.parsePaging(req.query, { defaultLimit: 50, maxLimit: 200 });
+        const filter = {};
+        if (search) {
+            const re = new RegExp(adminDtos.escapeRegex(search), 'i');
+            filter.$or = [{ licenseKey: re }, { buyerName: re }, { buyerContact: re }, { status: re }, { currency: re }];
+        }
+        const [docs, total] = await Promise.all([
+            License.find(filter).populate('activatedByUserId', 'firstName lastName email').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+            License.countDocuments(filter),
+        ]);
+        // Allow-list DTO: no ipHistory / transfer internals / raw device fingerprint.
+        res.json({ items: docs.map(adminDtos.publicAdminLicense), total, page, limit, hasMore: skip + docs.length < total });
+    } catch (e) { res.status(500).json({ error: 'Could not load licenses.' }); }
 });
 
 app.post('/api/admin/licenses/create', requireAdmin, async (req, res) => {
@@ -768,11 +777,22 @@ app.delete('/api/admin/licenses/:id', requireAdmin, async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// SYS-12: bounded pagination + server-side search + allow-listed DTOs (no raw IPs,
+// login history, session tokens or full license keys in the list response).
 app.get('/api/admin/users', requireAdmin, async (req, res) => {
     try {
-        const users = await User.find().select('-password').sort({ createdAt: -1 }).lean();
-        res.json(users);
-    } catch (e) { res.status(500).json({ error: e.message }); }
+        const { page, limit, skip, search } = adminDtos.parsePaging(req.query, { defaultLimit: 50, maxLimit: 200 });
+        const filter = {};
+        if (search) {
+            const re = new RegExp(adminDtos.escapeRegex(search), 'i');
+            filter.$or = [{ firstName: re }, { lastName: re }, { email: re }, { phone: re }];
+        }
+        const [docs, total] = await Promise.all([
+            User.find(filter).select('-password -activeSessionToken').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+            User.countDocuments(filter),
+        ]);
+        res.json({ items: docs.map(adminDtos.publicAdminUser), total, page, limit, hasMore: skip + docs.length < total });
+    } catch (e) { res.status(500).json({ error: 'Could not load users.' }); }
 });
 
 app.post('/api/admin/users/suspend/:id', requireAdmin, async (req, res) => {
@@ -875,12 +895,20 @@ app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
 
 app.get('/api/admin/users/:id/detail', requireAdmin, async (req, res) => {
     try {
-        const user = await User.findById(req.params.id).select('-password').lean();
+        const user = await User.findById(req.params.id).select('-password -activeSessionToken').lean();
         if (!user) return res.status(404).json({ error: 'Not found' });
-        const license = user.licenseKey ? await License.findOne({ licenseKey: user.licenseKey }).lean() : null;
+        const rawLicenseKey = user.licenseKey || '';
+        delete user.licenseKey; // SYS-12: masked only, even in the admin detail popup
+        user.licenseKeyMasked = rawLicenseKey ? adminDtos.maskTail(rawLicenseKey, 4) : '';
+        const license = rawLicenseKey ? await License.findOne({ licenseKey: rawLicenseKey }).lean() : null;
         const uniqueIPs  = new Set((license?.ipHistory || [])).size;
         const uniqueFps  = new Set((user.loginHistory || []).map(h => h.fingerprint).filter(Boolean)).size;
-        res.json({ user, license, uniqueIPs, uniqueFingerprints: uniqueFps });
+        // SYS-12: sensitive detail reads (login history / IP summary) are audited.
+        AppSettings.create({
+            key: `admin_audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+            value: JSON.stringify({ action: 'admin_view_user_detail', actorId: String(req.session.userId || ''), targetUserId: String(req.params.id), at: new Date().toISOString() }),
+        }).catch(() => {});
+        res.json({ user, license: adminDtos.publicAdminLicense(license), uniqueIPs, uniqueFingerprints: uniqueFps });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -896,23 +924,12 @@ app.post('/api/admin/users/:id/clear-device-lock', requireAdmin, async (req, res
 
 app.get('/api/admin/revenue', requireAdmin, async (req, res) => {
     try {
-        const licenses = await License.find().lean();
-        const total     = licenses.length;
-        const revenue   = licenses.reduce((s, l) => s + (l.price || 0), 0);
-        const active    = licenses.filter(l => l.status === 'active').length;
-        const inactive  = licenses.filter(l => l.status === 'inactive').length;
-        const suspended = licenses.filter(l => l.status === 'suspended').length;
-        const monthly   = {};
-        licenses.forEach(l => {
-            if (!l.purchaseDate) return;
-            const d   = new Date(l.purchaseDate);
-            const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-            if (!monthly[key]) monthly[key] = { count: 0, revenue: 0, currency: l.currency || 'USD' };
-            monthly[key].count++;
-            monthly[key].revenue += l.price || 0;
-        });
-        res.json({ total, revenue, active, inactive, suspended, monthly });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+        // Only the fields revenue needs (no buyer contact notes, IP history or secrets).
+        const licenses = await License.find().select('price currency status purchaseDate').lean();
+        // SYS-12: per-currency totals — never add USD + PKR into one number. The legacy
+        // top-level `revenue`/`monthly` fields are USD only so the existing $ UI stays honest.
+        res.json(adminDtos.revenueSummary(licenses));
+    } catch (e) { res.status(500).json({ error: 'Could not load revenue.' }); }
 });
 
 app.get('/api/admin/settings', requireAdmin, async (req, res) => {
@@ -1054,9 +1071,18 @@ app.post('/api/public/contact', contactRateLimit, async (req, res) => {
 // ── Admin: contact form submissions ────────────────────────────
 app.get('/api/admin/contacts', requireAdmin, async (req, res) => {
     try {
-        const contacts = await Contact.find().sort({ createdAt: -1 }).lean();
-        res.json(contacts);
-    } catch (e) { res.status(500).json({ error: e.message }); }
+        const { page, limit, skip, search } = adminDtos.parsePaging(req.query, { defaultLimit: 50, maxLimit: 200 });
+        const filter = {};
+        if (search) {
+            const re = new RegExp(adminDtos.escapeRegex(search), 'i');
+            filter.$or = [{ name: re }, { email: re }, { phone: re }, { message: re }];
+        }
+        const [docs, total] = await Promise.all([
+            Contact.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+            Contact.countDocuments(filter),
+        ]);
+        res.json({ items: docs.map(adminDtos.publicAdminContact), total, page, limit, hasMore: skip + docs.length < total });
+    } catch (e) { res.status(500).json({ error: 'Could not load contacts.' }); }
 });
 
 app.post('/api/admin/contacts/:id/read', requireAdmin, async (req, res) => {

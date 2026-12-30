@@ -25,8 +25,8 @@ export default function AdminLicenses() {
 
   const load = useCallback(async () => {
     try {
-      const data = await api.get('/api/admin/licenses');
-      setLicenses(data);
+      const data = await api.get('/api/admin/licenses?limit=200');
+      setLicenses(Array.isArray(data) ? data : (data.items || []));
       setError('');
     } catch (e) {
       setError(e.message);

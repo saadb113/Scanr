@@ -15,10 +15,11 @@ export default function AdminContacts({ onUnreadChange }) {
 
   const load = useCallback(async () => {
     try {
-      const data = await api.get('/api/admin/contacts');
-      setContacts(data);
+      const data = await api.get('/api/admin/contacts?limit=200');
+      const list = Array.isArray(data) ? data : (data.items || []);
+      setContacts(list);
       setError('');
-      onUnreadChange?.(data.filter((c) => !c.read).length);
+      onUnreadChange?.(list.filter((c) => !c.read).length);
     } catch (e) {
       setError(e.message);
     }
