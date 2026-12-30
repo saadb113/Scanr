@@ -149,7 +149,7 @@ export function buildChartIndicator(id, candles) {
       };
     case 'macd': {
       const m = macdSeries(closes, 12, 26, 9);
-      const hist = m.hist.map((v, i) => ({ time: candles[i].time, value: v, color: v >= 0 ? 'rgba(38,166,154,0.7)' : 'rgba(239,83,80,0.7)' }));
+      const hist = m.hist.map((v, i) => (v == null ? { time: candles[i].time } : { time: candles[i].time, value: v, color: v >= 0 ? 'rgba(38,166,154,0.7)' : 'rgba(239,83,80,0.7)' }));
       return {
         pane: true, margins: { top: 0.12, bottom: 0.12 }, guides: [0],
         series: [

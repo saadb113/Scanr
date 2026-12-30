@@ -3,19 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import CoinIcon from '../CoinIcon';
 import { drawCell, drawPlaceholder } from './cellCanvas';
 import { SCAN_CANDLE_STEPS, clampCandles } from './zoom';
+import { formatScannerPrice } from './scannerLogic';
 
-function formatPrice(value, isForex = false, symbol = '') {
-  if (!Number.isFinite(value)) return '—';
-  if (isForex) {
-    const sym = String(symbol || '').toUpperCase();
-    // FX quotes need pip precision; metals (XAU/XAG) and JPY crosses have their own conventions.
-    if (sym.startsWith('XAU') || sym.startsWith('XAG')) return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    if (sym.includes('JPY')) return value.toLocaleString(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 3 });
-    return value.toFixed(5);
-  }
-  if (value >= 1000) return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
-  if (value >= 1) return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return value.toFixed(5);
+function formatPrice(value, isForex = false, symbol = '', instrument = null) {
+  return formatScannerPrice(value, { isForex, symbol, instrument });
 }
 
 // Scanner grid card — design-v2 `.coin-cell`: symbol/timeframe, change,
@@ -23,13 +14,13 @@ function formatPrice(value, isForex = false, symbol = '') {
 export default function CoinCell({
   cardId, sym, timeframe, timeframeOptions, data, liveQuote, colors, priceType, resizeTick, starred, candles, calendarEvent, instrument = null,
   onOpen, onToggleWatchlist, onTimeframeChange, onRemove, onOpenTerminal, onZoom,
-  onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState,
+  onDragStart, onDragOver, onDragLeave, onDrop, onDragEnd, dragState, dragDisabled = false, quoteStale = false,
 }) {
   const navigate = useNavigate();
   const isForex = instrument?.assetClass === 'forex';
   const fxBase = instrument?.base || String(sym).split('_')[0] || sym;
   const fxQuote = instrument?.quote || String(sym).split('_')[1] || '';
-  const displayName = instrument?.displaySymbol || (isForex ? `${fxBase}/${fxQuote}` : sym.replace('USDT', ''));
+  const displayName = instrument?.displaySymbol || (isForex ? `${fxBase}/${fxQuote}` : sym.replace(/USDT$/, ''));
   const canvasRef = useRef(null);
   const visibleCandles = clampCandles(candles);
   const atZoomIn = visibleCandles <= SCAN_CANDLE_STEPS[0];
@@ -37,22 +28,36 @@ export default function CoinCell({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    if (data) drawCell(canvas, data, colors, priceType, visibleCandles);
-    else drawPlaceholder(canvas);
+    if (!canvas) return undefined;
+    const draw = () => {
+      if (data) drawCell(canvas, data, colors, priceType, visibleCandles);
+      else drawPlaceholder(canvas);
+    };
+    draw();
+    // Container/grid resize and DPR changes redraw, not just window resize.
+    let observer = null;
+    if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
+      observer = new ResizeObserver(draw);
+      observer.observe(canvas.parentElement);
+    }
+    const mq = window.matchMedia?.(`(resolution: ${window.devicePixelRatio}dppx)`);
+    mq?.addEventListener?.('change', draw);
+    return () => { observer?.disconnect(); mq?.removeEventListener?.('change', draw); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, colors, priceType, resizeTick, visibleCandles]);
 
   const closes = data?.ohlc?.map((candle) => candle[3]) || [];
   const price = liveQuote?.price ?? data?.price ?? closes[closes.length - 1] ?? null;
-  const prev = closes.length > 1 ? closes[closes.length - 2] : null;
-// forex displaySymbol is handled by the caller; for crypto the % change uses
-// the 24h ticker or the last two visible closes.
-  const pct = isForex && Number.isFinite(liveQuote?.changePct)
-    ? liveQuote.changePct
-    : (Number.isFinite(liveQuote?.change24h)
-      ? liveQuote.change24h
-      : (price != null && prev ? ((price - prev) / prev) * 100 : null));
+  // One labelled definition per venue, no previous-candle fallback:
+  // crypto = rolling 24h (Binance ticker / 24h-old candle), forex =
+  // session change vs previous close. [SCAN-03]
+  const pct = isForex
+    ? (Number.isFinite(liveQuote?.sessionChangePct) ? liveQuote.sessionChangePct
+      : Number.isFinite(data?.sessionChangePct) ? data.sessionChangePct : null)
+    : (Number.isFinite(liveQuote?.change24h) ? liveQuote.change24h
+      : Number.isFinite(data?.change24h) ? data.change24h : null);
+  const pctLabel = isForex ? 'session' : '24h';
+  const stale = quoteStale || liveQuote?.stale;
 
   const isDragSrc = dragState?.src === cardId;
   const isDragOver = dragState?.over === cardId;
@@ -88,15 +93,10 @@ export default function CoinCell({
       className={`coin-cell${isDragSrc ? ' is-dragging' : ''}${isDragOver ? ' drag-over' : ''}`}
       data-symbol={sym}
       data-card-id={cardId}
-      role="button"
-      tabIndex={0}
       aria-label={`${displayName} ${timeframe} chart`}
-      draggable
+      draggable={!dragDisabled}
+      title={dragDisabled ? 'Drag reorder is available in Default (manual) sort' : undefined}
       onClick={openCard}
-      onKeyDown={(event) => {
-        if (event.target !== event.currentTarget) return;
-        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openCard(); }
-      }}
       onDragStart={handleDragStart}
       onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; onDragOver(cardId); }}
       onDragLeave={() => onDragLeave(cardId)}
@@ -113,7 +113,7 @@ export default function CoinCell({
           {isForex ? (
             <span>{fxBase}<small>/{fxQuote}</small></span>
           ) : (
-            <span>{sym.replace('USDT', '')}<small>USDT</small></span>
+            <span>{sym.replace(/USDT$/, '')}<small>USDT</small></span>
           )}
           <select
             className="cell-tf"
@@ -133,7 +133,7 @@ export default function CoinCell({
             <button
               type="button"
               className={`cell-econ-badge impact-${calendarEvent.impact}`}
-              title={`${String(calendarEvent.impact || '').toUpperCase()} impact · ${calendarEvent.title} · ${new Date(calendarEvent.startsAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`}
+              title={`Next event · ${String(calendarEvent.impact || '').toUpperCase()} impact · ${calendarEvent.title} · ${new Date(calendarEvent.startsAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}${calendarEvent.higherImpactLater ? ` · Higher impact later: ${calendarEvent.higherImpactLater.title}` : ''}`}
               aria-label={`Economic calendar event: ${calendarEvent.title}`}
               onClick={(event) => {
                 event.stopPropagation();
@@ -146,13 +146,21 @@ export default function CoinCell({
             </button>
           )}
         </span>
-        <span className={`cell-chg ${pct == null ? '' : pct >= 0 ? 'text-bull' : 'text-bear'}`}>
+        <span
+          className={`cell-chg ${pct == null ? '' : pct >= 0 ? 'text-bull' : 'text-bear'}`}
+          title={isForex ? 'Session change vs previous close' : 'Rolling 24h change'}
+        >
           {pct == null ? '—' : `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`}
+          <small style={{ opacity: 0.65, marginLeft: 3 }}>{pctLabel}</small>
         </span>
       </div>
 
       <div className="cell-price-row">
-        <span className="cell-price mono">{formatPrice(price, isForex, sym)}</span>
+        <span className="cell-price mono">{formatPrice(price, isForex, sym, instrument)}</span>
+        {stale && <span className="tiny" style={{ color: 'var(--warn-500, #f59e0b)', marginLeft: 6 }} title="Quote may be stale">stale</span>}
+        {isForex && liveQuote?.spreadEstimated && Number.isFinite(liveQuote?.spreadPips) && (
+          <span className="tiny dim" style={{ marginLeft: 6 }} title="Estimated spread (free feed has no bid/ask)">spread ~{liveQuote.spreadPips}p est.</span>
+        )}
       </div>
 
       <canvas ref={canvasRef} data-symbol={sym} data-card-id={cardId} />

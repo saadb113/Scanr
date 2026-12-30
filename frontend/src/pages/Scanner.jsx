@@ -5,7 +5,11 @@ import { useAuth } from '../context/AuthContext';
 import { fetchBinanceKlines } from '../utils/bybit';
 import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
-import { stepCandles } from '../components/scanner/zoom';
+import { stepCandles, mergeZoomStore, zoomForCard } from '../components/scanner/zoom';
+import {
+  normalizeSavedCards, sortedCards, reorderVisible, searchSymbols,
+  pickCalendarEvent, rolling24hChange,
+} from '../components/scanner/scannerLogic';
 import './Scanner.css';
 
 const CoinChartModal = lazy(() => import('../components/scanner/CoinChartModal'));
@@ -45,12 +49,7 @@ const DEFAULT_ADD_TF = '15m';
 const MAX_SCANNER_CARDS = 35;
 const MAIN_SCANNER_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'ADAUSDT', 'LINKUSDT'];
 const FOREX_SCANNER_SYMBOLS = ['EUR_USD', 'GBP_USD', 'USD_JPY', 'AUD_USD', 'USD_CAD', 'USD_CHF', 'NZD_USD', 'EUR_JPY', 'XAU_USD'];
-const DEFAULT_SCANNER_CARDS = MAIN_SCANNER_SYMBOLS.map((symbol, index) => ({
-  id: `card_default_${symbol}_${index}`,
-  symbol,
-  timeframe: DEFAULT_ADD_TF,
-}));
-const DEFAULT_COLORS = { rsi: '#2b7fff', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#5598ff', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', lw: 2, price: '#e5e9f2' };
+const DEFAULT_COLORS = { bull: '#22c585', bear: '#f4495f', lw: 2, price: '#e5e9f2' }; // [SCAN-04] no dead RSI/MACD colours
 const cardKey = (card) => `${card.symbol}:${card.timeframe}`;
 const newCardId = () => `card_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -72,8 +71,9 @@ function readZoomStore(isForex = false) {
 
 function writeZoomStore(cards, isForex = false) {
   try {
-    const map = {};
-    cards.forEach((card) => { if (card.candles) map[card.id] = card.candles; });
+    // Merge by symbol+timeframe; never whole-store replace, so removing a
+    // card cannot discard other boards' zoom. [SCAN-22]
+    const map = mergeZoomStore(readZoomStore(isForex), cards);
     localStorage.setItem(zoomStoreKey(isForex), JSON.stringify(map));
   } catch { /* storage can be unavailable; zoom just falls back to the default */ }
 }
@@ -83,12 +83,23 @@ const SCANNER_FILTERS = [
   { id: 'watchlist', label: 'Watchlist', star: true },
 ];
 
-const SORTS = [
+// Forex sorts by % change: raw price across quote currencies (JPY crosses
+// vs EUR pairs) is meaningless. [SCAN-05]
+const SORTS_CRYPTO = [
   { id: 'default', label: 'Default (manual)', short: 'Default' },
   { id: 'az', label: 'A → Z', short: 'A→Z' },
   { id: 'za', label: 'Z → A', short: 'Z→A' },
   { id: 'price-hi', label: 'Price High → Low', short: 'Price↓' },
   { id: 'price-lo', label: 'Price Low → High', short: 'Price↑' },
+  { id: 'change-hi', label: '24h Change High → Low', short: '24h↓' },
+  { id: 'change-lo', label: '24h Change Low → High', short: '24h↑' },
+];
+const SORTS_FOREX = [
+  { id: 'default', label: 'Default (manual)', short: 'Default' },
+  { id: 'az', label: 'A → Z', short: 'A→Z' },
+  { id: 'za', label: 'Z → A', short: 'Z→A' },
+  { id: 'change-hi', label: 'Session Change High → Low', short: 'Session↓' },
+  { id: 'change-lo', label: 'Session Change Low → High', short: 'Session↑' },
 ];
 
 function getTimeframeLabel(v) {
@@ -98,20 +109,6 @@ function getTimeframeLabel(v) {
 function matchesFilter(card, activeFilter, watchlist) {
   if (activeFilter === 'watchlist') return watchlist.includes(card.symbol);
   return true;
-}
-
-function sortedCards(list, activeSort, dataMap) {
-  if (activeSort === 'default') return list;
-  return [...list].sort((a, b) => {
-    const da = dataMap[cardKey(a)], db = dataMap[cardKey(b)];
-    switch (activeSort) {
-      case 'az': return a.symbol.localeCompare(b.symbol) || a.timeframe.localeCompare(b.timeframe);
-      case 'za': return b.symbol.localeCompare(a.symbol) || b.timeframe.localeCompare(a.timeframe);
-      case 'price-hi': return (db?.price || 0) - (da?.price || 0);
-      case 'price-lo': return (da?.price || 0) - (db?.price || 0);
-      default: return 0;
-    }
-  });
 }
 
 export default function Scanner() {
@@ -138,7 +135,7 @@ function ScannerBoard({ isForex }) {
     }));
   }, []);
   const symLabel = useCallback((sym) => (
-    isForex ? String(sym || '').replace('_', '/') : String(sym || '').replace('USDT', '')
+    isForex ? String(sym || '').replace('_', '/') : String(sym || '').replace(/USDT$/, '')
   ), [isForex]);
 
   const [cards, setCards] = useState([]);
@@ -162,13 +159,22 @@ function ScannerBoard({ isForex }) {
   const [resizeTick, setResizeTick] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [calendarEvents, setCalendarEvents] = useState([]);
+  const [loadError, setLoadError] = useState('');
+  const [watchlistOk, setWatchlistOk] = useState(false);
+  const [boardWarning, setBoardWarning] = useState(null);
+  const [boardConfirmed, setBoardConfirmed] = useState(false);
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const [staleSymbols, setStaleSymbols] = useState(() => new Set());
 
   const cardsRef = useRef(cards);
   const settingsLoadedRef = useRef(false);
   const noticeTimerRef = useRef(null);
   const searchInputRef = useRef(null);
   const dragOriginRef = useRef(null);
-  const inflightRef = useRef(new Set());
+  const inflightRef = useRef(new Map()); // key -> sequence token [SCAN-09]
+  const fetchSeqRef = useRef(0);
+  const generationRef = useRef(0);
+  const draggingRef = useRef(false);
   const refreshRunningRef = useRef(false);
   const saveTimerRef = useRef(null);
   const pendingSettingsRef = useRef(null);
@@ -183,12 +189,18 @@ function ScannerBoard({ isForex }) {
   }
 
   // ── Boot: load every scanner-related settings doc once ─────────────
+  // A failed load is NOT an empty board: persistence and watchlist writes
+  // stay disabled until that document loads successfully, so defaults can
+  // never overwrite saved state. [SCAN-01]
   useEffect(() => {
     let cancelled = false;
+    generationRef.current += 1;
     (async () => {
+      let settingsOk = false;
+      let wlOk = false;
       const [s, wl, instRes] = await Promise.all([
-        api.get('/api/settings').catch(() => ({})),
-        api.get('/api/watchlist').catch(() => []),
+        api.get('/api/settings').then((v) => { settingsOk = true; return v; }).catch(() => ({})),
+        api.get('/api/watchlist').then((v) => { wlOk = true; return v; }).catch(() => []),
         isForex ? api.get('/api/instruments?assetClass=forex').catch(() => ({ instruments: [] })) : Promise.resolve(null),
       ]);
       if (cancelled) return;
@@ -199,33 +211,45 @@ function ScannerBoard({ isForex }) {
         const symbols = list.map((i) => i.symbol).filter(Boolean);
         if (symbols.length) setSearchUniverse(symbols);
       }
-      if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
-      if (s.priceType) setPriceType(s.priceType);
-      if (s.activeSort) setActiveSort(s.activeSort);
-      const rawSaved = isForex ? s.forexScannerCards : s.scannerCards;
-      const savedCards = Array.isArray(rawSaved)
-        ? rawSaved.filter((card) => (
-          card && card.id && card.symbol
-          && TF_OPTIONS.some((opt) => opt.value === card.timeframe)
-          && (!isForex || !Object.keys(bySymbol).length || bySymbol[card.symbol])
-        ))
-        : [];
+      if (settingsOk) {
+        if (s.colors) setColors((c) => ({ ...c, ...s.colors }));
+        if (s.priceType) setPriceType(s.priceType);
+        const sorts = isForex ? SORTS_FOREX : SORTS_CRYPTO;
+        if (s.activeSort && sorts.some((o) => o.id === s.activeSort)) setActiveSort(s.activeSort);
+      }
+      const rawSaved = settingsOk ? (isForex ? s.forexScannerCards : s.scannerCards) : null;
+      const normalized = normalizeSavedCards(rawSaved, {
+        validTimeframes: TF_OPTIONS.map((o) => o.value),
+        maxCards: MAX_SCANNER_CARDS,
+        isKnownSymbol: (symbol) => !isForex || !Object.keys(bySymbol).length || Boolean(bySymbol[symbol]),
+      });
       const zoomStore = readZoomStore(isForex);
       const withSavedZoom = (card) => {
-        const saved = Number(zoomStore[card.id]);
-        return Number.isFinite(saved) && saved > 0 ? { ...card, candles: saved } : card;
+        const saved = zoomForCard(zoomStore, card);
+        return saved ? { ...card, candles: saved } : card;
       };
-      setCards(savedCards.length
-        ? savedCards.slice(0, MAX_SCANNER_CARDS).map(withSavedZoom)
+      setCards(normalized.cards.length
+        ? normalized.cards.map(withSavedZoom)
         : defaultCards.map((card) => withSavedZoom({ ...card })));
-      if (Array.isArray(wl)) setWatchlist(wl);
-
-      settingsLoadedRef.current = true;
+      // Lossy load (invalid/dup/truncated): warn and withhold persistence
+      // until the user confirms the shown board. [SCAN-07]
+      setBoardWarning(settingsOk && normalized.lossy ? normalized : null);
+      setBoardConfirmed(false);
+      if (wlOk && Array.isArray(wl)) setWatchlist(wl);
+      setWatchlistOk(wlOk);
+      settingsLoadedRef.current = settingsOk;
+      const errors = [
+        !settingsOk && 'saved board',
+        !wlOk && 'watchlist',
+      ].filter(Boolean);
+      setLoadError(errors.length
+        ? `Could not load your ${errors.join(' and ')}. Showing defaults locally — nothing will be saved over your account until loading succeeds.`
+        : '');
       setLoaded(true);
     })();
-    return () => { cancelled = true; };
+    return () => { cancelled = true; generationRef.current += 1; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isForex, TF_OPTIONS, defaultCards]);
+  }, [isForex, TF_OPTIONS, defaultCards, bootAttempt]);
 
   // ── Live prices ───────────────────────────────────────────────────
   // One lightweight 24h-ticker request every 3s, filtered to the symbols on
@@ -259,94 +283,95 @@ function ScannerBoard({ isForex }) {
     let cancelled = false;
     let timer = null;
     let controller = null;
+    let failures = 0;
+    const baseDelay = isForex ? 5000 : 3000;
+
+    const schedule = () => {
+      if (cancelled) return;
+      // Exponential backoff on failure / rate limit, capped at 30s. [SCAN-08]
+      const delay = Math.min(30000, baseDelay * (2 ** Math.min(failures, 4)));
+      timer = setTimeout(tick, delay);
+    };
+    const markStale = () => setStaleSymbols(new Set(symbols));
 
     const tick = async () => {
-      if (cancelled || document.hidden) return;
-      if (isForex) {
-        try {
+      if (cancelled) return;
+      if (document.hidden) { schedule(); return; }
+      try {
+        if (isForex) {
           const res = await api.get(`/api/market/tickers?symbols=${encodeURIComponent(liveSymbolsKey)}`);
           if (cancelled) return;
-          setDataError('');
           const rows = Array.isArray(res?.tickers) ? res.tickers : [];
+          const seen = new Set();
           setLiveQuotes((prev) => {
-            let changed = false;
             const next = { ...prev };
             rows.forEach((row) => {
               const price = Number(row.price);
               if (!row.symbol || !Number.isFinite(price)) return;
-              const old = prev[row.symbol];
-              const q = {
+              seen.add(row.symbol);
+              next[row.symbol] = {
                 price,
                 bid: row.bid,
                 ask: row.ask,
                 spreadPips: row.spreadPips,
-                changePct: Number.isFinite(Number(row.changePct)) ? Number(row.changePct) : undefined,
-                change24h: Number.isFinite(Number(row.changePct)) ? Number(row.changePct) : undefined,
+                spreadEstimated: Boolean(row.spreadEstimated),
+                stale: Boolean(row.stale),
+                // Session change vs previous close — never aliased to 24h. [SCAN-03]
+                sessionChangePct: Number.isFinite(Number(row.sessionChangePct)) ? Number(row.sessionChangePct) : undefined,
               };
-              if (!old || old.price !== q.price || old.change24h !== q.change24h || old.spreadPips !== q.spreadPips) {
-                next[row.symbol] = q;
-                changed = true;
-              }
             });
-            return changed ? next : prev;
+            return next;
           });
-        } catch (e) {
-          if (!cancelled) setDataError(e.message || 'Forex market data is unavailable right now.');
-        }
-        return;
-      }
-      controller?.abort();
-      controller = new AbortController();
-      const { signal } = controller;
-      try {
-        // Futures ticker/24hr only supports a single `symbol` (the `symbols`
-        // filter is spot-only), so for a small board fetch just the symbols on
-        // screen instead of the whole 70 KB market-wide payload every 3 s.
-        // Larger boards fall back to the single full-market request.
-        let rows;
-        if (symbols.length <= 16) {
-          const results = await Promise.all(symbols.map((symbol) => (
-            fetch(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(symbol)}`, { signal })
-              .then((res) => (res.ok ? res.json() : null))
-              .catch(() => null)
-          )));
-          rows = results.flatMap((row) => (Array.isArray(row) ? row : row && typeof row === 'object' ? [row] : []));
+          const missing = symbols.filter((sym) => !seen.has(sym));
+          setStaleSymbols(new Set(missing));
+          if (missing.length) setDataError(`No live quote for ${missing.map((x) => x.replace('_', '/')).join(', ')} — showing last known prices.`);
+          else setDataError('');
         } else {
+          controller?.abort();
+          controller = new AbortController();
+          const { signal } = controller;
+          // ONE batched full-market request per tick (20/min), never one
+          // request per symbol. [SCAN-08]
           const response = await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr', { signal });
-          if (!response.ok) return;
-          rows = await response.json();
-        }
-        if (cancelled || signal.aborted || !Array.isArray(rows)) return;
-        setLiveQuotes((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          rows.forEach((row) => {
-            if (!wanted.has(row.symbol)) return;
-            const price = Number(row.lastPrice);
-            const change24h = Number(row.priceChangePercent);
-            if (!Number.isFinite(price)) return;
-            const old = prev[row.symbol];
-            if (old?.price !== price || old?.change24h !== change24h) {
+          if (!response.ok) throw new Error(`Binance ticker HTTP ${response.status}`);
+          const rows = await response.json();
+          if (cancelled || signal.aborted || !Array.isArray(rows)) { schedule(); return; }
+          const seen = new Set();
+          setLiveQuotes((prev) => {
+            const next = { ...prev };
+            rows.forEach((row) => {
+              if (!wanted.has(row.symbol)) return;
+              const price = Number(row.lastPrice);
+              const change24h = Number(row.priceChangePercent);
+              if (!Number.isFinite(price)) return;
+              seen.add(row.symbol);
               next[row.symbol] = {
                 price,
                 change24h: Number.isFinite(change24h) ? change24h : undefined,
               };
-              changed = true;
-            }
+            });
+            return next;
           });
-          return changed ? next : prev;
-        });
-      } catch { /* the 20s kline poll still keeps the cards usable */ }
+          const missing = symbols.filter((sym) => !seen.has(sym));
+          setStaleSymbols(new Set(missing));
+          setDataError(missing.length ? `No live quote for ${missing.join(', ')} — showing last known prices.` : '');
+        }
+        failures = 0;
+      } catch (e) {
+        if (cancelled || e?.name === 'AbortError') { schedule(); return; }
+        failures += 1;
+        markStale();
+        setDataError(e.message || 'Live quotes are unavailable right now — prices shown may be stale.');
+      }
+      schedule();
     };
 
     tick();
-    timer = setInterval(tick, isForex ? 5000 : 3000);
-    const onVisibility = () => { if (!document.hidden) tick(); };
+    const onVisibility = () => { if (!document.hidden) { clearTimeout(timer); tick(); } };
     document.addEventListener('visibilitychange', onVisibility);
-
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      clearTimeout(timer);
       controller?.abort();
       document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -378,8 +403,11 @@ function ScannerBoard({ isForex }) {
   // ── Persist scanner settings (post-boot), debounced ────────────────
   // Drag reordering and quick toggles fire several state updates in a row;
   // coalesce them into one save 450 ms after the last change.
+  const persistBlocked = () => !settingsLoadedRef.current
+    || (boardWarning && !boardConfirmed) // [SCAN-01/07]
+    || draggingRef.current; // persist on drop, not drag-over [SCAN-06]
   useEffect(() => {
-    if (!settingsLoadedRef.current) return undefined;
+    if (persistBlocked()) return undefined;
     let payload;
     if (isForex) {
       // Forex board lives in its own settings field so the crypto board and
@@ -403,7 +431,7 @@ function ScannerBoard({ isForex }) {
     }, SETTINGS_SAVE_DEBOUNCE_MS);
     return () => clearTimeout(saveTimerRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, colors, priceType, activeSort, isForex]);
+  }, [cards, colors, priceType, activeSort, isForex, boardWarning, boardConfirmed]);
 
   // Flush an unsaved change if the user leaves the page before the debounce fires.
   useEffect(() => () => {
@@ -416,25 +444,35 @@ function ScannerBoard({ isForex }) {
   // ── Data fetch loop ──────────────────────────────────────────────
   // Same board for both modes; only the candle source changes: Binance public
   // futures klines in crypto mode, the backend's free forex feed in forex mode.
-  const fetchAndDraw = useCallback(async (sym, tf) => {
+  const fetchAndDraw = useCallback(async (sym, tf, { force = false } = {}) => {
     const key = `${sym}:${tf}`;
-    if (inflightRef.current.has(key)) return;
-    inflightRef.current.add(key);
+    // Sequence token per key + board generation: a slow older response can
+    // never overwrite a newer one, and nothing writes after unmount/mode
+    // switch. [SCAN-09]
+    if (!force && inflightRef.current.has(key)) return;
+    const seq = ++fetchSeqRef.current;
+    const generation = generationRef.current;
+    inflightRef.current.set(key, seq);
+    const isCurrent = () => inflightRef.current.get(key) === seq && generationRef.current === generation;
     try {
       let klines;
       let change24h;
+      let stale = false;
       if (isForex) {
         const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}&limit=200`);
         const rows = Array.isArray(res?.candles) ? res.candles : [];
         klines = rows.map((c) => [c.time, c.open, c.high, c.low, c.close, c.volume]);
-        const last = rows[rows.length - 1];
-        const dayAgo = Date.now() - 86400000;
-        const ref = rows.find((c) => c.time >= dayAgo) || rows[0];
-        if (last && ref && ref.close > 0) change24h = ((last.close - ref.close) / ref.close) * 100;
-        if (rows.length) setDataError('');
+        stale = Boolean(rows.at(-1)?.stale || rows.at(-1)?.marketClosed);
+        if (rows.length && isCurrent()) setDataError('');
+        // No candle-derived % for forex: the ticker's labelled session
+        // change is the one definition shown. [SCAN-03]
       } else {
         klines = await fetchBinanceKlines(sym, tf, 200);
+        if (Array.isArray(klines)) {
+          change24h = rolling24hChange(klines.map((k) => ({ time: Number(k[0]), close: parseFloat(k[4]) })));
+        }
       }
+      if (!isCurrent()) return;
       if (!Array.isArray(klines) || klines.length < 10) return;
       const closes = klines.map((k) => parseFloat(k[4]));
       const volumes = klines.map((k) => parseFloat(k[5]));
@@ -443,17 +481,18 @@ function ScannerBoard({ isForex }) {
       const N = 50;
       const ohlcFull = klines.map((k) => [parseFloat(k[1]), parseFloat(k[2]), parseFloat(k[3]), parseFloat(k[4])]);
       const entry = {
-        price,
+        price, stale,
         ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N), times: times.slice(-N),
         ohlcFull, volumeFull: volumes, timesFull: times,
       };
       if (Number.isFinite(change24h)) entry.change24h = change24h;
       setDataMap((prev) => ({ ...prev, [key]: entry }));
     } catch (e) {
-      /* silent — the error banner (forex) or legacy catch-all (crypto) */
-      if (isForex && e?.message) setDataError(e.message);
+      if (!isCurrent()) return;
+      setDataError(e?.message || 'Candle data is unavailable right now — charts may be stale.');
+    } finally {
+      if (inflightRef.current.get(key) === seq) inflightRef.current.delete(key);
     }
-    finally { inflightRef.current.delete(key); }
   }, [isForex]);
 
   useEffect(() => {
@@ -519,11 +558,9 @@ function ScannerBoard({ isForex }) {
   }
 
   function removeCard(cardId) {
-    setCards((prev) => {
-      const next = prev.filter((card) => card.id !== cardId);
-      writeZoomStore(next, isForex);
-      return next;
-    });
+    const next = cardsRef.current.filter((card) => card.id !== cardId);
+    setCards(next);
+    writeZoomStore(next, isForex); // side effect outside updater [SCAN-06]
     setOpenCard((current) => (current?.id === cardId ? null : current));
   }
 
@@ -536,17 +573,15 @@ function ScannerBoard({ isForex }) {
     }
     setCards((prev) => prev.map((item) => (item.id === cardId ? { ...item, timeframe } : item)));
     setOpenCard((current) => (current?.id === cardId ? { ...current, timeframe } : current));
-    fetchAndDraw(card.symbol, timeframe);
+    fetchAndDraw(card.symbol, timeframe, { force: true });
   }
 
   function zoomCard(cardId, direction) {
-    setCards((prev) => {
-      const next = prev.map((card) => (
-        card.id === cardId ? { ...card, candles: stepCandles(card.candles, direction) } : card
-      ));
-      writeZoomStore(next, isForex);
-      return next;
-    });
+    const next = cardsRef.current.map((card) => (
+      card.id === cardId ? { ...card, candles: stepCandles(card.candles, direction) } : card
+    ));
+    setCards(next);
+    writeZoomStore(next, isForex);
   }
 
   function openModal(cardId) {
@@ -557,51 +592,47 @@ function ScannerBoard({ isForex }) {
   }
 
   function toggleWatchlist(sym) {
-    setWatchlist((prev) => {
-      const next = prev.includes(sym) ? prev.filter((s) => s !== sym) : [...prev, sym];
-      api.post('/api/watchlist', { symbols: next }).catch(() => {});
-      return next;
+    // Blocked until the watchlist loaded successfully: posting a 1-item
+    // list over the real one is exactly the data loss being fixed. [SCAN-01]
+    if (!watchlistOk) {
+      showNotice('Watchlist has not loaded yet — retry loading before starring.');
+      return;
+    }
+    const prev = watchlist;
+    const next = prev.includes(sym) ? prev.filter((x) => x !== sym) : [...prev, sym];
+    setWatchlist(next);
+    api.post('/api/watchlist', { symbols: next }).catch(() => {
+      setWatchlist(prev);
+      showNotice('Could not save watchlist — change reverted.');
     });
   }
 
   // ── Drag reorder (grid mode) ────────────────────────────────────
   // Reorder while the pointer is over a card so the dragged card visibly
   // takes that slot and the card that was there shifts to the next slot.
+  const dragDisabled = activeSort !== 'default';
   function handleDragOver(dstId) {
     const src = dragState.src;
-    if (!src) return;
-    if (src === dstId) {
-      setDragState((prev) => (prev.over === dstId ? prev : { ...prev, over: dstId }));
-      return;
-    }
+    if (!src || dragDisabled) return;
     if (dragState.over === dstId) return;
     setDragState((prev) => ({ ...prev, over: dstId }));
-    setCards((prev) => {
-      const si = prev.findIndex((card) => card.id === src);
-      const di = prev.findIndex((card) => card.id === dstId);
-      if (si < 0 || di < 0 || si === di) return prev;
-      const forward = si < di;
-      const arr = [...prev];
-      const [moved] = arr.splice(si, 1);
-      const targetIndex = arr.findIndex((card) => card.id === dstId);
-      if (targetIndex < 0) return prev;
-      // Forward drags land the card at the hovered card's slot; backward
-      // drags land it before the hovered card. Either way the hovered card
-      // shifts one place to make room instead of the dragged card jumping
-      // to the far side of it.
-      arr.splice(forward ? targetIndex + 1 : targetIndex, 0, moved);
-      return arr;
-    });
+    if (src === dstId) return;
+    // Visible-only reorder: hidden (filtered-out) cards keep their slots.
+    setCards((prev) => reorderVisible(prev, visibleCards.map((c) => c.id), src, dstId));
   }
 
   function handleDrop() {
-    // The grid has already been reordered during drag-over.
     dragOriginRef.current = null;
+    draggingRef.current = false;
     setDragState({ src: null, over: null });
+    // Persist once, on drop: nudge the persist effect with the final order.
+    setCards((prev) => [...prev]);
   }
 
   function handleDragStart(id) {
+    if (dragDisabled) { showNotice('Drag reorder works in Default (manual) sort'); return; }
     dragOriginRef.current = cardsRef.current.map((card) => ({ ...card }));
+    draggingRef.current = true;
     setDragState({ src: id, over: null });
   }
 
@@ -611,6 +642,7 @@ function ScannerBoard({ isForex }) {
       setCards(dragOriginRef.current);
       dragOriginRef.current = null;
     }
+    draggingRef.current = false;
     setDragState({ src: null, over: null });
   }
 
@@ -626,11 +658,10 @@ function ScannerBoard({ isForex }) {
 
   const visibleCards = useMemo(() => {
     const matching = cards.filter((card) => matchesFilter(card, activeFilter, watchlist));
-    return activeSort === 'default' ? matching : sortedCards(matching, activeSort, dataMap);
-  }, [cards, activeFilter, activeSort, dataMap, watchlist]);
+    return activeSort === 'default' ? matching : sortedCards(matching, activeSort, dataMap, liveQuotes);
+  }, [cards, activeFilter, activeSort, dataMap, watchlist, liveQuotes]);
 
   const calendarBySymbol = useMemo(() => {
-    const impactRank = { high: 3, medium: 2, low: 1 };
     const map = {};
     const symbols = [...new Set(cards.map((card) => card.symbol))];
     symbols.forEach((sym) => {
@@ -644,54 +675,22 @@ function ScannerBoard({ isForex }) {
         const base = sym.replace(/USDT$/i, '').toUpperCase();
         hits = calendarEvents.filter((ev) => {
           const coins = Array.isArray(ev.coins) ? ev.coins : [];
-          // Coin-specific events (e.g. token unlocks) apply to their coin; a
-          // generic macro event only earns a badge when it is high impact —
-          // otherwise every card shows the same medium-impact data print.
           if (coins.length) return coins.some((c) => String(c).toUpperCase() === base);
           return String(ev.impact || '').toLowerCase() === 'high';
         });
       }
-      hits.sort((a, b) => (impactRank[b.impact] || 0) - (impactRank[a.impact] || 0)
-        || new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
-      if (hits[0]) map[sym] = hits[0];
+      // Soonest event badges; higher-impact-later noted in tooltip. [SCAN-24]
+      const picked = pickCalendarEvent(hits);
+      if (picked) map[sym] = picked;
     });
     return map;
   }, [cards, calendarEvents, isForex, fxInstruments]);
 
   // ── Search dropdown ─────────────────────────────────────────────
-  const searchResults = useMemo(() => {
-    const raw = search.trim().toUpperCase();
-    if (!raw) return [];
-    if (isForex) {
-      const q = raw.replace(/\s+/g, '');
-      const compactQ = q.replace(/[^A-Z0-9]/g, '');
-      return searchUniverse
-        .map((symbol) => {
-          const inst = fxInstruments[symbol];
-          const display = String(inst?.displaySymbol || symbol.replace('_', '/')).toUpperCase();
-          const compact = display.replace(/[^A-Z0-9]/g, '');
-          const rank = display === q || compact === compactQ ? 0
-            : (display.startsWith(q) || compact.startsWith(compactQ) ? 1
-              : (display.includes(q) || compact.includes(compactQ) ? 2 : 99));
-          return { symbol, rank };
-        })
-        .filter((item) => item.rank < 99)
-        .sort((a, b) => a.rank - b.rank || a.symbol.localeCompare(b.symbol))
-        .slice(0, 40)
-        .map((item) => item.symbol);
-    }
-    const q = raw.replace('USDT', '');
-    return searchUniverse
-      .map((symbol) => {
-        const base = symbol.replace('USDT', '');
-        const rank = base === q ? 0 : base.startsWith(q) ? 1 : base.includes(q) ? 2 : 99;
-        return { symbol, rank };
-      })
-      .filter((item) => item.rank < 99)
-      .sort((a, b) => a.rank - b.rank || a.symbol.localeCompare(b.symbol))
-      .slice(0, 40)
-      .map((item) => item.symbol);
-  }, [search, searchUniverse, isForex, fxInstruments]);
+  const searchResults = useMemo(() => searchSymbols(searchUniverse, search, {
+    isForex,
+    displayOf: (symbol) => fxInstruments[symbol]?.displaySymbol || symbol.replace('_', '/'),
+  }), [search, searchUniverse, isForex, fxInstruments]);
 
   const activeSearchIndex = searchResults.length ? Math.min(searchActive, searchResults.length - 1) : -1;
 
@@ -742,10 +741,28 @@ function ScannerBoard({ isForex }) {
           </button>
         </div>
       </div>
-      {isForex && dataError && (
+      {loadError && (
+        <div className="card" role="alert" style={{ padding: '14px 18px', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <span><i className="fa-solid fa-triangle-exclamation" style={{ marginRight: 8, color: 'var(--warn-500, #f59e0b)' }} />{loadError}</span>
+          <button type="button" className="btn" onClick={() => setBootAttempt((n) => n + 1)}>Retry loading</button>
+        </div>
+      )}
+      {boardWarning && !boardConfirmed && (
+        <div className="card" role="alert" style={{ padding: '14px 18px', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <span>
+            Your saved board needed cleanup ({[
+              boardWarning.dropped && `${boardWarning.dropped} invalid`,
+              boardWarning.duplicates && `${boardWarning.duplicates} duplicate`,
+              boardWarning.truncated && `${boardWarning.truncated} over the ${MAX_SCANNER_CARDS}-card limit`,
+            ].filter(Boolean).join(', ')}). Nothing has been saved back yet.
+          </span>
+          <button type="button" className="btn" onClick={() => setBoardConfirmed(true)}>Keep shown board</button>
+        </div>
+      )}
+      {dataError && (
         <div className="card" style={{ padding: '14px 18px', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <span><i className="fa-solid fa-triangle-exclamation" style={{ marginRight: 8, color: 'var(--warn-500, #f59e0b)' }} />{dataError}</span>
-          <span className="tiny dim">Pairs, prices and charts use free forex data; OANDA is only needed for trading.</span>
+          <span className="tiny dim">{isForex ? 'Pairs, prices and charts use free forex data; OANDA is only needed for trading.' : 'Prices shown may be stale until quotes recover.'}</span>
         </div>
       )}
       <div className="scn-toolbar">
@@ -754,7 +771,7 @@ function ScannerBoard({ isForex }) {
           <input
             ref={searchInputRef}
             className="input"
-            placeholder={isForex ? 'Search pair… (EUR/USD, gold)' : 'Search symbol…'}
+            placeholder={isForex ? 'Search pair… (EUR/USD, gold, silver)' : 'Search symbol… (BTC, ethereum)'}
             aria-label={isForex ? 'Search forex pairs' : 'Search symbols'}
             role="combobox"
             aria-autocomplete="list"
@@ -808,7 +825,7 @@ function ScannerBoard({ isForex }) {
                   <span className="scn-result-sym">
                     {isForex
                       ? (fxInstruments[symbol]?.displaySymbol || symbol.replace('_', '/'))
-                      : <>{symbol.replace('USDT', '')}<small>/USDT</small></>}
+                      : <>{symbol.replace(/USDT$/, '')}<small>/USDT</small></>}
                   </span>
                   <span className="scn-result-add">{atCardLimit ? 'Board full' : `+ Add ${getTimeframeLabel(addTf)}`}</span>
                 </button>
@@ -826,7 +843,7 @@ function ScannerBoard({ isForex }) {
           onClick={(event) => event.stopPropagation()}
           onChange={(event) => setActiveSort(event.target.value)}
         >
-          {SORTS.map((sort) => (
+          {(isForex ? SORTS_FOREX : SORTS_CRYPTO).map((sort) => (
             <option key={sort.id} value={sort.id}>Sort: {sort.label}</option>
           ))}
         </select>
@@ -893,7 +910,9 @@ function ScannerBoard({ isForex }) {
             timeframeOptions={TF_OPTIONS}
             instrument={isForex ? (fxInstruments[card.symbol] || { assetClass: 'forex', symbol: card.symbol }) : null}
             data={dataMap[cardKey(card)]}
-            liveQuote={liveQuotes[card.symbol] || (isForex && dataMap[cardKey(card)]?.change24h != null ? { change24h: dataMap[cardKey(card)].change24h } : undefined)}
+            liveQuote={liveQuotes[card.symbol]}
+            quoteStale={staleSymbols.has(card.symbol) || Boolean(dataMap[cardKey(card)]?.stale)}
+            dragDisabled={dragDisabled}
             colors={colors}
             priceType={priceType}
             starred={watchlist.includes(card.symbol)}

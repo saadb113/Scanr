@@ -2,11 +2,21 @@
 // backend/utils/indicators.js (the same functions the live strategy bot and
 // backtester evaluate) so chart values match strategy decisions.
 
+// EMA seeded with the SMA of the first `period` values; null during warmup
+// so consumers cannot mistake a seed artefact for a signal. Leading nulls
+// in the input (e.g. MACD line) are skipped the same way. [SCAN-15]
 export function emaSeries(values, period) {
-    if (!values.length) return [];
+    const out = new Array(values.length).fill(null);
+    const start = values.findIndex((v) => v != null && Number.isFinite(v));
+    if (start < 0 || values.length - start < period) return out;
     const k = 2 / (period + 1);
-    const out = [values[0]];
-    for (let i = 1; i < values.length; i += 1) out.push(values[i] * k + out[i - 1] * (1 - k));
+    let ema = values.slice(start, start + period).reduce((a, b) => a + b, 0) / period;
+    out[start + period - 1] = ema;
+    for (let i = start + period; i < values.length; i += 1) {
+        if (values[i] == null) continue;
+        ema = values[i] * k + ema * (1 - k);
+        out[i] = ema;
+    }
     return out;
 }
 
@@ -44,12 +54,12 @@ export function rsiSeries(closes, period = 14) {
     }
     let avgG = gains / period;
     let avgL = losses / period;
-    out[period] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+    out[period] = avgL === 0 ? (avgG === 0 ? 50 : 100) : 100 - 100 / (1 + avgG / avgL);
     for (let i = period + 1; i < closes.length; i += 1) {
         const d = closes[i] - closes[i - 1];
         avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
         avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
-        out[i] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+        out[i] = avgL === 0 ? (avgG === 0 ? 50 : 100) : 100 - 100 / (1 + avgG / avgL);
     }
     return out;
 }
@@ -57,9 +67,11 @@ export function rsiSeries(closes, period = 14) {
 export function macdSeries(closes, fast = 12, slow = 26, signal = 9) {
     const emaFast = emaSeries(closes, fast);
     const emaSlow = emaSeries(closes, slow);
-    const macd = emaFast.map((v, i) => v - emaSlow[i]);
+    // Null until both EMAs are warmed up; signal/hist null until the signal
+    // EMA has its own full warmup. [SCAN-15]
+    const macd = emaFast.map((v, i) => (v == null || emaSlow[i] == null ? null : v - emaSlow[i]));
     const signalLine = emaSeries(macd, signal);
-    const hist = macd.map((v, i) => v - signalLine[i]);
+    const hist = macd.map((v, i) => (v == null || signalLine[i] == null ? null : v - signalLine[i]));
     return { macd, signal: signalLine, hist };
 }
 
@@ -152,8 +164,7 @@ export function adxSeries(candles, period = 14) {
 
     const firstDx = dx();
     const dxs = [firstDx];
-    let adxValue = firstDx;
-    adx[period] = adxValue;
+    let adxValue = null; // null until `period` DX values exist [SCAN-15]
     plusDI[period] = atr > 0 ? (pdi / atr) * 100 : 0;
     minusDI[period] = atr > 0 ? (mdi / atr) * 100 : 0;
 
@@ -163,8 +174,10 @@ export function adxSeries(candles, period = 14) {
         mdi = (mdi * (period - 1) + minusDM[i]) / period;
         const dxValue = dx();
         dxs.push(dxValue);
-        if (dxs.length <= period) {
-            adxValue = dxs.reduce((a, b) => a + b, 0) / dxs.length;
+        if (dxs.length < period) {
+            adxValue = null;
+        } else if (dxs.length === period) {
+            adxValue = dxs.reduce((a, b) => a + b, 0) / period;
         } else {
             adxValue = (adxValue * (period - 1) + dxValue) / period;
         }
@@ -238,22 +251,26 @@ export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senk
     const kijun = new Array(n).fill(null);
     const senkouA = new Array(n).fill(null);
     const senkouB = new Array(n).fill(null);
+    const displacement = kijunPeriod; // senkou spans plot +26 bars ahead
     for (let i = 0; i < n; i += 1) {
-        const t = midpoint(candles, tenkanPeriod, i);
-        const k = midpoint(candles, kijunPeriod, i);
-        const b = midpoint(candles, senkouBPeriod, i);
-        tenkan[i] = t;
-        kijun[i] = k;
-        senkouA[i] = t != null && k != null ? (t + k) / 2 : null;
-        senkouB[i] = b;
+        tenkan[i] = midpoint(candles, tenkanPeriod, i);
+        kijun[i] = midpoint(candles, kijunPeriod, i);
+    }
+    for (let i = 0; i < n; i += 1) {
+        const src = i - displacement;
+        if (src < 0) continue;
+        senkouA[i] = tenkan[src] != null && kijun[src] != null ? (tenkan[src] + kijun[src]) / 2 : null;
+        senkouB[i] = midpoint(candles, senkouBPeriod, src);
     }
     return { tenkan, kijun, senkouA, senkouB };
 }
 
+// Rolling-window VWAP (labelled "VWAP (rolling 20)" in the UI), NOT
+// session-anchored VWAP. Null until a full window exists. [SCAN-15]
 export function vwapSeries(candles, period = 20) {
     const out = new Array(candles.length).fill(null);
-    for (let i = 0; i < candles.length; i += 1) {
-        const start = Math.max(0, i - period + 1);
+    for (let i = period - 1; i < candles.length; i += 1) {
+        const start = i - period + 1;
         let pv = 0;
         let volume = 0;
         for (let j = start; j <= i; j += 1) {

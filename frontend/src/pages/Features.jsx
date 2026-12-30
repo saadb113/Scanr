@@ -4,9 +4,9 @@ import './Features.css';
 
 const GROUPS = [
   {
-    icon: '🔍', title: 'Scanner', subtitle: 'Real-time multi-coin signal detection', alt: false,
+    icon: '🔍', title: 'Scanner', subtitle: 'Real-time multi-coin charts', alt: false,
     items: [
-      { icon: '🔍', title: 'Real-time Coin Scanner', body: 'Scan 100+ coins simultaneously. See RSI, MACD, divergences, and signals on live canvas charts.' },
+      { icon: '🔍', title: 'Real-time Coin Scanner', body: 'Watch crypto and forex boards side by side: live prices, 24h/session change, per-card timeframes, watchlist and calendar badges on canvas charts.' },
       { icon: '🧭', title: 'Multi-timeframe Analysis', body: 'View 4H, 1H, and 5m charts in one click. Understand the full picture before entering.' },
     ],
   },
