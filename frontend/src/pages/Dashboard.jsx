@@ -184,13 +184,17 @@ function buildEquityWindow(calendar, total, daysCount, openPnl = 0) {
   return { values, pnl: rangePnl };
 }
 
-export default function Dashboard() {
+function DashboardInner() {
   const { user, activeMode, refreshUser } = useAuth();
   const isForex = activeMode === 'forex';
   const showOnboarding = Boolean(user?.onboarding?.required && !user?.onboarding?.completed);
   const [tourDismissed, setTourDismissed] = useState(false);
   const showTour = Boolean(!tourDismissed && !showOnboarding && user?.onboarding?.tourRequired && !user?.onboarding?.tourCompleted);
-  const cacheKey = `${DASH_CACHE_PREFIX}:${user?.id || user?._id || user?.email || 'me'}:${activeMode || 'crypto'}`;
+  // DASH-04/05: snapshot identity includes the resolved account, and every account
+  // change clears the previous account's money before the new one loads.
+  const [accountKey, setAccountKey] = useState('');
+  const accountKeyRef = useRef('');
+  const cacheKey = `${DASH_CACHE_PREFIX}:${user?.id || user?._id || user?.email || 'me'}:${activeMode || 'crypto'}:${accountKey || 'pending'}`;
   const cachedRef = useRef(undefined);
   if (cachedRef.current === undefined) cachedRef.current = readDashCache(cacheKey);
   const cached = cachedRef.current || {};
@@ -280,6 +284,12 @@ export default function Dashboard() {
   const loadBinance = useCallback(async (attempt = 0) => {
     try {
       const ctx = await api.get('/api/trading-accounts?mode=crypto');
+      const nextKey = String(ctx?.active || '');
+      if (accountKeyRef.current && accountKeyRef.current !== nextKey) {
+        // Account switched: never paint the previous account's assets/positions under the new one.
+        setBinance(null); setBinanceAssets(null); setBinancePositions(null);
+      }
+      accountKeyRef.current = nextKey; setAccountKey(nextKey);
       const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
       if (!ctx?.accounts?.length) { setBinance({ connected: false }); return; }
       if (active?.kind === 'demo') {
@@ -314,6 +324,12 @@ export default function Dashboard() {
   const loadOanda = useCallback(async (attempt = 0) => {
     try {
       const ctx = await api.get('/api/trading-accounts?mode=forex');
+      const nextKey = String(ctx?.active || '');
+      if (accountKeyRef.current && accountKeyRef.current !== nextKey) {
+        // Account switched: clear the previous account's balances/positions before loading.
+        setOanda(null); setOandaAccount(null); setOandaPositions(null);
+      }
+      accountKeyRef.current = nextKey; setAccountKey(nextKey);
       const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
       if (!ctx?.accounts?.length) { setOanda({ connected: false }); return; }
       if (active?.kind === 'demo') {
@@ -376,7 +392,7 @@ export default function Dashboard() {
       });
     }, 150);
     return () => window.clearTimeout(id);
-  }, [cacheKey, summary, futures, binance, binanceAssets, binancePositions, oanda, oandaAccount, oandaPositions, calendar, calendarReady, exchangeDaily, botTrades, tradesReady]);
+  }, [cacheKey, accountKey, summary, futures, binance, binanceAssets, binancePositions, oanda, oandaAccount, oandaPositions, calendar, calendarReady, exchangeDaily, botTrades, tradesReady]);
 
   // Manual terminal trades feed the daily P&L calendar too.
   useEffect(() => {
@@ -764,4 +780,12 @@ export default function Dashboard() {
       )}
     </div>
   );
+}
+
+// DASH-04/05: user or mode change remounts the dashboard, resetting every state
+// variable and the cache reference so old-mode money can never paint as the new mode.
+export default function Dashboard() {
+  const { user, activeMode } = useAuth();
+  const identity = `${user?._id || user?.id || user?.email || 'anon'}:${activeMode || 'crypto'}`;
+  return <DashboardInner key={identity} />;
 }

@@ -2459,33 +2459,52 @@ app.get('/api/dashboard/orders', (req, res) => res.json({ ok: true, orders: [] }
 
 // Dashboard position actions. Closing/moving protection from the dashboard must
 // not expose exchange secrets to the browser, so both actions are signed here.
+// DASH-02: dashboard close must identify the exact leg (side + quantity) and the
+// account it was clicked on. The account is resolved server-side from the active
+// trading account; a stale/mismatched accountId is rejected instead of closing
+// whatever happens to be active now.
 app.post('/api/dashboard/close-position', async (req, res) => {
     try {
-        const symbol = String(req.body?.symbol || '').trim().toUpperCase();
-        const wantsDemo = String(req.body?.venue || '').toLowerCase() === 'demo'
-            || String(req.body?.exchange || '').toLowerCase() === 'demo'
-            || String(req.body?.account || '').toLowerCase() === 'demo:paper';
+        const body = req.body || {};
+        const symbol = String(body.symbol || '').trim().toUpperCase();
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
-        if (wantsDemo) {
-            const result = await demoBroker.closePosition(req.appUserId, {
-                symbol, assetClass: req.body?.assetClass,
-            });
-            return res.json({ ok: true, symbol, exchange: 'demo', price: result.price || 0, pnl: result.pnl || 0 });
+        const rawSide = String(body.side || '').trim().toLowerCase();
+        const side = rawSide === 'buy' || rawSide === 'long' ? 'long' : rawSide === 'sell' || rawSide === 'short' ? 'short' : '';
+        if (!side) return res.status(400).json({ ok: false, error: 'Close side is required (buy/sell) so only the clicked leg is closed — refresh the dashboard and retry.' });
+        const qty = Number(body.quantity ?? body.units);
+        if (!(Number.isFinite(qty) && qty > 0)) return res.status(400).json({ ok: false, error: 'Close quantity must be greater than zero — refresh the dashboard and retry.' });
+        const mode = String(body.assetClass || '').toLowerCase() === 'forex' || String(body.venue || '').toLowerCase() === 'oanda' ? 'forex' : 'crypto';
+        const ctx = await demoRoutes.resolveTradingAccounts(req.appUserId, mode);
+        const active = String(ctx?.active || '');
+        if (!active) return res.status(400).json({ ok: false, error: 'No active trading account for this market.' });
+        const requested = String(body.accountId || body.account || '').trim().toLowerCase();
+        if (requested && requested !== active.toLowerCase()) {
+            return res.status(409).json({ ok: false, error: 'The active account changed since this position was shown. Refresh the dashboard and try again.' });
         }
-        const exchange = req.body?.venue === 'oanda' || req.body?.assetClass === 'forex' || String(req.body?.exchange || '').toLowerCase() === 'oanda'
-            ? 'oanda' : 'binance';
-        const store = await strategyBot.getExecutionStore(req.appUserId, exchange);
-        if (!store) {
-            return res.status(400).json({
-                ok: false,
-                error: `${exchange === 'oanda' ? 'OANDA' : 'Binance'} credentials are not configured.`,
-            });
+        const account = (ctx.accounts || []).find((a) => String(a.id).toLowerCase() === active.toLowerCase());
+        const kind = account?.kind || (active.toLowerCase().startsWith('demo') ? 'demo' : mode === 'forex' ? 'oanda' : 'binance');
+        if (kind === 'demo') {
+            const result = await demoBroker.closePosition(req.appUserId, { symbol, side: side === 'long' ? 'Buy' : 'Sell', units: qty, assetClass: mode });
+            return res.json({ ok: true, symbol, exchange: 'demo', accountId: active, price: result.price || 0, pnl: result.pnl || 0, qty: result.qty || qty });
         }
-        const result = await strategyBot.closeExternalPosition(req.appUserId, symbol, store);
-        if (!result?.closed) {
-            return res.status(400).json({ ok: false, error: `No open ${exchange === 'oanda' ? 'OANDA' : 'Binance'} position for ${symbol}.` });
+        if (mode === 'forex' || kind === 'oanda') {
+            const store = await strategyBot.getExecutionStore(req.appUserId, 'oanda', 'oanda:live');
+            if (!store) return res.status(400).json({ ok: false, error: 'OANDA credentials are not configured.' });
+            const oanda = require('./oanda');
+            const result = await oanda.closePosition(store, symbol, { side: side === 'long' ? 'buy' : 'sell', units: qty });
+            return res.json({ ok: true, symbol, exchange: 'oanda', accountId: active, price: result.price || 0, pnl: result.pnl || 0, qty: result.units || qty });
         }
-        res.json({ ok: true, symbol, exchange, price: result.price || 0 });
+        const store = await strategyBot.getExecutionStore(req.appUserId, 'binance', 'binance:mainnet');
+        if (!store) return res.status(400).json({ ok: false, error: 'Binance credentials are not configured.' });
+        const opsCtx = {
+            request: (method, path, params = {}) => binanceTerminalRequest(store, method, path, params),
+            getFilters: (sym) => binanceApi.getExchangeFilters(sym, false, 'futures'),
+            dual: () => binanceTerminalDual(store),
+            roundToTick: binanceApi.roundToTick,
+            roundDownToStep: binanceApi.roundDownToStep,
+        };
+        const result = await terminalOps.closePositionScoped(opsCtx, { symbol, side: side === 'long' ? 'Buy' : 'Sell', quantity: qty, cleanupProtection: false });
+        return res.json({ ok: true, symbol, exchange: 'binance', accountId: active, price: result.averagePrice || 0, qty: result.executedQty, cleanupWarnings: result.cleanupWarnings || [] });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 

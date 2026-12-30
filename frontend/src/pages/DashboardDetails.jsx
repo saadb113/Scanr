@@ -403,11 +403,12 @@ function AllocationDonut({ rows, total, currency = 'USD' }) {
   );
 }
 
-export default function DashboardDetails() {
+function DashboardDetailsInner() {
   const { user, activeMode } = useAuth();
   const navigate = useNavigate();
   const { confirm } = useConfirm();
   const isForex = activeMode === 'forex';
+  const [activeAccountId, setActiveAccountId] = useState('');
   const [summary, setSummary] = useState(null);
   const [summaryError, setSummaryError] = useState('');
   const [summaryReady, setSummaryReady] = useState(false);
@@ -499,6 +500,7 @@ export default function DashboardDetails() {
   const loadBinance = useCallback(async (attempt = 0) => {
     try {
       const ctx = await api.get('/api/trading-accounts?mode=crypto');
+      setActiveAccountId(ctx?.active || '');
       const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
       if (!ctx?.accounts?.length) { setBinance({ connected: false }); setBinanceReady(true); return; }
       const isDemoAcct = active?.kind === 'demo';
@@ -535,6 +537,7 @@ export default function DashboardDetails() {
   const loadOanda = useCallback(async (attempt = 0) => {
     try {
       const ctx = await api.get('/api/trading-accounts?mode=forex');
+      setActiveAccountId(ctx?.active || '');
       const active = (ctx?.accounts || []).find((account) => account.id === ctx.active);
       if (!ctx?.accounts?.length) { setOanda({ connected: false }); setOandaReady(true); return; }
       const isDemoAcct = active?.kind === 'demo';
@@ -739,8 +742,14 @@ export default function DashboardDetails() {
     setClosingPositions(true);
     setPositionMsg(null);
     try {
+      // DASH-02: identify the exact leg, quantity and active account; the server
+      // resolves the account and rejects a stale/mismatched accountId.
+      const closeQty = Math.abs(num(position.size ?? position.qty ?? position.units ?? position.amount));
       const result = await api.post('/api/dashboard/close-position', {
         symbol: position.symbol,
+        side: position.side,
+        quantity: closeQty,
+        accountId: activeAccountId || undefined,
         exchange: isDemo ? 'demo' : oandaConnected ? 'oanda' : binanceConnected ? 'binance' : 'bybit',
         venue: isDemo ? 'demo' : oandaConnected ? 'oanda' : undefined,
         assetClass: isDemo ? (oandaConnected ? 'forex' : 'crypto') : oandaConnected ? 'forex' : undefined,
@@ -772,6 +781,9 @@ export default function DashboardDetails() {
       try {
         const result = await api.post('/api/dashboard/close-position', {
           symbol: position.symbol,
+          side: position.side,
+          quantity: Math.abs(num(position.size ?? position.qty ?? position.units ?? position.amount)),
+          accountId: activeAccountId || undefined,
           exchange: isDemo ? 'demo' : oandaConnected ? 'oanda' : binanceConnected ? 'binance' : 'bybit',
           venue: isDemo ? 'demo' : oandaConnected ? 'oanda' : undefined,
           assetClass: isDemo ? (oandaConnected ? 'forex' : 'crypto') : oandaConnected ? 'forex' : undefined,
@@ -1696,4 +1708,12 @@ export default function DashboardDetails() {
       />
     </div>
   );
+}
+
+// DASH-04/05: remount the whole details view when the user or market mode changes, so
+// no state from the previous mode/account can render under the new label.
+export default function DashboardDetails() {
+  const { user, activeMode } = useAuth();
+  const identity = `${user?._id || user?.id || 'anon'}:${activeMode || 'crypto'}`;
+  return <DashboardDetailsInner key={identity} />;
 }
