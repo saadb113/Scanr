@@ -326,6 +326,12 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
         fees: 0, openedAt: new Date(nowMs),
     });
     await saveDeal(deal);
+    // DCA-10: once the opening deal exists the queued entry signal has been consumed —
+    // even if the base-order confirmation is ambiguous, the opening deal owns reconciliation.
+    if (bot.pendingSignal) {
+        bot.pendingSignal = null;
+        await DcaBot.updateOne({ _id: bot._id }, { $set: { pendingSignal: null } }).catch(() => {});
+    }
     let entry;
     try {
         entry = await placeIdempotent(broker, bot.symbol, baseClientId, () => broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0), clientOrderId: baseClientId }));
@@ -561,6 +567,25 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
         if (bot.entryTrigger === 'indicator' && running) {
             entryGate = await evaluateEntryTrigger(bot, nowMs);
         }
+        // DCA-10: a trigger edge that fires while the bot cannot open (cooldown, active
+        // deal, or a failed/ambiguous open) is queued as `pendingSignal` with an expiry,
+        // then consumed only after a deal actually opens.
+        const signalTimeframe = triggerCfg.TRIGGER_TIMEFRAMES.includes(bot.entryTimeframe) ? bot.entryTimeframe : '15m';
+        const makePendingSignal = (gate) => {
+            const candleOpenTs = Number(gate?.state?.candleOpenTs ?? triggerCfg.currentTriggerCandleOpenTs(nowMs, signalTimeframe));
+            return {
+                candleOpenTs,
+                expiresAt: triggerCfg.pendingSignalExpiry(candleOpenTs, signalTimeframe),
+                detail: String(gate?.detail || '').slice(0, 300),
+                createdAt: new Date(nowMs),
+            };
+        };
+        const queuePendingSignal = async (why) => {
+            const sig = makePendingSignal(entryGate);
+            bot.pendingSignal = sig; patch.pendingSignal = sig;
+            await addLog(bot, 'signal', `Entry signal queued${why}: ${sig.detail || 'conditions met'}. Valid until ${new Date(sig.expiresAt).toISOString()} — it will open when the bot is free.`);
+            return sig;
+        };
         let deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' }).sort({ openedAt: -1 });
         // A persisted `opening` deal means the previous base order outcome was ambiguous.
         // Reconcile it by client ID before any new deal may open [DCA-06, BOT-02].
@@ -577,8 +602,18 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                 if (!deal) { await saveBot(bot, patch); return { ok: true, opening: true }; }
             }
         }
+        // A new edge while a deal is already active/opening: keep it until the bot is free.
+        if (deal && running && bot.entryTrigger === 'indicator' && entryGate?.transition) {
+            await queuePendingSignal(' while a deal is active');
+        }
         if (!deal) {
             if (!running) { await saveBot(bot, patch); return { ok: true, idle: true }; }
+            // Expire a stale pending signal before it can open anything late.
+            let pending = bot.pendingSignal && num(bot.pendingSignal.expiresAt, 0) > nowMs ? bot.pendingSignal : null;
+            if (bot.pendingSignal && !pending) {
+                bot.pendingSignal = null; patch.pendingSignal = null;
+                await addLog(bot, 'info', `Pending entry signal expired on ${signalTimeframe} before the bot was free; waiting for a fresh trigger.`);
+            }
             const cooldownMs = Math.max(0, num(bot.cooldownAfterCloseMinutes, 0)) * 60000;
             const lastClosed = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'completed' }).sort({ closedAt: -1 }).lean();
             let earliest = lastClosed?.closedAt ? new Date(lastClosed.closedAt).getTime() + cooldownMs : 0;
@@ -586,19 +621,52 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             // earlier run does not delay its first deal. Pause → resume and ordinary
             // polls keep the cooldown of the deal that just closed.
             if (opts && opts.freshStart) earliest = 0;
-            if (nowMs < earliest) { patch.nextDealAt = new Date(earliest); await saveBot(bot, patch); return { ok: true, cooldown: true, nextDealAt: patch.nextDealAt }; }
-            if (bot.entryTrigger === 'indicator' && !(entryGate && entryGate.transition)) {
+            if (nowMs < earliest) {
+                patch.nextDealAt = new Date(earliest);
+                if (entryGate?.transition) await queuePendingSignal(' during cooldown');
+                await saveBot(bot, patch);
+                return { ok: true, cooldown: true, nextDealAt: patch.nextDealAt, pendingSignal: Boolean(bot.pendingSignal) };
+            }
+            if (bot.entryTrigger === 'indicator') {
+                // Fresh edge on this candle replaces any older queued signal.
+                if (entryGate?.transition) {
+                    pending = makePendingSignal(entryGate);
+                    bot.pendingSignal = pending; patch.pendingSignal = pending;
+                }
+                // Re-evaluated conditions: a queued signal is only honoured while the
+                // condition is still true now (cooldown/deal-end re-check).
+                if (pending && entryGate && entryGate.current === false) {
+                    pending = null; bot.pendingSignal = null; patch.pendingSignal = null;
+                    await addLog(bot, 'info', `Queued entry signal discarded — conditions are no longer true on ${signalTimeframe}.`);
+                } else if (pending && entryGate && entryGate.error) {
+                    // Cannot re-verify right now: keep the queued signal until it expires, but do not open blind.
+                    patch.nextDealAt = null;
+                    await saveBot(bot, patch);
+                    return { ok: true, waiting: true, pendingSignal: true, detail: entryGate.detail || '', error: entryGate.error };
+                }
+                if (!pending) {
+                    patch.nextDealAt = null;
+                    await saveBot(bot, patch);
+                    return {
+                        ok: true, waiting: true, detail: entryGate?.detail || '',
+                        lastResult: entryGate?.current ?? null, error: entryGate?.error || undefined,
+                    };
+                }
+                // Persist the pending signal BEFORE the open attempt so a failed or
+                // ambiguous open keeps it and retries on the next poll (no new edge needed).
+                bot.pendingSignal = pending; patch.pendingSignal = pending;
                 patch.nextDealAt = null;
                 await saveBot(bot, patch);
-                return {
-                    ok: true, waiting: true, detail: entryGate?.detail || '',
-                    lastResult: entryGate?.current ?? null, error: entryGate?.error || undefined,
-                };
+                const freshEdge = Boolean(entryGate?.transition);
+                const created = await openDeal(bot, broker, nowMs);
+                bot.pendingSignal = null;
+                await saveBot(bot, { pendingSignal: null }).catch(() => {});
+                await addLog(bot, 'info', `Deal opened on ${freshEdge ? 'fresh' : 'queued'} entry trigger (${pending.detail || 'conditions met'}).`);
+                return { ok: true, opened: String(created._id), fromPending: !freshEdge };
             }
             patch.nextDealAt = null;
             await saveBot(bot, patch);
             const created = await openDeal(bot, broker, nowMs);
-            if (entryGate?.transition) await addLog(bot, 'info', `Deal opened on entry trigger (${entryGate.detail || 'condition became true'}).`);
             return { ok: true, opened: String(created._id) };
         }
         const filters = await broker.getFilters(bot.symbol);

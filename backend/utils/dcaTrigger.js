@@ -83,6 +83,13 @@ function currentTriggerCandleOpenTs(nowMs, timeframe) {
     return Math.floor(Number(nowMs || Date.now()) / ms) * ms;
 }
 
+// DCA-10: how long a queued entry signal stays valid — until the end of the candle
+// bucket in which it fired, plus a short grace period (default 1 minute).
+const SIGNAL_GRACE_MS = 60 * 1000;
+function pendingSignalExpiry(candleOpenTs, timeframe, graceMs = SIGNAL_GRACE_MS) {
+    return Number(candleOpenTs) + triggerTimeframeMs(timeframe) + Math.max(0, Number(graceMs) || 0);
+}
+
 module.exports = {
     TRIGGER_TIMEFRAMES,
     TIMEFRAME_MS,
@@ -93,4 +100,6 @@ module.exports = {
     customIndicatorIdsFromConditions,
     triggerTimeframeMs,
     currentTriggerCandleOpenTs,
+    pendingSignalExpiry,
+    SIGNAL_GRACE_MS,
 };

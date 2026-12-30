@@ -316,6 +316,9 @@ const DcaBotSchema = new mongoose.Schema({
     entryTimeframe:          { type: String, default: '15m' },
     entryConditions:         { type: [mongoose.Schema.Types.Mixed], default: [] },
     triggerState:            { type: mongoose.Schema.Types.Mixed, default: null },
+    // DCA-10: an indicator edge that fired while the bot could not open (cooldown, active
+    // deal, ambiguous/failed open). { candleOpenTs, expiresAt, detail, createdAt }
+    pendingSignal:           { type: mongoose.Schema.Types.Mixed, default: null },
 }, { timestamps: true });
 DcaBotSchema.index({ status: 1, venue: 1 });
 DcaBotSchema.index({ userId: 1, createdAt: -1 });
