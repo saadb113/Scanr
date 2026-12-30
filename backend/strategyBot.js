@@ -1425,12 +1425,206 @@ async function findPriorSignalTrade(userId, strategyId, symbol, signalCandleTime
             'conditionsMet.signalCandleTime': signalCandleTime,
         });
         const doc = query && typeof query.select === 'function'
-            ? await query.select('_id status').lean()
+            ? await query.lean()
             : await query;
         return doc || null;
     } catch (_) {
         return null;
     }
+}
+
+// BOT-02: venue lookup of a bot entry by its deterministic client order id.
+// Returns { found, filled, status?, orderId, avgPrice, executedQty, tradeId? }.
+// Throws when the venue could not be asked (caller keeps the trade pending).
+async function lookupEntryOrderByClientId(store, symbol, clientOrderId, { since = null } = {}) {
+    const cid = String(clientOrderId || '');
+    if (!cid) return { found: false, filled: false };
+    if (store?.demo) {
+        const pos = await demoBroker.findBotPositionByClientId(store.userId, cid);
+        if (!pos) return { found: false, filled: false };
+        return {
+            found: true, filled: true, status: 'FILLED',
+            orderId: String(pos.orderId || ''), avgPrice: Number(pos.entryPrice) || 0,
+            executedQty: Number(pos.qty) || 0, tradeId: String(pos.orderId || ''),
+            sl: Number(pos.sl) || null, tp: Number(pos.tp) || null,
+        };
+    }
+    if (store?.venue === 'oanda' || store?.exchange === 'oanda') {
+        const open = await oanda.findOpenOrderByClientId(store, cid);
+        if (open) return { found: true, filled: false, status: 'PENDING', orderId: String(open.orderId || open.id || '') };
+        const fill = await oanda.findFillByClientOrderId(store, cid, { since });
+        if (fill) {
+            return {
+                found: true, filled: true, status: 'FILLED',
+                orderId: String(fill.orderID || ''), avgPrice: Number(fill.price) || 0,
+                executedQty: Math.abs(Number(fill.units) || 0),
+                tradeId: fill.tradeOpened?.tradeID ? String(fill.tradeOpened.tradeID) : '',
+            };
+        }
+        return { found: false, filled: false };
+    }
+    if (store?.exchange === 'binance') {
+        try {
+            const order = await binanceSigned(store, 'GET', '/fapi/v1/order', { symbol, origClientOrderId: cid });
+            const status = String(order.status || '').toUpperCase();
+            return {
+                found: true, filled: status === 'FILLED', status,
+                orderId: String(order.orderId || ''),
+                avgPrice: Number(order.avgPrice) || Number(order.price) || 0,
+                executedQty: Number(order.executedQty) || 0,
+            };
+        } catch (error) {
+            const code = Number(error?.code);
+            if (code === -2013 || /unknown order|order does not exist|order not found/i.test(String(error?.message || ''))) {
+                return { found: false, filled: false };
+            }
+            throw error;
+        }
+    }
+    // Bybit legacy path: no lookup wired — keep the record pending, never guess.
+    return { found: false, filled: false, unknown: true };
+}
+
+const DEAD_ORDER_STATUSES = new Set(['REJECTED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH']);
+
+// BOT-01/02: resolve a `pending` entry record against the venue by its client
+// order id. Filled → adopt the fill (and make sure protection exists); proven
+// not-on-the-exchange → 'failed' so a fresh attempt is allowed; anything else →
+// stays 'pending' for the next scan. Returns { status, trade }.
+async function reconcilePendingEntryTrade(userId, pendingTrade, store, ctx = {}) {
+    const cm = pendingTrade?.conditionsMet || {};
+    const cid = String(cm.clientOrderId || '');
+    const symbol = String(pendingTrade?.symbol || '');
+    const say = (level, message) => { if (ctx.log !== false) addLog(userId, level, message); };
+    const fail = async (reason) => {
+        const updated = await BotTrade.findOneAndUpdate(
+            { _id: pendingTrade._id, status: 'pending' },
+            { $set: { status: 'failed', conditionsMet: { ...cm, failedReason: reason, resolvedAt: new Date().toISOString() } } },
+            { new: true },
+        ).catch(() => null);
+        say('warn', `${symbol} pending entry ${cid || String(pendingTrade._id)} was not placed (${reason}) — marked failed; a fresh attempt is allowed.`);
+        return { status: 'failed', trade: updated || pendingTrade };
+    };
+    if (!cid) return fail('missing client order id');
+    if (!store) return { status: 'pending', trade: pendingTrade };
+
+    let found;
+    try {
+        found = await lookupEntryOrderByClientId(store, symbol, cid, { since: cm.pendingSince });
+    } catch (error) {
+        say('warn', `${symbol} could not verify pending entry ${cid} yet: ${error.message} — keeping it pending`);
+        return { status: 'pending', trade: pendingTrade, error: error.message };
+    }
+    if (!found || found.unknown) return { status: 'pending', trade: pendingTrade };
+    if (!found.found) return fail('exchange has no order for this client id');
+    if (!found.filled) {
+        if (DEAD_ORDER_STATUSES.has(String(found.status || '').toUpperCase())) return fail(`exchange order status ${found.status}`);
+        return { status: 'pending', trade: pendingTrade };
+    }
+
+    // ── filled at the venue: adopt the fill (no second order) ──
+    const isForex = pendingTrade.exchange === 'oanda' || pendingTrade.assetClass === 'forex'
+        || store.venue === 'oanda' || store.exchange === 'oanda';
+    const dirShort = String(pendingTrade.side).toUpperCase() === 'SHORT';
+    const side = dirShort ? 'Sell' : 'Buy';
+    const dir = dirShort ? 'SHORT' : 'LONG';
+    const qty = Number(found.executedQty) || Number(cm.pendingQty) || Number(pendingTrade.quantity) || 0;
+    const entryPrice = Number(found.avgPrice) || Number(pendingTrade.entryPrice) || 0;
+    const actions = Array.isArray(ctx.actions) && ctx.actions.length
+        ? ctx.actions
+        : (Array.isArray(cm.protectionActions) ? cm.protectionActions : []);
+    const atr = Number(ctx.atr) || Number(cm.pendingAtr) || 0;
+    let sl = cm.pendingSl ?? null;
+    let tp = cm.pendingTp ?? null;
+    let protectionIds = cm.protectionIds || null;
+    let tradeId = String(found.tradeId || cm.tradeId || '');
+
+    try {
+        if (store.demo) {
+            // Demo positions already carry the SL/TP given at open.
+            sl = found.sl ?? sl;
+            tp = found.tp ?? tp;
+        } else if (isForex && tradeId) {
+            const prot = forexMath.resolveForexProtection({
+                side, price: entryPrice, atr, entryBlock: getEntryBlock(actions), units: qty,
+                quoteToAccountRate: Number(cm.quoteToAccountRate) || 1,
+            });
+            sl = prot.sl ?? null; tp = prot.tp ?? null;
+            const isBuy = !dirShort;
+            if ((sl != null && (isBuy ? !(sl < entryPrice) : !(sl > entryPrice)))
+                || (tp != null && (isBuy ? !(tp > entryPrice) : !(tp < entryPrice)))) {
+                throw new Error('protection resolved on the wrong side of the fill price');
+            }
+            await oanda.setTradeProtection(store, tradeId, { sl, tp, symbol: pendingTrade.symbol });
+        } else if (store.exchange === 'binance' && actions.length && !(protectionIds && (protectionIds.slAlgoId || protectionIds.tpAlgoId))) {
+            const prot = resolveProtection(side, entryPrice, atr, actions, ctx.signal || null, qty);
+            const isBuy = side === 'Buy';
+            if ((prot.sl != null && (isBuy ? !(prot.sl < entryPrice) : !(prot.sl > entryPrice)))
+                || (prot.tp != null && (isBuy ? !(prot.tp > entryPrice) : !(prot.tp < entryPrice)))) {
+                throw new Error('protection resolved on the wrong side of the fill price');
+            }
+            const dual = await binancePositionMode(store);
+            const placed = await placeBinanceProtection(store, {
+                symbol: pendingTrade.symbol, side, qty, dual, sl: prot.sl, tp: prot.tp,
+            });
+            protectionIds = placed.protectionIds;
+            sl = prot.sl; tp = prot.tp;
+        }
+    } catch (error) {
+        // The entry filled but protection could not be placed: close only the
+        // quantity this bot owns and mark the record failed.
+        if (store.exchange === 'binance') {
+            await closeBinanceOwnQuantity(store, pendingTrade.symbol, { side: dir, qty }).catch(() => {});
+        } else if (isForex && tradeId) {
+            await oanda.closeTrade(store, tradeId, 'ALL').catch(() => {});
+        }
+        const updated = await BotTrade.findOneAndUpdate(
+            { _id: pendingTrade._id, status: 'pending' },
+            { $set: { status: 'failed', conditionsMet: { ...cm, failedReason: `protection failed after fill: ${error.message}; position closed`, resolvedAt: new Date().toISOString() } } },
+            { new: true },
+        ).catch(() => null);
+        say('error', `${symbol} filled but protection failed (${error.message}) — the bot position was closed and the record marked failed.`);
+        return { status: 'failed', trade: updated || pendingTrade };
+    }
+
+    const conditionsMet = {
+        ...cm,
+        entryOrderId: String(found.orderId || cm.entryOrderId || ''),
+        ...(tradeId ? { tradeId } : {}),
+        ...(protectionIds ? { protectionIds } : {}),
+        adoptedByLookup: true,
+    };
+    const updated = await BotTrade.findOneAndUpdate(
+        { _id: pendingTrade._id, status: 'pending' },
+        {
+            $set: {
+                status: 'open',
+                entryPrice, sl, tp,
+                quantity: qty, units: isForex ? qty : 0,
+                conditionsMet,
+            },
+        },
+        { new: true },
+    ).catch(() => null);
+    if (!updated) return { status: 'pending', trade: pendingTrade }; // another tick resolved it first
+    say('trade', `${symbol} ${dir} entry recorded from the exchange fill @ ${entryPrice} by client id ${cid} — no second order placed.`);
+    emit(userId, 'strategy:order_placed', { symbol, side: dir, entry: entryPrice, sl, tp, leverage: pendingTrade.leverage, adopted: true });
+    return { status: 'open', trade: updated };
+}
+
+async function reconcilePendingEntries(userId, store, strategyId) {
+    if (!store) return { checked: 0, resolved: 0 };
+    const pending = await BotTrade.find({ userId, strategyId: String(strategyId), status: 'pending' }).limit(20).lean().catch(() => []);
+    let resolved = 0;
+    for (const trade of pending || []) {
+        const cm = trade.conditionsMet || {};
+        const out = await reconcilePendingEntryTrade(userId, trade, store, {
+            actions: Array.isArray(cm.protectionActions) ? cm.protectionActions : [],
+            atr: Number(cm.pendingAtr) || 0,
+        }).catch(() => null);
+        if (out && out.status !== 'pending') resolved += 1;
+    }
+    return { checked: (pending || []).length, resolved };
 }
 
 // ── Per-coin indicators ──────────────────────────────────────
@@ -1807,11 +2001,131 @@ async function setBybitLeverage(store, symbol, leverage) {
 }
 
 // ── Binance USDT-M order placement ──────────────────────────
-async function placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+function isDuplicateClientOrderId(error) {
+    const msg = String(error?.message || '');
+    const code = Number(error?.code);
+    return code === -4116 || code === -2010 || code === 10001 || /duplicate.*(client|order)|client.*(order)?id.*(already|duplicate|used)/i.test(msg);
+}
+
+// BOT-02: deterministic client order id for one intended strategy entry
+// (strategy + symbol + signal candle + direction). Retries reuse it so the
+// exchange can recognise the original order instead of opening a second one.
+function entryClientOrderId(strategyId, symbol, signalCandleTime, dir) {
+    const sid = String(strategyId || '').replace(/[^a-zA-Z0-9]/g, '').slice(-8) || 'strategy';
+    const sym = String(symbol || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'sym';
+    const t = Number(signalCandleTime) > 0
+        ? Number(signalCandleTime).toString(36)
+        : Date.now().toString(36);
+    return `sb-${sid}-${sym}-${t}-${String(dir).toUpperCase() === 'SHORT' ? 's' : 'l'}`.slice(0, 36);
+}
+
+// BOT-03: cancel only Algo protection orders this bot created (their ids are
+// recorded on the BotTrade). Never sweeps the symbol's other orders.
+async function cancelBinanceProtectionIds(store, symbol, protectionIds) {
+    const ids = [];
+    if (protectionIds && typeof protectionIds === 'object') {
+        for (const key of ['slAlgoId', 'tpAlgoId']) {
+            if (protectionIds[key]) ids.push(String(protectionIds[key]));
+        }
+    }
+    for (const algoId of ids) {
+        try { await binanceSigned(store, 'DELETE', '/fapi/v1/algoOrder', { symbol, algoId }); } catch (_) { /* already terminal */ }
+    }
+    return ids.length;
+}
+
+// BOT-03: close only the quantity this bot owns on a Binance symbol — a
+// quantity-bearing reduce-only MARKET order (hedge mode: the leg's positionSide).
+// Never a symbol-wide flatten or closePosition order. Returns closed:false when
+// the bot's own leg is no longer on the exchange (e.g. its TP/SL already filled).
+async function closeBinanceOwnQuantity(store, symbol, { side, qty, dual = null, positionSide = null } = {}) {
+    const isLong = /^(long|buy)$/i.test(String(side || ''));
+    const legSide = isLong ? 'Buy' : 'Sell';
+    let positions;
+    try {
+        positions = await getBinancePositions(store);
+    } catch (error) {
+        throw new Error(`Could not read the Binance position before closing: ${error.message}`);
+    }
+    const mine = (positions || []).find((p) => (
+        String(p.symbol).toUpperCase() === String(symbol).toUpperCase() && p.side === legSide
+    ));
+    if (!mine || !(Number(mine.size) > 0)) {
+        return { closed: false, qty: 0, price: await getLastPrice(symbol, store) };
+    }
+    const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+    const wanted = Number(qty) > 0 ? Math.min(Number(qty), Number(mine.size)) : Number(mine.size);
+    const closeQty = Number(binanceApi.roundDownToStep(wanted, filters.stepSize));
+    if (!(closeQty > 0)) throw new Error('Nothing to close: the bot quantity is below the exchange lot size.');
+    const isDual = dual == null ? await binancePositionMode(store) : Boolean(dual);
+    const params = {
+        symbol,
+        side: isLong ? 'SELL' : 'BUY',
+        type: 'MARKET',
+        quantity: String(closeQty),
+        newOrderRespType: 'RESULT',
+    };
+    if (isDual) params.positionSide = positionSide || (isLong ? 'LONG' : 'SHORT');
+    else params.reduceOnly = 'true';
+    const order = await binanceSigned(store, 'POST', '/fapi/v1/order', params);
+    const detail = await binanceSigned(store, 'GET', '/fapi/v1/order', { symbol, orderId: order.orderId }).catch(() => order);
+    return {
+        closed: true,
+        orderId: order.orderId || null,
+        qty: closeQty,
+        price: Number(detail.avgPrice) || Number(order.avgPrice) || await getLastPrice(symbol, store),
+    };
+}
+
+// BOT-03: sized, reduce-only Binance protection for this bot's own quantity.
+// Returns the Algo ids so the trade can cancel exactly these orders later.
+async function placeBinanceProtection(store, { symbol, side, qty, dual, sl = null, tp = null, filters = null } = {}) {
+    const f = filters || await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+    const positionSide = dual ? (side === 'Buy' ? 'LONG' : 'SHORT') : undefined;
+    const protection = [];
+    const protectionIds = { slAlgoId: '', tpAlgoId: '' };
+    const placeProtection = (type, triggerPrice) => {
+        const params = {
+            algoType: 'CONDITIONAL',
+            symbol,
+            side: side === 'Buy' ? 'SELL' : 'BUY',
+            type,
+            triggerPrice: binanceApi.roundToTick(triggerPrice, f.tickSize),
+            quantity: String(qty),
+            workingType: 'MARK_PRICE',
+        };
+        // Hedge mode: positionSide selects the leg (already reduce-only, Binance
+        // rejects reduceOnly there). One-way: explicit reduce-only, sized.
+        if (positionSide) params.positionSide = positionSide;
+        else params.reduceOnly = 'true';
+        return binanceSigned(store, 'POST', '/fapi/v1/algoOrder', params);
+    };
+    try {
+        if (sl != null) {
+            const order = await placeProtection('STOP_MARKET', sl);
+            protectionIds.slAlgoId = String(order?.algoId || '');
+            protection.push({ type: 'SL', order });
+        }
+        if (tp != null) {
+            const order = await placeProtection('TAKE_PROFIT_MARKET', tp);
+            protectionIds.tpAlgoId = String(order?.algoId || '');
+            protection.push({ type: 'TP', order });
+        }
+    } catch (error) {
+        await cancelBinanceProtectionIds(store, symbol, protectionIds);
+        throw error;
+    }
+    return { protection, protectionIds };
+}
+
+async function placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal = null, opts = {}) {
     const entryBlock = getEntryBlock(actions);
     const sizeSource = entryBlock || (actions || []).find((b) => b.type === 'POSITION_SIZE') || null;
     const leverage = getEntryLeverage(entryBlock);
     const filters = await binanceApi.getExchangeFilters(symbol, store.testnet !== false);
+    const clientOrderId = opts.clientOrderId
+        ? String(opts.clientOrderId).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 36)
+        : '';
 
     let balance = 0;
     try {
@@ -1833,6 +2147,9 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
     const tpBlock = getTPBlock(actions);
     const dual = await binancePositionMode(store);
     const positionSide = dual ? (side === 'Buy' ? 'LONG' : 'SHORT') : undefined;
+    const closeOwn = () => closeBinanceOwnQuantity(store, symbol, {
+        side: side === 'Buy' ? 'LONG' : 'SHORT', qty, dual, positionSide,
+    }).catch(() => {});
 
     await setBinanceLeverage(store, symbol, leverage);
 
@@ -1844,8 +2161,18 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         newOrderRespType: 'RESULT',
     };
     if (positionSide) entryParams.positionSide = positionSide;
+    if (clientOrderId) entryParams.newClientOrderId = clientOrderId;
 
-    const entry = await binanceSigned(store, 'POST', '/fapi/v1/order', entryParams);
+    let entry;
+    try {
+        entry = await binanceSigned(store, 'POST', '/fapi/v1/order', entryParams);
+    } catch (error) {
+        // BOT-02: the same client id already on the book means an earlier attempt
+        // reached Binance — adopt that order instead of placing a second one.
+        if (clientOrderId && isDuplicateClientOrderId(error)) {
+            entry = await binanceSigned(store, 'GET', '/fapi/v1/order', { symbol, origClientOrderId: clientOrderId });
+        } else throw error;
+    }
     const detail = await binanceSigned(store, 'GET', '/fapi/v1/order', {
         symbol, orderId: entry.orderId,
     }).catch(() => entry);
@@ -1868,36 +2195,21 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
     const invalidSl = finalSl != null && (side === 'Buy' ? finalSl >= fillPrice : finalSl <= fillPrice);
     const invalidTp = finalTp != null && (side === 'Buy' ? finalTp <= fillPrice : finalTp >= fillPrice);
     if (invalidSl || invalidTp) {
-        await closeBinancePosition(store, symbol).catch(() => {});
-        throw new Error('Binance SL/TP is on the wrong side of the fill price; position closed.');
+        await closeOwn();
+        throw new Error('Binance SL/TP is on the wrong side of the fill price; the bot position was closed.');
     }
 
-    const protection = [];
-    const placeProtection = (type, triggerPrice) => {
-        const params = {
-            algoType: 'CONDITIONAL',
-            symbol,
-            side: side === 'Buy' ? 'SELL' : 'BUY',
-            type,
-            triggerPrice: binanceApi.roundToTick(triggerPrice, filters.tickSize),
-            closePosition: 'true',
-            workingType: 'MARK_PRICE',
-        };
-        if (positionSide) params.positionSide = positionSide;
-        return binanceSigned(store, 'POST', '/fapi/v1/algoOrder', params);
-    };
-
+    let protection = [];
+    let protectionIds = { slAlgoId: '', tpAlgoId: '' };
     try {
-        if (finalSl != null) {
-            protection.push({ type: 'SL', order: await placeProtection('STOP_MARKET', finalSl) });
-        }
-        if (finalTp != null) {
-            protection.push({ type: 'TP', order: await placeProtection('TAKE_PROFIT_MARKET', finalTp) });
-        }
+        ({ protection, protectionIds } = await placeBinanceProtection(store, {
+            symbol, side, qty, dual, sl: finalSl, tp: finalTp, filters,
+        }));
     } catch (error) {
-        // Never leave an unprotected market position behind.
-        await closeBinancePosition(store, symbol).catch(() => {});
-        throw new Error(`Binance protection order failed; position closed. ${error.message}`);
+        // Never leave an unprotected market position behind — close only the
+        // quantity this bot just opened, not the whole symbol.
+        await closeOwn();
+        throw new Error(`Binance protection order failed; the bot position was closed. ${error.message}`);
     }
 
     return {
@@ -1908,6 +2220,8 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         entryPrice: fillPrice,
         leverage,
         protection,
+        protectionIds,
+        clientOrderId,
     };
 }
 
@@ -1933,7 +2247,7 @@ async function getOandaQuoteRate(store, instrument, price, accountCurrency) {
 // OANDA forex entry: units are sized through forexMath (risk %, margin or
 // fixed account-currency margin), with SL/TP resolved in price terms and sent
 // as attached stopLossOnFill / takeProfitOnFill orders.
-async function placeOandaOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+async function placeOandaOrder(userId, symbol, side, price, atr, actions, store, signal = null, opts = {}) {
     const inst = await instruments.getInstrument(symbol);
     if (!inst || inst.assetClass !== 'forex') throw new Error(`Unknown OANDA instrument ${symbol}.`);
     const entryBlock = getEntryBlock(actions);
@@ -1958,6 +2272,8 @@ async function placeOandaOrder(userId, symbol, side, price, atr, actions, store,
     // the stop/target the wrong distance away whenever the market had moved.
     const result = await oanda.placeOrder(store, {
         symbol, side, type: 'MARKET', units: sizing.units, price: null, instrument: inst,
+        // BOT-02: deterministic client id so a timeout retry can find this fill.
+        clientOrderId: opts.clientOrderId || '',
     });
     if (!result.filled) throw new Error('OANDA did not fill the market order.');
     const fillPrice = Number(result.price) || 0;
@@ -2011,7 +2327,7 @@ async function placeOandaOrder(userId, symbol, side, price, atr, actions, store,
 // ── Order placement ──────────────────────────────────────────
 // Scanr demo order placement (paper). Reuses the same sizing / SL-TP logic as
 // live orders and sends the result to the per-user demo broker.
-async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, signal = null, opts = {}) {
     const entryBlock = getEntryBlock(actions);
     const sizeSource = entryBlock || (actions || []).find((b) => b.type === 'POSITION_SIZE') || null;
     const leverage = getEntryLeverage(entryBlock);
@@ -2043,6 +2359,7 @@ async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, 
         const opened = await demoBroker.openBotPosition(userId, {
             symbol, assetClass: 'forex', side, qty: sizing.units, price: refPrice, leverage: 1,
             sl: protection.sl, tp: protection.tp, strategyId: store.strategyId || '',
+            botTradeId: opts.botTradeId || '', clientOrderId: opts.clientOrderId || '',
         });
         return {
             orderId: opened.orderId,
@@ -2087,6 +2404,7 @@ async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, 
     const opened = await demoBroker.openBotPosition(userId, {
         symbol, assetClass: 'crypto', side, qty, price: fillRef, leverage,
         sl: finalSl, tp: finalTp, strategyId: store.strategyId || '',
+        botTradeId: opts.botTradeId || '', clientOrderId: opts.clientOrderId || '',
     });
     return {
         orderId: opened.orderId,
@@ -2098,15 +2416,15 @@ async function placeDemoOrder(userId, symbol, side, price, atr, actions, store, 
     };
 }
 
-async function placeOrder(userId, symbol, side, price, atr, actions, store, signal = null) {
+async function placeOrder(userId, symbol, side, price, atr, actions, store, signal = null, opts = {}) {
     if (store?.demo) {
-        return placeDemoOrder(userId, symbol, side, price, atr, actions, store, signal);
+        return placeDemoOrder(userId, symbol, side, price, atr, actions, store, signal, opts);
     }
     if (store?.venue === 'oanda' || store?.exchange === 'oanda') {
-        return placeOandaOrder(userId, symbol, side, price, atr, actions, store, signal);
+        return placeOandaOrder(userId, symbol, side, price, atr, actions, store, signal, opts);
     }
     if (store?.exchange === 'binance') {
-        return placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal);
+        return placeBinanceOrder(userId, symbol, side, price, atr, actions, store, signal, opts);
     }
 
     const entryBlock = getEntryBlock(actions);
@@ -2137,6 +2455,8 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
         category: 'linear', symbol, side, orderType: 'Market',
         qty: String(qty), timeInForce: 'GTC',
     };
+    // BOT-02: deterministic order link id so a retry can be recognised by Bybit.
+    if (opts.clientOrderId) orderParams.orderLinkId = String(opts.clientOrderId).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 36);
     if (sl) orderParams.stopLoss = String(parseFloat(sl.toFixed(4)));
     if (tp) orderParams.takeProfit = String(parseFloat(tp.toFixed(4)));
 
@@ -2221,7 +2541,12 @@ async function binanceSigned(store, method, path, params = {}) {
         params,
     });
     if (!result.ok || isBinanceErrorPayload(result.data)) {
-        throw new Error(result.data?.msg || `Binance request failed (${result.status})`);
+        const error = new Error(result.data?.msg || `Binance request failed (${result.status})`);
+        // Keep the exchange code/status so callers can tell "unknown order" /
+        // "duplicate client id" apart from a transport failure (BOT-02).
+        error.code = result.data?.code;
+        error.status = result.status;
+        throw error;
     }
     return result.data;
 }
@@ -2385,7 +2710,12 @@ async function placeExternalOrder(userId, { symbol, side, qty, sl = null, tp = n
     };
 }
 
-async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') {
+// BOT-03: close a live strategy position. When `openPos` (the BotTrade) is
+// given, only the quantity / trade / leg this bot owns is closed and only the
+// protection orders recorded on that trade are cancelled — manual or other
+// bots' positions on the same symbol are left untouched. Without `openPos` the
+// legacy whole-symbol close is used (kept for non-bot callers).
+async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit', openPos = null) {
     const store = storeOrExchange && typeof storeOrExchange === 'object'
         ? storeOrExchange
         : await getExecutionStore(userId, storeOrExchange);
@@ -2393,7 +2723,14 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') 
         throw new Error(`${storeOrExchange === 'binance' ? 'Binance' : storeOrExchange === 'oanda' ? 'OANDA' : 'Bybit'} API credentials are not configured.`);
     }
     if (store.demo) {
-        const result = await demoBroker.closePosition(userId, { symbol, assetClass: store.assetClass });
+        const body = { symbol, assetClass: store.assetClass };
+        if (openPos) {
+            body.side = openPos.side;
+            if (openPos._id) body.botTradeId = String(openPos._id);
+            const entryOrderId = openPos.conditionsMet?.entryOrderId;
+            if (entryOrderId) body.orderId = String(entryOrderId);
+        }
+        const result = await demoBroker.closePosition(userId, body);
         return {
             closed: true,
             orderId: result.orderId || null,
@@ -2405,12 +2742,41 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') 
         };
     }
     if (store.venue === 'oanda' || store.exchange === 'oanda') {
+        // BOT-03: close the exact OANDA trade this bot opened when its id is known.
+        const tradeId = openPos ? String(openPos.conditionsMet?.tradeId || '') : '';
+        if (openPos && tradeId) {
+            try {
+                const closed = await oanda.closeTrade(store, tradeId, 'ALL');
+                return {
+                    closed: true,
+                    orderId: closed.orderId || '',
+                    qty: closed.units || Number(openPos.units || openPos.quantity) || 0,
+                    price: closed.price,
+                    pnl: closed.pnl,
+                    closedAt: closed.closedAt || new Date(),
+                    source: 'exchange',
+                };
+            } catch (error) {
+                // Trade already gone (TP/SL/manual close): report not closed so the
+                // caller reconciles the actual fill. Network errors still surface.
+                const msg = String(error?.message || '');
+                if (/not found|does not exist|already closed|closed|no open/i.test(msg)) {
+                    return { closed: false, price: await getLastPrice(symbol, store), tradeGone: true };
+                }
+                throw error;
+            }
+        }
         const open = await oanda.getPositions(store);
-        const mine = open.filter((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
+        const sideFilter = openPos ? (String(openPos.side).toUpperCase() === 'SHORT' ? 'Sell' : 'Buy') : '';
+        const recordedUnits = openPos ? Number(openPos.units || openPos.quantity) || 0 : 0;
+        const units = recordedUnits > 0 ? recordedUnits : 'ALL';
+        const mine = open.filter((p) => (
+            String(p.symbol).toUpperCase() === String(symbol).toUpperCase() && (!sideFilter || p.side === sideFilter)
+        ));
         if (!mine.length) return { closed: false, price: await getLastPrice(symbol, store) };
         const closedResults = [];
         for (const pos of mine) {
-            const result = await oanda.closePosition(store, symbol, { side: pos.side, units: 'ALL' });
+            const result = await oanda.closePosition(store, symbol, { side: pos.side, units });
             closedResults.push(result);
         }
         const price = closedResults.find((r) => r.price > 0)?.price || await getLastPrice(symbol, store);
@@ -2425,14 +2791,33 @@ async function closeExternalPosition(userId, symbol, storeOrExchange = 'bybit') 
             source: 'exchange',
         };
     }
-    if (store.exchange === 'binance') return closeBinancePosition(store, symbol);
+    if (store.exchange === 'binance') {
+        if (!openPos) return closeBinancePosition(store, symbol);
+        // BOT-03: sized reduce-only close of the bot's own quantity FIRST; only
+        // after the close fills cancel the protection ids recorded on this trade
+        // (cancelling first would leave the position naked if the close failed).
+        const close = await closeBinanceOwnQuantity(store, symbol, {
+            side: openPos.side,
+            qty: Number(openPos.quantity) || 0,
+            positionSide: String(openPos.side).toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
+        });
+        if (close.closed) {
+            await cancelBinanceProtectionIds(store, symbol, openPos.conditionsMet?.protectionIds).catch(() => {});
+        }
+        return close;
+    }
 
     const positions = await getBybitPositions(store);
-    const position  = positions.find((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
+    const sideKey = openPos ? (String(openPos.side).toUpperCase() === 'SHORT' ? 'Sell' : 'Buy') : '';
+    const position  = positions.find((p) => (
+        String(p.symbol).toUpperCase() === String(symbol).toUpperCase() && (!sideKey || p.side === sideKey)
+    ));
     if (!position) return { closed: false, price: await getLastPrice(symbol, store) };
 
     const side = position.side === 'Sell' ? 'Buy' : 'Sell';
-    const qty  = position.size;
+    // BOT-03: never close more than the quantity this bot itself recorded.
+    const recordedQty = openPos ? Number(openPos.quantity) || 0 : 0;
+    const qty  = recordedQty > 0 ? Math.min(position.size, recordedQty) : position.size;
     const params = {
         category: 'linear',
         symbol,
@@ -2960,8 +3345,9 @@ async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, a
     }
 
     try {
-        // Close the actual exchange position size, not a default 0.01 order.
-        const result = await closeExternalPosition(userId, symbol, store);
+        // BOT-03: close only this trade's recorded quantity/trade/leg, never a
+        // symbol-wide flatten that would take manual or other bots' positions too.
+        const result = await closeExternalPosition(userId, symbol, store, openPos);
         if (!result.closed) throw new Error('No matching exchange position found.');
 
         // Read the real fill so the recorded exit/PnL is not the last tick.
@@ -3139,6 +3525,11 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                         : (store.env === 'testnet' ? 'Bybit Demo' : 'Bybit Live');
             addLog(userId, 'info', `Execution account: ${executionLabel}`);
         }
+
+        // BOT-01/02: entries left `pending` by a timeout/crash are resolved against
+        // the venue by their client order id (adopt a fill, or mark failed) before
+        // scanning for new signals.
+        await reconcilePendingEntries(userId, store, bot.strategyId);
 
         // Check if any open BotTrades were closed on Bybit (TP/SL hit)
         await checkClosedTrades(userId, store, bot.strategyId, market);
@@ -3364,8 +3755,25 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                         if (signalCandleTime != null) {
                             const priorSignal = await findPriorSignalTrade(userId, bot.strategyId, sym, signalCandleTime);
                             if (priorSignal) {
-                                addLog(userId, 'info', `${sym} already signalled on this candle — waiting for a new closed candle before re-entry`);
-                                continue;
+                                let blocking = priorSignal.status !== 'failed';
+                                if (priorSignal.status === 'pending') {
+                                    // BOT-01/02: the earlier attempt's outcome is unresolved —
+                                    // ask the venue by client id. Filled → the record becomes
+                                    // open; proven absent → failed and a fresh attempt is allowed
+                                    // with the SAME deterministic client order id (no duplicate).
+                                    const resolved = await reconcilePendingEntryTrade(userId, priorSignal, store, {
+                                        actions, atr: branchInd.atr, signal: ind._pendingSignal,
+                                    });
+                                    if (resolved?.status === 'failed') blocking = false;
+                                    else if (resolved?.status === 'open') {
+                                        positionsOpen += 1;
+                                        foundSignals++;
+                                    }
+                                }
+                                if (blocking) {
+                                    addLog(userId, 'info', `${sym} already signalled on this candle — waiting for a new closed candle before re-entry`);
+                                    continue;
+                                }
                             }
                         }
 
@@ -3408,33 +3816,79 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                             foundSignals++;
                             positionsOpen += 1;
                         } else {
+                            // BOT-01: persist the intended entry BEFORE any exchange call.
+                            // If the record cannot be written the order is not sent (fail
+                            // closed). The deterministic client order id (BOT-02) lives on
+                            // the record so a timeout retry can find the original order.
+                            const clientOrderId = entryClientOrderId(bot.strategyId, sym, signalCandleTime, dir);
+                            let pendingTrade;
+                            try {
+                                pendingTrade = await BotTrade.create({
+                                    userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
+                                    entryPrice: branchInd.price, sl: null, tp: null, quantity: 0, units: 0,
+                                    assetClass: isForex ? 'forex' : 'crypto', leverage, status: 'pending',
+                                    conditionsMet: {
+                                        conditions: blockEvalStr,
+                                        depth: matchedBranch.depth,
+                                        timeframes: branchPath,
+                                        signalCandleTime,
+                                        timeExitBars,
+                                        clientOrderId,
+                                        pendingSince: new Date().toISOString(),
+                                        pendingAtr: Number(branchInd.atr) || 0,
+                                        protectionActions: actions,
+                                    },
+                                });
+                            } catch (e) {
+                                addLog(userId, 'error', `Could not record the ${sym} entry before placing it — order NOT sent: ${e.message}`);
+                                continue;
+                            }
+
                             // Daily drawdown is checked once at the start of the scan.
                             // Place order using the matched IF branch's timeframe
                             // (price/ATR may be from a 1m or 15m frame).
                             try {
                                 const {
-                                    orderId, tradeId, sl, tp, qty, entryPrice, leverage: filledLeverage, accountCurrency,
+                                    orderId, tradeId, sl, tp, qty, entryPrice, leverage: filledLeverage, accountCurrency, protectionIds,
                                 } = await placeOrder(
-                                    userId, sym, side, branchInd.price, branchInd.atr, actions, store, ind._pendingSignal
+                                    userId, sym, side, branchInd.price, branchInd.atr, actions, store, ind._pendingSignal,
+                                    { botTradeId: String(pendingTrade._id || pendingTrade.id || ''), clientOrderId },
                                 );
                                 await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
-                                await BotTrade.create({
-                                    userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
-                                    entryPrice: entryPrice || branchInd.price, sl, tp, quantity: qty,
-                                    units: isForex ? qty : 0,
-                                    assetClass: isForex ? 'forex' : 'crypto',
-                                    leverage: filledLeverage ?? leverage, status: 'open',
-                                    conditionsMet: {
-                                        conditions: blockEvalStr,
-                                        depth: matchedBranch.depth,
-                                        timeframes: branchPath,
-                                        entryOrderId: orderId || '',
-                                        tradeId: tradeId || '',
-                                        accountCurrency: accountCurrency || '',
-                                        signalCandleTime,
-                                        timeExitBars,
-                                    },
-                                });
+                                const entryConditions = {
+                                    ...(pendingTrade.conditionsMet || {}),
+                                    entryOrderId: orderId || '',
+                                    tradeId: tradeId || '',
+                                    accountCurrency: accountCurrency || '',
+                                    ...(protectionIds ? { protectionIds } : {}),
+                                };
+                                // Record the fill on the pending trade. If this write fails the
+                                // trip stays `pending` (never lost) and reconciliation adopts it
+                                // from the exchange fill by client order id.
+                                let markedOpen = false;
+                                let markError = '';
+                                for (let attempt = 0; attempt < 2 && !markedOpen; attempt++) {
+                                    try {
+                                        await BotTrade.updateOne(
+                                            { _id: pendingTrade._id, status: 'pending' },
+                                            {
+                                                $set: {
+                                                    status: 'open',
+                                                    entryPrice: entryPrice || branchInd.price,
+                                                    sl, tp,
+                                                    quantity: qty,
+                                                    units: isForex ? qty : 0,
+                                                    leverage: filledLeverage ?? leverage,
+                                                    conditionsMet: entryConditions,
+                                                },
+                                            },
+                                        );
+                                        markedOpen = true;
+                                    } catch (markErr) { markError = markErr.message; }
+                                }
+                                if (!markedOpen) {
+                                    addLog(userId, 'error', `${sym} entry filled but the trade record could not be updated (${markError}) — it stays pending and is reconciled from the exchange.`);
+                                }
                                 const sizeLabel = isForex ? `${qty} units` : `Qty: ${qty}`;
                                 const levLabel = isForex ? '' : ` | ${filledLeverage ?? leverage}×`;
                                 addLog(userId, 'trade', `${sym} matched ${ifBlock.type.toUpperCase()} depth ${matchedBranch.depth} (${blockEvalStr}) → ${dir} @ ${entryPrice || branchInd.price}${levLabel} | SL: ${sl ?? 'none'} | TP: ${tp ?? 'none'} | ${sizeLabel} | ${strategyExchange}`);
@@ -3470,6 +3924,15 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                             } catch (e) {
                                 addLog(userId, 'error', `Order failed ${sym}: ${e.message}`);
                                 emit(userId, 'strategy:order_failed', { symbol: sym, error: e.message });
+                                // BOT-02: a timeout / ambiguous failure may still have filled
+                                // on the exchange — ask by client order id before treating
+                                // the attempt as failed.
+                                try {
+                                    const reconciled = await reconcilePendingEntryTrade(userId, pendingTrade, store, {
+                                        actions, atr: branchInd.atr, signal: ind._pendingSignal,
+                                    });
+                                    if (reconciled?.status === 'open') { foundSignals++; positionsOpen += 1; }
+                                } catch (_) { /* stays pending for the next scan */ }
                             }
                         }
                     }
@@ -3863,7 +4326,7 @@ async function closeTradeManually(userId, tradeId, { markOnly = false } = {}) {
     let alreadyClosed = false;
 
     if (store) {
-        closeResult = await closeExternalPosition(userId, trade.symbol, store);
+        closeResult = await closeExternalPosition(userId, trade.symbol, store, trade);
         if (!closeResult.closed) {
             // The exchange TP/SL (or a manual exchange close) already closed
             // this position. Reconcile the record instead of failing, otherwise
@@ -4019,6 +4482,8 @@ module.exports = {
         getActualCloseResult, resolveCloseType,
         pickActiveStrategyPerUser, resumeActiveBots,
         placeOandaOrder, placeOrder, countClosedBarsSince,
+        entryClientOrderId, lookupEntryOrderByClientId, reconcilePendingEntryTrade, reconcilePendingEntries,
+        closeBinanceOwnQuantity, placeBinanceProtection, closeExternalPosition,
     },
 };
 

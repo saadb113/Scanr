@@ -584,6 +584,33 @@ async function findOrderFill(store, orderId, opts = {}) {
     return result.outcome === 'filled' ? result.fill : null;
 }
 
+// BOT-02: find the ORDER_FILL placed with a deterministic client order id.
+// Used to adopt a filled order after a timeout instead of placing a second one.
+// `since` bounds the scan (defaults to the start of the current year) so a
+// reconciliation lookup never walks years of transactions.
+async function findFillByClientOrderId(store, clientOrderId, { since = null, maxPages = 60 } = {}) {
+    const cid = String(clientOrderId || '');
+    if (!cid) return null;
+    const to = new Date();
+    const fromMs = since ? new Date(since).getTime() - 120000 : Date.UTC(new Date().getUTCFullYear(), 0, 1);
+    const from = new Date(Math.min(fromMs, to.getTime() - 60000));
+    const data = await request(store, 'GET', accountPath(store, '/transactions'), {
+        query: { from: iso(from.getTime()), to: iso(to.getTime()), type: 'ORDER_FILL', pageSize: 1000 },
+    });
+    let rows = Array.isArray(data.transactions) ? data.transactions : [];
+    const pages = Array.isArray(data.pages) ? data.pages : [];
+    let walked = 0;
+    for (const pageUrl of pages) {
+        if (walked >= maxPages) break;
+        walked += 1;
+        const page = await request(store, 'GET', '', { rawUrl: pageUrl });
+        if (Array.isArray(page.transactions)) rows = rows.concat(page.transactions);
+    }
+    return rows.find((t) => t && t.type === 'ORDER_FILL' && (
+        String(t.clientOrderID || t.clientExtensions?.id || '') === cid
+    )) || null;
+}
+
 // Find an order OANDA is still holding by its client extension id.
 async function findOpenOrderByClientId(store, clientOrderId) {
     const cid = String(clientOrderId || '').replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 128);
@@ -945,6 +972,7 @@ module.exports = {
     getOrder,
     findOrderOutcome,
     findOrderFill,
+    findFillByClientOrderId,
     findOpenOrderByClientId,
     cancelOrder,
     amendOrder,

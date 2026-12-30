@@ -148,9 +148,17 @@ test('Binance order placement uses market entry and Algo SL/TP', async () => {
         assert.ok(slCall, 'stop loss algo order missing');
         assert.ok(tpCall, 'take profit algo order missing');
         assert.equal(slCall.params.algoType, 'CONDITIONAL');
-        assert.equal(slCall.params.closePosition, 'true');
+        // BOT-03: protection is sized to the bot's own quantity and reduce-only —
+        // never closePosition:'true' (which would flatten unrelated positions).
+        assert.equal(slCall.params.closePosition, undefined);
+        assert.equal(slCall.params.quantity, '1');
+        assert.equal(slCall.params.reduceOnly, 'true');
         assert.equal(slCall.params.triggerPrice, '95.0');
         assert.equal(tpCall.params.triggerPrice, '110.0');
+        assert.equal(tpCall.params.quantity, '1');
+        assert.equal(tpCall.params.reduceOnly, 'true');
+        assert.equal(result.protectionIds.slAlgoId, '21');
+        assert.equal(result.protectionIds.tpAlgoId, '22');
     } finally {
         binance.signedRequest = originalSigned;
         binance.getExchangeFilters = originalFilters;

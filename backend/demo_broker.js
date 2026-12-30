@@ -619,12 +619,15 @@ async function openBotPosition(userId, opts = {}) {
             userId, orderId, symbol, assetClass, market, side, qty, entryPrice,
             leverage: marginInfo.leverage, margin: marginInfo.margin, marginRate: marginInfo.marginRate,
             quoteToAccountRate: marginInfo.quoteRate, sl: Number(opts.sl) || 0, tp: Number(opts.tp) || 0,
-            source: 'bot', strategyId: String(opts.strategyId || ''), botTradeId: String(opts.botTradeId || ''), openedAt: now,
+            source: 'bot', strategyId: String(opts.strategyId || ''), botTradeId: String(opts.botTradeId || ''),
+            // BOT-02: deterministic client order id so a retried entry is recognised.
+            clientOrderId: String(opts.clientOrderId || ''), openedAt: now,
         });
         return {
             orderId, tradeId: orderId, qty, entryPrice, sl: Number(opts.sl) || 0, tp: Number(opts.tp) || 0,
             leverage: marginInfo.leverage, accountCurrency: CURRENCY,
             quoteToAccountRate: marginInfo.quoteRate, leverageRatio: marginInfo.leverage,
+            clientOrderId: String(opts.clientOrderId || ''),
         };
     });
 }
@@ -645,11 +648,26 @@ async function closePosition(userId, body = {}) {
         const units = closeAll ? null : Math.abs(Number(rawUnits));
         if (!closeAll && !(units > 0)) throw new Error('Units must be ALL or a positive number.');
 
-        const allPositions = await DemoPosition.find({
+        // BOT-03: a bot close is scoped to its own position (botTradeId, or the
+        // recorded entry order id for legacy trades) so manual / other bots'
+        // positions on the same symbol and side are never closed with it.
+        const scope = {};
+        if (body.botTradeId) scope.botTradeId = String(body.botTradeId);
+        else if (body.orderId) scope.orderId = String(body.orderId);
+        let allPositions = await DemoPosition.find({
             userId,
             ...(body.symbol ? { symbol } : {}),
             side: sideFilter,
+            ...scope,
         }).sort({ openedAt: 1, _id: 1 });
+        if (!allPositions.length && body.botTradeId && body.orderId) {
+            allPositions = await DemoPosition.find({
+                userId,
+                ...(body.symbol ? { symbol } : {}),
+                side: sideFilter,
+                orderId: String(body.orderId),
+            }).sort({ openedAt: 1, _id: 1 });
+        }
         if (!allPositions.length) throw new Error(`No open demo position for ${body.symbol || symbol}.`);
 
         const mark = await getPrice(assetClass, symbol).catch(() => 0);
@@ -788,6 +806,14 @@ async function setBotTradeId(userId, orderId, botTradeId) {
     await DemoPosition.updateMany({ userId, orderId, source: 'bot' }, { $set: { botTradeId: String(botTradeId) } }).catch(() => {});
 }
 
+// BOT-02: look up a demo bot position by its deterministic client order id
+// (used to adopt an entry after an ambiguous failure instead of re-opening it).
+async function findBotPositionByClientId(userId, clientOrderId) {
+    const cid = String(clientOrderId || '');
+    if (!cid) return null;
+    return DemoPosition.findOne({ userId, clientOrderId: cid, source: 'bot' }).lean().catch(() => null);
+}
+
 let engineTimer = null;
 let engineBusy = false;
 async function processActiveAccounts() {
@@ -839,6 +865,7 @@ module.exports = {
     setProtection,
     getActualClose,
     setBotTradeId,
+    findBotPositionByClientId,
     processActiveAccounts,
     startEngine,
     _internal: { _priceCache, _processUnlocked, priceKey },

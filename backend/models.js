@@ -949,9 +949,12 @@ const DemoPositionSchema = new mongoose.Schema({
     source:              { type: String, default: 'terminal' }, // terminal | bot | limit
     strategyId:          { type: String, default: '' },
     botTradeId:          { type: String, default: '' },
+    // BOT-02: deterministic client order id of the bot entry that opened this position.
+    clientOrderId:       { type: String, default: '' },
     openedAt:            { type: Date, default: Date.now },
 }, { timestamps: true });
 DemoPositionSchema.index({ userId: 1, symbol: 1, openedAt: -1 });
+DemoPositionSchema.index({ userId: 1, clientOrderId: 1 });
 
 const DemoOrderSchema = new mongoose.Schema({
     userId:      { type: String, required: true, index: true },
