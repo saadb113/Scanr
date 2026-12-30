@@ -16,6 +16,17 @@ const oanda = require('./oanda');
 const forexData = require('./forexData');
 
 const FAPI = 'https://fapi.binance.com';
+const BINANCE_TF_MS = { '1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '2h': 7200000, '4h': 14400000, '6h': 21600000, '8h': 28800000, '12h': 43200000, '1d': 86400000, '3d': 259200000, '1w': 604800000, '1M': 2592000000 };
+const FETCH_TIMEOUT_MS = 10000;
+
+function assertBinanceTimeframe(timeframe) {
+    if (!BINANCE_TF_MS[timeframe]) {
+        const err = new Error(`Unsupported timeframe "${timeframe}". Use one of: ${Object.keys(BINANCE_TF_MS).join(', ')}.`);
+        err.status = 400;
+        throw err;
+    }
+    return BINANCE_TF_MS[timeframe];
+}
 
 function normalizeBinanceRows(rows) {
     return (Array.isArray(rows) ? rows : []).map((r) => ({
@@ -24,21 +35,29 @@ function normalizeBinanceRows(rows) {
 }
 
 class BinanceMarketDataProvider {
-    constructor() {
+    constructor({ fetchImpl = fetch, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
         this.venue = 'binance';
         this.assetClass = 'crypto';
+        this.fetchImpl = fetchImpl;
+        this.timeoutMs = timeoutMs;
+    }
+
+    // Every upstream call is time-bounded. [SCAN-25]
+    fetchJson(url) {
+        return this.fetchImpl(url, { signal: AbortSignal.timeout(this.timeoutMs) });
     }
 
     async getCandles(symbol, timeframe, { limit = 500, testnet = false } = {}) {
+        assertBinanceTimeframe(timeframe);
         const base = testnet ? 'https://demo-fapi.binance.com' : FAPI;
-        const r = await fetch(`${base}/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&limit=${Math.min(1500, Math.max(2, Number(limit) || 500))}`);
+        const r = await this.fetchJson(`${base}/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&limit=${Math.min(1500, Math.max(2, Number(limit) || 500))}`);
         if (!r.ok) throw new Error(`Binance candles ${symbol}/${timeframe}: HTTP ${r.status}`);
         return normalizeBinanceRows(await r.json());
     }
 
     async getTicker(symbol, { testnet = false } = {}) {
         const base = testnet ? 'https://demo-fapi.binance.com' : FAPI;
-        const r = await fetch(`${base}/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(symbol)}`);
+        const r = await this.fetchJson(`${base}/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(symbol)}`);
         if (!r.ok) throw new Error(`Binance ticker ${symbol}: HTTP ${r.status}`);
         const d = await r.json();
         const price = Number(d.lastPrice);
@@ -46,29 +65,38 @@ class BinanceMarketDataProvider {
     }
 
     async getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 20000 } = {}) {
+        const tfMs = assertBinanceTimeframe(timeframe); // reject before any upstream call [SCAN-25]
         const out = [];
         const seen = new Set();
         let cursor = Number(fromMs);
         const end = Number(toMs);
-        const tfMs = { '1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '2h': 7200000, '4h': 14400000, '1d': 86400000, '1w': 604800000 }[timeframe] || 300000;
         let guard = 0;
+        let exhausted = false;
         while (cursor < end && out.length < maxBars && guard < 80) {
             guard += 1;
-            const r = await fetch(`${FAPI}/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&startTime=${cursor}&endTime=${end}&limit=1500`);
+            const r = await this.fetchJson(`${FAPI}/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&startTime=${cursor}&endTime=${end}&limit=1500`);
             if (!r.ok) throw new Error(`Binance historical ${symbol}/${timeframe}: HTTP ${r.status}`);
             const rows = normalizeBinanceRows(await r.json());
-            if (!rows.length) break;
+            if (!rows.length) { exhausted = true; break; }
             for (const c of rows) {
                 if (c.time < fromMs || c.time > end || seen.has(c.time)) continue;
                 seen.add(c.time); out.push(c);
                 if (out.length >= maxBars) break;
             }
             const last = rows[rows.length - 1];
-            if (rows.length < 1500) break;
+            if (rows.length < 1500) { exhausted = true; break; }
             cursor = last.time + tfMs;
+            if (cursor >= end) exhausted = true;
         }
         out.sort((a, b) => a.time - b.time);
+        // Caps are explicit, never silent. [SCAN-25]
+        out.truncated = !exhausted && cursor < end;
         return out;
+    }
+
+    async getCandlesRangeMeta(symbol, timeframe, fromMs, toMs, opts = {}) {
+        const candles = await this.getCandlesRange(symbol, timeframe, fromMs, toMs, opts);
+        return { candles: [...candles], truncated: Boolean(candles.truncated), partial: false, failedChunks: 0 };
     }
 
     async getTradingSessions() { return null; }
@@ -115,6 +143,10 @@ class ForexMarketDataProvider {
         return forexData.getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars });
     }
 
+    async getCandlesRangeMeta(symbol, timeframe, fromMs, toMs, { maxBars = 20000 } = {}) {
+        return forexData.getCandlesRangeMeta(symbol, timeframe, fromMs, toMs, { maxBars });
+    }
+
     async getTradingSessions() { return null; }
 }
 
@@ -123,4 +155,4 @@ function getMarketDataProvider({ venue = 'binance' } = {}) {
     return new BinanceMarketDataProvider();
 }
 
-module.exports = { BinanceMarketDataProvider, ForexMarketDataProvider, OandaMarketDataProvider, getMarketDataProvider, normalizeBinanceRows };
+module.exports = { BinanceMarketDataProvider, ForexMarketDataProvider, OandaMarketDataProvider, getMarketDataProvider, normalizeBinanceRows, assertBinanceTimeframe, BINANCE_TF_MS };

@@ -58,6 +58,7 @@ const binanceApi     = require('./binance');
 const oandaRoutes    = require('./oanda_routes');
 const oanda          = require('./oanda');
 const forexData      = require('./forexData');
+const scannerPersistence = require('./utils/scannerPersistence');
 const instruments    = require('./instruments');
 const { getOandaStore } = require('./utils/oandaStore');
 const credentials    = require('./utils/credentials');
@@ -1090,8 +1091,18 @@ app.post('/api/settings', async (req, res) => {
         }
         if (typeof firstName === 'string') settingsBody.firstName = firstName.trim().slice(0, 60);
         if (typeof lastName === 'string') settingsBody.lastName = lastName.trim().slice(0, 60);
-        await upsert(Settings, settingsBody, req.appUserId);
-        res.json({ ok: true });
+        // Deep-merge nested objects so a partial update from one tab cannot
+        // clobber sibling fields; optional optimistic version check. [SCAN-18]
+        const current = await Settings.findOne({ userId: req.appUserId }).lean();
+        if (body.expectedUpdatedAt && current?.updatedAt
+            && new Date(body.expectedUpdatedAt).getTime() !== new Date(current.updatedAt).getTime()) {
+            return res.status(409).json({ ok: false, error: 'Settings changed elsewhere; reload before saving.' });
+        }
+        const merged = scannerPersistence.mergeSettings(current || {}, settingsBody);
+        const toSave = {};
+        for (const key of Object.keys(settingsBody)) toSave[key] = merged[key];
+        const saved = await upsert(Settings, toSave, req.appUserId);
+        res.json({ ok: true, updatedAt: saved?.updatedAt || null });
     } catch (e) { res.status(500).json({ error: 'Could not save settings' }); }
 });
 app.delete('/api/settings', async (req, res) => {
@@ -1110,19 +1121,12 @@ app.get('/api/watchlist', async (req, res) => {
 });
 app.post('/api/watchlist', async (req, res) => {
     try {
-        const raw = req.body?.symbols;
-        if (raw !== undefined && !Array.isArray(raw)) {
-            return res.status(400).json({ ok: false, error: 'symbols must be an array' });
-        }
-        // Watchlist entries are market symbols only (BTCUSDT, EUR_USD, XAU_USD…):
-        // drop non-strings, trim/uppercase, de-duplicate and cap the list.
-        const symbols = [...new Set((raw || [])
-            .filter((s) => typeof s === 'string')
-            .map((s) => s.trim().toUpperCase())
-            .filter((s) => /^[A-Z0-9_]{2,24}$/.test(s)))]
-            .slice(0, 200);
-        await upsert(Watchlist, { symbols }, req.appUserId);
-        res.json({ ok: true, symbols });
+        // Missing symbols is a 400, never an implicit wipe; over-cap is a
+        // 400, never silent truncation. [SCAN-18]
+        const check = scannerPersistence.validateWatchlist(req.body);
+        if (!check.ok) return res.status(400).json({ ok: false, error: check.error });
+        await upsert(Watchlist, { symbols: check.symbols }, req.appUserId);
+        res.json({ ok: true, symbols: check.symbols });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1172,8 +1176,10 @@ app.get('/api/drawings', async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 function isSafeObjectKey(value) {
+    // No dots: keys become Mongo dot-path segments for atomic per-symbol
+    // updates, so a dot would nest instead of naming one symbol. [SCAN-18]
     return typeof value === 'string'
-        && /^[A-Za-z0-9._-]{1,24}$/.test(value)
+        && /^[A-Za-z0-9_-]{1,24}$/.test(value)
         && !(value in Object.prototype)
         && value !== '__proto__';
 }
@@ -1181,19 +1187,15 @@ app.post('/api/drawings/:sym/:tf', async (req, res) => {
     try {
         const { sym, tf } = req.params;
         if (!isSafeObjectKey(sym) || !isSafeObjectKey(tf)) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
-        const objs = req.body?.objs || [];
-        const doc  = await Drawings.findOne({ userId: req.appUserId });
-        const drawings = (doc && doc.drawings) ? { ...doc.drawings } : {};
-        if (objs.length > 0) {
-            if (!drawings[sym]) drawings[sym] = {};
-            drawings[sym][tf] = objs;
-        } else {
-            if (drawings[sym]) {
-                delete drawings[sym][tf];
-                if (Object.keys(drawings[sym]).length === 0) delete drawings[sym];
-            }
-        }
-        await upsert(Drawings, { drawings }, req.appUserId);
+        const check = scannerPersistence.validateDrawings(req.body?.objs);
+        if (!check.ok) return res.status(400).json({ ok: false, error: check.error });
+        // Atomic per-symbol/timeframe update: concurrent saves for other
+        // symbols cannot overwrite this one (no whole-doc read-modify-write).
+        const pathKey = `drawings.${sym}.${tf}`;
+        const update = check.objs.length
+            ? { $set: { [pathKey]: check.objs }, $setOnInsert: { userId: req.appUserId } }
+            : { $unset: { [pathKey]: '' }, $setOnInsert: { userId: req.appUserId } };
+        await Drawings.findOneAndUpdate({ userId: req.appUserId }, update, { upsert: true, setDefaultsOnInsert: true });
         res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1201,15 +1203,10 @@ app.delete('/api/drawings/:sym/:tf', async (req, res) => {
     try {
         const { sym, tf } = req.params;
         if (!isSafeObjectKey(sym) || !isSafeObjectKey(tf)) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
-        const doc = await Drawings.findOne({ userId: req.appUserId });
-        if (doc && doc.drawings) {
-            const drawings = { ...doc.drawings };
-            if (drawings[sym]) {
-                delete drawings[sym][tf];
-                if (Object.keys(drawings[sym]).length === 0) delete drawings[sym];
-            }
-            await upsert(Drawings, { drawings }, req.appUserId);
-        }
+        await Drawings.findOneAndUpdate(
+            { userId: req.appUserId },
+            { $unset: { [`drawings.${sym}.${tf}`]: '' } },
+        );
         res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1217,12 +1214,10 @@ app.delete('/api/drawings/:sym', async (req, res) => {
     try {
         const { sym } = req.params;
         if (!isSafeObjectKey(sym)) return res.status(400).json({ error: 'Invalid symbol' });
-        const doc = await Drawings.findOne({ userId: req.appUserId });
-        if (doc && doc.drawings) {
-            const drawings = { ...doc.drawings };
-            delete drawings[sym];
-            await upsert(Drawings, { drawings }, req.appUserId);
-        }
+        await Drawings.findOneAndUpdate(
+            { userId: req.appUserId },
+            { $unset: { [`drawings.${sym}`]: '' } },
+        );
         res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });

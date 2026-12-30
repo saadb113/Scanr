@@ -63,7 +63,7 @@ function calcRSI(closes, period = 14) {
         avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
         avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
     }
-    if (avgL === 0) return 100;
+    if (avgL === 0) return avgG === 0 ? 50 : 100; // flat market is neutral [SCAN-14]
     return 100 - 100 / (1 + avgG / avgL);
 }
 
@@ -174,13 +174,13 @@ function calcRSISeries(closes, period = 14) {
     }
 
     let avgG = gains / period, avgL = losses / period;
-    out[period] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+    out[period] = avgL === 0 ? (avgG === 0 ? 50 : 100) : 100 - 100 / (1 + avgG / avgL);
 
     for (let i = period + 1; i < closes.length; i++) {
         const d = closes[i] - closes[i - 1];
         avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
         avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
-        out[i] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+        out[i] = avgL === 0 ? (avgG === 0 ? 50 : 100) : 100 - 100 / (1 + avgG / avgL);
     }
 
     return out;

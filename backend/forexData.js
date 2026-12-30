@@ -7,7 +7,8 @@
 //
 // Output shapes match the rest of the app:
 //   candles: [{ time (ms), open, high, low, close, volume }], oldest first
-//   tickers: [{ symbol, instrument, price, bid, ask, spreadPips, changePct, ... }]
+//   tickers: [{ symbol, instrument, price, bid, ask, spreadPips, sessionChangePct, ... }]
+// sessionChangePct is vs previous close (NOT rolling 24h); spread is estimated. [SCAN-03, SCAN-16]
 
 const instruments = require('./instruments');
 
@@ -69,9 +70,27 @@ function rawTimeframeInfo(outputTf) {
     return { rawTf, step: TF_MS[rawTf] };
 }
 
-// Week buckets start Monday 00:00 UTC; all other buckets are epoch-aligned.
+// Week buckets start Monday 00:00 UTC. 2h/4h/1d buckets anchor to the
+// New York 17:00 session boundary (OANDA convention), DST-aware via Intl;
+// other buckets are epoch-aligned. [SCAN-16]
+function nyUtcOffsetMs(timeMs) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/New_York', hourCycle: 'h23',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+    }).formatToParts(new Date(timeMs));
+    const v = Object.fromEntries(parts.map((x) => [x.type, Number(x.value)]));
+    const asUtc = Date.UTC(v.year, v.month - 1, v.day, v.hour % 24, v.minute, v.second);
+    return asUtc - Math.floor(timeMs / 1000) * 1000;
+}
 function bucketStart(timeMs, stepMs, tf) {
     if (tf === '1w') return Math.floor((timeMs - 4 * DAY_MS) / stepMs) * stepMs + 4 * DAY_MS;
+    if (tf === '2h' || tf === '4h' || tf === '1d') {
+        const offset = nyUtcOffsetMs(timeMs);
+        const local = timeMs + offset;
+        const anchor = 17 * 3600000;
+        return Math.floor((local - anchor) / stepMs) * stepMs + anchor - offset;
+    }
     return Math.floor(timeMs / stepMs) * stepMs;
 }
 
@@ -118,11 +137,11 @@ function rawBarsFromChart(result, outputTf) {
     return out;
 }
 
-function aggregateCandles(bars, tfMs) {
+function aggregateCandles(bars, tfMs, tf = '') {
     const out = [];
     let cur = null;
     for (const b of bars) {
-        const bucket = Math.floor(b.time / tfMs) * tfMs;
+        const bucket = bucketStart(b.time, tfMs, tf);
         if (!cur || cur.time !== bucket) {
             if (cur) out.push(cur);
             cur = { time: bucket, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume || 0 };
@@ -138,7 +157,11 @@ function aggregateCandles(bars, tfMs) {
 }
 
 function compactBars(bars) {
-    return bars.map(({ time, open, high, low, close, volume }) => ({ time, open, high, low, close, volume }));
+    return bars.map((b) => {
+        const out = { time: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume };
+        if (b.synthetic) { out.synthetic = true; out.stale = Boolean(b.stale); out.marketClosed = Boolean(b.marketClosed); }
+        return out;
+    });
 }
 
 // -- HTTP with host fallback + small in-memory caches ----------------------
@@ -228,8 +251,9 @@ async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 2000
     if (spec.lookbackDays) start = Math.max(start, now - spec.lookbackDays * DAY_MS);
     if (end <= start) return [];
 
-    const spanBucket = Math.floor(step);
-    const cacheKey = `${ticker}|${tf}|${Math.floor(start / spanBucket)}|${Math.floor(end / spanBucket)}|${Number(maxBars) || 0}`;
+    // Exact range in the key: bucketed keys shared results across different
+    // exact ranges. [SCAN-16]
+    const cacheKey = `${ticker}|${tf}|${start}|${end}|${Number(maxBars) || 0}`;
     const hit = rangeCache.get(cacheKey);
     if (hit && Date.now() - hit.at < hit.ttl) return hit.value;
     if (inflight.has(cacheKey)) return inflight.get(cacheKey);
@@ -242,6 +266,7 @@ async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 2000
         let cursor = start;
         let guard = 0;
         let lastError = null;
+        let failedChunks = 0;
         while (cursor < end && guard < 80) {
             guard += 1;
             const chunkEnd = Math.min(end, cursor + chunkMs);
@@ -252,28 +277,52 @@ async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 2000
                 const result = await fetchChartCached(ticker, spec.interval, { period1: p1, period2: p2 });
                 for (const b of rawBarsFromChart(result, tf)) rawByTime.set(b.time, b);
             } catch (e) {
+                // A failed chunk (including the first) must not abort later
+                // chunks; the result is labelled partial instead. [SCAN-16]
                 lastError = e;
-                if (!rawByTime.size) break; // try later chunks; fail fully if nothing loaded
+                failedChunks += 1;
             }
             cursor = chunkEnd;
         }
         if (!rawByTime.size && lastError) throw lastError;
         let bars = [...rawByTime.values()].sort((a, b) => a.time - b.time);
-        if (spec.aggregate > 1) bars = aggregateCandles(bars, step);
+        if (spec.aggregate > 1) bars = aggregateCandles(bars, step, tf);
         const bucketFloor = bucketStart(start, step, tf);
         let out = bars.filter((c) => c.time + step > Math.max(start, bucketFloor) && c.time <= end);
-        if (out.length > maxBars) out = out.slice(0, Math.max(1, Number(maxBars) || out.length));
-        return compactBars(out);
+        let truncated = false;
+        if (out.length > maxBars) {
+            // Keep the NEWEST bars and say so; dropping newest silently
+            // presented old data as the requested range. [SCAN-16]
+            out = out.slice(-Math.max(1, Number(maxBars) || out.length));
+            truncated = true;
+        }
+        const candles = compactBars(out);
+        candles.truncated = truncated;
+        candles.partial = failedChunks > 0;
+        if (failedChunks > 0) candles.failedChunks = failedChunks;
+        return candles;
     })();
 
     inflight.set(cacheKey, p);
     try {
         const value = await p;
-        putCache(rangeCache, cacheKey, { at: Date.now(), ttl, value });
+        // Never cache a partial result as if complete. [SCAN-16]
+        if (!value.partial) putCache(rangeCache, cacheKey, { at: Date.now(), ttl, value });
         return value;
     } finally {
         inflight.delete(cacheKey);
     }
+}
+
+// Same range with explicit completeness metadata for API responses.
+async function getCandlesRangeMeta(symbol, timeframe, fromMs, toMs, opts = {}) {
+    const candles = await getCandlesRange(symbol, timeframe, fromMs, toMs, opts);
+    return {
+        candles: [...candles],
+        truncated: Boolean(candles.truncated),
+        partial: Boolean(candles.partial),
+        failedChunks: candles.failedChunks || 0,
+    };
 }
 
 // Latest series in Binance/OANDA-compatible shape: the last candle is always
@@ -298,9 +347,19 @@ async function getCandles(symbol, timeframe, { limit = 500 } = {}) {
     const out = rows.slice(-want);
     if (out.length) {
         const last = out[out.length - 1];
-        const curBucket = bucketStart(Date.now(), step, tf);
+        const nowMs = Date.now();
+        const curBucket = bucketStart(nowMs, step, tf);
         if (bucketStart(last.time, step, tf) < curBucket) {
-            out.push({ time: last.time + step, open: last.close, high: last.close, low: last.close, close: last.close, volume: 0 });
+            // Synthetic in-progress bar at the CURRENT bucket, explicitly
+            // flagged when the feed/market is stale or closed (e.g. weekend)
+            // instead of a Saturday bar masquerading as live. [SCAN-16]
+            const inst = await instruments.getInstrument(symbol).catch(() => null);
+            const marketClosed = inst ? !instruments.isMarketOpen(inst, new Date(nowMs)) : false;
+            const stale = marketClosed || (nowMs - last.time > 2 * step);
+            out.push({
+                time: curBucket, open: last.close, high: last.close, low: last.close,
+                close: last.close, volume: 0, synthetic: true, stale, marketClosed,
+            });
             if (out.length > want) out.shift();
         }
     }
@@ -320,7 +379,8 @@ async function mapSparkRow(symbol, resp) {
     }
     if (!(price > 0)) return null;
     const prev = Number(meta.chartPreviousClose ?? meta.previousClose);
-    const changePct = prev > 0 ? ((price - prev) / prev) * 100 : null;
+    // Vs previous close = session change, not rolling 24h. [SCAN-03]
+    const sessionChangePct = prev > 0 ? ((price - prev) / prev) * 100 : null;
     const inst = await instruments.getInstrument(symbol);
     const pipSize = Number(inst?.pipSize) > 0 ? Number(inst.pipSize) : 0.0001;
     // Yahoo has no bid/ask; derive an indicative quote from the reference
@@ -341,8 +401,8 @@ async function mapSparkRow(symbol, resp) {
         time,
         timestamp: time,
         previousClose: prev > 0 ? prev : null,
-        changePct,
-        change24h: changePct,
+        sessionChangePct,
+        changeBasis: 'session',
         currency: meta.currency || inst?.quote || 'USD',
         source: 'yahoo',
     };
@@ -374,7 +434,7 @@ async function fetchTickersChunk(symbols) {
             if (!resp) resp = await fetchChartCached(ticker, '5m', { range: '1d' });
             const row = await mapSparkRow(symbol, resp);
             if (row) {
-                tickerCache.set(symbol, { at: Date.now(), value: row });
+                putCache(tickerCache, symbol, { at: Date.now(), value: row }); // bounded [SCAN-16]
                 out.push(row);
             }
         } catch (_) { /* skip this symbol; others still load */ }
@@ -399,6 +459,14 @@ async function getTickers(symbolList) {
         const chunk = missing.slice(i, i + 20);
         const rows = await fetchTickersChunk(chunk).catch(() => []);
         for (const r of rows) found.set(r.symbol, r);
+    }
+    // Stale-on-error: serve the last known quote flagged stale rather than
+    // making the symbol silently disappear. [SCAN-16]
+    for (const s of symbols) {
+        if (!found.has(s)) {
+            const hit = tickerCache.get(s);
+            if (hit) found.set(s, { ...hit.value, stale: true, staleAgeMs: now - hit.at });
+        }
     }
     return symbols.map((s) => found.get(s)).filter(Boolean);
 }
@@ -446,10 +514,11 @@ module.exports = {
     sourceLabel,
     getCandles,
     getCandlesRange,
+    getCandlesRangeMeta,
     getTickers,
     getTicker,
     getQuoteToAccountRate,
     lookbackDays,
     clearCache,
-    _internal: { TF_MS, TF_SPEC, rawBarsFromChart, aggregateCandles, bucketStart, isAligned },
+    _internal: { TF_MS, TF_SPEC, rawBarsFromChart, aggregateCandles, bucketStart, isAligned, nyUtcOffsetMs, mapSparkRow, tickerCache, rangeCache },
 };
