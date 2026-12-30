@@ -96,7 +96,7 @@ function exchangeFromAccount(account, fallback = 'binance') {
 // GET /api/strategy — all strategies for user
 router.get('/', async (req, res) => {
     try {
-        const list = await Strategy.find({ userId: req.session.userId }).sort({ updatedAt: -1 }).lean();
+        const list = await Strategy.find({ userId: req.session.userId, archived: { $ne: true } }).sort({ updatedAt: -1 }).lean();
         res.json({ ok: true, strategies: list });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
@@ -106,7 +106,7 @@ router.get('/', async (req, res) => {
 router.get('/performance', async (req, res) => {
     try {
         const userId = req.session.userId;
-        const strategies = await Strategy.find({ userId })
+        const strategies = await Strategy.find({ userId, archived: { $ne: true } })
             .select('_id name coins timeframe isActive updatedAt')
             .sort({ updatedAt: -1 })
             .lean();
@@ -189,7 +189,7 @@ router.get('/bot/logs', async (req, res) => {
         else if (assetClass === 'crypto' || assetClass === 'forex') {
             // Bot activity belongs to the mode of the strategy that produced it,
             // so the Bots page for one market mode never shows the other's logs.
-            const ids = await Strategy.find({ userId: req.session.userId, assetClass }).distinct('_id');
+            const ids = await Strategy.find({ userId: req.session.userId, assetClass, archived: { $ne: true } }).distinct('_id');
             filter.strategyId = { $in: ids.map(String) };
         }
         if (levels) {
@@ -224,7 +224,7 @@ router.delete('/bot/logs', async (req, res) => {
         const filter = { userId: req.session.userId };
         if (strategyId) filter.strategyId = strategyId;
         else if (assetClass === 'crypto' || assetClass === 'forex') {
-            const ids = await Strategy.find({ userId: req.session.userId, assetClass }).distinct('_id');
+            const ids = await Strategy.find({ userId: req.session.userId, assetClass, archived: { $ne: true } }).distinct('_id');
             filter.strategyId = { $in: ids.map(String) };
         }
 
@@ -391,7 +391,7 @@ router.post('/', async (req, res) => {
 router.post('/close-trade/:tradeId', async (req, res) => {
     try {
         if (!isObjectId(req.params.tradeId)) return res.status(404).json({ ok: false, error: 'Trade not found' });
-        const updated = await bot.closeTradeManually(req.session.userId, req.params.tradeId);
+        const updated = await bot.closeTradeManually(req.session.userId, req.params.tradeId, { markOnly: req.body?.markOnly === true });
         res.json({ ok: true, trade: updated, alreadyClosed: Boolean(updated?.conditionsMet?.alreadyClosed) });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
@@ -408,7 +408,7 @@ router.put('/:id', async (req, res) => {
             'maxConcurrentPositions', 'tradingHoursFrom', 'tradingHoursTo', 'exchange',
             'exchangeAccount',
         ];
-        const existing = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
+        const existing = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId, archived: { $ne: true } }).lean();
         if (!existing) return res.status(404).json({ ok: false, error: 'Not found' });
         const assetClass = existing.assetClass === 'forex' || existing.venue === 'oanda' || existing.exchange === 'oanda' ? 'forex' : 'crypto';
         const update = {};
@@ -470,13 +470,15 @@ router.delete('/:id', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
     try {
         const userId = req.session.userId;
-        const s = await Strategy.findOne({ _id: req.params.id, userId });
-        if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
+        const s = await Strategy.findOne({ _id: req.params.id, userId }).lean();
+        if (!s || s.archived) return res.status(404).json({ ok: false, error: 'Not found' });
         if (s.isActive) return res.status(400).json({ ok: false, error: 'Stop the bot first before deleting this strategy' });
-        await Strategy.deleteOne({ _id: s._id });
-        await BotTrade.deleteMany({ userId, strategyId: String(s._id) });
-        await BotLog.deleteMany({ userId, strategyId: String(s._id) });
-        res.json({ ok: true });
+        // BOT-14: never orphan an open position or erase trade history. Blocked while
+        // any BotTrade is still open; otherwise archive the strategy and keep trades/logs.
+        const openTrade = await BotTrade.exists({ userId, strategyId: String(s._id), status: 'open' });
+        if (openTrade) return res.status(409).json({ ok: false, error: 'This strategy still has an open position. Close it before removing the strategy.' });
+        await Strategy.updateOne({ _id: s._id }, { $set: { archived: true, archivedAt: new Date(), isActive: false, isPaused: false } });
+        res.json({ ok: true, archived: true });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -501,15 +503,20 @@ router.post('/:id/activate', async (req, res) => {
         const result = await bot.startBot(req.session.userId, req.params.id, {
             resetDrawdown: !s.isActive,
         });
+        // BOT-12: concurrent start is an explicit 409 conflict, never a silent ok.
+        if (result && result.ok === false) return res.status(result.code || 409).json(result);
         res.json(result);
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
 // POST /api/strategy/:id/stop — stop bot
 router.post('/:id/stop', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
     try {
-        const result = await bot.stopBot(req.session.userId);
-        res.json(result);
+        const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
+        if (!s || s.archived) return res.status(404).json({ ok: false, error: 'Not found' });
+        const result = await bot.stopBot(req.session.userId, req.params.id);
+        res.status(result?.conflict ? 409 : (result?.ok === false ? 400 : 200)).json(result);
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -519,8 +526,8 @@ router.post('/:id/pause', async (req, res) => {
     try {
         const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
-        const result = await bot.pauseBot(req.session.userId);
-        res.status(result.ok === false ? 400 : 200).json(result);
+        const result = await bot.pauseBot(req.session.userId, req.params.id);
+        res.status(result?.conflict ? 409 : (result.ok === false ? 400 : 200)).json(result);
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -530,8 +537,8 @@ router.post('/:id/resume', async (req, res) => {
     try {
         const s = await Strategy.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
-        const result = await bot.resumeBot(req.session.userId);
-        res.status(result.ok === false ? 400 : 200).json(result);
+        const result = await bot.resumeBot(req.session.userId, req.params.id);
+        res.status(result?.conflict ? 409 : (result.ok === false ? 400 : 200)).json(result);
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 

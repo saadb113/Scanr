@@ -13,6 +13,7 @@ const forexData                         = require('./forexData');
 const instruments                       = require('./instruments');
 const forexMath                         = require('./utils/forexMath');
 const { getOandaStore }                 = require('./utils/oandaStore');
+const strategyGuard                     = require('./utils/strategyGuard');
 const credentials                       = require('./utils/credentials');
 const demoBroker                        = require('./demo_broker');
 const { sendStrategyBotAlert }            = require('./discordNotifier');
@@ -3420,11 +3421,18 @@ async function pollCandle(userId) {
     }
 }
 
-const starting = new Set(); // guard against concurrent startBot calls
+// BOT-12: userId -> strategyId currently starting. A concurrent start returns an
+// explicit conflict (never a fake ok:true for a strategy that did not start).
+const starting = new Map();
 
 async function startBot(userId, strategyId, { resetDrawdown = false } = {}) {
-    if (starting.has(userId)) return { ok: true };
-    starting.add(userId);
+    if (starting.has(userId)) {
+        return {
+            ok: false, inProgress: true, code: 409, startingStrategyId: starting.get(userId) || null,
+            error: 'Another strategy is already starting for this account. Wait for it to finish and check the bot status.',
+        };
+    }
+    starting.set(userId, String(strategyId));
     try {
         const previous = await Strategy.findById(strategyId).lean();
         await stopBot(userId);
@@ -3478,14 +3486,23 @@ async function startBot(userId, strategyId, { resetDrawdown = false } = {}) {
     }
 }
 
-async function stopBot(userId) {
+async function stopBot(userId, strategyId = null) {
+    const currentBot = bots.get(userId);
+    // BOT-11: an explicit target must match the bot that is actually running.
+    if (strategyId) {
+        const guard = strategyGuard.guardRunningStrategy(currentBot, strategyId);
+        if (!guard.ok && guard.conflict) return guard;
+    }
     clearBotTimer(userId); // always clear the singleton timer first
     const bot = bots.get(userId);
     if (bot) {
         clearInterval(bot.timerId); // belt-and-suspenders: clear bot ref too
         bots.delete(userId);
+        // Only deactivate the strategy that was actually running.
+        await Strategy.updateOne({ _id: bot.strategyId }, { isActive: false, isPaused: false });
+    } else {
+        await Strategy.updateMany({ userId }, { isActive: false, isPaused: false });
     }
-    await Strategy.updateMany({ userId }, { isActive: false, isPaused: false });
     addLog(userId, 'info', 'Bot stopped');
     return { ok: true };
 }
@@ -3493,9 +3510,13 @@ async function stopBot(userId) {
 // Pause holds new scans without closing the deployment: the bot stays active
 // and open positions keep their exchange-side SL/TP. Resume restores the timer
 // and keeps the existing max-drawdown budget.
-async function pauseBot(userId) {
+async function pauseBot(userId, strategyId = null) {
     const bot = bots.get(userId);
     if (!bot || bot.status === 'stopped') return { ok: false, error: 'No bot is running' };
+    if (strategyId) {
+        const guard = strategyGuard.guardRunningStrategy(bot, strategyId);
+        if (!guard.ok) return guard;
+    }
     if (bot.paused) return { ok: true, paused: true };
     clearBotTimer(userId);
     if (bot.timerId) { try { clearInterval(bot.timerId); } catch { /* ignore */ } bot.timerId = null; }
@@ -3506,9 +3527,13 @@ async function pauseBot(userId) {
     return { ok: true, paused: true };
 }
 
-async function resumeBot(userId) {
+async function resumeBot(userId, strategyId = null) {
     const bot = bots.get(userId);
     if (!bot) return { ok: false, error: 'No paused bot found' };
+    if (strategyId) {
+        const guard = strategyGuard.guardRunningStrategy(bot, strategyId);
+        if (!guard.ok) return guard;
+    }
     if (!bot.paused) return { ok: true, paused: false };
     const strategy = await Strategy.findById(bot.strategyId).lean();
     if (!strategy || !strategy.isActive) return { ok: false, error: 'This strategy is no longer active' };
@@ -3556,7 +3581,7 @@ function notifyManualClose(userId, symbol) {
     if (bot && bot.status === 'idle') pollCandle(userId);
 }
 
-async function closeTradeManually(userId, tradeId) {
+async function closeTradeManually(userId, tradeId, { markOnly = false } = {}) {
     const trade = await BotTrade.findOne({ _id: tradeId, userId }).lean();
     if (!trade)              throw new Error('Trade not found');
     if (trade.status !== 'open') throw new Error('Trade already closed');
@@ -3566,6 +3591,27 @@ async function closeTradeManually(userId, tradeId) {
         || strategyDoc?.venue === 'oanda' || strategyDoc?.exchange === 'oanda';
     const exchange = isOandaTrade ? 'oanda' : (trade.exchange === 'bybit' ? 'bybit' : (strategyDoc?.exchange === 'bybit' ? 'bybit' : 'binance'));
     const store = await getExecutionStore(userId, exchange, strategyDoc?.exchangeAccount);
+
+    // BOT-16: explicit "mark closed in Scanr only" — clearly labelled, never presented as
+    // a verified exchange close.
+    if (markOnly) {
+        const conditionsMet = {
+            ...(trade.conditionsMet || {}),
+            closeSource: 'marked_only', markedClosedOnly: true,
+            warning: 'Marked closed in Scanr only — the position may still be open on the exchange.',
+        };
+        const updated = await BotTrade.findByIdAndUpdate(
+            trade._id,
+            { status: 'closed', exitPrice: trade.entryPrice, closedAt: new Date(), pnl: 0, conditionsMet },
+            { new: true },
+        ).lean();
+        addLog(userId, 'warn', `${trade.symbol} marked closed in Scanr only — verify the position on the exchange.`);
+        return updated;
+    }
+    // BOT-16: fail closed when there is no execution store; never invent an exit fill.
+    if (!store) {
+        throw new Error('Execution account is not connected, so the position cannot be closed on the exchange. Reconnect the account, or use "Mark closed in Scanr only" if you already closed it on the exchange.');
+    }
 
     let exitPrice = trade.entryPrice;
     let closeResult = null;

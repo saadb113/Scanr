@@ -220,6 +220,9 @@ const StrategySchema = new mongoose.Schema({
     pineScript:      { type: String, default: '' },
     isActive:        { type: Boolean, default: false },
     isPaused:        { type: Boolean, default: false },
+    // BOT-14: deleted strategies are archived (history/trades retained for audit).
+    archived:        { type: Boolean, default: false },
+    archivedAt:      { type: Date, default: null },
     coins:           { type: [String], default: [] },
     timeframe:       { type: String, default: '5m' },
     // Up to two additional signal timeframes (primary + extras = max 3).
