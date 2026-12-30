@@ -3671,7 +3671,7 @@ async function closeTradeManually(userId, tradeId) {
 // precomputation and custom-indicator support as strategy bots. Conditions are
 // AND-combined; the caller (dcaBot) handles false -> true edge detection.
 async function evaluateIndicatorConditions({
-    userId, symbol, timeframe = '15m', conditions = [], market = null, candlesFetcherOverride = null,
+    userId, symbol, timeframe = '15m', conditions = [], market = null, candlesFetcherOverride = null, tradeDir = 'bullish',
 } = {}) {
     const blocks = (Array.isArray(conditions) ? conditions : [])
         .filter((cond) => cond && typeof cond === 'object' && typeof cond.type === 'string' && cond.type);
@@ -3689,7 +3689,9 @@ async function evaluateIndicatorConditions({
     const ind = byTimeframe[timeframe] || Object.values(byTimeframe)[0];
     if (!ind) throw new Error('No indicator data returned for the entry timeframes.');
     ind.byTimeframe = byTimeframe;
-    ind.tradeDir = 'bullish';
+    // DCA-11/BOT-50: direction-sensitive blocks (TREND_ALIGN, trend/bias filters) must
+    // evaluate for the bot's own direction — a short bot is bearish, not always bullish.
+    ind.tradeDir = String(tradeDir || '').trim().toLowerCase() === 'bearish' ? 'bearish' : 'bullish';
     ind.externalSignals = [];
     ind._logMsgs = [];
     ind._pendingSignal = null;

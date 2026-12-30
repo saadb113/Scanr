@@ -504,13 +504,16 @@ async function evaluateEntryTrigger(bot, nowMs = Date.now()) {
     }
 
     try {
+        // DCA-11/BOT-50: evaluate direction-sensitive triggers for THIS bot's direction.
+        const tradeDir = bot.direction === 'short' ? 'bearish' : 'bullish';
         const result = triggerEvaluatorOverride
-            ? await triggerEvaluatorOverride(bot, { timeframe, conditions, nowMs, candleOpenTs })
+            ? await triggerEvaluatorOverride(bot, { timeframe, conditions, nowMs, candleOpenTs, tradeDir })
             : await strategyBot.evaluateIndicatorConditions({
                 userId: bot.userId,
                 symbol: bot.symbol,
                 timeframe,
                 conditions,
+                tradeDir,
                 market: { exchange: bot.venue === 'oanda' ? 'oanda' : 'binance', venue: bot.venue || 'binance' },
                 candlesFetcherOverride: triggerCandlesFetcherOverride,
             });
@@ -888,6 +891,16 @@ async function startBotUnlocked(userId, botId) {
     const bot = await DcaBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('DCA bot not found.');
     if (bot.status === 'running' || bot.status === 'paused') throw new Error('This DCA bot is already active. Stop it before starting a new run.');
+    // DCA-11: re-validate the stored entry trigger at start/deploy too, so a bot saved
+    // before validation existed (e.g. a TradingView-signal block that could never fire)
+    // is rejected with a clear message instead of running forever without triggering.
+    if (bot.entryTrigger === 'indicator') {
+        try {
+            triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: bot.entryTrigger, entryTimeframe: bot.entryTimeframe, entryConditions: bot.entryConditions });
+        } catch (e) {
+            throw new Error(`Entry trigger cannot be used at start: ${e.message}`);
+        }
+    }
     await assertNoConflict(userId, bot.symbol, bot.venue, bot.exchangeAccount, bot._id);
     const broker = await resolveBroker(bot);
     const filters = await broker.getFilters(bot.symbol);
@@ -916,7 +929,8 @@ async function startBotUnlocked(userId, botId) {
         }
     }
     const now = new Date();
-    const patch = { status: 'running', startedAt: bot.startedAt || now, stoppedAt: null, lastError: '', nextDealAt: null, triggerState: null };
+    // DCA-10/11: a fresh run starts with a clean edge detector and no signal queued by a previous run.
+    const patch = { status: 'running', startedAt: bot.startedAt || now, stoppedAt: null, lastError: '', nextDealAt: null, triggerState: null, pendingSignal: null };
     await DcaBot.updateOne({ _id: bot._id }, { $set: patch });
     Object.assign(bot, patch);
     await addLog(bot, 'info', `DCA bot started on ${bot.symbol} (${bot.direction}) — base ${bot.baseOrderSize} ${unit}, ${bot.maxSafetyOrders} safety orders, TP ${bot.takeProfitPct}%${Number(bot.stopLossPct) > 0 ? `, SL ${bot.stopLossPct}%` : ''}.`);

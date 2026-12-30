@@ -14,7 +14,18 @@ const TIMEFRAME_MS = {
 };
 const MAX_CONDITIONS = 12;
 const CUSTOM_RE = /^CUSTOM:[a-f0-9]{24}$/i;
-const SMC_RE = /^SMC_[A-Z0-9_]+$/;
+// Known SMC blocks only — an arbitrary SMC_* string would pass a loose regex and
+// then evaluate false forever in production (DCA-11).
+const SMC_TYPES = new Set([
+    'SMC_FVG_PRICE', 'SMC_FVG_MITIGATED', 'SMC_FVG_COUNT', 'SMC_PRICE_IN_OB', 'SMC_OB_MITIGATED',
+    'SMC_OB_CONFIRMED', 'SMC_BOS', 'SMC_CHOCH', 'SMC_STRUCTURE_BIAS', 'SMC_LIQUIDITY_SWEEP', 'SMC_PREMIUM_DISCOUNT',
+]);
+// TRADINGVIEW_SIGNAL is intentionally NOT accepted for DCA triggers: the DCA trigger
+// evaluator has no external-signal plumbing, so such a block could never fire. It is
+// rejected at create/edit with a clear message instead of silently never triggering.
+const UNSUPPORTED_REASON = {
+    TRADINGVIEW_SIGNAL: 'TradingView signal blocks cannot trigger a DCA bot. Use an indicator condition instead.',
+};
 
 // Built-in blocks that evaluateBlockInternal can evaluate as a standalone condition.
 const ALLOWED_TYPES = new Set([
@@ -37,6 +48,27 @@ function sanitizeParams(raw) {
     return out;
 }
 
+// DCA-11: basic parameter range validation so a negative/huge period or nonsense
+// threshold is rejected at create/edit instead of silently never firing.
+function validateTriggerParams(type, params) {
+    const bad = (msg) => { throw new Error(`${type}: ${msg}`); };
+    for (const [key, value] of Object.entries(params || {})) {
+        if (typeof value !== 'number') continue;
+        if (/^(period|length|len|fast|slow|signal|rsiPeriod|emaPeriod|smaPeriod|atrPeriod|lookback|window|k|d)$/i.test(key)) {
+            if (!(Number.isFinite(value) && value >= 1 && value <= 5000)) bad(`${key} must be between 1 and 5000.`);
+        }
+        if (/^(stdDev|stddev|multiplier|mult|deviation|mult)$/i.test(key)) {
+            if (!(Number.isFinite(value) && value > 0 && value <= 100)) bad(`${key} must be greater than 0 and at most 100.`);
+        }
+        if (/^(pct|tolerance|threshold|proximity|percent)$/i.test(key)) {
+            if (!(Number.isFinite(value) && value >= 0 && value <= 1000)) bad(`${key} must be between 0 and 1000.`);
+        }
+        if (key === 'value' && (type === 'RSI' || type === 'STOCHASTIC' || type === 'STOCH_RSI' || type === 'MFI' || key === 'value')) {
+            if (!(Number.isFinite(value) && value >= -1e9 && value <= 1e9)) bad('value must be a finite number.');
+        }
+    }
+}
+
 function normalizeEntryTriggerConfig(body = {}) {
     const mode = body.entryTrigger === 'indicator' ? 'indicator' : 'immediate';
     if (mode === 'immediate') {
@@ -50,12 +82,15 @@ function normalizeEntryTriggerConfig(body = {}) {
     const entryConditions = raw.map((cond, index) => {
         if (!cond || typeof cond !== 'object') throw new Error(`Condition ${index + 1} is invalid.`);
         const type = String(cond.type || '').trim();
-        const supported = ALLOWED_TYPES.has(type) || CUSTOM_RE.test(type) || SMC_RE.test(type);
+        if (UNSUPPORTED_REASON[type]) throw new Error(`Condition ${index + 1}: ${UNSUPPORTED_REASON[type]}`);
+        const supported = ALLOWED_TYPES.has(type) || CUSTOM_RE.test(type) || SMC_TYPES.has(type);
         if (!supported) throw new Error(`Condition ${index + 1}: "${type || 'unknown'}" is not a supported entry indicator.`);
+        const params = sanitizeParams(cond.params);
+        validateTriggerParams(type, params);
         return {
             id: String(cond.id || `cond_${index + 1}`).slice(0, 60),
             type: type.slice(0, 60),
-            params: sanitizeParams(cond.params),
+            params,
             label: String(cond.label || '').trim().slice(0, 80),
             summary: String(cond.summary || '').trim().slice(0, 160),
         };
@@ -94,6 +129,8 @@ module.exports = {
     TRIGGER_TIMEFRAMES,
     TIMEFRAME_MS,
     ALLOWED_TYPES,
+    SMC_TYPES,
+    validateTriggerParams,
     MAX_CONDITIONS,
     CUSTOM_RE,
     normalizeEntryTriggerConfig,

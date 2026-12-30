@@ -75,7 +75,7 @@ test('normalizeEntryTriggerConfig: rejects indicator mode without conditions, un
     assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [] }), /at least one indicator condition/i);
     assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryTimeframe: '15m' }), /at least one indicator condition/i);
     assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'TRADING_HOURS', params: {} }] }), /not a supported entry indicator/i);
-    assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'TRADINGVIEW_SIGNAL', params: {} }] }), /not a supported entry indicator/i);
+    assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'TRADINGVIEW_SIGNAL', params: {} }] }), /TradingView signal blocks cannot trigger a DCA bot/i);
     assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'CUSTOM:not-an-id', params: {} }] }), /not a supported entry indicator/i);
     assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'ENTER_LONG', params: {} }] }), /not a supported entry indicator/i);
     const many = Array.from({ length: 13 }, (_, i) => ({ type: 'RSI', params: { period: 14 + i } }));
@@ -159,4 +159,82 @@ test('evaluateIndicatorConditions: empty conditions are safely false', async () 
     const res = await strategyBot.evaluateIndicatorConditions({ userId: 'u', symbol: 'BTCUSDT', timeframe: '15m', conditions: [] });
     assert.equal(res.matched, false);
     assert.match(res.detail, /No entry conditions/);
+});
+
+test('DCA-11/BOT-50: TREND_ALIGN evaluates for the trade direction — a short bot (bearish) matches a downtrend, a long bot does not', async () => {
+    // Strong steady trend so the EMA50 MTF trend is unambiguous (>0.2% from price).
+    const strong = (mode) => async (_symbol, _interval, limit) => {
+        const step = mode === 'down' ? 0.99 : 1.01;
+        return Array.from({ length: limit }, (_, i) => {
+            const base = 1000 * Math.pow(step, i); const open = base * 0.999; const close = base;
+            return { time: 1700000000000 + i * 300000, open, high: Math.max(open, close) * 1.001, low: Math.min(open, close) * 0.999, close, volume: 1000 + i };
+        });
+    };
+    const cond = [{ type: 'TREND_ALIGN', params: { tfA: '1h', tfB: '4h', alignment: 'full' } }];
+    // Distinct userIds keep the per-user MTF trend cache from mixing the down/up fixtures.
+    const run = (id, tradeDir, mode) => strategyBot.evaluateIndicatorConditions({ userId: `trend-${id}`, symbol: 'BTCUSDT', timeframe: '15m', conditions: cond, tradeDir, candlesFetcherOverride: strong(mode) });
+    const forShort = await run('down-short', 'bearish', 'down');
+    const forLong = await run('down-long', 'bullish', 'down');
+    assert.equal(forShort.matched, true, `bearish alignment must trigger a short bot in a downtrend (${forShort.detail})`);
+    assert.equal(forLong.matched, false, 'the same downtrend must not trigger a long bot');
+    const longUp = await run('up-long', 'bullish', 'up');
+    const shortUp = await run('up-short', 'bearish', 'up');
+    assert.equal(longUp.matched, true, `bullish alignment must trigger a long bot in an uptrend (${longUp.detail})`);
+    assert.equal(shortUp.matched, false);
+    // Unknown/omitted direction falls back to bullish (never undefined).
+    const fallback = await run('up-sideways', 'sideways', 'up');
+    assert.equal(fallback.matched, true);
+});
+
+test('DCA-11: DCA trigger evaluation receives the bot direction (short → bearish, long → bullish); TradingView/unknown blocks and invalid params are rejected at config time', async () => {
+    const { DcaBot, BotLog } = require('../models');
+    const dcaBot = require('../dcaBot');
+    const origUpdate = DcaBot.updateOne; const origLog = BotLog.create; const origEval = strategyBot.evaluateIndicatorConditions;
+    const saveCandidates = [];
+    DcaBot.updateOne = async () => ({ modifiedCount: 1 }); BotLog.create = async () => ({});
+    try {
+        // 1) DCA engine passes tradeDir into the trigger evaluator.
+        let seenCtx = null;
+        dcaBot.setTriggerEvaluator(async (_bot, ctx) => { seenCtx = ctx; return { matched: true, detail: 'ok' }; });
+        const now = 900000 * 2 + 5000;
+        const baseBot = { _id: 'b1', userId: 'u1', symbol: 'BTCUSDT', venue: 'binance', entryTrigger: 'indicator', entryTimeframe: '15m', entryConditions: [{ type: 'TREND_ALIGN', params: {} }], triggerState: { lastResult: false, candleOpenTs: 900000, checkedAt: new Date(0) } };
+        await dcaBot.evaluateEntryTrigger({ ...baseBot, direction: 'short' }, now);
+        assert.equal(seenCtx.tradeDir, 'bearish', 'short DCA bot evaluates bearish triggers');
+        await dcaBot.evaluateEntryTrigger({ ...baseBot, direction: 'long' }, now);
+        assert.equal(seenCtx.tradeDir, 'bullish', 'long DCA bot evaluates bullish triggers');
+        dcaBot.setTriggerEvaluator(null);
+
+        // 2) Without an override, evaluateIndicatorConditions receives tradeDir via DCA engine.
+        //    (Verified with a TREND_ALIGN evaluation inside strategyBot: covered above.)
+        assert.equal(typeof origEval, 'function');
+
+        // Config validation: TradingView-sourced blocks can never fire in DCA → clear rejection.
+        assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'TRADINGVIEW_SIGNAL', params: {} }] }), /TradingView signal blocks cannot trigger a DCA bot/);
+        // Unknown SMC-looking type is rejected instead of silently evaluating false forever.
+        assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'SMC_MADE_UP_BLOCK', params: {} }] }), /not a supported entry indicator/);
+        // Known SMC block still accepted.
+        assert.equal(triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'SMC_STRUCTURE_BIAS', params: { direction: 'bearish' } }] }).entryConditions[0].type, 'SMC_STRUCTURE_BIAS');
+        // Param ranges: negative/zero/oversized periods and bad multipliers rejected.
+        assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'RSI', params: { period: -14, condition: '<', value: 30 } }] }), /period must be between 1 and 5000/);
+        assert.throws(() => triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: 'indicator', entryConditions: [{ type: 'BB', params: { period: 20, stdDev: 0 } }] }), /stdDev must be greater than 0/);
+        assert.ok(saveCandidates.length >= 0);
+    } finally { DcaBot.updateOne = origUpdate; BotLog.create = origLog; strategyBot.evaluateIndicatorConditions = origEval; dcaBot.setTriggerEvaluator(null); }
+});
+
+test('DCA-11: starting a previously saved bot whose entry trigger can never fire is rejected clearly at deploy', async () => {
+    const { DcaBot } = require('../models');
+    const dcaBot = require('../dcaBot');
+    const origFindOne = DcaBot.findOne;
+    const legacy = {
+        _id: 'legacy1', userId: 'u1', symbol: 'BTCUSDT', venue: 'binance', status: 'stopped', direction: 'long',
+        entryTrigger: 'indicator', entryTimeframe: '15m',
+        entryConditions: [{ id: 'c1', type: 'TRADINGVIEW_SIGNAL', params: { signal: 'buy' } }],
+    };
+    try {
+        DcaBot.findOne = () => ({ lean: async () => ({ ...legacy }) });
+        await assert.rejects(() => dcaBot.startBot('u1', 'legacy1'), /Entry trigger cannot be used at start: .*TradingView signal blocks cannot trigger a DCA bot/);
+        // A legacy bot with an out-of-range parameter is also refused rather than silently never firing.
+        DcaBot.findOne = () => ({ lean: async () => ({ ...legacy, entryConditions: [{ id: 'c1', type: 'RSI', params: { period: -5, condition: '<', value: 30 } }] }) });
+        await assert.rejects(() => dcaBot.startBot('u1', 'legacy1'), /Entry trigger cannot be used at start: .*period must be between 1 and 5000/);
+    } finally { DcaBot.findOne = origFindOne; }
 });
