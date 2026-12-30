@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d, d5e5784.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 49 DONE, 506 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 50 DONE, 505 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -114,7 +114,7 @@ SYS-17 | BLOCKED | - | partial: last-good sanity guards added — macroSync abor
 SYS-18 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Discord/Telegram notifier defects
 SYS-19 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Auth/session lifecycle defects
 SYS-20 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Raw error messages; in-memory limits/caches/jobs everywhere
-SYS-21 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Frontend shell: api client and AuthContext defects
+SYS-21 | DONE | commit d5e5784 | backend/test/frontend-client-contract.test.js (+ frontend lint/build) | api/client.js: 20s hard timeout with AbortController + external signal support, distinct TIMEOUT/ABORTED/NETWORK errors, GET dedupe keyed by auth generation + API_BASE, resetApiCache() on login/register/logout, global 401 event (excluding login/register/session-check). AuthContext: 401/403 signs out; transient 5xx/network session-check errors retry 3x with backoff and keep the signed-in user (never drop on a transient failure); listens for scanr:unauthorized so ProtectedRoute redirects to /login?next=…; resets API cache on auth changes. | Frontend shell: api client and AuthContext defects
 SYS-22 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Deployment drift and undocumented kill switches
 SYS-23 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Coming-soon Vercel/Neon backend defects
 SYS-24 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Coming-soon legacy backend and split subscriber stores
