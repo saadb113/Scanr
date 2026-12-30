@@ -20,7 +20,11 @@ const {
     FundedChallenge, ChallengeTrade, Contact,
     Strategy, BotTrade, PriceAlert, AiProvider, CopilotUsage,
     OandaStore, DemoAccount, DemoPosition, DemoOrder, DemoTrade,
+    ChatMessage, JournalTrade,
 } = require('./models');
+const allModels = require('./models');
+const uploadsAuth = require('./uploadsAuth');
+const userDeletion = require('./userDeletion');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -244,10 +248,24 @@ io.on('connection', socket => {
     }
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
-// Journal screenshots contain private trade data — require a signed-in session.
-app.use('/uploads', (req, res, next) => {
-    if (!req.session || !req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
-    next();
+// Journal screenshots / chat images / payment proofs are private [SYS-03, SYS-14, SYS-29].
+// Require a signed-in session AND owner/thread authorization for the exact file.
+app.use('/uploads', async (req, res, next) => {
+    try {
+        if (!req.session || !req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
+        if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).json({ error: 'Method not allowed' });
+        const user = await User.findById(req.session.userId).select('role').lean();
+        if (!user) return res.status(401).json({ error: 'Not authenticated' });
+        const check = await uploadsAuth.authorizeUpload({
+            urlPath: `/uploads${req.path}`, userId: String(req.session.userId), isAdmin: user.role === 'admin',
+            models: { JournalTrade, ChatMessage },
+        });
+        if (!check.allowed) return res.status(404).json({ error: 'Not found' });
+        next();
+    } catch (e) {
+        console.error('[uploads] authorization error:', e.message);
+        res.status(500).json({ error: 'Could not verify access to this file.' });
+    }
 }, express.static(path.join(__dirname, 'uploads'), { index: false, dotfiles: 'deny' }));
 
 // ── helper: upsert single-user doc ────────────────────────────────────────
@@ -789,21 +807,66 @@ app.post('/api/admin/users/:id/clear-security-logs', requireAdmin, async (req, r
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Services for the admin user-deletion cascade [BOT-06]: stop every trading system
+// and cancel resting bot orders BEFORE any record is removed.
+const userDeletionServices = {
+    async stopStrategy(userId) {
+        await strategyBot.stopBot(userId);
+    },
+    async stopDca(userId) {
+        return dcaBot.cancelAllForUser(userId);
+    },
+    async stopGrids(userId) {
+        const spotGrid = require('./spotGrid');
+        const bots = await allModels.GridBot.find({ userId: String(userId) }).lean();
+        const report = { stopped: 0, cancelledOrders: 0, warnings: [], failed: [] };
+        for (const b of bots) {
+            try {
+                if (b.status === 'stopped') { report.stopped += 1; continue; }
+                if (b.spotGrid) await spotGrid.stopBot(userId, b._id, { closePosition: false });
+                else await gridBot.stopBot(userId, b._id, { closePosition: false });
+                report.stopped += 1;
+                if (Number(b.inventoryQty) > 0) report.warnings.push(`Grid bot ${b._id} (${b.symbol}) kept ${b.inventoryQty} inventory on the exchange after its resting orders were cancelled.`);
+            } catch (e) {
+                report.failed.push({ botId: String(b._id), error: e.message });
+            }
+        }
+        return report;
+    },
+    async stopLegacy(userId) {
+        await Promise.all([
+            allModels.AutopilotState.updateMany({ userId }, { $set: { running: false } }),
+            allModels.AgentState.updateMany({ userId }, { $set: { running: false, status: 'stopped' } }),
+        ]);
+    },
+    async removeUpload(kind, name) {
+        const dir = path.join(__dirname, 'uploads', kind);
+        const full = path.join(dir, name);
+        if (!full.startsWith(dir + path.sep)) { const e = new Error('Unsafe upload path'); e.code = 'EUNSAFE'; throw e; }
+        await fs.promises.unlink(full);
+    },
+};
+async function auditUserDeletion(entry) {
+    const key = `admin_audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    await AppSettings.create({ key, value: JSON.stringify(entry) });
+    console.log('[admin-audit]', JSON.stringify(entry));
+}
+
 app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
     try {
         const user = await User.findById(req.params.id);
         if (!user) return res.status(404).json({ error: 'Not found' });
         if (user.role === 'admin') return res.status(400).json({ error: 'Cannot delete admin accounts' });
-        const userId = String(user._id);
-        await Promise.all([
-            DemoAccount.deleteMany({ userId }),
-            DemoPosition.deleteMany({ userId }),
-            DemoOrder.deleteMany({ userId }),
-            DemoTrade.deleteMany({ userId }),
-        ]).catch(() => {});
-        await User.findByIdAndDelete(req.params.id);
-        res.json({ ok: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+        const report = await userDeletion.deleteUserCascade({
+            user, models: allModels, services: userDeletionServices, audit: auditUserDeletion,
+        });
+        res.json({ ok: true, report });
+    } catch (e) {
+        if (e.code === 'NOT_FOUND') return res.status(404).json({ error: 'Not found' });
+        if (e.status === 400) return res.status(400).json({ error: e.message });
+        console.error('[admin] user deletion failed:', e.message);
+        res.status(500).json({ error: 'User deletion was aborted before removing data: ' + e.message });
+    }
 });
 
 app.get('/api/admin/users/:id/detail', requireAdmin, async (req, res) => {

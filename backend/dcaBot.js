@@ -999,6 +999,44 @@ async function deleteBotUnlocked(userId, botId) {
     return { ok: true };
 }
 
+// Admin user deletion [BOT-06]: stop every DCA bot of the user and cancel all resting
+// deal orders (safety / TP / SL) before the account records are purged. Any order that
+// cannot be cancelled is reported in failedOrders so the caller can abort deletion.
+async function cancelAllForUser(userId) {
+    const bots = await DcaBot.find({ userId: String(userId) }).lean();
+    const report = { stopped: 0, cancelledOrders: 0, failedOrders: [], activeDealsLeftOpen: [] };
+    for (const bot of bots) {
+        await withDcaLock(bot._id, async () => {
+            const deals = await DcaDeal.find({ dcaBotId: String(bot._id), status: { $in: ['active', 'opening'] } });
+            let broker = null;
+            if (deals.length) {
+                try { broker = await resolveBroker(bot); } catch (e) {
+                    report.failedOrders.push({ botId: String(bot._id), error: `Could not connect to the exchange to cancel orders: ${e.message}` });
+                }
+            }
+            for (const deal of deals) {
+                const cancel = async (orderId) => {
+                    if (!orderId || !broker) return;
+                    try { await broker.cancelOrder(bot.symbol, orderId); report.cancelledOrders += 1; }
+                    catch (e) { report.failedOrders.push({ botId: String(bot._id), dealId: String(deal._id), orderId: String(orderId), error: e.message }); }
+                };
+                await cancel(deal.pendingSafety?.orderId);
+                await cancel(deal.tpOrderId);
+                await cancel(deal.slOrderId);
+                if (deal.status === 'active' && num(remainingQty(deal), 0) > QTY_EPS) {
+                    report.activeDealsLeftOpen.push({ botId: String(bot._id), dealId: String(deal._id), symbol: bot.symbol, remainingQty: remainingQty(deal) });
+                }
+                deal.status = 'cancelled'; deal.closeReason = 'user_deleted'; deal.closedAt = new Date();
+                deal.pendingSafety = null; deal.tpOrderId = ''; deal.slOrderId = '';
+                await saveDeal(deal);
+            }
+            await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date() } });
+            report.stopped += 1;
+        });
+    }
+    return report;
+}
+
 // ── polling loop ─────────────────────────────────────────────────────────────
 async function pollAll(opts = {}) {
     if (polling) return;
@@ -1045,7 +1083,7 @@ module.exports = {
     setIO, setBrokerFactory, setTriggerCandlesFetcher, setTriggerEvaluator, evaluateEntryTrigger,
     startEngine, stopEngine, resumeActiveBots,
     startBot, pauseBot, resumeBot, stopBot, closeDealNow, deleteBot, pollBot, pollAll, openDeal, addLog, assertNoConflict,
-    withBotLock: withDcaLock,
+    withBotLock: withDcaLock, cancelAllForUser,
     takeProfitPrice, stopLossPrice, weightedAverage, recalcDeal,
     __test: {
         computeSafetyPlan, previewDca, averageEntry: weightedAverage, takeProfitPrice, stopLossPrice, recalcDeal,
