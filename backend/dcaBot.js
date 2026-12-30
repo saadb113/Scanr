@@ -23,6 +23,22 @@ let timer = null;
 let polling = false;
 const activeBots = new Set();
 const botLocks = new Map();
+
+// DCA-22: per-bot poll timeout. Bots poll concurrently, so one slow exchange call
+// can never stall the other DCA bots; a poll that exceeds this bound is reported
+// and its bot simply stays "in flight" (skipped) until it really settles.
+function dcaPollTimeoutMs() {
+    const raw = Number(process.env.DCA_POLL_TIMEOUT_MS);
+    return Number.isFinite(raw) && raw >= 50 ? Math.min(10 * 60000, Math.round(raw)) : 45000;
+}
+function withPollTimeout(promise, ms, label) {
+    let timerId = null;
+    const timeout = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        if (timerId && typeof timerId.unref === 'function') timerId.unref();
+    });
+    return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timerId));
+}
 // Serialize actions on one DCA bot (poll pass, manual close) so a periodic poll
 // can never overwrite a user's close/stop change mid-flight.
 function withDcaLock(botId, fn) {
@@ -1185,12 +1201,29 @@ async function pollAll(opts = {}) {
             const extra = await DcaBot.find({ _id: { $in: stoppedIds }, status: 'stopped' }).lean();
             for (const b of extra) { bots.push(b); watched.add(String(b._id)); }
         }
-        for (const bot of bots) {
+        // DCA-22: poll every due bot CONCURRENTLY and bound each poll with a timeout,
+        // so one slow bot/exchange call cannot stall the other DCA bots. The in-flight
+        // slot (activeBots) is held until the real poll settles — even after a timeout
+        // — so a slow poll is never doubled; it just stops blocking the others.
+        const timeoutMs = dcaPollTimeoutMs();
+        await Promise.allSettled(bots.map(async (bot) => {
             const id = String(bot._id);
-            if (activeBots.has(id)) continue;
+            if (activeBots.has(id)) return;
             activeBots.add(id);
-            try { await pollBot(bot, Date.now()); } catch (e) { console.warn(`[dcaBot] ${id}: ${e.message}`); } finally { activeBots.delete(id); }
-        }
+            let settled = false;
+            const pollPromise = Promise.resolve()
+                .then(() => pollBot(bot, Date.now()))
+                .catch((e) => { console.warn(`[dcaBot] ${id}: ${e?.message || e}`); return { ok: false, error: e?.message }; })
+                .finally(() => { settled = true; activeBots.delete(id); });
+            try {
+                await withPollTimeout(pollPromise, timeoutMs, `DCA poll ${id}`);
+            } catch (e) {
+                if (!settled && /timed out after/.test(String(e?.message || ''))) {
+                    console.warn(`[dcaBot] ${id}: ${e.message} — other bots keep running`);
+                    try { await addLog(bot, 'warn', `Poll for ${bot.symbol} is taking longer than ${Math.round(timeoutMs / 1000)}s — other bots keep running; this bot is skipped until its poll finishes.`); } catch (_) {}
+                }
+            }
+        }));
     } catch (_) { /* DB hiccup; retry next tick */ } finally { polling = false; }
 }
 
@@ -1218,5 +1251,6 @@ module.exports = {
     __test: {
         computeSafetyPlan, previewDca, averageEntry: weightedAverage, takeProfitPrice, stopLossPrice, recalcDeal,
         closeDealInternal, placeSafetyOrder, placeTpOrder, placeSlOrder, roundPrice, roundQty, pollBot, pollBotUnlocked, readOrder, isMissingOrderError, pollAll,
+        activeBots, dcaPollTimeoutMs,
     },
 };

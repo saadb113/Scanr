@@ -6,6 +6,7 @@ const oanda = require('./oanda');
 const notifications = require('./notifications');
 const instruments = require('./instruments');
 const credentials = require('./utils/credentials');
+const terminalInput = require('./utils/terminalInput');
 const { publicOandaStatus, decryptOandaDoc, credsFromStoreDoc, getOandaStore } = require('./utils/oandaStore');
 const { getMarketDataProvider } = require('./marketData');
 const forexData = require('./forexData');
@@ -238,8 +239,14 @@ router.post('/oanda/terminal/order', async (req, res) => {
         if (!symbol) return res.status(400).json({ ok: false, error: 'Choose a valid OANDA instrument.' });
         const inst = await instruments.getInstrument(symbol);
         if (!inst || inst.assetClass !== 'forex') return res.status(400).json({ ok: false, error: `Unknown OANDA instrument ${symbol}.` });
-        const side = /sell|short/i.test(String(body.side || '')) ? 'Sell' : 'Buy';
-        const orderType = String(body.orderType || 'Market').toLowerCase() === 'limit' ? 'Limit' : 'Market';
+        // TERM-09: strict allow-lists — an unknown side/type is rejected, never coerced.
+        let side; let orderType; let sl; let tp;
+        try {
+            side = terminalInput.parseOrderSide(body.side);
+            orderType = terminalInput.parseOrderType(body.orderType);
+            sl = terminalInput.parseProtectionValue(body.sl, 'Stop loss');
+            tp = terminalInput.parseProtectionValue(body.tp, 'Take profit');
+        } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         let units = Number(body.units);
         if (!(units > 0) && Number(body.lots) > 0) units = Number(body.lots) * 100000;
         if (!Number.isFinite(units) || units <= 0) return res.status(400).json({ ok: false, error: 'Enter a positive trade size in units (or lots).' });
@@ -247,8 +254,6 @@ router.post('/oanda/terminal/order', async (req, res) => {
         if (!(units > 0)) return res.status(400).json({ ok: false, error: `Minimum trade size for ${symbol} is ${inst.minSize || 1} units.` });
         const price = Number(body.price) || 0;
         if (orderType === 'Limit' && !(price > 0)) return res.status(400).json({ ok: false, error: 'Limit price is required.' });
-        let sl = Number(body.sl) || 0;
-        let tp = Number(body.tp) || 0;
         if (sl > 0 || tp > 0) {
             let ref = price;
             if (!(ref > 0)) {

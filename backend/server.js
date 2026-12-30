@@ -34,6 +34,7 @@ const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
 const adminDtos = require('./utils/adminDtos');
 const orderReceipts = require('./utils/orderReceipts');
+const terminalInput = require('./utils/terminalInput');
 const secretHash = require('./utils/secretHash');
 const secretMigration = require('./utils/secretMigration');
 const limitProtection = require('./utils/limitProtection');
@@ -2081,16 +2082,12 @@ app.post('/api/binance/terminal/order', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
         const body = req.body || {};
-        const symbol = String(body.symbol || '').trim().toUpperCase();
-        const side = body.side === 'Sell' ? 'SELL' : 'BUY';
-        const orderType = body.orderType === 'Limit' ? 'LIMIT' : 'MARKET';
-        const qty = Number(body.qty);
-        const price = Number(body.price) || 0;
-        const leverage = Math.max(1, Math.min(Number(body.leverage) || 1, 125));
-        const marginMode = body.marginMode === 'CROSS' ? 'CROSSED' : 'ISOLATED';
-        const sl = Number(body.sl) || 0;
-        const tp = Number(body.tp) || 0;
-        const market = body.market === 'spot' || body.category === 'spot' ? 'spot' : 'futures';
+        // TERM-09: strict allow-lists — an unknown side/type/mode or a negative SL/TP is
+        // rejected with 400 BEFORE any venue call, never coerced to BUY / MARKET / 0.
+        let input;
+        try { input = terminalInput.parseTerminalOrderInput(body); }
+        catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        const { symbol, side, orderType, qty, price, leverage, marginMode, sl, tp, market } = input;
         if (!symbol || !(qty > 0)) return res.status(400).json({ ok: false, error: 'Symbol and quantity are required.' });
         if (orderType === 'LIMIT' && !(price > 0)) return res.status(400).json({ ok: false, error: 'Limit price is required.' });
 

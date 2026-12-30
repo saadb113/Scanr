@@ -13,6 +13,7 @@ const binanceApi = require('./binance');
 const forexData = require('./forexData');
 const instruments = require('./instruments');
 const forexMath = require('./utils/forexMath');
+const terminalInput = require('./utils/terminalInput');
 
 const STARTING_BALANCE = 10000;
 const CURRENCY = 'USD';
@@ -603,8 +604,17 @@ async function placeOrder(userId, body = {}) {
         if (!rawSymbol) throw new Error('Symbol is required.');
         const assetClass = assetClassFor(rawSymbol, body.assetClass || (body.market === 'forex' ? 'forex' : ''));
         const symbol = normalizeSymbol(rawSymbol, assetClass);
-        const side = /sell|short/i.test(String(body.side || '')) ? 'Sell' : 'Buy';
-        const orderType = /limit/i.test(String(body.orderType || '')) ? 'Limit' : 'Market';
+        // TERM-09: strict allow-lists — unknown side/type/margin mode, negative SL/TP or an
+        // out-of-range leverage are rejected (never silently turned into a Buy/Market order).
+        const side = terminalInput.parseOrderSide(body.side);
+        const orderType = terminalInput.parseOrderType(body.orderType);
+        if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '') {
+            const lv = Number(body.leverage);
+            if (!Number.isFinite(lv) || lv < 1 || lv > 125) throw new Error('Leverage must be between 1 and 125.');
+        }
+        const marginMode = (body.marginMode === undefined || body.marginMode === null || body.marginMode === '')
+            ? 'ISOLATED'
+            : terminalInput.parseMarginMode(body.marginMode);
         const market = assetClass === 'forex' ? 'forex' : (String(body.market || '').toLowerCase() === 'spot' || String(body.category || '').toLowerCase() === 'spot' ? 'spot' : 'futures');
         let qty = Number(body.qty ?? body.units ?? body.quantity);
         if (!(qty > 0) && Number(body.lots) > 0) qty = Number(body.lots) * 100000;
@@ -613,9 +623,10 @@ async function placeOrder(userId, body = {}) {
         else qty = Number(qty.toFixed(8));
         if (!(qty > 0)) throw new Error('Enter a positive order size.');
         const price = Number(body.price) || 0;
+        if (!Number.isFinite(price) || price < 0) throw new Error('Price must be a positive number.');
         if (orderType === 'Limit' && !(price > 0)) throw new Error('Limit price is required.');
-        const sl = Number(body.sl) || 0;
-        const tp = Number(body.tp) || 0;
+        const sl = terminalInput.parseProtectionValue(body.sl, 'Stop loss');
+        const tp = terminalInput.parseProtectionValue(body.tp, 'Take profit');
 
         const mark = await getPrice(assetClass, symbol);
         const prices = new Map(processed.prices);
@@ -637,7 +648,7 @@ async function placeOrder(userId, body = {}) {
         if (orderType === 'Limit') {
             await DemoOrder.create({
                 userId, orderId, symbol, assetClass, market, side, orderType: 'Limit', price, qty,
-                leverage: marginInfo.leverage, marginMode: body.marginMode === 'CROSS' ? 'CROSS' : 'ISOLATED',
+                leverage: marginInfo.leverage, marginMode,
                 sl, tp, source: 'terminal', status: 'open', createdAt: now,
             });
             return {
