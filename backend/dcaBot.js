@@ -10,6 +10,7 @@
 // next deal starts after the cooldown. Everything is event-driven through
 // exchange order status polling (default every 5 s) — no condition scanning.
 
+const mongoose = require('mongoose');
 const { DcaBot, DcaDeal, BotLog } = require('./models');
 const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
@@ -207,8 +208,29 @@ async function readOrder(broker, symbol, orderId) {
     }
 }
 
+// Idempotent placement: try the exchange call; if it times out or reports the client
+// ID as already used, look the order up by that deterministic ID and adopt it.
+async function placeIdempotent(broker, symbol, clientId, place) {
+    try { return await place(); } catch (error) {
+        if (clientId && typeof broker.getOrderByClientId === 'function') {
+            try { const existing = await broker.getOrderByClientId(symbol, clientId); if (existing && existing.orderId) return existing; } catch (_) { /* keep original error */ }
+        }
+        throw error;
+    }
+}
+
 async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.now()) {
     if (level < 1 || level > (Number(bot.maxSafetyOrders) || 0)) { deal.pendingSafety = null; return null; }
+    // A previous attempt left a persisted intent without a confirmed order ID: retry
+    // the SAME client ID (idempotent) so a timeout can never double the safety order.
+    if (deal.pendingSafety && !deal.pendingSafety.orderId && deal.pendingSafety.clientId && num(deal.pendingSafety.level, 0) === level) {
+        const p = deal.pendingSafety;
+        const res = await placeIdempotent(broker, bot.symbol, p.clientId, () => broker.placeLimit({ symbol: bot.symbol, side: entrySide(bot.direction), price: p.price, quantity: p.qty, reduceOnly: false, clientOrderId: p.clientId }));
+        deal.pendingSafety = { ...p, orderId: String(res.orderId), price: Number(res.price) || p.price, qty: Number(res.origQty) || p.qty };
+        await saveDeal(deal);
+        await addLog(bot, 'info', `Safety order ${level}/${bot.maxSafetyOrders} resting: ${entrySide(bot.direction).toUpperCase()} ${deal.pendingSafety.qty} ${bot.symbol} @ ${deal.pendingSafety.price}.`);
+        return deal.pendingSafety;
+    }
     const plan = computeSafetyPlan(bot, deal.baseOrderPrice);
     const target = plan.find((x) => x.level === level);
     if (!target || !(target.triggerPrice > 0)) { deal.pendingSafety = null; return null; }
@@ -223,40 +245,59 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
         await addLog(bot, 'warn', `Safety order ${level} skipped: size ${target.size} USDT is below the exchange minimum (${minNotional} USDT / qty ${minQty}).`);
         return null;
     }
-    const res = await broker.placeLimit({ symbol: bot.symbol, side: entrySide(bot.direction), price, quantity: qty, reduceOnly: false, quoteSize: target.size });
-    deal.pendingSafety = {
-        orderId: String(res.orderId), price: Number(res.price) || price, qty: Number(res.origQty) || qty, level,
-    };
-    await addLog(bot, 'info', `Safety order ${level}/${bot.maxSafetyOrders} resting: ${entrySide(bot.direction).toUpperCase()} ${(Number(res.origQty) || qty)} ${bot.symbol} @ ${Number(res.price) || price}.`);
+    deal.safetyAttempt = num(deal.safetyAttempt, 0) + 1;
+    const clientId = `dca-${String(deal._id)}-s${level}-${deal.safetyAttempt}`.slice(0, 36);
+    // Persist the placement intent BEFORE sending it to the exchange.
+    const intent = { orderId: '', clientId, price, qty, level, recordedQty: 0, recordedCommission: 0 };
+    deal.pendingSafety = intent;
+    await saveDeal(deal);
+    const res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeLimit({ symbol: bot.symbol, side: entrySide(bot.direction), price, quantity: qty, reduceOnly: false, quoteSize: target.size, clientOrderId: clientId }));
+    deal.pendingSafety = { ...intent, orderId: String(res.orderId), price: Number(res.price) || price, qty: Number(res.origQty) || qty };
+    await saveDeal(deal);
+    await addLog(bot, 'info', `Safety order ${level}/${bot.maxSafetyOrders} resting: ${entrySide(bot.direction).toUpperCase()} ${deal.pendingSafety.qty} ${bot.symbol} @ ${deal.pendingSafety.price}.`);
     return deal.pendingSafety;
 }
 
 async function placeTpOrder(bot, deal, broker, filters) {
-    if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; }
+    if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; deal.tpClientId = ''; }
     deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
     const price = roundPrice(deal.takeProfitPrice, filters);
     // Only the quantity still open after any partial exits is protected/sold.
     const qty = roundQty(remainingQty(deal), filters);
     if (!(price > 0) || !(qty > 0)) return null;
-    const res = await broker.placeLimit({ symbol: bot.symbol, side: exitSide(bot.direction), price, quantity: qty, reduceOnly: true });
+    // Reuse an unconfirmed intent's client ID; otherwise derive a fresh deterministic one.
+    if (!deal.tpClientId) {
+        deal.tpAttempt = num(deal.tpAttempt, 0) + 1;
+        deal.tpClientId = `dca-${String(deal._id)}-tp-${deal.tpAttempt}`.slice(0, 36);
+    }
+    await saveDeal(deal); // persist intent before sending
+    const res = await placeIdempotent(broker, bot.symbol, deal.tpClientId, () => broker.placeLimit({ symbol: bot.symbol, side: exitSide(bot.direction), price, quantity: qty, reduceOnly: true, clientOrderId: deal.tpClientId }));
     deal.tpOrderId = String(res.orderId);
     deal.tpOrderPrice = Number(res.price) || price;
     deal.takeProfitPrice = deal.tpOrderPrice;
+    await saveDeal(deal);
     return deal.tpOrderId;
 }
 
 async function placeSlOrder(bot, deal, broker, filters, { quiet = false } = {}) {
     if (!(Number(bot.stopLossPct) > 0)) return null;
-    if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; }
+    if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; deal.slClientId = ''; }
     deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
     const price = roundPrice(deal.stopLossPrice, filters);
     const qty = roundQty(remainingQty(deal), filters);
     if (!(price > 0) || !(qty > 0)) return null;
+    if (!deal.slClientId) {
+        deal.slAttempt = num(deal.slAttempt, 0) + 1;
+        deal.slClientId = `dca-${String(deal._id)}-sl-${deal.slAttempt}`.slice(0, 36);
+    }
+    await saveDeal(deal); // persist intent before sending
     try {
-        const res = await broker.placeStopMarket({ symbol: bot.symbol, side: exitSide(bot.direction), stopPrice: price, quantity: qty });
+        const res = await placeIdempotent(broker, bot.symbol, deal.slClientId, () => broker.placeStopMarket({ symbol: bot.symbol, side: exitSide(bot.direction), stopPrice: price, quantity: qty, clientOrderId: deal.slClientId }));
         if (res && res.orderId) { deal.slOrderId = String(res.orderId); deal.slOrderPrice = Number(res.stopPrice) || price; }
+        await saveDeal(deal);
         return deal.slOrderId || null;
     } catch (error) {
+        // Intent stays persisted (slClientId) so the next poll retries the same ID.
         if (!quiet) await addLog(bot, 'warn', `Stop-loss order could not be placed (${error.message}); continuing with take-profit only.`);
         return null;
     }
@@ -272,21 +313,46 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
         throw new Error(`Base order is below the exchange minimum: ${bot.baseOrderSize} USDT at ${price} → qty ${qty} (min qty ${minQty}, min notional ${minNotional} USDT).`);
     }
     if (bot.venue === 'binance') { try { await broker.setLeverage(bot.symbol, num(bot.leverage, 1)); } catch (_) {} }
-    const entry = await broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0) });
-    if (!(entry && (entry.status === 'FILLED' || num(entry.executedQty, 0) > 0))) throw new Error('Base market order was not filled.');
-    const fillPrice = num(entry.avgPrice, 0) || num(entry.price, 0) || price;
-    const fillQty = num(entry.executedQty, 0) || qty;
+    const dealId = new mongoose.Types.ObjectId();
+    const baseClientId = `dca-${String(dealId)}-base`;
+    // Persist the deal in `opening` state BEFORE the market order is sent. A crash or
+    // timeout after the exchange fills it leaves a recoverable record instead of an
+    // orphaned position that the next poll would duplicate [DCA-06, BOT-02].
     const deal = await DcaDeal.create({
-        dcaBotId: String(bot._id), userId: bot.userId, symbol: bot.symbol, direction: bot.direction,
-        status: 'active', safetyOrdersFilled: 0, safetyOrders: [], pendingSafety: null, safetySkippedLevel: 0,
-        baseOrderId: String(entry.orderId || ''), baseOrderPrice: fillPrice, baseOrderQty: fillQty,
-        averageEntryPrice: fillPrice, totalQty: fillQty, tpOrderId: '', slOrderId: '',
-        fees: num(entry.commission, 0), openedAt: new Date(nowMs), baseFilledAt: new Date(nowMs),
+        _id: dealId, dcaBotId: String(bot._id), userId: bot.userId, symbol: bot.symbol, direction: bot.direction,
+        status: 'opening', safetyOrdersFilled: 0, safetyOrders: [], pendingSafety: null, safetySkippedLevel: 0,
+        baseOrderId: '', baseClientId, baseOrderPrice: price, baseOrderQty: qty,
+        averageEntryPrice: 0, totalQty: 0, tpOrderId: '', slOrderId: '',
+        fees: 0, openedAt: new Date(nowMs),
     });
+    await saveDeal(deal);
+    let entry;
+    try {
+        entry = await placeIdempotent(broker, bot.symbol, baseClientId, () => broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0), clientOrderId: baseClientId }));
+    } catch (error) {
+        // Confirmation is ambiguous: the opening deal + client ID stay persisted and
+        // the next poll reconciles/adopts the order instead of placing a second base.
+        throw new Error(`Base order for the new deal could not be confirmed yet (${error.message}); it will be reconciled on the next poll.`);
+    }
+    return activateOpeningDeal(bot, deal, broker, filters, entry, { nowMs });
+}
+
+// Turn a persisted `opening` deal into an `active` one once the base fill is known,
+// then place its protection. The deal always exists before any protection call.
+async function activateOpeningDeal(bot, deal, broker, filters, entry, { nowMs = Date.now() } = {}) {
+    if (!(entry && (entry.status === 'FILLED' || num(entry.executedQty, 0) > 0))) {
+        if (entry && entry.orderId) { deal.baseOrderId = String(entry.orderId); await saveDeal(deal); }
+        return deal;
+    }
+    const fillPrice = num(entry.avgPrice, 0) || num(entry.price, 0) || num(deal.baseOrderPrice, 0);
+    const fillQty = num(entry.executedQty, 0) || num(deal.baseOrderQty, 0);
+    deal.status = 'active';
+    deal.baseOrderId = String(entry.orderId || deal.baseOrderId || '');
+    deal.baseOrderPrice = fillPrice; deal.baseOrderQty = fillQty;
+    deal.averageEntryPrice = fillPrice; deal.totalQty = fillQty;
+    deal.fees = num(deal.fees, 0) + num(entry.commission, 0);
+    deal.baseFilledAt = new Date(nowMs);
     recalcDeal(deal, bot);
-    // Persist the filled base deal before placing protection: once the market order
-    // filled, the deal must exist even if a follow-up order call fails. Any missing
-    // TP / SL / safety order is retried by the self-heal pass on the next poll.
     await saveDeal(deal);
     try { await placeTpOrder(bot, deal, broker, filters); } catch (e) {
         await addLog(bot, 'warn', `Take-profit could not be placed yet (${e.message}); retrying on the next poll.`);
@@ -302,6 +368,42 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
     await saveDeal(deal);
     await addLog(bot, 'trade', `Deal opened: ${bot.direction.toUpperCase()} ${fillQty} ${bot.symbol} @ ${fillPrice}. TP ${deal.takeProfitPrice} · avg entry ${deal.averageEntryPrice}.`);
     return deal;
+}
+
+// Reconcile an `opening` deal whose exchange outcome was unknown (timeout/crash).
+async function reconcileOpeningDeal(bot, deal, broker, nowMs, { running = false } = {}) {
+    const filters = await broker.getFilters(bot.symbol);
+    const clientId = deal.baseClientId || `dca-${String(deal._id)}-base`;
+    let entry = null;
+    if (deal.baseOrderId) {
+        try { entry = await broker.getOrder(bot.symbol, deal.baseOrderId); } catch (e) { if (!isMissingOrderError(e)) throw e; }
+    }
+    if (!entry && typeof broker.getOrderByClientId === 'function') {
+        try { entry = await broker.getOrderByClientId(bot.symbol, clientId); } catch (e) { if (!isMissingOrderError(e)) throw e; }
+    }
+    if (entry && entry.orderId) {
+        deal.baseOrderId = String(entry.orderId);
+        await saveDeal(deal);
+        if (entry.status === 'FILLED' || num(entry.executedQty, 0) > 0) return activateOpeningDeal(bot, deal, broker, filters, entry, { nowMs });
+        if (!brokerLib.isTerminalStatus(entry.status)) {
+            await addLog(bot, 'info', `Base order ${entry.orderId} is still open on the exchange; waiting for it to fill.`);
+            return null;
+        }
+        // Terminal without any fill: the base never executed; release the opening deal.
+        deal.status = 'cancelled'; deal.closeReason = 'base_not_filled'; deal.closedAt = new Date(nowMs);
+        await saveDeal(deal);
+        await addLog(bot, 'warn', `Base order ended ${entry.status} without filling; the opening deal was cancelled.`);
+        return null;
+    }
+    // No trace of the order on the exchange. Re-send with the SAME client ID: a
+    // broker that did accept it returns the existing order instead of duplicating.
+    if (!running) return null;
+    const qty = roundQty(num(deal.baseOrderQty, 0), filters);
+    if (!(qty > 0)) { deal.status = 'cancelled'; deal.closeReason = 'base_invalid'; deal.closedAt = new Date(nowMs); await saveDeal(deal); return null; }
+    const res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0), clientOrderId: clientId }));
+    if (res && res.orderId) { deal.baseOrderId = String(res.orderId); await saveDeal(deal); }
+    if (res && (res.status === 'FILLED' || num(res.executedQty, 0) > 0)) return activateOpeningDeal(bot, deal, broker, filters, res, { nowMs });
+    return null;
 }
 
 // Record one exit fill (full or partial) against the deal's quantity ledger.
@@ -333,6 +435,7 @@ async function finalizeDeal(bot, deal, broker, { reason, exitPrice, nowMs = Date
     if (deal.tpOrderId) await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
     if (deal.slOrderId) await cancelQuiet(broker, bot.symbol, deal.slOrderId);
     deal.tpOrderId = ''; deal.slOrderId = '';
+    deal.tpClientId = ''; deal.slClientId = '';
     deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0; deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
     const fees = num(deal.fees, 0);
     const pnl = Number((num(deal.realizedGross, 0) - fees).toFixed(8));
@@ -459,6 +562,21 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             entryGate = await evaluateEntryTrigger(bot, nowMs);
         }
         let deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' }).sort({ openedAt: -1 });
+        // A persisted `opening` deal means the previous base order outcome was ambiguous.
+        // Reconcile it by client ID before any new deal may open [DCA-06, BOT-02].
+        if (!deal) {
+            const opening = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'opening' }).sort({ openedAt: -1 });
+            if (opening) {
+                try {
+                    const recovered = await reconcileOpeningDeal(bot, opening, broker, nowMs, { running });
+                    if (recovered && recovered.status === 'active') deal = recovered;
+                } catch (e) {
+                    patch.lastError = `Opening deal could not be reconciled yet: ${String(e.message || e).slice(0, 300)}`;
+                    await logOnce('warn', patch.lastError);
+                }
+                if (!deal) { await saveBot(bot, patch); return { ok: true, opening: true }; }
+            }
+        }
         if (!deal) {
             if (!running) { await saveBot(bot, patch); return { ok: true, idle: true }; }
             const cooldownMs = Math.max(0, num(bot.cooldownAfterCloseMinutes, 0)) * 60000;
@@ -484,6 +602,24 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             return { ok: true, opened: String(created._id) };
         }
         const filters = await broker.getFilters(bot.symbol);
+
+        // A safety placement that timed out left a persisted intent (clientId, no orderId).
+        // Adopt the order by client ID if the exchange has it, otherwise retry the same ID.
+        if (deal.pendingSafety && !deal.pendingSafety.orderId && deal.pendingSafety.clientId) {
+            let found = null;
+            if (typeof broker.getOrderByClientId === 'function') {
+                try { found = await broker.getOrderByClientId(bot.symbol, deal.pendingSafety.clientId); } catch (e) { if (!isMissingOrderError(e)) throw e; }
+            }
+            if (found && found.orderId) {
+                deal.pendingSafety = { ...deal.pendingSafety, orderId: String(found.orderId) };
+                await saveDeal(deal);
+            } else if (running) {
+                try { await placeSafetyOrder(bot, deal, broker, filters, deal.pendingSafety.level, nowMs); } catch (e) {
+                    patch.lastError = `Safety order ${deal.pendingSafety?.level} could not be placed: ${String(e.message || e).slice(0, 300)}`;
+                    await logOnce('error', `Engine error: ${patch.lastError}`);
+                }
+            }
+        }
 
         // ── Phase 1: collect the state of every resting order BEFORE mutating ──
         // Safety, TP and SL can all fill inside one poll interval. Reading them
@@ -592,8 +728,8 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                 const idKey = ev.reason === 'TP' ? 'tpOrderId' : 'slOrderId';
                 if (String(deal[idKey] || '') === ev.orderId) {
                     deal[idKey] = '';
-                    if (ev.reason === 'TP') { deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0; }
-                    else { deal.slRecordedQty = 0; deal.slRecordedCommission = 0; }
+                    if (ev.reason === 'TP') { deal.tpClientId = ''; deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0; }
+                    else { deal.slClientId = ''; deal.slRecordedQty = 0; deal.slRecordedCommission = 0; }
                     await saveDeal(deal);
                     await addLog(bot, 'warn', `${ev.reason === 'TP' ? 'Take-profit' : 'Stop-loss'} order was no longer resting (${ev.status}); re-placing it at the current average.`);
                 }
@@ -602,9 +738,9 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
 
         // ── Phase 4: re-arm one TP/SL pair sized to the exact remaining quantity ──
         if (rearmExits && remaining > QTY_EPS) {
-            if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; }
+            if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; deal.tpClientId = ''; }
             deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
-            if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; }
+            if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; deal.slClientId = ''; }
             deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
             await saveDeal(deal);
             try {
@@ -826,9 +962,9 @@ async function closeDealNowUnlocked(userId, botId) {
         // the exit, then re-size TP/SL to protect exactly what is still open.
         await saveDeal(deal);
         const filters = await broker.getFilters(bot.symbol);
-        if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; }
+        if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; deal.tpClientId = ''; }
         deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
-        if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; }
+        if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; deal.slClientId = ''; }
         deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
         await saveDeal(deal);
         try { await placeTpOrder(bot, deal, broker, filters); } catch (e) { await addLog(bot, 'warn', `Take-profit could not be re-placed after partial close (${e.message}); retrying on the next poll.`); }
