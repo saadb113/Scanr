@@ -115,7 +115,15 @@ async function ensureChart(doc, kind = 'entry') {
     if (!doc) return null;
     const field = chartField(kind);
     const existing = doc[field];
-    if (existing && Array.isArray(existing.candles) && existing.candles.length) return existing;
+    if (existing && Array.isArray(existing.candles) && existing.candles.length) {
+        // Snapshot invalidation (JRNL-23): if the trade was corrected after the
+        // snapshot was captured, rebuild instead of serving stale values.
+        const stale = Math.abs((Number(existing.entryPrice) || 0) - (Number(doc.entryPrice) || 0)) > 1e-9
+            || (kind === 'exit' && (Math.abs((Number(existing.exitPrice) || 0) - (Number(doc.exitPrice) || 0)) > 1e-9
+                || Math.abs((Number(existing.pnl) || 0) - (Number(doc.pnl) || 0)) > 1e-9
+                || String(existing.reason || '') !== String(doc.closeReason || '')));
+        if (!stale) return existing;
+    }
 
     const exchange = doc.exchange;
     if (!exchange) return null;
