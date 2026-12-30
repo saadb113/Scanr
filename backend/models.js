@@ -251,6 +251,9 @@ const StrategySchema = new mongoose.Schema({
     // and execute through the OANDA adapter.
     assetClass:       { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
     venue:            { type: String, default: 'binance' },
+    // BOT-15: incremented atomically on every settings edit; the version is
+    // logged to the bot log so a live strategy edit is auditable.
+    configVersion:    { type: Number, default: 0 },
 }, { timestamps: true });
 
 const BotTradeSchema = new mongoose.Schema({

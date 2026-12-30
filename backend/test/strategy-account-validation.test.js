@@ -4,7 +4,7 @@
 // of being silently cleared (which used to fall back to legacy live routing).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Strategy } = require('../models');
+const { Strategy, BotTrade, BotLog } = require('../models');
 const router = require('../strategy_routes');
 
 const ID = 'aaaaaaaaaaaaaaaaaaaaaaaa';
@@ -80,10 +80,14 @@ test('BOT-27: creating a strategy rejects unknown or cross-venue accounts with 4
 test('BOT-27: updating a strategy account rejects invalid values with 400 and never updates', async () => {
     const origFind = Strategy.findOne;
     const origUpdate = Strategy.findOneAndUpdate;
+    const origTradeFind = BotTrade.find;
+    const origLogCreate = BotLog.create;
     const existing = { _id: ID, userId: 'u1', assetClass: 'crypto', venue: 'binance', exchange: 'binance', exchangeAccount: 'demo:paper' };
     let updates = 0;
     Strategy.findOne = () => leanQuery(existing);
-    Strategy.findOneAndUpdate = async (filter, update) => { updates += 1; return { ...existing, ...update.$set }; };
+    Strategy.findOneAndUpdate = async (filter, update) => { updates += 1; return { ...existing, ...update.$set, configVersion: 1 }; };
+    BotTrade.find = () => leanQuery([]);
+    BotLog.create = async () => ({});
     try {
         let out = await invoke('put', '/:id', { params: { id: ID }, body: { exchangeAccount: 'oanda:live' } });
         assert.equal(out.statusCode, 400);
@@ -104,5 +108,7 @@ test('BOT-27: updating a strategy account rejects invalid values with 400 and ne
     } finally {
         Strategy.findOne = origFind;
         Strategy.findOneAndUpdate = origUpdate;
+        BotTrade.find = origTradeFind;
+        BotLog.create = origLogCreate;
     }
 });

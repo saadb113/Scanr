@@ -500,12 +500,55 @@ router.put('/:id', async (req, res) => {
             update.maxTradesPerDay = normalizeMaxTrades(update.maxTradesPerDay, 3);
         }
 
+        // BOT-15: never change the execution identity or drop a symbol under an
+        // open position. Exits, reconciliation and manual close all resolve the
+        // account / market from the strategy, so switching them mid-trade would
+        // reconcile the position against the wrong venue. Ordinary edits remain
+        // allowed; they apply atomically on the next scan with a version bump.
+        const accountAfter = update.exchangeAccount !== undefined
+            ? String(update.exchangeAccount || '')
+            : String(existing.exchangeAccount || '');
+        const accountChanging = update.exchangeAccount !== undefined
+            && accountAfter.toLowerCase() !== String(existing.exchangeAccount || '').toLowerCase();
+        const nextCoins = update.coins !== undefined ? new Set((update.coins || []).map((c) => String(c).toUpperCase())) : null;
+        const removedCoins = nextCoins
+            ? (existing.coins || []).map((c) => String(c).toUpperCase()).filter((c) => !nextCoins.has(c))
+            : [];
+        if (accountChanging || removedCoins.length) {
+            const openTrades = await BotTrade.find({
+                userId: req.session.userId, strategyId: String(existing._id), status: 'open',
+            }).select('symbol').lean().catch(() => []);
+            if (openTrades.length) {
+                if (accountChanging) {
+                    return res.status(409).json({
+                        ok: false,
+                        error: 'This strategy has an open position. Stop the bot and close the position before changing its trading account or venue.',
+                    });
+                }
+                const openSymbols = new Set(openTrades.map((t) => String(t.symbol || '').toUpperCase()));
+                const blocked = removedCoins.filter((c) => openSymbols.has(c));
+                if (blocked.length) {
+                    return res.status(409).json({
+                        ok: false,
+                        error: `Cannot remove ${blocked.join(', ')} while a position is open. Close the position first.`,
+                    });
+                }
+            }
+        }
+
         const s = await Strategy.findOneAndUpdate(
             { _id: req.params.id, userId: req.session.userId },
-            { $set: update },
+            { $set: update, $inc: { configVersion: 1 } },
             { new: true, runValidators: true }
         );
         if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
+        const changedFields = Object.keys(update).sort().join(', ') || 'no fields';
+        BotLog.create({
+            userId: req.session.userId,
+            strategyId: String(s._id),
+            level: 'info',
+            message: `Strategy settings updated — v${Number(s.configVersion) || 1} (${changedFields})${existing.isActive ? ' — applied on next scan' : ''}`,
+        }).catch(() => {});
         res.json({ ok: true, strategy: s });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
