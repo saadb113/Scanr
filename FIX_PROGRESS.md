@@ -1,16 +1,16 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 36 DONE, 519 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 38 DONE, 517 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
 BOT-04 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js + server boot | Retired Bybit Autopilot & AI day agent: boot no longer resumes them and stale running flags are cleared. | Half-removed Autopilot and Day Agent still boot-resume and can trade live Bybit
 BOT-05 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day agent cannot run; no AI parameters can reach an order. | Day Agent executes unvalidated AI trade parameters live at 10x
-BOT-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Admin user deletion does not stop bots or cascade
+BOT-06 | DONE | commit 25f83b4 | backend/test/security-cascade.test.js | deleteUserCascade stops strategy/DCA/grid/legacy trading and cancels resting DCA/grid orders FIRST; any stop/cancel failure aborts deletion before any record is touched. Then purges every user-owned collection (all models with userId), support-thread replies, revokes session token, deletes User last, removes referenced journal/chat files and writes an audit entry. | Admin user deletion does not stop bots or cascade
 BOT-07 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Alert-only exit never closes the DB trade
 BOT-08 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Alert-only entry spam, no dedupe/cooldown
 BOT-09 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Same-signal re-entry after close
@@ -96,7 +96,7 @@ STRAT-19 | BLOCKED | - | not attempted yet in this pass — requires a follow-up
 STRAT-20 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No single source of truth for block definitions
 SYS-01 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Plaintext secrets at rest and returned raw by settings APIs
 SYS-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Telegram linking by unsigned `/start user_<userId>`
-SYS-03 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | `/uploads` authenticated but not owner-authorized; payment screenshots in repo
+SYS-03 | DONE (current tree) | commit 25f83b4 | backend/test/security-cascade.test.js | /uploads now requires signed-in user AND owner/thread authorization: journal screenshots owner-only, public chat images signed-in, support-thread images owner/admin only, deleted-message images denied, payments admin-only; path traversal rejected. Payment screenshots untracked from git (git ls-files backend/uploads = 0; local files kept on disk). NOTE: old commits still contain those blobs — history rewrite/force-push needs owner approval. | `/uploads` authenticated but not owner-authorized; payment screenshots in repo
 SYS-04 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Frontend proxies API/payment/share/affiliate to hard-coded plain-HTTP backend IP
 SYS-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No email verification, password reset, or MFA; password change without current password
 SYS-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Licensing vestigial while pricing page sells access
