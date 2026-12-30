@@ -52,6 +52,13 @@ function sealFieldUpdate(incoming, currentStored) {
 function publicSettings(doc) {
     if (!doc || typeof doc !== 'object') return doc || {};
     const out = { ...doc };
+    if ('appPin' in out) {
+        const rawPin = out.appPin || '';
+        out.appPin = rawPin ? MASK_DOTS : '';
+        out.hasAppPin = Boolean(open(rawPin));
+        out.hasAppPassword = Boolean(out.appPassword);
+    }
+    if (out.appPassword) out.appPassword = MASK_DOTS;
     if (out.discord && typeof out.discord === 'object') {
         const raw = out.discord.webhookUrl || '';
         out.discord = { ...out.discord, webhookUrl: mask(raw), hasWebhook: Boolean(open(raw)) };

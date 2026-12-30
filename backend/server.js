@@ -27,6 +27,7 @@ const uploadsAuth = require('./uploadsAuth');
 const userDeletion = require('./userDeletion');
 const secretBox = require('./utils/secretBox');
 const { createTelegramLinkToken } = require('./utils/telegramLink');
+const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -305,14 +306,27 @@ const registerRateLimit = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10,
 const licenseRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many license attempts. Try again in 15 minutes.' })();
 const contactRateLimit = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 5, message: 'Too many messages. Try again shortly.' })();
 
-// Requires logged-in session only (no license check)
-function requireAuth(req, res, next) {
-    if (!req.session.userId) {
+// Requires logged-in session with a valid single-session token (no license check).
+// SYS-07: tokenless/legacy sessions are rejected with 401 reauth_required.
+async function requireAuth(req, res, next) {
+    if (!req.session || !req.session.userId) {
         if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: 'Not authenticated' });
         return res.redirect('/login');
     }
-    req.appUserId = req.session.userId;
-    next();
+    try {
+        const user = await User.findById(req.session.userId).select('role activeSessionToken').lean();
+        const problem = sessionTokenProblem(user, req.session.sessionToken);
+        if (problem) {
+            req.session.destroy(() => {});
+            if (req.originalUrl.startsWith('/api/')) return res.status(problem.status).json({ error: problem.reason === 'session_replaced' ? 'session_ended' : 'reauth_required', reason: problem.reason });
+            return res.redirect('/login');
+        }
+        req.appUserId = req.session.userId;
+        next();
+    } catch (e) {
+        console.error('[auth] session validation failed:', e.message);
+        res.status(500).json({ error: 'Could not verify your session. Please try again.' });
+    }
 }
 
 // Requires logged-in + active license (or admin)
@@ -333,13 +347,12 @@ async function requireActiveAuth(req, res, next) {
             if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: 'Not authenticated' });
             return res.redirect('/login');
         }
-        // Single-session enforcement: check session token (skip for admin)
-        if (user.role !== 'admin' && req.session.sessionToken && user.activeSessionToken) {
-            if (user.activeSessionToken !== req.session.sessionToken) {
-                req.session.destroy(() => {});
-                if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: 'session_ended', message: 'Your session was ended because your account was accessed from another location.' });
-                return res.redirect('/login');
-            }
+        // Single-session enforcement, fail-closed: missing/mismatched tokens are rejected [SYS-07].
+        const tokenProblem = sessionTokenProblem(user, req.session.sessionToken);
+        if (tokenProblem) {
+            req.session.destroy(() => {});
+            if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: tokenProblem.reason === 'session_replaced' ? 'session_ended' : 'reauth_required', reason: tokenProblem.reason, message: tokenProblem.reason === 'session_replaced' ? 'Your session was ended because your account was accessed from another location.' : 'Please sign in again.' });
+            return res.redirect('/login');
         }
         req.appUserId = req.session.userId;
         req.appUser = user;
@@ -505,18 +518,11 @@ app.post('/api/auth/logout', (req, res) => {
 app.get('/api/auth/me', requireAuth, async (req, res) => {
     try {
         const user = await User.findById(req.session.userId).select('-password -activeSessionToken').lean();
-        if (!user) return res.json({});
-        // Merge profile fields from Settings (profilePicture, displayName, and
-        // name overrides saved via the profile settings form)
+        if (!user) return res.status(401).json({ error: 'Not authenticated' });
+        // SYS-07: explicit allow-list DTO — no license key, login history, IPs,
+        // device fingerprints, session tokens or other internal fields.
         const settings = await Settings.findOne({ userId: req.session.userId }).lean();
-        if (settings) {
-            if (settings.firstName)      user.firstName      = settings.firstName;
-            if (settings.lastName)       user.lastName       = settings.lastName;
-            if (settings.displayName)    user.displayName    = settings.displayName;
-            if (settings.profilePicture) user.profilePicture = settings.profilePicture;
-        }
-        user.activeMode = settings?.activeMode === 'forex' ? 'forex' : 'crypto';
-        res.json(user);
+        res.json(publicUserDto(user, settings));
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -525,12 +531,8 @@ app.get('/api/auth/session-check', async (req, res) => {
     if (!userId) return res.status(401).json({ reason: 'no_session' });
     try {
         const user = await User.findById(userId).select('activeSessionToken role').lean();
-        if (!user) return res.status(401).json({ reason: 'user_not_found' });
-        if (user.role !== 'admin' && req.session.sessionToken && user.activeSessionToken) {
-            if (user.activeSessionToken !== req.session.sessionToken) {
-                return res.status(401).json({ reason: 'session_replaced' });
-            }
-        }
+        const problem = sessionTokenProblem(user, req.session.sessionToken);
+        if (problem) return res.status(problem.status).json({ reason: problem.reason });
         res.json({ valid: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1163,6 +1165,10 @@ app.post('/api/settings', async (req, res) => {
             if (SETTINGS_WHITELIST.has(key)) settingsBody[key] = rest[key];
         }
         // SYS-01: encrypt secret fields at rest. Blank or masked values keep the stored secret.
+        if (Object.prototype.hasOwnProperty.call(rest, 'appPin')) {
+            // appPin is a credential: encrypted at rest; blank/masked keeps the current one.
+            settingsBody.appPin = secretBox.sealFieldUpdate(rest.appPin, currentSettings.appPin);
+        }
         if (rest.discord && typeof rest.discord === 'object') {
             const cur = currentSettings.discord || {};
             const stored = secretBox.sealFieldUpdate(incomingDiscordUrl, cur.webhookUrl);
@@ -2875,8 +2881,8 @@ function publicProvider(doc) {
         maxTokens: doc.maxTokens,
         isDefault: !!doc.isDefault,
         isManaged: !!doc.isManaged,
-        hasKey: doc.isManaged ? !!doc.hasKey : !!String(doc.apiKey || '').trim(),
-        apiKeyMasked: doc.isManaged ? (doc.hasKey ? 'server-managed' : '') : maskKey(doc.apiKey),
+        hasKey: doc.isManaged ? !!doc.hasKey : Boolean(secretBox.open(doc.apiKey || '')),
+        apiKeyMasked: doc.isManaged ? (doc.hasKey ? 'server-managed' : '') : secretBox.mask(doc.apiKey),
         lastTestOk: doc.lastTestOk,
         lastTestMessage: doc.lastTestMessage,
         lastTestedAt: doc.lastTestedAt,
@@ -2962,9 +2968,10 @@ app.post('/api/ai/providers', requireActiveAuth, async (req, res) => {
             temperature: Number.isFinite(Number(temperature)) ? Math.min(2, Math.max(0, Number(temperature))) : 0.4,
             maxTokens: Number.isFinite(Number(maxTokens)) ? Math.min(32000, Math.max(16, Number(maxTokens))) : 1024,
         };
-        // An empty apiKey on an update means "keep the stored key".
+        // Blank or masked apiKey on an update keeps the stored key; a new key is encrypted at rest [SYS-01].
         const incomingKey = req.body.apiKey;
-        if (typeof incomingKey === 'string' && incomingKey.trim()) payload.apiKey = incomingKey.trim();
+        if (incomingKey === null || req.body.clearKey === true) payload.apiKey = '';
+        else if (typeof incomingKey === 'string' && incomingKey.trim() && !secretBox.isMaskedValue(incomingKey)) payload.apiKey = secretBox.seal(incomingKey.trim());
 
         if (_id === FREE_PROVIDER_ID) {
             return res.status(400).json({ ok: false, error: 'The free provider is managed by the server.' });

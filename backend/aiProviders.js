@@ -47,7 +47,8 @@ function modelsEndpoint(provider) {
 }
 
 function authHeaders(provider) {
-    const key = String(provider.apiKey || '').trim();
+    // Provider API keys are encrypted at rest (SYS-01); open handles legacy plaintext too.
+    const key = String(require('./utils/secretBox').open(provider.apiKey || '')).trim();
     if (provider.apiStyle === 'anthropic') {
         return {
             'Content-Type': 'application/json',
