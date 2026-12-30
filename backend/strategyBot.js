@@ -2363,6 +2363,7 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         protection,
         protectionIds,
         clientOrderId,
+        positionSide: positionSide || '',
     };
 }
 
@@ -3107,7 +3108,122 @@ async function sendStrategyAlert(userId, text) {
 // When a position is closed on the exchange (SL/TP/manual), the bot may only
 // notice on a later poll. The last price at that moment is not the exit price.
 // These helpers read the actual fills so PnL and the SL/TP label stay correct.
-async function getBinanceActualClose(store, trade) {
+// BOT-17: quantity-accounted Binance close reconciliation from fills.
+// - exit fills are linked to this trade by entry time / entry order id, opposite
+//   side, and (in hedge mode) the trade's own positionSide leg — another leg's
+//   fills or earlier fills can never be attributed to it;
+// - allocation is FIFO and capped at the trade's remaining quantity, so partial
+//   closes reduce `quantity` and excess/unrelated opposite fills are ignored;
+// - PnL = realised PnL of the linked fills (prorated for partly-consumed fills)
+//   + funding fees since entry − commissions (quote-asset fills only);
+// - `conditionsMet.closedQty / realizedPnlSoFar / fees / funding` store what was
+//   already applied so repeated reconciles never double-count.
+function accountBinanceCloseFills(fills, trade, { fundingTotal = null } = {}) {
+    const cm = trade.conditionsMet || {};
+    const list = Array.isArray(fills) ? fills : [];
+    const entrySide = trade.side === 'LONG' ? 'BUY' : 'SELL';
+    const hedgeSide = String(cm.positionSide || '').toUpperCase();
+    const isHedge = hedgeSide === 'LONG' || hedgeSide === 'SHORT';
+    const entryOrderId = String(cm.entryOrderId || '');
+    let entryFillTime = 0;
+    if (entryOrderId) {
+        for (const fill of list) {
+            if (String(fill.orderId) === entryOrderId) entryFillTime = Math.max(entryFillTime, Number(fill.time) || 0);
+        }
+    }
+    const exitCutoff = entryFillTime || (new Date(trade.openedAt || 0).getTime() - 1000);
+    const exits = list.filter((fill) => (
+        String(fill.side || '').toUpperCase() !== entrySide
+        && Number(fill.qty) > 0
+        && Number(fill.time) >= exitCutoff
+        && (!isHedge || String(fill.positionSide || '').toUpperCase() === hedgeSide)
+    )).sort((a, b) => (Number(a.time) - Number(b.time)) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+
+    const accountedQty = Math.max(0, Number(cm.closedQty) || 0);
+    const accountedPnl = Number(cm.realizedPnlSoFar) || 0;
+    const accountedFees = Math.max(0, Number(cm.fees) || 0);
+    const accountedFunding = Number(cm.funding) || 0;
+    const QUOTE_ASSETS = new Set(['USDT', 'USDC', 'BUSD', 'USD', 'FDUSD']);
+    // Entry commission is part of round-trip PnL; counted once, on the first accounting.
+    let entryFees = 0;
+    if (entryOrderId) {
+        for (const fill of list) {
+            if (String(fill.orderId) !== entryOrderId) continue;
+            const commAsset = String(fill.commissionAsset || '').toUpperCase();
+            if (!commAsset || QUOTE_ASSETS.has(commAsset)) entryFees += Math.abs(Number(fill.commission) || 0);
+        }
+    }
+    const firstAccounting = accountedQty === 0 && accountedPnl === 0 && accountedFees === 0;
+
+    let remainingCap = Math.max(0, Number(trade.quantity) || 0);
+    let skip = accountedQty;
+    let newQty = 0;
+    let newNotional = 0;
+    let newRealized = 0;
+    let realizedSeen = false;
+    let newFees = 0;
+    let feesIgnoredNonQuote = false;
+    let lastTime = 0;
+
+    for (const fill of exits) {
+        const fillQty = Number(fill.qty) || 0;
+        if (!(fillQty > 0)) continue;
+        if (skip >= fillQty - 1e-12) { skip -= fillQty; continue; }
+        skip = 0;
+        const take = Math.min(fillQty, remainingCap);
+        if (!(take > 0)) break;
+        const price = Number(fill.price) || 0;
+        newQty += take;
+        newNotional += take * price;
+        if (Number.isFinite(Number(fill.realizedPnl))) {
+            newRealized += (Number(fill.realizedPnl) / fillQty) * take;
+            realizedSeen = true;
+        }
+        const commAsset = String(fill.commissionAsset || '').toUpperCase();
+        if (!commAsset || QUOTE_ASSETS.has(commAsset)) newFees += Math.abs(Number(fill.commission) || 0) * (take / fillQty);
+        else feesIgnoredNonQuote = true;
+        lastTime = Math.max(lastTime, Number(fill.time) || 0);
+        remainingCap -= take;
+        if (remainingCap <= 1e-12) break;
+    }
+    if (!(newQty > 0)) return null;
+    const exitPrice = newNotional / newQty;
+    if (!Number.isFinite(exitPrice) || exitPrice <= 0) return null;
+
+    const dir = trade.side === 'LONG' ? 1 : -1;
+    const grossRealized = realizedSeen
+        ? newRealized
+        : (exitPrice - (Number(trade.entryPrice) || 0)) * newQty * dir;
+    const fundingDelta = fundingTotal != null && Number.isFinite(Number(fundingTotal))
+        ? Number(fundingTotal) - accountedFunding
+        : 0;
+    // Entry fee is booked once (first accounting); exit fees are prorated per fill.
+    const feesDelta = newFees + (firstAccounting ? entryFees : 0);
+    const pnlDelta = grossRealized + fundingDelta - feesDelta;
+    const feesTotal = accountedFees + feesDelta;
+    const fundingCum = accountedFunding + fundingDelta;
+    const pnlSoFar = accountedPnl + pnlDelta;
+    const eps = Math.max(1e-12, (Number(trade.quantity) || 0) * 1e-9);
+    const remainingQty = remainingCap <= eps ? 0 : remainingCap;
+    return {
+        closedQty: newQty,
+        remainingQty,
+        closed: remainingQty === 0,
+        exitPrice,
+        closedAt: new Date(lastTime || Date.now()),
+        grossRealized,
+        feesDelta,
+        fundingDelta,
+        pnlDelta,
+        feesTotal,
+        fundingTotal: fundingCum,
+        pnlSoFar,
+        closedQtyTotal: accountedQty + newQty,
+        feesIgnoredNonQuote,
+    };
+}
+
+async function getBinanceCloseAccounting(store, trade) {
     const startTime = Math.max(0, new Date(trade.openedAt).getTime() - 60 * 1000);
     const fills = await binanceSigned(store, 'GET', '/fapi/v1/userTrades', {
         symbol: trade.symbol,
@@ -3115,55 +3231,31 @@ async function getBinanceActualClose(store, trade) {
         limit: 1000,
     });
     if (!Array.isArray(fills) || !fills.length) return null;
+    // Funding fees since entry (best effort — a failure keeps the previously
+    // accounted amount instead of guessing).
+    let fundingTotal = null;
+    try {
+        const incomes = await binanceSigned(store, 'GET', '/fapi/v1/income', {
+            symbol: trade.symbol, incomeType: 'FUNDING_FEE', startTime, limit: 1000,
+        });
+        if (Array.isArray(incomes)) fundingTotal = incomes.reduce((sum, row) => sum + (Number(row.income) || 0), 0);
+    } catch (_) { fundingTotal = null; }
+    return accountBinanceCloseFills(fills, trade, { fundingTotal });
+}
 
-    const entrySide = trade.side === 'LONG' ? 'BUY' : 'SELL';
-
-    // The query lookback is intentionally wide enough to include the entry
-    // fill, but only fills at/after that entry belong to this trade. Without
-    // this cutoff a previous trade closed seconds before the new entry gets
-    // counted again (double-counting its PnL).
-    const entryOrderId = String(trade.conditionsMet?.entryOrderId || '');
-    let entryFillTime = 0;
-    if (entryOrderId) {
-        for (const fill of fills) {
-            if (String(fill.orderId) === entryOrderId) {
-                entryFillTime = Math.max(entryFillTime, Number(fill.time) || 0);
-            }
-        }
-    }
-    const exitCutoff = entryFillTime || (new Date(trade.openedAt).getTime() - 1000);
-
-    const exits = fills.filter((fill) => (
-        String(fill.side || '').toUpperCase() !== entrySide
-        && Number(fill.qty) > 0
-        && Number(fill.time) >= exitCutoff
-    ));
-    if (!exits.length) return null;
-
-    let qty = 0;
-    let notional = 0;
-    let pnl = 0;
-    let pnlSeen = false;
-    let lastTime = 0;
-    for (const fill of exits) {
-        const fillQty = Number(fill.qty) || 0;
-        const fillPrice = Number(fill.price) || 0;
-        qty += fillQty;
-        notional += fillQty * fillPrice;
-        if (Number.isFinite(Number(fill.realizedPnl))) {
-            pnl += Number(fill.realizedPnl);
-            pnlSeen = true;
-        }
-        lastTime = Math.max(lastTime, Number(fill.time) || 0);
-    }
-    if (qty <= 0) return null;
-    const exitPrice = notional / qty;
-    if (!Number.isFinite(exitPrice) || exitPrice <= 0) return null;
+// Full-close view used by closeStrategyPosition / manual close. Partial closes
+// return null here — they are applied by applyPartialCloseAccounting in the reconcilers.
+async function getBinanceActualClose(store, trade) {
+    const acct = await getBinanceCloseAccounting(store, trade);
+    if (!acct || !acct.closed) return null;
     return {
-        exitPrice,
-        pnl: pnlSeen ? pnl : null,
-        closedAt: new Date(lastTime || Date.now()),
+        exitPrice: acct.exitPrice,
+        pnl: acct.pnlSoFar,
+        closedAt: acct.closedAt,
         source: 'exchange',
+        fees: acct.feesTotal,
+        funding: acct.fundingTotal,
+        closedQty: acct.closedQtyTotal,
     };
 }
 
@@ -3199,19 +3291,97 @@ async function getBybitActualClose(store, trade) {
     };
 }
 
-async function getOandaActualClose(store, trade) {
+// BOT-17: OANDA reduces a trade in place (state stays OPEN while currentUnits shrink,
+// realizedPL/financing accumulate). Account for the units closed since the last
+// reconcile and only report the trade as closed once it is fully CLOSED.
+async function getOandaCloseAccounting(store, trade) {
     const tradeId = String(trade.conditionsMet?.tradeId || trade.conditionsMet?.entryTradeId || '');
     if (!tradeId) return null;
     const t = await oanda.getTrade(store, tradeId);
-    if (String(t.state || '').toUpperCase() !== 'CLOSED') return null;
+    const state = String(t.state || '').toUpperCase();
+    const isClosed = state === 'CLOSED';
+    const currentUnits = Number(t.currentUnits) || 0;
+    const recordedQty = Number(trade.quantity) || 0;
+    const eps = Math.max(1e-9, recordedQty * 1e-9);
+    const partlyGone = !isClosed && recordedQty > 0 && currentUnits < recordedQty - eps;
+    if (!isClosed && !partlyGone) return null;
+    const closedNow = isClosed ? recordedQty : Math.max(0, recordedQty - currentUnits);
+    if (!(closedNow > 0)) return null;
     const exitPrice = Number(t.averageClosePrice) || Number(t.price) || null;
-    const pnl = Number(t.realizedPL) + Number(t.financing || 0);
+    if (!exitPrice || exitPrice <= 0) return null;
+    const gross = Number(t.realizedPL) || 0;
+    const financing = Number(t.financing) || 0;
+    const pnlSoFar = gross + financing;
+    const prevPnl = Number(trade.conditionsMet?.realizedPnlSoFar) || 0;
+    const accountedQty = Number(trade.conditionsMet?.closedQty) || 0;
     return {
+        closedQty: closedNow,
+        remainingQty: isClosed ? 0 : currentUnits,
+        closed: isClosed,
         exitPrice,
-        pnl: Number.isFinite(pnl) ? pnl : null,
         closedAt: t.closeTime ? new Date(t.closeTime) : new Date(),
-        source: 'exchange',
+        grossRealized: gross,
+        feesDelta: 0,
+        fundingDelta: financing - (Number(trade.conditionsMet?.funding) || 0),
+        pnlDelta: pnlSoFar - prevPnl,
+        feesTotal: 0,
+        fundingTotal: financing,
+        pnlSoFar,
+        closedQtyTotal: accountedQty + closedNow,
+        feesIgnoredNonQuote: false,
     };
+}
+
+async function getOandaActualClose(store, trade) {
+    const acct = await getOandaCloseAccounting(store, trade);
+    if (!acct || !acct.closed) return null;
+    return {
+        exitPrice: acct.exitPrice,
+        pnl: acct.pnlSoFar,
+        closedAt: acct.closedAt,
+        source: 'exchange',
+        funding: acct.fundingTotal,
+    };
+}
+
+// BOT-17: venue-neutral close accounting (null for demo / Bybit legacy: they keep
+// the previous actual-close lookups).
+async function getExchangeCloseAccounting(store, trade) {
+    try {
+        if (!store || store.demo) return null;
+        if (store.exchange === 'binance') return await getBinanceCloseAccounting(store, trade);
+        if (store.venue === 'oanda' || store.exchange === 'oanda') return await getOandaCloseAccounting(store, trade);
+        return null;
+    } catch (_) {
+        return null;
+    }
+}
+
+// Apply the newly closed quantity of a partial close to the open BotTrade: the
+// remaining quantity shrinks, realised PnL so far (incl. fees/funding) is booked
+// and the accounting baseline is stored so the next reconcile only adds new fills.
+async function applyPartialCloseAccounting(userId, trade, acct, { reconciled = false } = {}) {
+    const prev = trade.conditionsMet || {};
+    const cm = {
+        ...prev,
+        closedQty: acct.closedQtyTotal,
+        realizedPnlSoFar: acct.pnlSoFar,
+        fees: acct.feesTotal,
+        funding: acct.fundingTotal ?? (Number(prev.funding) || 0),
+        partialCloses: (Number(prev.partialCloses) || 0) + 1,
+        lastExitPrice: acct.exitPrice,
+        lastPartialAt: new Date().toISOString(),
+        ...(reconciled ? { reconciled: true } : {}),
+    };
+    const updated = await BotTrade.findOneAndUpdate(
+        { _id: trade._id, status: 'open', quantity: trade.quantity },
+        { $set: { quantity: acct.remainingQty, pnl: acct.pnlSoFar, exitPrice: acct.exitPrice, conditionsMet: cm } },
+        { new: true },
+    ).catch(() => null);
+    if (!updated) return false;
+    addLog(userId, 'trade', `${trade.symbol} partial close ${acct.closedQty} @ ${acct.exitPrice} — remaining ${acct.remainingQty} | realised PnL so far: ${acct.pnlSoFar.toFixed(4)} USDT (fees ${Number(acct.feesTotal || 0).toFixed(4)}, funding ${Number(acct.fundingTotal || 0).toFixed(4)})`);
+    emit(userId, 'strategy:trade_closed', { symbol: trade.symbol, type: 'partial_close', pnl: acct.pnlSoFar, exitPrice: acct.exitPrice, remainingQty: acct.remainingQty, partial: true });
+    return true;
 }
 
 async function getActualCloseResult(store, trade) {
@@ -3262,11 +3432,21 @@ async function checkClosedTrades(userId, store, strategyId, market = null) {
     const strategyDoc = await Strategy.findById(strategyId).lean().catch(() => null);
 
     for (const trade of openTrades) {
-        if (openSymbols.has(trade.symbol)) continue; // still open on the exchange
+        // BOT-17: quantity-accounted reconciliation (Binance / OANDA). Partial closes
+        // shrink the trade's remaining quantity and book realised PnL incl. fees/funding
+        // even while the position (or another same-symbol position) is still open.
+        const acct = await getExchangeCloseAccounting(store, trade);
+        if (acct && !acct.closed) {
+            await applyPartialCloseAccounting(userId, trade, acct);
+            continue;
+        }
+        if (!acct && openSymbols.has(trade.symbol)) continue; // still open on the exchange (symbol-level venues)
 
         // Prefer the exchange's actual fill. The last market price at poll time
         // is not the exit price, especially after a reconnect or an SL/TP fill.
-        const actual = await getActualCloseResult(store, trade);
+        const actual = (acct && acct.closed)
+            ? { exitPrice: acct.exitPrice, pnl: acct.pnlSoFar, closedAt: acct.closedAt, source: 'exchange', fees: acct.feesTotal, funding: acct.fundingTotal, closedQty: acct.closedQtyTotal }
+            : await getActualCloseResult(store, trade);
         let exitPrice;
         let pnl;
         let closedAt;
@@ -3302,7 +3482,13 @@ async function checkClosedTrades(userId, store, strategyId, market = null) {
         }
         if (!Number.isFinite(pnl)) pnl = 0;
         const pnlPct = trade.entryPrice ? pnl / (trade.entryPrice * (trade.quantity || 0.01)) * 100 : null;
-        const conditionsMet = { ...(trade.conditionsMet || {}), closeSource: source };
+        const conditionsMet = {
+            ...(trade.conditionsMet || {}),
+            closeSource: source,
+            ...(actual?.fees != null ? { fees: actual.fees } : {}),
+            ...(actual?.funding != null ? { funding: actual.funding } : {}),
+            ...(actual?.closedQty != null ? { closedQty: actual.closedQty } : {}),
+        };
 
         await BotTrade.findByIdAndUpdate(
             trade._id,
@@ -3391,9 +3577,18 @@ async function _reconcileOpenTradesNow(userId) {
         const openSymbols = new Set(positions.map((position) => String(position.symbol).toUpperCase()));
 
         for (const trade of group.trades) {
-            if (openSymbols.has(String(trade.symbol).toUpperCase())) continue;
+            // BOT-17: same quantity accounting as the live scan cycle — partial closes
+            // update the open trade; only a fully accounted close marks it closed.
+            const acct = await getExchangeCloseAccounting(store, trade);
+            if (acct && !acct.closed) {
+                await applyPartialCloseAccounting(userId, trade, acct, { reconciled: true });
+                continue;
+            }
+            if (!acct && openSymbols.has(String(trade.symbol).toUpperCase())) continue;
 
-            const actual = await getActualCloseResult(store, trade);
+            const actual = (acct && acct.closed)
+                ? { exitPrice: acct.exitPrice, pnl: acct.pnlSoFar, closedAt: acct.closedAt, source: 'exchange', fees: acct.feesTotal, funding: acct.fundingTotal, closedQty: acct.closedQtyTotal }
+                : await getActualCloseResult(store, trade);
             if (!actual) continue; // no verified closing fill — leave untouched
 
             let pnl = Number(actual.pnl);
@@ -3409,6 +3604,9 @@ async function _reconcileOpenTradesNow(userId) {
                 ...(trade.conditionsMet || {}),
                 closeSource: 'exchange',
                 reconciled: true,
+                ...(actual.fees != null ? { fees: actual.fees } : {}),
+                ...(actual.funding != null ? { funding: actual.funding } : {}),
+                ...(actual.closedQty != null ? { closedQty: actual.closedQty } : {}),
             };
             const updated = await BotTrade.findOneAndUpdate(
                 { _id: trade._id, status: 'open' },
@@ -4049,7 +4247,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                             // (price/ATR may be from a 1m or 15m frame).
                             try {
                                 const {
-                                    orderId, tradeId, sl, tp, qty, entryPrice, leverage: filledLeverage, accountCurrency, protectionIds,
+                                    orderId, tradeId, sl, tp, qty, entryPrice, leverage: filledLeverage, accountCurrency, protectionIds, positionSide: filledPositionSide,
                                 } = await placeOrder(
                                     userId, sym, side, branchInd.price, resolveEntryAtr(actions, branchInd), actions, store, ind._pendingSignal,
                                     { botTradeId: String(pendingTrade._id || pendingTrade.id || ''), clientOrderId },
@@ -4061,6 +4259,9 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                                     tradeId: tradeId || '',
                                     accountCurrency: accountCurrency || '',
                                     ...(protectionIds ? { protectionIds } : {}),
+                                    // BOT-17: hedge-mode leg of this trade so fill reconciliation
+                                    // only ever attributes fills from this positionSide.
+                                    ...(filledPositionSide ? { positionSide: filledPositionSide } : {}),
                                 };
                                 // Record the fill on the pending trade. If this write fails the
                                 // trip stays `pending` (never lost) and reconciliation adopts it
@@ -4691,6 +4892,8 @@ module.exports = {
         closeBinanceOwnQuantity, placeBinanceProtection, closeExternalPosition,
         assertProtectionPlan, assertForexProtectionPlan, placeDemoOrder,
         resolveEntryAtr,
+        accountBinanceCloseFills, getExchangeCloseAccounting, applyPartialCloseAccounting, getBinanceCloseAccounting, getOandaCloseAccounting,
+        checkClosedTrades, reconcileOpenTrades, _reconcileOpenTradesNow,
     },
 };
 
