@@ -31,6 +31,7 @@ const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
 const adminDtos = require('./utils/adminDtos');
 const orderReceipts = require('./utils/orderReceipts');
+const { verifyProtectionAccount } = require('./utils/accountGuard');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -2186,6 +2187,9 @@ app.post('/api/binance/terminal/cancel', async (req, res) => {
 
 app.post('/api/binance/terminal/protection', async (req, res) => {
     try {
+        // DASH-01: the active account must be live Binance and match the one the client saw.
+        const acct = await verifyProtectionAccount(req, res, { mode: 'crypto', allowed: ['binance:mainnet'] });
+        if (!acct) return undefined;
         const store = await getBinanceTerminalStore(req.appUserId);
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });

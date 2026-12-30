@@ -263,12 +263,12 @@ function TerminalContent({ isForex = false }) {
     if (!chartPosition) throw new Error('No open position on this symbol.');
     if (isForex) {
       const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/oanda/terminal/protection', {
-        symbol: chartPosition.symbol, side: chartPosition.side, sl, tp,
+        symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId, sl, tp,
       });
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else if (exchange === 'binance') {
       const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/binance/terminal/protection', {
-        symbol: chartPosition.symbol, side: chartPosition.side, sl, tp,
+        symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId, sl, tp,
       });
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else {
@@ -957,7 +957,7 @@ function TerminalContent({ isForex = false }) {
       </div>
 
       <ModifyPositionModal
-        open={!!modifyPosition} position={modifyPosition} category={category} exchange={exchange} demo={demo} creds={creds} clockOffset={clockOffset}
+        open={!!modifyPosition} position={modifyPosition} exchange={exchange} demo={demo} accountId={activeAccountId}
         onClose={() => setModifyPosition(null)} onSaved={() => { setLiveRefresh((v) => v + 1); }}
       />
       <ModifyOrderModal

@@ -338,6 +338,9 @@ router.post('/oanda/terminal/amend', async (req, res) => {
 
 router.post('/oanda/terminal/protection', async (req, res) => {
     try {
+        // DASH-01: must target the active live OANDA account (demo edits go to the demo route).
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode: 'forex', allowed: ['oanda:live'] });
+        if (!acct) return undefined;
         const store = await connectedStore(req, res);
         if (!store) return undefined;
         assertTradingAllowed(store);

@@ -175,6 +175,12 @@ router.post('/demo/terminal/cancel', async (req, res) => {
 
 router.post('/demo/terminal/protection', async (req, res) => {
     try {
+        // DASH-01: demo protection only applies while Scanr Demo is the active account,
+        // and the submitted accountId must match it (stale tab → 409, nothing mutated).
+        const mode = String(req.body?.assetClass || req.body?.market || '').toLowerCase().includes('forex') ? 'forex' : 'crypto';
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode, allowed: ['demo:paper'] });
+        if (!acct) return undefined;
+        if (!req.body?.assetClass) req.body.assetClass = mode;
         const result = await demo.setProtection(req.appUserId || req.session.userId, req.body || {});
         res.json(result);
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }

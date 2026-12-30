@@ -1700,8 +1700,7 @@ function DashboardDetailsInner() {
         category="linear"
         exchange={oandaConnected ? 'oanda' : binanceConnected ? 'binance' : 'bybit'}
         demo={isDemo}
-        creds={null}
-        clockOffset={0}
+        accountId={activeAccountId}
         serverSide
         onClose={() => setEditingPosition(null)}
         onSaved={refreshPositions}

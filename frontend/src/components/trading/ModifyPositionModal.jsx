@@ -4,7 +4,7 @@ import useFocusTrap from '../../utils/useFocusTrap';
 
 // Ported from bytOpenModify()/bytSubmitModify() (and coin-detail's
 // cdOpenModify/cdSubmitModify, which is functionally identical).
-export default function ModifyPositionModal({ open, position, exchange = 'bybit', demo = false, onClose, onSaved, serverSide = false }) {
+export default function ModifyPositionModal({ open, position, exchange = 'bybit', demo = false, accountId = '', onClose, onSaved, serverSide = false }) {
   const [sl, setSl] = useState('');
   const [tp, setTp] = useState('');
   const [msg, setMsg] = useState(null);
@@ -42,12 +42,15 @@ export default function ModifyPositionModal({ open, position, exchange = 'bybit'
       const endpoint = demo ? '/api/demo/terminal/protection'
         : (exchange === 'oanda' ? '/api/oanda/terminal/protection'
           : (exchange === 'binance' || serverSide ? '/api/binance/terminal/protection' : '/api/dashboard/protection'));
+      // DASH-01: send the account this position belongs to. The backend verifies it is
+      // still the active account for the market and rejects a stale/mismatched id (409).
+      const payloadBody = { symbol: position.symbol, side: position.side, accountId, sl, tp };
       if (endpoint === '/api/dashboard/protection') {
         // Retired legacy path (Bybit) — kept only for old routes.
         const res = await api.post(endpoint, { symbol: position.symbol, sl, tp });
         if (!res?.ok) throw new Error(res?.error || 'Update failed');
       } else {
-        const res = await api.post(endpoint, { symbol: position.symbol, side: position.side, sl, tp });
+        const res = await api.post(endpoint, payloadBody);
         if (!res?.ok) throw new Error(res?.error || 'Update failed');
       }
       setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });

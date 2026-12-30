@@ -125,5 +125,5 @@ test('DASH-06/SYS-31 source contract: OANDA and demo protection routes use the s
     const positions = fs.readFileSync(path.join(root, '..', 'frontend', 'src', 'components', 'trading', 'PositionsList.jsx'), 'utf8');
     assert.match(positions, /side, units: closeQty, quantity: closeQty/);
     const terminal = fs.readFileSync(path.join(root, '..', 'frontend', 'src', 'pages', 'Terminal.jsx'), 'utf8');
-    assert.match(terminal, /symbol: chartPosition\.symbol, side: chartPosition\.side, sl, tp/);
+    assert.match(terminal, /symbol: chartPosition\.symbol, side: chartPosition\.side, accountId: activeAccountId, sl, tp/);
 });
