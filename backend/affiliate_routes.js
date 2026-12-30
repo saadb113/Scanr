@@ -187,6 +187,15 @@ adminRouter.post('/:id/approve', async (req, res) => {
     } catch (e) { return res.status(500).json({ error: 'Could not approve this application.' }); }
 });
 
+// SYS-33: generate a fresh private dashboard token for this affiliate. The old link
+// stops working immediately; the new raw token is returned once in this response.
+adminRouter.post('/:id/rotate-token', async (req, res) => {
+    try {
+        if (!OBJECT_ID_RE.test(String(req.params.id || ''))) return res.status(404).json({ error: 'Affiliate not found.' });
+        return sendResult(res, await affiliates.rotateDashboardToken(req.params.id));
+    } catch (e) { return res.status(500).json({ error: 'Could not generate a new dashboard link.' }); }
+});
+
 adminRouter.post('/:id/reject', async (req, res) => {
     try {
         if (!OBJECT_ID_RE.test(String(req.params.id || ''))) return res.status(404).json({ error: 'Affiliate not found.' });

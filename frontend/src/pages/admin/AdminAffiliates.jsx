@@ -93,6 +93,15 @@ export default function AdminAffiliates() {
     await refreshDetail(id);
     setDetailLoading(false);
   }
+  // SYS-33: the dashboard token is only ever shown once (on approve or rotation).
+  async function rotateLink(id) {
+    if (!id) return;
+    try {
+      const res = await api.post(`/api/admin/affiliates/${id}/rotate-token`, {});
+      setDetail(res);
+      setNotice({ kind: 'ok', text: 'New dashboard link generated — copy it now; it will not be shown again.' });
+    } catch (err) { setNotice({ kind: 'err', text: err.message || 'Could not generate a new dashboard link.' }); }
+  }
   function closeDetail() { setDetail(null); setSel(new Set()); setPayoutOpen(false); setReverseFor(null); load(); }
 
   async function toggleSuspend(a) {
@@ -276,9 +285,19 @@ export default function AdminAffiliates() {
             </div>
             <div className="ada-token-row">
               <span className="ada-token-label">Private dashboard link</span>
-              <code className="ada-token">{origin}/affiliate/{a.token}</code>
-              <button type="button" className="adm-act-btn info" onClick={() => { navigator.clipboard?.writeText(`${origin}/affiliate/${a.token}`).then(() => setNotice({ kind: 'ok', text: 'Dashboard link copied.' })).catch(() => {}); }}>Copy</button>
+              {a.oneTimeToken ? (
+                <>
+                  <code className="ada-token">{origin}/affiliate/{a.oneTimeToken}</code>
+                  <button type="button" className="adm-act-btn info" onClick={() => { navigator.clipboard?.writeText(`${origin}/affiliate/${a.oneTimeToken}`).then(() => setNotice({ kind: 'ok', text: 'Dashboard link copied.' })).catch(() => {}); }}>Copy</button>
+                </>
+              ) : (
+                <>
+                  <code className="ada-token">{a.tokenSet ? 'Hidden — shown only once when generated' : 'No link generated yet'}</code>
+                  <button type="button" className="adm-act-btn info" onClick={() => rotateLink(a.id)}>{a.tokenSet ? 'Generate new link' : 'Create link'}</button>
+                </>
+              )}
             </div>
+            {a.oneTimeToken && <div className="ada-token-label">Copy this link now — for security it will not be shown again. Generating a new link disables the old one.</div>}
           </div>
           <div className="adm-card">
             <div className="adm-card-title">Attributions ({attrs.length})</div>

@@ -25,6 +25,7 @@ const {
     Affiliate, AffiliateAttribution, AffiliateCommission, AffiliatePayout, User,
 } = require('./models');
 const credentials = require('./utils/credentials');
+const secretHash = require('./utils/secretHash');
 
 const AFFILIATE_COOKIE = 'scanr_aff';
 const ATTRIBUTION_DAYS = clampInt(process.env.AFFILIATE_ATTRIBUTION_DAYS, 30, 1, 365);
@@ -533,11 +534,13 @@ async function recordRefund({ paymentId, reason } = {}) {
 
 // ── Admin: approval, edits, list, detail ─────────────────────────────────────
 
+// SYS-33: the raw dashboard token is generated here, shown once, and only its
+// SHA-256 digest (`tokenHash`) is ever stored.
 async function uniqueToken() {
     for (let i = 0; i < 6; i += 1) {
         const token = crypto.randomBytes(24).toString('base64url');
         // eslint-disable-next-line no-await-in-loop
-        if (!(await Affiliate.exists({ token }))) return token;
+        if (!(await Affiliate.exists({ tokenHash: secretHash.hashAffiliateToken(token) }))) return token;
     }
     return crypto.randomBytes(32).toString('hex');
 }
@@ -563,11 +566,13 @@ async function approveAffiliate(id, input = {}, admin = {}) {
     for (let i = 1; await Affiliate.exists({ couponCode, _id: { $ne: doc._id } }); i += 1) {
         couponCode = `${couponForSlug(slug, dp.value).slice(0, 26)}${i}`;
     }
-    const token = doc.token || await uniqueToken();
+    // SYS-33: approval generates a fresh private dashboard token; only its digest
+    // is stored and the raw token is returned exactly once in this response.
+    const token = await uniqueToken();
 
     doc.slug = slug;
     doc.couponCode = couponCode;
-    doc.token = token;
+    doc.tokenHash = secretHash.hashAffiliateToken(token);
     doc.discountPct = dp.value;
     doc.commissionPct = cp.value;
     doc.payoutMethod = payoutMethod;
@@ -582,7 +587,30 @@ async function approveAffiliate(id, input = {}, admin = {}) {
     doc.rejectedReason = '';
     doc.suspendedAt = null;
     await doc.save();
-    return getAdminDetail(doc._id);
+    const detail = await getAdminDetail(doc._id);
+    if (detail && detail.affiliate) {
+        detail.affiliate.oneTimeToken = token;               // shown once — never stored or re-readable
+        detail.affiliate.dashboardPath = `/affiliate/${token}`;
+    }
+    return detail;
+}
+
+// SYS-33: rotate the private dashboard token (old link stops working immediately).
+// The new raw token is returned once; only its hash is stored.
+async function rotateDashboardToken(id) {
+    if (!OBJECT_ID_RE.test(String(id || ''))) return fail(404, 'Affiliate not found.');
+    const doc = await Affiliate.findById(id);
+    if (!doc) return fail(404, 'Affiliate not found.');
+    if (!['approved', 'suspended'].includes(doc.status)) return fail(409, 'Only approved or suspended affiliates have a dashboard link.');
+    const token = await uniqueToken();
+    doc.tokenHash = secretHash.hashAffiliateToken(token);
+    await doc.save();
+    const detail = await getAdminDetail(doc._id);
+    if (detail && detail.affiliate) {
+        detail.affiliate.oneTimeToken = token;
+        detail.affiliate.dashboardPath = `/affiliate/${token}`;
+    }
+    return detail;
 }
 
 async function rejectAffiliate(id, input = {}) {
@@ -692,7 +720,9 @@ async function getAdminDetail(id) {
         ok: true,
         affiliate: {
             ...publicAffiliateSummary(doc, metrics),
-            token: doc.token || '', referralLinkPath: doc.slug ? referralPath(doc.slug) : '',
+            // SYS-33: the dashboard token is never readable after creation — only
+            // whether a link exists. A new link is revealed once by approve/rotate.
+            token: '', tokenSet: Boolean(doc.tokenHash), referralLinkPath: doc.slug ? referralPath(doc.slug) : '',
             payoutDetails: doc.payoutDetails ? credentials.decrypt(doc.payoutDetails) : '',
         },
         metrics, attributions, commissions, payouts,
@@ -764,7 +794,17 @@ async function reverseCommission(commissionId, input = {}) {
 async function getDashboardByToken(rawToken) {
     const token = String(rawToken || '').trim();
     if (token.length < 16 || token.length > 120) return fail(404, 'This affiliate dashboard link is not valid.');
-    const doc = await Affiliate.findOne({ token }).lean();
+    // SYS-33: look up by digest. A legacy plaintext token row is matched once and
+    // upgraded in place so the raw value stops existing at rest.
+    const tokenHash = secretHash.hashAffiliateToken(token);
+    let doc = await Affiliate.findOne({ tokenHash }).lean();
+    if (!doc) {
+        const legacy = await Affiliate.findOne({ token }).lean();
+        if (legacy) {
+            await Affiliate.updateOne({ _id: legacy._id }, { $set: { tokenHash }, $unset: { token: 1 } }).catch(() => {});
+            doc = legacy;
+        }
+    }
     if (!doc) return fail(404, 'This affiliate dashboard link is not valid.');
     if (!['approved', 'suspended'].includes(doc.status)) return fail(403, 'This affiliate account is not active yet.');
     const metricMap = await metricsFor([doc._id]);
@@ -820,7 +860,7 @@ module.exports = {
     applyAffiliate, checkSlug, getPublicAffiliateBySlug, validateCouponPublic,
     trackLinkClick, attributeSignupBySlug, applyCoupon, getMyAttribution,
     recordPayment, recordRefund,
-    approveAffiliate, rejectAffiliate, updateAffiliate, listAdmin, getAdminDetail,
+    approveAffiliate, rotateDashboardToken, rejectAffiliate, updateAffiliate, listAdmin, getAdminDetail,
     approveCommissions, recordPayout, reverseCommission,
     getDashboardByToken, runMaintenance,
 };

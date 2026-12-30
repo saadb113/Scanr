@@ -34,6 +34,8 @@ const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
 const adminDtos = require('./utils/adminDtos');
 const orderReceipts = require('./utils/orderReceipts');
+const secretHash = require('./utils/secretHash');
+const secretMigration = require('./utils/secretMigration');
 const limitProtection = require('./utils/limitProtection');
 const { verifyProtectionAccount } = require('./utils/accountGuard');
 const demoRoutes      = require('./demo_routes');
@@ -680,7 +682,21 @@ app.post('/api/license/activate', licenseRateLimit, requireAuth, async (req, res
         const normalizedKey = key.trim().toUpperCase();
         if (normalizedKey.length > 64) return res.status(400).json({ error: 'Invalid license key' });
         const fingerprint = typeof deviceFingerprint === 'string' ? deviceFingerprint.slice(0, 200) : '';
-        const license = await License.findOne({ licenseKey: normalizedKey });
+        // SYS-01: licence keys are stored as SHA-256 digests. Legacy plaintext rows
+        // are still accepted and upgraded in place on first use.
+        const keyHash = secretHash.hashLicenseKey(normalizedKey);
+        let license = await License.findOne({ licenseKey: keyHash });
+        if (!license) {
+            const legacy = await License.findOne({ licenseKey: normalizedKey });
+            if (legacy) {
+                await License.updateOne(
+                    { _id: legacy._id, licenseKey: normalizedKey },
+                    { $set: { licenseKey: keyHash, licenseKeyMasked: secretHash.maskLicenseKey(normalizedKey), licenseKeyTail: secretHash.tailOf(normalizedKey, 4) } },
+                ).catch(() => {});
+                legacy.licenseKey = keyHash;
+                license = legacy;
+            }
+        }
         if (!license)
             return res.status(400).json({ error: 'Invalid license key' });
         if (license.status === 'suspended')
@@ -703,8 +719,11 @@ app.post('/api/license/activate', licenseRateLimit, requireAuth, async (req, res
             { new: true }
         );
         if (!claimed) return res.status(400).json({ error: 'This license key is already in use' });
+        const keyTail = claimed.licenseKeyTail || secretHash.tailOf(normalizedKey, 4);
         await User.findByIdAndUpdate(req.session.userId, {
-            licenseKey:          claimed.licenseKey,
+            licenseKey:          claimed.licenseKey, // SHA-256 digest (same value as the License row)
+            licenseKeyMasked:    claimed.licenseKeyMasked || secretHash.maskLicenseKey(normalizedKey),
+            licenseKeyTail:      keyTail,
             licenseStatus:       'active',
             licenseActivatedAt:  new Date(),
             licenseExpiresAt:    claimed.expiresAt || null,
@@ -717,8 +736,11 @@ app.post('/api/license/activate', licenseRateLimit, requireAuth, async (req, res
 
 app.get('/api/license/status', requireAuth, async (req, res) => {
     try {
-        const user = await User.findById(req.session.userId).select('licenseStatus licenseKey').lean();
-        res.json({ status: user?.licenseStatus || 'inactive', key: user?.licenseKey });
+        const user = await User.findById(req.session.userId).select('licenseStatus licenseKey licenseKeyMasked').lean();
+        // SYS-01: never return the stored digest or a raw key — only the masked form.
+        const masked = user?.licenseKeyMasked
+            || (user?.licenseKey && !secretHash.isSecretHash(user.licenseKey) ? secretHash.maskLicenseKey(user.licenseKey) : '');
+        res.json({ status: user?.licenseStatus || 'inactive', key: masked, hasKey: Boolean(user?.licenseKey) });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -732,7 +754,12 @@ app.get('/api/admin/licenses', requireAdmin, async (req, res) => {
         const filter = {};
         if (search) {
             const re = new RegExp(adminDtos.escapeRegex(search), 'i');
-            filter.$or = [{ licenseKey: re }, { buyerName: re }, { buyerContact: re }, { status: re }, { currency: re }];
+            // SYS-01: stored keys are digests, so full-key search hashes the term; free text
+            // matches buyer fields, status/currency, notes and the masked key tail only.
+            const terms = [{ buyerName: re }, { buyerContact: re }, { status: re }, { currency: re }, { notes: re }, { licenseKeyTail: re }];
+            const looksLikeKey = String(search || '').trim().length >= 8 && /^[A-Za-z0-9-]+$/.test(String(search || '').trim());
+            if (looksLikeKey) terms.push({ licenseKey: secretHash.hashLicenseKey(search) });
+            filter.$or = terms;
         }
         const [docs, total] = await Promise.all([
             License.find(filter).populate('activatedByUserId', 'firstName lastName email').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
@@ -757,8 +784,12 @@ app.post('/api/admin/licenses/create', requireAdmin, async (req, res) => {
         const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
         const seg   = () => Array.from({ length: 4 }, () => chars[crypto.randomInt(0, chars.length)]).join('');
         const key   = `SCAN-${seg()}-${seg()}-${seg()}-${seg()}`;
+        // SYS-01: persist only the SHA-256 digest + safe display mask; the raw key is
+        // returned exactly once in this creation response for the admin to hand over.
         const license = await License.create({
-            licenseKey:   key,
+            licenseKey:        secretHash.hashLicenseKey(key),
+            licenseKeyMasked:  secretHash.maskLicenseKey(key),
+            licenseKeyTail:    secretHash.tailOf(key, 4),
             buyerName:    buyerName.trim(),
             buyerContact: buyerContact.trim(),
             purchaseDate: new Date(purchaseDate),
@@ -767,7 +798,7 @@ app.post('/api/admin/licenses/create', requireAdmin, async (req, res) => {
             notes:        notes || '',
             expiresAt,
         });
-        res.json({ ok: true, key, license });
+        res.json({ ok: true, key, license: adminDtos.publicAdminLicense(license) });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -940,10 +971,12 @@ app.get('/api/admin/users/:id/detail', requireAdmin, async (req, res) => {
     try {
         const user = await User.findById(req.params.id).select('-password -activeSessionToken').lean();
         if (!user) return res.status(404).json({ error: 'Not found' });
-        const rawLicenseKey = user.licenseKey || '';
-        delete user.licenseKey; // SYS-12: masked only, even in the admin detail popup
-        user.licenseKeyMasked = rawLicenseKey ? adminDtos.maskTail(rawLicenseKey, 4) : '';
-        const license = rawLicenseKey ? await License.findOne({ licenseKey: rawLicenseKey }).lean() : null;
+        const storedLicenseKey = user.licenseKey || '';
+        delete user.licenseKey; // SYS-12/SYS-01: masked only — never the digest or a raw key
+        const license = storedLicenseKey ? await License.findOne({ licenseKey: storedLicenseKey }).lean() : null;
+        user.licenseKeyMasked = user.licenseKeyMasked
+            || license?.licenseKeyMasked
+            || (storedLicenseKey && !secretHash.isSecretHash(storedLicenseKey) ? secretHash.maskLicenseKey(storedLicenseKey) : '');
         const uniqueIPs  = new Set((license?.ipHistory || [])).size;
         const uniqueFps  = new Set((user.loginHistory || []).map(h => h.fingerprint).filter(Boolean)).size;
         // SYS-12: sensitive detail reads (login history / IP summary) are audited.
@@ -3464,6 +3497,20 @@ async function checkPriceAlerts() {
 connectDB()
     .then(async () => {
         await ensureSessionIndexes();
+        // SYS-01/SYS-33: hash legacy plaintext licence keys and affiliate dashboard
+        // tokens (idempotent), then build the indexes that go with the new fields.
+        try {
+            const migratedSecrets = await secretMigration.migrateHashedSecrets();
+            const lic = migratedSecrets.licenses || {};
+            const aff = migratedSecrets.affiliates || {};
+            if (lic.migrated || lic.usersMigrated || aff.migrated) {
+                console.log(`[secrets] hashed ${lic.migrated || 0} licence key(s), ${lic.usersMigrated || 0} user licence copy(ies), ${aff.migrated || 0} affiliate token(s)`);
+            }
+            await Promise.all([
+                allModels.License.createIndexes().catch((e) => console.warn('[secrets] license index:', e.message)),
+                allModels.Affiliate.createIndexes().catch((e) => console.warn('[secrets] affiliate index:', e.message)),
+            ]);
+        } catch (e) { console.warn('[secrets] hashing migration skipped:', e.message); }
         // GRID-29: backfill the unique active-grid slot on existing grid bots, drop
         // stale duplicates deterministically, then build the unique partial index.
         try {

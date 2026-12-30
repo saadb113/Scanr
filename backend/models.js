@@ -689,7 +689,10 @@ const UserSchema = new mongoose.Schema({
     passwordChangedAt:   { type: Date, default: null },
     phone:               { type: String, default: '' },
     role:                { type: String, enum: ['user', 'admin'], default: 'user' },
+    // SYS-01: SHA-256 hex of the licence key (legacy plaintext rows are migrated at boot).
     licenseKey:          { type: String, default: null },
+    licenseKeyMasked:    { type: String, default: '' },   // e.g. SCAN-••••-••••-••••-MNOP
+    licenseKeyTail:      { type: String, default: '' },
     licenseStatus:       { type: String, enum: ['inactive', 'active', 'suspended'], default: 'inactive' },
     licenseActivatedAt:  { type: Date, default: null },
     licenseExpiresAt:    { type: Date, default: null },
@@ -730,7 +733,10 @@ UserSchema.index({ email: 1 }, { unique: true });
 
 // ── Auth: Licenses ──
 const LicenseSchema = new mongoose.Schema({
+    // SYS-01: SHA-256 hex of the canonical (uppercase) licence key — never the raw key.
     licenseKey:          { type: String, required: true, unique: true },
+    licenseKeyMasked:    { type: String, default: '' },   // safe display value
+    licenseKeyTail:      { type: String, default: '' },   // last 4 chars for search
     buyerName:           { type: String, required: true },
     buyerContact:        { type: String, required: true },
     purchaseDate:        { type: String, required: true },
@@ -1045,7 +1051,9 @@ const AffiliateSchema = new mongoose.Schema({
     payoutDetails:  { type: String, default: '' }, // AES-256-GCM encrypted (utils/credentials)
     notes:          { type: String, default: '', maxlength: 2000 },
     promoPlan:      { type: String, default: '', maxlength: 800 },
-    token:          { type: String },             // private dashboard token (sparse-unique)
+    // SYS-33: SHA-256 hex of the private dashboard token. The raw token is shown
+    // once at approval / rotation and never stored (legacy plaintext migrated at boot).
+    tokenHash:      { type: String },
     clicks:         { type: Number, default: 0 },
     lastClickAt:    { type: Date, default: null },
     appliedAt:      { type: Date, default: Date.now },
@@ -1057,7 +1065,7 @@ const AffiliateSchema = new mongoose.Schema({
 }, { timestamps: true });
 AffiliateSchema.index({ slug: 1 }, { unique: true, sparse: true });
 AffiliateSchema.index({ couponCode: 1 }, { unique: true, sparse: true });
-AffiliateSchema.index({ token: 1 }, { unique: true, sparse: true });
+AffiliateSchema.index({ tokenHash: 1 }, { unique: true, sparse: true });
 AffiliateSchema.index({ status: 1, appliedAt: -1 });
 
 // One attribution per referred user. The checkout coupon code wins over an

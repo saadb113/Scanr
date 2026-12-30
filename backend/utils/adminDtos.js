@@ -3,6 +3,8 @@
 // Admin listing helpers [SYS-12]: bounded pagination/search, allow-listed DTOs and
 // currency-correct revenue aggregation. Raw secrets/session tokens/IP lists never leave here.
 
+const secretHash = require('./secretHash');
+
 function parsePaging(query = {}, { defaultLimit = 50, maxLimit = 200 } = {}) {
     const pageRaw = Number.parseInt(query.page, 10);
     const limitRaw = Number.parseInt(query.limit, 10);
@@ -41,7 +43,10 @@ function publicAdminUser(u) {
         phone: u.phone || '',
         role: u.role || 'user',
         licenseStatus: u.licenseStatus || 'inactive',
-        licenseKeyMasked: u.licenseKey ? maskTail(u.licenseKey, 4) : '',
+        // SYS-01: user.licenseKey is a SHA-256 digest — never mask/return the digest itself.
+        // Legacy pre-migration plaintext rows still display their last 4 chars only.
+        licenseKeyMasked: u.licenseKeyMasked
+            || (u.licenseKey && !secretHash.isSecretHash(u.licenseKey) ? maskTail(u.licenseKey, 4) : ''),
         hasLicense: Boolean(u.licenseKey),
         licenseActivatedAt: u.licenseActivatedAt || null,
         licenseExpiresAt: u.licenseExpiresAt || null,
@@ -68,8 +73,11 @@ function publicAdminLicense(l) {
     const activated = l.activatedByUserId && typeof l.activatedByUserId === 'object'
         ? { _id: l.activatedByUserId._id, firstName: l.activatedByUserId.firstName || '', lastName: l.activatedByUserId.lastName || '', email: l.activatedByUserId.email || '' }
         : l.activatedByUserId || null;
+    const displayKey = l.licenseKeyMasked
+        || (l.licenseKey && !secretHash.isSecretHash(l.licenseKey) ? `SCAN-\u2022\u2022\u2022\u2022-\u2022\u2022\u2022\u2022-\u2022\u2022\u2022\u2022-${String(l.licenseKey).trim().slice(-4)}` : '');
     return {
-        _id: l._id, licenseKey: l.licenseKey || '', buyerName: l.buyerName || '', buyerContact: l.buyerContact || '',
+        // SYS-01: never expose the stored digest; `licenseKey` here is the display mask.
+        _id: l._id, licenseKey: displayKey, licenseKeyTail: l.licenseKeyTail || '', buyerName: l.buyerName || '', buyerContact: l.buyerContact || '',
         purchaseDate: l.purchaseDate || null, price: Number(l.price) || 0, currency: String(l.currency || 'USD').toUpperCase(),
         notes: l.notes || '', status: l.status || 'inactive', activatedByUserId: activated,
         activatedAt: l.activatedAt || null, expiresAt: l.expiresAt || null, transferCount: Number(l.transferCount) || 0,
