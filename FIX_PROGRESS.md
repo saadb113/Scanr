@@ -345,31 +345,31 @@ DASH-37 | TODO | Medium | Below-fold Details absent until scroll
 DASH-38 | TODO | Low | Dashboard labels and formatting batch
 DASH-39 | TODO | Low | Dead legacy dashboard stubs waste requests
 DASH-40 | TODO | Low | PnL calendar unbounded load; bot-trades GET writes on poll
-SCAN-01 | TODO | High | Failed settings/watchlist load overwrites saved board/watchlist
-SCAN-02 | TODO | High | Forex calendar badges drop currency-specific events
-SCAN-03 | TODO | High | "% change" is three definitions, unlabelled
-SCAN-04 | TODO | High | No RSI/MACD/divergence filtering in live scanner; dead modal layer
-SCAN-05 | TODO | Medium | Price sort stale and cross-currency meaningless
-SCAN-06 | TODO | Medium | Drag reorder in sorted/filtered view; setState side effects
-SCAN-07 | TODO | Medium | Saved-card load silently destroys data then persists it
-SCAN-08 | TODO | Medium | Crypto quote failures invisible; request volume risk
-SCAN-09 | TODO | Medium | Candle fetches unsequenced; state after unmount/mode switch
-SCAN-10 | TODO | Medium | CoinChartModal bias, chart crash, precision
-SCAN-11 | TODO | Medium | CoinDetail symbol, pct, AI staleness, fake-success save
-SCAN-12 | TODO | Medium | AI analysis maths/timeframe mapping (scanner-adjacent)
-SCAN-13 | TODO | Medium | Dead divergence code pivot misalignment
-SCAN-14 | TODO | Medium | Flat-market RSI = 100 everywhere
-SCAN-15 | TODO | Medium | Indicator warmup honesty in frontend utils
-SCAN-16 | TODO | Medium | Forex data staleness, bucket alignment, truncation, fabricated spread
-SCAN-17 | TODO | Medium | Instruments DST, fabricated metadata, ZILLUSDT
-SCAN-18 | TODO | Medium | Drawings/watchlist/settings endpoint data-loss races
-SCAN-19 | TODO | Medium | Position calculator margin/fees/direction/leverage default
-SCAN-20 | TODO | Medium | Scanner canvas fake volume, NaN blanking, resize, formatting
-SCAN-21 | TODO | Low | Forex search "gold" finds nothing; crypto search replace flaw
-SCAN-22 | TODO | Low | Zoom store device-bound and lossy
-SCAN-23 | TODO | Low | Zoom stepping from non-step values skips steps
-SCAN-24 | TODO | Low | Calendar badge shows highest-impact, not soonest
-SCAN-25 | TODO | Low | Market-data provider timeout/caps/timeframe fallback
+SCAN-01 | DONE | High | Failed settings/watchlist load overwrites saved board/watchlist
+SCAN-02 | DONE | High | Forex calendar badges drop currency-specific events
+SCAN-03 | DONE | High | "% change" is three definitions, unlabelled
+SCAN-04 | DONE | High | No RSI/MACD/divergence filtering in live scanner; dead modal layer
+SCAN-05 | DONE | Medium | Price sort stale and cross-currency meaningless
+SCAN-06 | DONE | Medium | Drag reorder in sorted/filtered view; setState side effects
+SCAN-07 | DONE | Medium | Saved-card load silently destroys data then persists it
+SCAN-08 | DONE | Medium | Crypto quote failures invisible; request volume risk
+SCAN-09 | DONE | Medium | Candle fetches unsequenced; state after unmount/mode switch
+SCAN-10 | DONE | Medium | CoinChartModal bias, chart crash, precision
+SCAN-11 | DONE | Medium | CoinDetail symbol, pct, AI staleness, fake-success save
+SCAN-12 | DONE | Medium | AI analysis maths/timeframe mapping (scanner-adjacent)
+SCAN-13 | DONE | Medium | Dead divergence code pivot misalignment
+SCAN-14 | DONE | Medium | Flat-market RSI = 100 everywhere
+SCAN-15 | DONE | Medium | Indicator warmup honesty in frontend utils
+SCAN-16 | DONE | Medium | Forex data staleness, bucket alignment, truncation, fabricated spread
+SCAN-17 | DONE | Medium | Instruments DST, fabricated metadata, ZILLUSDT
+SCAN-18 | DONE | Medium | Drawings/watchlist/settings endpoint data-loss races
+SCAN-19 | DONE | Medium | Position calculator margin/fees/direction/leverage default
+SCAN-20 | DONE | Medium | Scanner canvas fake volume, NaN blanking, resize, formatting
+SCAN-21 | DONE | Low | Forex search "gold" finds nothing; crypto search replace flaw
+SCAN-22 | DONE | Low | Zoom store device-bound and lossy
+SCAN-23 | DONE | Low | Zoom stepping from non-step values skips steps
+SCAN-24 | DONE | Low | Calendar badge shows highest-impact, not soonest
+SCAN-25 | DONE | Low | Market-data provider timeout/caps/timeframe fallback
 IND-01 | TODO | High | NOT of warmup/null evaluates true
 IND-02 | TODO | High | Logic/SMC booleans fabricate 0/1 from bar 0 during warmup
 IND-03 | TODO | High | SMC_SWEEP direction parameter ignored
@@ -437,29 +437,29 @@ BT-24 | TODO | Medium | Replay forex cross conversion wrong; drag labels ignore 
 BT-25 | TODO | Medium | Replay checkpoint race corrupts equity; equity definitions disagree
 BT-26 | TODO | Medium | Backend trusts client replay PnL/equity; no idempotency
 BT-27 | TODO | Low | Replay state/UX defects
-JRNL-01 | TODO | Critical | Same symbol/side entries double-count same position
-JRNL-02 | TODO | Critical | Binance close attribution not linked to position
-JRNL-03 | TODO | Critical | Bybit close uses first record quantity as total entry quantity
-JRNL-04 | TODO | High | Truncated fill/income fetches finalise partial closes
-JRNL-05 | TODO | High | Income fallback sums all symbol income since entry
-JRNL-06 | TODO | High | Funding omitted from crypto journal PnL
-JRNL-07 | TODO | High | Partial closes invisible until flat, then aggregated/backdated
-JRNL-08 | TODO | High | orderId uniqueness collides across venues/sources
-JRNL-09 | TODO | High | Exit screenshot attaches to newest same-symbol open trade
-JRNL-10 | TODO | High | Screenshot references can point at/delete another user's file
-JRNL-11 | TODO | High | Journal list truncates at 100, older entries unreachable
-JRNL-12 | TODO | High | Bot mirroring misses old trades and starves; terminal sync window too small
-JRNL-13 | TODO | High | Manual PnL and R wrong for non-account-currency forex
-JRNL-14 | TODO | Medium | Inconsistent/forged journal trades accepted; source forgeable
-JRNL-15 | TODO | Medium | Auto entries editable then overwritten; closed bot entries ignore corrections
-JRNL-16 | TODO | Medium | R multiple corrupted by live SL and stale stored values
-JRNL-17 | TODO | Medium | Journal stats misleading
-JRNL-18 | TODO | Medium | Stats load unbounded; possible RangeError
-JRNL-19 | TODO | Medium | Spot closes never reconcile
-JRNL-20 | TODO | Medium | OANDA/demo journal sync gaps
-JRNL-21 | TODO | Medium | Close-reason misclassification
-JRNL-22 | TODO | Medium | Screenshot upload abuse, orphans, weak validation
-JRNL-23 | TODO | Low | Journal UI/date/chart defects
+JRNL-01 | DONE | Critical | Same symbol/side entries double-count same position
+JRNL-02 | DONE | Critical | Binance close attribution not linked to position
+JRNL-03 | DONE | Critical | Bybit close uses first record quantity as total entry quantity
+JRNL-04 | DONE | High | Truncated fill/income fetches finalise partial closes
+JRNL-05 | DONE | High | Income fallback sums all symbol income since entry
+JRNL-06 | DONE | High | Funding omitted from crypto journal PnL
+JRNL-07 | DONE | High | Partial closes invisible until flat, then aggregated/backdated
+JRNL-08 | DONE | High | orderId uniqueness collides across venues/sources
+JRNL-09 | DONE | High | Exit screenshot attaches to newest same-symbol open trade
+JRNL-10 | DONE | High | Screenshot references can point at/delete another user's file
+JRNL-11 | DONE | High | Journal list truncates at 100, older entries unreachable
+JRNL-12 | DONE | High | Bot mirroring misses old trades and starves; terminal sync window too small
+JRNL-13 | DONE | High | Manual PnL and R wrong for non-account-currency forex
+JRNL-14 | DONE | Medium | Inconsistent/forged journal trades accepted; source forgeable
+JRNL-15 | DONE | Medium | Auto entries editable then overwritten; closed bot entries ignore corrections
+JRNL-16 | DONE | Medium | R multiple corrupted by live SL and stale stored values
+JRNL-17 | DONE | Medium | Journal stats misleading
+JRNL-18 | DONE | Medium | Stats load unbounded; possible RangeError
+JRNL-19 | DONE | Medium | Spot closes never reconcile
+JRNL-20 | DONE | Medium | OANDA/demo journal sync gaps
+JRNL-21 | DONE | Medium | Close-reason misclassification
+JRNL-22 | DONE | Medium | Screenshot upload abuse, orphans, weak validation
+JRNL-23 | DONE | Low | Journal UI/date/chart defects
 CHAL-01 | DONE | Critical | Challenge SL/TP never execute
 CHAL-02 | DONE | Critical | Pass/fail/drawdown ignore unrealised equity
 CHAL-03 | DONE | Critical | No margin/balance/size/liquidation constraint
@@ -527,32 +527,32 @@ CHART-25 | DONE | Low/Likely | Drawing hit-test staleness and fixed-pixel annota
 CHART-26 | DONE | Low/Likely | TradeShare linkRef not reset when trade prop changes
 CHART-27 | DONE | Low | Continuous rAF/clock/SVG rebuild cost per instance
 CHART-28 | DONE | Medium | Strategy-block spec duplicated three ways (AI 37/51, backend third copy)
-AFF-01 | TODO | High | Self-referral trivial; link attribution has no self-check
-AFF-02 | TODO | High | Attribution stolen/reset indefinitely; stale localStorage promo hijacks
-AFF-03 | TODO | High | `recordPayment` converts attribution before validating amounts
-AFF-04 | TODO | High | Payout recording non-atomic, double-pays under concurrency/retry
-AFF-05 | TODO | High | Refund/reversal after payout: no clawback, discount stays consumed
-AFF-06 | TODO | High | Share cards unverified, permanent, indexable, no revoke
-AFF-07 | TODO | High | Share storage abuse into primary Mongo
-AFF-08 | TODO | High | Referral + affiliate double-dip, no shared first-purchase claim
-AFF-09 | TODO | Medium | Commission/payment input trust, currency mixing, optional paymentId, webhook replay
-AFF-10 | TODO | Medium | Suspended affiliates still accrue and get paid; discount still promised
-AFF-11 | TODO | Medium | Expiry not enforced on read paths
-AFF-12 | TODO | Medium | Cookie precedence, persistence, stuffing, click counting
-AFF-13 | TODO | Medium | Slug/coupon edits break shared assets; predictable coupons, enumeration
-AFF-14 | TODO | Medium | Application races, duplicates, reapply/captcha gaps
-AFF-15 | TODO | Medium | Dashboard token permanent bearer credential in URL; excess identifiers
-AFF-16 | TODO | Medium | Silent truncation and unbounded admin/dashboard lists
-AFF-17 | TODO | Medium | Marketing promises vs implementation; no admin payment controls
-AFF-18 | TODO | Medium | Pricing display maths and saved-code race
-AFF-19 | TODO | Medium | Share origin/host-header trust; PNG polyglot validation
-AFF-20 | TODO | Medium | Chat P&L-share removal silent regression
-AFF-21 | TODO | Low | Rate cap mismatch and empty-string rate editing
-AFF-22 | TODO | Low | Metrics semantics: owed includes pending, conversions after refund, currency formatting
-AFF-23 | TODO | Low | Frontend slug check guard and slugify mismatch
-AFF-24 | TODO | Low | Approve/payout subset and duplicate-id handling
-AFF-25 | TODO | Low | Share id collision 500, heldSeconds snapshot drift, BOM files
-AFF-26 | TODO | Low | Maintenance per-instance and env vars missing from render.yaml
-AFF-27 | TODO | Likely | Attribution cookie Secure flag through proxy
-AFF-28 | TODO | Likely | Coupon apply save-after-convert race
-AFF-29 | TODO | Likely | Share host-header cache poisoning; plain-HTTP proxy carries affiliate/share traffic
+AFF-01 | DONE | High | Self-referral trivial; link attribution has no self-check
+AFF-02 | DONE | High | Attribution stolen/reset indefinitely; stale localStorage promo hijacks
+AFF-03 | DONE | High | `recordPayment` converts attribution before validating amounts
+AFF-04 | DONE | High | Payout recording non-atomic, double-pays under concurrency/retry
+AFF-05 | DONE | High | Refund/reversal after payout: no clawback, discount stays consumed
+AFF-06 | DONE | High | Share cards unverified, permanent, indexable, no revoke
+AFF-07 | DONE | High | Share storage abuse into primary Mongo
+AFF-08 | DONE | High | Referral + affiliate double-dip, no shared first-purchase claim
+AFF-09 | DONE | Medium | Commission/payment input trust, currency mixing, optional paymentId, webhook replay
+AFF-10 | DONE | Medium | Suspended affiliates still accrue and get paid; discount still promised
+AFF-11 | DONE | Medium | Expiry not enforced on read paths
+AFF-12 | DONE | Medium | Cookie precedence, persistence, stuffing, click counting
+AFF-13 | DONE | Medium | Slug/coupon edits break shared assets; predictable coupons, enumeration
+AFF-14 | DONE | Medium | Application races, duplicates, reapply/captcha gaps
+AFF-15 | DONE | Medium | Dashboard token permanent bearer credential in URL; excess identifiers
+AFF-16 | DONE | Medium | Silent truncation and unbounded admin/dashboard lists
+AFF-17 | DONE | Medium | Marketing promises vs implementation; no admin payment controls
+AFF-18 | DONE | Medium | Pricing display maths and saved-code race
+AFF-19 | DONE | Medium | Share origin/host-header trust; PNG polyglot validation
+AFF-20 | DONE | Medium | Chat P&L-share removal silent regression
+AFF-21 | DONE | Low | Rate cap mismatch and empty-string rate editing
+AFF-22 | DONE | Low | Metrics semantics: owed includes pending, conversions after refund, currency formatting
+AFF-23 | DONE | Low | Frontend slug check guard and slugify mismatch
+AFF-24 | DONE | Low | Approve/payout subset and duplicate-id handling
+AFF-25 | DONE | Low | Share id collision 500, heldSeconds snapshot drift, BOM files
+AFF-26 | DONE | Low | Maintenance per-instance and env vars missing from render.yaml
+AFF-27 | DONE | Likely | Attribution cookie Secure flag through proxy
+AFF-28 | DONE | Likely | Coupon apply save-after-convert race
+AFF-29 | DONE | Likely | Share host-header cache poisoning; plain-HTTP proxy carries affiliate/share traffic
