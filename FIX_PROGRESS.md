@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 38 DONE, 517 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 39 DONE, 516 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -94,8 +94,8 @@ STRAT-17 | BLOCKED | - | not attempted yet in this pass — requires a follow-up
 STRAT-18 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | AI Copilot block vocabulary drift: 37/51 blocks, BB mult missing, branch rules differ
 STRAT-19 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Backend-only legacy aliases and permanently-false blocks
 STRAT-20 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No single source of truth for block definitions
-SYS-01 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Plaintext secrets at rest and returned raw by settings APIs
-SYS-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Telegram linking by unsigned `/start user_<userId>`
+SYS-01 | BLOCKED | - | partial: utils/secretBox.js encrypts at rest + masks on read. Covered: Settings.discord.webhookUrl, Settings.ai.kimi/glm/claude keys, KimiSettings.apiKey, AppSettings.telegramBotToken; masked in /api/settings, /api/discord/config, /api/kimi-settings, /api/ai/settings, /api/admin/settings, /api/telegram/config; blank/masked saves keep stored secret; consumers decrypt (aiAnalysis, Discord notifiers, telegram poller). Tests: security-secrets.test.js. NOT yet covered: appPin, AiProvider collection keys/managed keys, license keys, affiliate tokens (SYS-33), legacy Bybit/day-agent secrets; raw secrets already returned historically should be rotated. | Plaintext secrets at rest and returned raw by settings APIs
+SYS-02 | DONE | commit b196140 | backend/test/security-secrets.test.js | Telegram linking now requires a signed, expiring, single-use token (compact 60-char URL-safe: 24-char HMAC, user id never sent in clear). POST /api/telegram/link-token mints it (TelegramLinkToken collection, TTL + atomic consume); old /start user_<id> ignored; replays/expired/forged tokens ignored; per-chat attempt rate limit; relink notifies the previous chat; TelegramModal requests the token link instead of building user_<id>. | Telegram linking by unsigned `/start user_<userId>`
 SYS-03 | DONE (current tree) | commit 25f83b4 | backend/test/security-cascade.test.js | /uploads now requires signed-in user AND owner/thread authorization: journal screenshots owner-only, public chat images signed-in, support-thread images owner/admin only, deleted-message images denied, payments admin-only; path traversal rejected. Payment screenshots untracked from git (git ls-files backend/uploads = 0; local files kept on disk). NOTE: old commits still contain those blobs — history rewrite/force-push needs owner approval. | `/uploads` authenticated but not owner-authorized; payment screenshots in repo
 SYS-04 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Frontend proxies API/payment/share/affiliate to hard-coded plain-HTTP backend IP
 SYS-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No email verification, password reset, or MFA; password change without current password
