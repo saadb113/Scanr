@@ -1295,12 +1295,16 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
 
         // Filters gate entries only. Exits pass skipFilters so an old entry
         // filter can never prevent a position from closing.
+        //
+        // BOT-28 semantics: entry filters are evaluated on the STRATEGY timeframe
+        // (the primary snapshot `ind`) unless a filter block carries its own
+        // `timeframe` — evaluateBlock() resolves that via ind.byTimeframe. They are
+        // never evaluated on the IF branch's timeframe. Exit conditions (zone and
+        // EXIT_POSITION branches) likewise use their own timeframe or the strategy's.
         if (!skipFilters && filters.length) {
+            ind.tradeDir = tradeDir;
             ind._logMsgs = [];
-            view._logMsgs = ind._logMsgs;
-            view._pendingSignal = ind._pendingSignal;
-            const passFilters = evaluateFilterBlocks(filters, view);
-            syncPendingSignal(ind, view);
+            const passFilters = evaluateFilterBlocks(filters, ind);
             if (!passFilters) {
                 ind._logMsgs = [];
                 continue;

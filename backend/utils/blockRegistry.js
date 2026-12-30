@@ -192,6 +192,12 @@ function validateBlocks(blocks, { cls = 'crypto' } = {}) {
             const def = getDef(type);
             if (!def || !isConditionType(type)) { fail(bp, `Unknown or invalid condition block "${type}".`); return; }
             if (zone === 'filters' && !isFilterType(type)) { fail(bp, `Block "${type}" cannot be used in Filters.`); return; }
+            // BOT-28: an optional per-block timeframe selects which candles a filter /
+            // exit condition evaluates on (empty = the strategy timeframe).
+            if (block.timeframe !== undefined && block.timeframe !== null && block.timeframe !== ''
+                && !/^(1m|3m|5m|15m|30m|1h|2h|4h|1d)$/.test(String(block.timeframe).toLowerCase())) {
+                fail(bp, `Unknown timeframe "${block.timeframe}" on ${type} — use 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h or 1d.`);
+            }
             validateParams(type, block.params, bp, errors);
         });
     };

@@ -903,6 +903,9 @@ function BlockCard({ block, idx, zoneKey, onRemove, onToggleOp, onEdit }) {
       )}
       <span className="bc-icon">{def.icon}</span>
       <span className="bc-label">{def.label}</span>
+      {block.timeframe && (zoneKey === 'filters' || zoneKey === 'exit') && (
+        <span className="bc-op" title="This block is evaluated on its own timeframe">{block.timeframe}</span>
+      )}
       <span className="bc-params">{def.summary(block.params)}</span>
       <button type="button" className="bc-remove" title="Remove" onClick={(e) => { e.stopPropagation(); onRemove(zoneKey, block.id); }}>✕</button>
     </div>
@@ -1098,6 +1101,8 @@ function StrategyContent() {
 
   // ── Block edit modal ──
   const [editingBlock, setEditingBlock] = useState(null); // { zoneKey, blockId, type }
+  // BOT-28: optional timeframe for a single filter / exit condition block ('' = strategy timeframe).
+  const [editTimeframe, setEditTimeframe] = useState('');
   const [editValues, setEditValues] = useState({});
   const [previewExpanded, setPreviewExpanded] = useState(false);
 
@@ -1525,8 +1530,11 @@ function StrategyContent() {
     const found = findBlockInCanvas(canvas, blockId);
     if (!found) return;
     const def = BLOCK_DEFS[found.block.type];
-    if (!def || def.params.length === 0) return;
+    const ownTimeframeZone = zoneKey === 'filters' || zoneKey === 'exit';
+    // Even a param-less block (e.g. Higher High) in Filters / Exit can carry a timeframe.
+    if (!def || (def.params.length === 0 && !ownTimeframeZone)) return;
     setEditValues({ ...found.block.params });
+    setEditTimeframe(ownTimeframeZone ? (found.block.timeframe || '') : '');
     setPreviewExpanded(false);
     setEditingBlock({ zoneKey, blockId, type: found.block.type });
   }, [canvas]);
@@ -1556,14 +1564,17 @@ function StrategyContent() {
       }
     }
 
+    const ownTimeframeZone = editingBlock.zoneKey === 'filters' || editingBlock.zoneKey === 'exit';
     setCanvas((prev) => {
       const arr = getZoneArray(prev, editingBlock.zoneKey);
       if (!arr) return prev;
-      const newArr = arr.map((b) => (b.id === editingBlock.blockId ? { ...b, params: newParams } : b));
+      const newArr = arr.map((b) => (b.id === editingBlock.blockId
+        ? { ...b, params: newParams, ...(ownTimeframeZone ? { timeframe: editTimeframe || undefined } : {}) }
+        : b));
       return setZoneArray(prev, editingBlock.zoneKey, newArr);
     });
     setEditingBlock(null);
-  }, [editingBlock, editValues, showToast]);
+  }, [editingBlock, editValues, editTimeframe, showToast]);
 
   const deleteEditingBlock = useCallback(() => {
     if (!editingBlock) return;
@@ -2147,7 +2158,7 @@ function StrategyContent() {
             <div className="strat-zone strat-zone-filters">
               <div className="strat-zone-header">
                 <span className="zh-emoji"><i className="fa-solid fa-filter" /></span> Filters
-                <span className="strat-zone-hint">All must pass before IF blocks run</span>
+                <span className="strat-zone-hint">All must pass before IF blocks run · strategy timeframe unless a block sets its own</span>
               </div>
               <div
                 data-zone-key="filters"
@@ -2187,7 +2198,7 @@ function StrategyContent() {
             <div className="strat-zone strat-zone-exit">
               <div className="strat-zone-header">
                 <span className="zh-emoji">🚪</span> Exit Conditions
-                <span className="strat-zone-hint">Optional — closes the position when met</span>
+                <span className="strat-zone-hint">Optional — closes the position when met · strategy timeframe unless a block sets its own</span>
               </div>
               <div
                 data-zone-key="exit"
@@ -2441,6 +2452,27 @@ function StrategyContent() {
                       {p.help && <div className="strat-field-help">{isForex && editingBlock?.type === 'ENTER_POSITION' ? p.help.replace(/USDT/g, 'account currency') : p.help}</div>}
                     </div>
                   ))}
+                  {(editingBlock?.zoneKey === 'filters' || editingBlock?.zoneKey === 'exit') && (
+                    <div className="strat-field">
+                      <label>Timeframe (optional)</label>
+                      <div className="strat-select-wrap">
+                        <select
+                          aria-label="Condition timeframe"
+                          value={editTimeframe}
+                          onChange={(e) => setEditTimeframe(e.target.value)}
+                        >
+                          <option value="">Strategy timeframe (default)</option>
+                          {(isForex ? fxTimeframes : STRAT_TIMEFRAMES).map((tf) => (
+                            <option key={tf} value={tf}>{tf}</option>
+                          ))}
+                        </select>
+                        <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+                      </div>
+                      <div className="strat-field-help">
+                        Filters and exit conditions are evaluated on the strategy timeframe unless a timeframe is chosen here.
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {isEntry && (
