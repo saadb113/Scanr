@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commit: 7cbd2a8.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 26 DONE, 529 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 30 DONE, 525 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -60,7 +60,7 @@ BOT-52 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 BOT-53 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | normalizeSide and OANDA placeOrder throw on unknown side/type instead of coercing to buy/market. | Unsafe side/venue/order-type coercion in new code
 BOT-54 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Binance fill reporting fallbacks invent fills; commission asset ignored
 BOT-55 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Rounding/filter gaps; signed() treats success code as error
-BOT-56 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | OANDA order-state gaps
+BOT-56 | DONE | commit 6a9f1f9 | backend/test/bug-audit-phase1.test.js | OANDA fill lookup scans full transaction history through every page; unknown outcome throws non-missing error; cancel of completed order typed; getOpenOrders mapping still partial. | OANDA order-state gaps
 BOT-57 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Demo simulation integrity (botBroker paper brokers)
 BOT-58 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Models validation is thin for DCA/Grid/bot schemas
 BOT-59 | BLOCKED | - | partial: generic 500 + ungated kill switches done; Pro-licensing product model decision still needed. | requireProAccess gate is nominal; raw errors returned
@@ -128,8 +128,8 @@ SYS-31 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 SYS-32 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | OANDA instrument sync preserves contract size (XAU 100, XAG 5000, FX 100000) instead of overwriting with 100000. | OANDA contractSize overwrite breaks metals lot sizing (regression, unchanged)
 SYS-33 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Affiliate token plaintext; payout details handling unverified
 SYS-34 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Demo no-liquidation extended to new demo leverage broker (regression)
-DCA-01 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Partial TP/SL/manual-close fill completes the deal and orphans the remainder
-DCA-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Safety + TP/SL filling in the same poll interval corrupts the deal
+DCA-01 | DONE | commit 6a9f1f9 | backend/test/dca-partial-fills.test.js | Quantity ledger (closedQty/partialExits/realizedGross) records partial TP/SL/manual fills; remainder stays active & re-protected; completion only when nothing remains; full-ledger PnL. | Partial TP/SL/manual-close fill completes the deal and orphans the remainder
+DCA-02 | DONE | commit 6a9f1f9 | backend/test/dca-partial-fills.test.js | Two-phase poll collects safety/TP/SL outcomes first, applies fills in exchange timestamp order, re-arms one TP/SL pair for remainder; safety+TP and safety+SL hand-calculated tests. | Safety + TP/SL filling in the same poll interval corrupts the deal
 DCA-03 | BLOCKED | - | partial: sized reduce-only SL/manual close via broker; cross-engine conflict check and DCA-vs-other-bot deploy blocking still open. | Protection is symbol-scoped, not position-scoped — other bots/manual trades interfere
 DCA-04 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | OANDA exits REDUCE_ONLY (see BOT-41); demo reduce-only side validation (see BOT-45). Trade-attached TP/SL not used; REDUCE_ONLY guards opening/flipping. | OANDA exits are not reduce-only and can open/flip a position
 DCA-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | OANDA fill lookup expires after 30 minutes — filled orders treated as vanished and re-placed
@@ -143,8 +143,8 @@ DCA-12 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 DCA-13 | BLOCKED | - | partial: create/edit rejects ladders/configs with zero/negative safety/TP/SL prices (dca-grid.test.js); engine persistent-error path for mid-deal invalid prices still open. | Extreme-but-accepted config produces negative/zero prices and silently unprotected deal
 DCA-14 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Live venues have no ladder affordability preflight; leverage errors swallowed
 DCA-15 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | TP/SL percentages are gross; small TP can close at net loss; funding/financing invisible
-DCA-16 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Partial safety fill loses remainder and misstates average
-DCA-17 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Manual close failure leaves deal unprotected; vanished position recorded as cancelled with no PnL/cooldown
+DCA-16 | DONE | commit 6a9f1f9 | backend/test/dca-partial-fills.test.js | Cumulative partial safety fills recorded incrementally with fees; average/TP/SL update immediately; terminal partial remainder explicitly abandoned or level completes. | Partial safety fill loses remainder and misstates average
+DCA-17 | partial: manual close places reduce-only market exit BEFORE cancelling protection, failure keeps TP/SL intact, partial fills re-protected (dca-partial-fills.test.js); external/liquidation close reconciliation with venue PnL still not implemented. | Manual close failure leaves deal unprotected; vanished position recorded as cancelled with no PnL/cooldown
 DCA-18 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Conflict and duplicate-deal races; in-process locks only; stale whole-document writes
 DCA-19 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js + dca-grid.test.js | Venue/account/direction strict; silent live→demo fallback removed; live not connected returns a clear 400. | Silent live→demo fallback and silent account/venue/direction coercion
 DCA-20 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Rounding can move TP/SL/safety across market or average
