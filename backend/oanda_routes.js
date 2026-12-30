@@ -362,7 +362,13 @@ router.post('/oanda/terminal/protection', async (req, res) => {
         });
         readCache.delete(`${req.session.userId}:positions`);
         res.json({ ok: true, ...result });
-    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+    } catch (e) {
+        // TERM-14: on a partial protection failure the response lists which trades changed,
+        // which one failed, and the restore outcome for the changed trades.
+        const body = { ok: false, error: e.message };
+        if (e.partialResult) body.partialResult = e.partialResult;
+        res.status(400).json(body);
+    }
 });
 
 module.exports = router;

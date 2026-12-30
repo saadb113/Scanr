@@ -756,6 +756,15 @@ async function setProtection(store, symbol, { sl, tp, side = '' } = {}) {
         return /buy|long/i.test(String(side)) ? isLong : !isLong;
     });
     if (!trades.length) throw new Error(`No open OANDA trade for ${symbol}.`);
+    // TERM-14: without a side, the same absolute SL/TP would be applied to both hedge legs —
+    // valid for one and immediately triggering/invalid for the other. Reject the ambiguity.
+    if (!side) {
+        const hasLong = trades.some((t) => Number(t.currentUnits ?? t.initialUnits) > 0);
+        const hasShort = trades.some((t) => Number(t.currentUnits ?? t.initialUnits) < 0);
+        if (hasLong && hasShort) {
+            throw new Error(`Both long and short OANDA trades exist for ${symbol} — specify side (buy/long or sell/short) so each leg gets its own SL/TP.`);
+        }
+    }
     const instruments = require('./instruments');
     const inst = await instruments.getInstrument(symbol);
     // TERM-11: validate on the executable reference and AFTER rounding, before ANY request.
@@ -788,13 +797,63 @@ async function setProtection(store, symbol, { sl, tp, side = '' } = {}) {
         }
         if (Object.keys(body).length) prepared.push({ trade: t, body });
     }
+    // TERM-14: send per trade, collect per-trade results, and on a partial failure stop,
+    // report exactly which trades changed / failed and restore the changed trades to
+    // their previous SL/TP values (best effort — the restore outcome is reported too).
+    const priorOf = (t) => ({
+        stopLoss: t?.stopLossOrder?.price != null && Number(t.stopLossOrder.price) > 0 ? String(t.stopLossOrder.price) : null,
+        takeProfit: t?.takeProfitOrder?.price != null && Number(t.takeProfitOrder.price) > 0 ? String(t.takeProfitOrder.price) : null,
+    });
+    const isReject = (data) => Boolean(
+        data?.stopLossOrderRejectTransaction || data?.takeProfitOrderRejectTransaction
+        || data?.takeProfitOrderCancelRejectTransaction || data?.stopLossOrderCancelRejectTransaction,
+    );
     const results = [];
+    const changed = [];
+    let failed = null;
     for (const { trade: t, body } of prepared) {
-        const data = await request(store, 'PUT', accountPath(store, `/trades/${encodeURIComponent(t.id)}/orders`), { body });
-        if (data?.stopLossOrderRejectTransaction || data?.takeProfitOrderRejectTransaction || data?.takeProfitOrderCancelRejectTransaction || data?.stopLossOrderCancelRejectTransaction) {
-            throw oandaError({ errorMessage: 'OANDA rejected the SL/TP change.' }, 400);
+        try {
+            const data = await request(store, 'PUT', accountPath(store, `/trades/${encodeURIComponent(t.id)}/orders`), { body });
+            if (isReject(data)) throw oandaError({ errorMessage: 'OANDA rejected the SL/TP change.' }, 400);
+            results.push({ tradeId: String(t.id), ok: true });
+            changed.push({ trade: t, prior: priorOf(t) });
+        } catch (error) {
+            failed = { tradeId: String(t.id), error: String(error?.message || error) };
+            results.push({ tradeId: String(t.id), ok: false, error: failed.error });
+            break; // do not send further updates; restore what already changed
         }
-        results.push({ tradeId: String(t.id), ok: true });
+    }
+    if (failed) {
+        const restore = [];
+        for (const { trade: t, prior } of changed) {
+            const restoreBody = {};
+            if (sl !== undefined) restoreBody.stopLoss = prior.stopLoss ? { price: prior.stopLoss, timeInForce: 'GTC' } : null;
+            if (tp !== undefined) restoreBody.takeProfit = prior.takeProfit ? { price: prior.takeProfit, timeInForce: 'GTC' } : null;
+            let restored = false;
+            let restoreError = '';
+            if (Object.keys(restoreBody).length) {
+                try {
+                    const data = await request(store, 'PUT', accountPath(store, `/trades/${encodeURIComponent(t.id)}/orders`), { body: restoreBody });
+                    if (isReject(data)) throw oandaError({ errorMessage: 'OANDA rejected the SL/TP restore.' }, 400);
+                    restored = true;
+                } catch (re) { restoreError = String(re?.message || re); }
+            } else {
+                restored = true;
+            }
+            restore.push({
+                tradeId: String(t.id), restored,
+                previousStopLoss: prior.stopLoss, previousTakeProfit: prior.takeProfit,
+                ...(restoreError ? { error: restoreError } : {}),
+            });
+        }
+        const updatedIds = results.filter((r) => r.ok).map((r) => r.tradeId);
+        const allRestored = restore.every((r) => r.restored);
+        const detail = updatedIds.length
+            ? `Changed: ${updatedIds.join(', ')} — restore ${allRestored ? 'applied' : 'attempted (some restores failed — check these trades)'}.`
+            : 'No trade was changed.';
+        const wrapped = new Error(`Protection update failed on OANDA trade ${failed.tradeId}: ${failed.error}. ${detail}`);
+        wrapped.partialResult = { updated: updatedIds, failed, restore };
+        throw wrapped;
     }
     return { ok: true, results };
 }
