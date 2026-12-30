@@ -1,12 +1,12 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
 Counts: 555 tasks — 30 DONE, 525 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
-BOT-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No order idempotency; order + record non-atomic (all engines)
+BOT-02 | BLOCKED | - | partial: broker-layer clientOrderId support added — Binance futures/spot send newClientOrderId and adopt existing order on duplicate; OANDA sends clientExtensions.id; all paper brokers dedupe on client ID (bug-audit-phase1.test.js). Engines (strategy/DCA/grid) do not yet pass IDs or persist pending intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
 BOT-04 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js + server boot | Retired Bybit Autopilot & AI day agent: boot no longer resumes them and stale running flags are cleared. | Half-removed Autopilot and Day Agent still boot-resume and can trade live Bybit
 BOT-05 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day agent cannot run; no AI parameters can reach an order. | Day Agent executes unvalidated AI trade parameters live at 10x
@@ -133,7 +133,7 @@ DCA-02 | DONE | commit 6a9f1f9 | backend/test/dca-partial-fills.test.js | Two-ph
 DCA-03 | BLOCKED | - | partial: sized reduce-only SL/manual close via broker; cross-engine conflict check and DCA-vs-other-bot deploy blocking still open. | Protection is symbol-scoped, not position-scoped — other bots/manual trades interfere
 DCA-04 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | OANDA exits REDUCE_ONLY (see BOT-41); demo reduce-only side validation (see BOT-45). Trade-attached TP/SL not used; REDUCE_ONLY guards opening/flipping. | OANDA exits are not reduce-only and can open/flip a position
 DCA-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | OANDA fill lookup expires after 30 minutes — filled orders treated as vanished and re-placed
-DCA-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No order idempotency; ambiguous timeouts duplicate orders and deals
+DCA-06 | BLOCKED | - | partial: broker foundation done (457a374); DCA engine still places base before deal record and does not yet pass deterministic clientOrderId / persist opening intents. | No order idempotency; ambiguous timeouts duplicate orders and deals
 DCA-07 | DONE | commit 7cbd2a8 | dca_routes PUT | 409 if an active deal exists and any field other than name is edited; edit takes the engine per-bot lock; name-only allowed. | Stopped bot with active deal can be edited into a different symbol/venue/direction/config
 DCA-08 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js source contract | pause/stop/close-deal/delete no longer require Pro; create/resume/edit stay gated. | Licence expiry locks user out of stopping/closing their own live bot
 DCA-09 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Only one safety order rests at a time; gaps through multiple levels are not averaged as previewed
@@ -182,7 +182,7 @@ DCA-51 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 DCA-52 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Scientific-notation step/tick mis-rounding for very small-priced symbols
 GRID-01 | DONE | commit 7cbd2a8 | backend/gridBot.js + spotGrid.js | start only from stopped with atomic stopped→starting claim; failed start resets to stopped; existing ladder/aggregates untouched on repeat start. | Starting an already-running/paused classic grid orphans its ladder
 GRID-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Create/start failure cleanup deletes records, not live orders
-GRID-03 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No order idempotency anywhere; crash/timeout windows duplicate orders
+GRID-03 | BLOCKED | - | partial: broker foundation done (457a374); grid engines still place orders without clientOrderId and without persisted pending intents. | No order idempotency anywhere; crash/timeout windows duplicate orders
 GRID-04 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Cancel failures are swallowed and state cleared anyway
 GRID-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Whole-grid TP/SL/auto-close evaluated before fills
 GRID-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Occupied exit target leaves a lot with no exit indefinitely
