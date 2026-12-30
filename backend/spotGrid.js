@@ -285,12 +285,36 @@ async function cancelResting(broker, bot, level, keepLot = true) {
     clearResting(level, keepLot);
 }
 
+// Deterministic client order ID per spot-grid bot/level/side/generation [GRID-03].
+function nextSpotClientId(bot, level, side) {
+    level.orderSeq = (Number(level.orderSeq) || 0) + 1;
+    return `sgrid-${String(bot._id)}-L${level.levelIndex}-${side === 'buy' ? 'b' : 's'}-${level.orderSeq}`.slice(0, 36);
+}
+async function placeSpotLimitIdempotent(broker, symbol, clientId, params) {
+    try { return await broker.placeLimit({ ...params, clientOrderId: clientId }); } catch (error) {
+        if (clientId && typeof broker.getOrderByClientId === 'function') {
+            try { const existing = await broker.getOrderByClientId(symbol, clientId); if (existing && existing.orderId) return existing; } catch (_) { /* keep original error */ }
+        }
+        throw error;
+    }
+}
+
 async function placeBuy(bot, level, qty, broker, filters) {
     const q = stepFloor(qty, filters);
     if (!(q > 0)) throw new Error(`Grid buy at ${level.price} is below the exchange lot size.`);
-    const res = await broker.placeLimit({ symbol: bot.symbol, side: 'buy', price: tickRound(level.price, filters), quantity: q });
-    level.side = 'buy'; level.orderId = String(res.orderId); level.qty = num(res.origQty, q) || q; level.status = 'pending';
+    const clientId = nextSpotClientId(bot, level, 'buy');
+    // Persist intent BEFORE sending the order.
+    level.side = 'buy'; level.orderId = null; level.clientId = clientId; level.qty = q; level.status = 'pending';
     level.sourceLevel = null;
+    await saveLevel(level);
+    let res;
+    try {
+        res = await placeSpotLimitIdempotent(broker, bot.symbol, clientId, { symbol: bot.symbol, side: 'buy', price: tickRound(level.price, filters), quantity: q });
+    } catch (error) {
+        if (typeof broker.getOrderByClientId !== 'function') { clearResting(level, false); level.clientId = ''; await saveLevel(level); }
+        throw error;
+    }
+    level.orderId = String(res.orderId); level.qty = num(res.origQty, q) || q; level.status = 'pending';
     await saveLevel(level);
     return level;
 }
@@ -357,8 +381,17 @@ async function placeOrMergeSell(bot, target, broker, filters, levels, price, now
     if (!(qty > 0)) { clearLot(target); target.status = 'empty'; await saveLevel(target); return null; }
     target.lotQty = qty;
     const px = tickRound(target.price, filters);
-    const res = await broker.placeLimit({ symbol: bot.symbol, side: 'sell', price: px, quantity: qty });
-    target.side = 'sell'; target.orderId = String(res.orderId); target.qty = num(res.origQty, qty) || qty; target.status = 'pending';
+    const clientId = nextSpotClientId(bot, target, 'sell');
+    target.side = 'sell'; target.orderId = null; target.clientId = clientId; target.qty = qty; target.status = 'pending';
+    await saveLevel(target);
+    let res;
+    try {
+        res = await placeSpotLimitIdempotent(broker, bot.symbol, clientId, { symbol: bot.symbol, side: 'sell', price: px, quantity: qty });
+    } catch (error) {
+        if (typeof broker.getOrderByClientId !== 'function') { target.orderId = null; target.clientId = ''; target.side = ''; target.status = 'filled'; await saveLevel(target); }
+        throw error;
+    }
+    target.orderId = String(res.orderId); target.qty = num(res.origQty, qty) || qty; target.status = 'pending';
     await saveLevel(target);
     return target;
 }
@@ -368,9 +401,18 @@ async function placeOrMergeBuy(bot, target, qty, broker, filters) {
     if (!(q > 0)) return null;
     if (target.orderId) await cancelResting(broker, bot, target, false);
     const px = tickRound(target.price, filters);
-    const res = await broker.placeLimit({ symbol: bot.symbol, side: 'buy', price: px, quantity: q });
-    target.side = 'buy'; target.orderId = String(res.orderId); target.qty = num(res.origQty, q) || q; target.status = 'pending';
+    const clientId = nextSpotClientId(bot, target, 'buy');
+    target.side = 'buy'; target.orderId = null; target.clientId = clientId; target.qty = q; target.status = 'pending';
     target.lotQty = 0; target.lotPrice = 0; target.lotAt = null; target.sourceLevel = null;
+    await saveLevel(target);
+    let res;
+    try {
+        res = await placeSpotLimitIdempotent(broker, bot.symbol, clientId, { symbol: bot.symbol, side: 'buy', price: px, quantity: q });
+    } catch (error) {
+        if (typeof broker.getOrderByClientId !== 'function') { clearResting(target, false); target.clientId = ''; await saveLevel(target); }
+        throw error;
+    }
+    target.orderId = String(res.orderId); target.qty = num(res.origQty, q) || q; target.status = 'pending';
     await saveLevel(target);
     return target;
 }
@@ -740,6 +782,26 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
             await saveBot(bot, { ...patch, lowerPrice: bot.lowerPrice, upperPrice: bot.upperPrice, initialBaseQty: bot.initialBaseQty, initialBaseBudget: bot.initialBaseBudget, quoteBudget: bot.quoteBudget, initialPrice: price, inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, totalFees: bot.totalFees, feeRate: bot.feeRate, entryFills: bot.entryFills });
             return { ok: true, initialized: true };
         }
+        // Reconcile levels whose placement intent was saved but whose order ID was never
+        // confirmed (timeout/crash): adopt by client ID or retry the SAME ID [GRID-03].
+        for (const l of levels.filter((x) => x.status === 'pending' && !x.orderId && x.clientId)) {
+            if (typeof broker.getOrderByClientId !== 'function') continue;
+            let existing = null;
+            try { existing = await broker.getOrderByClientId(bot.symbol, l.clientId); } catch (e) {
+                await addLog(bot, 'warn', `Could not check unconfirmed spot-grid order at level ${l.levelIndex}: ${e.message}`);
+                continue;
+            }
+            if (existing && existing.orderId) {
+                l.orderId = String(existing.orderId); l.qty = num(existing.origQty, l.qty) || l.qty; await saveLevel(l);
+                await addLog(bot, 'info', `Adopted unconfirmed spot-grid order at level ${l.levelIndex} by client ID.`);
+            } else if (bot.status === 'running') {
+                try {
+                    const res = await placeSpotLimitIdempotent(broker, bot.symbol, l.clientId, { symbol: bot.symbol, side: l.side, price: tickRound(l.price, filters), quantity: stepFloor(l.qty, filters) });
+                    l.orderId = String(res.orderId); l.qty = num(res.origQty, l.qty) || l.qty; await saveLevel(l);
+                    await addLog(bot, 'info', `Unconfirmed spot-grid order at level ${l.levelIndex} was re-sent with the same client ID and confirmed.`);
+                } catch (e) { await addLog(bot, 'warn', `Unconfirmed spot-grid order at level ${l.levelIndex} is still waiting for confirmation: ${e.message}`); }
+            }
+        }
         // ── exit triggers ──
         if (bot.stopLossEnabled && num(bot.stopLossPrice) > 0 && price <= num(bot.stopLossPrice)) {
             await closeGrid(bot, broker, filters, levels, price, 'stop_loss', closeBehaviorFor(bot, 'stop_loss'), nowMs);
@@ -861,10 +923,39 @@ async function startBotUnlocked(userId, botId) {
     try {
         await initSpotGrid(bot, broker, filters, price, now.getTime());
     } catch (e) {
-        // If the very first order failed, roll the bot back to stopped so the UI can show the error.
-        await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: String(e.message || e).slice(0, 500) } });
-        await addLog(bot, 'error', `Could not start grid: ${e.message}`);
-        throw e;
+        // GRID-02: never just delete the records of a half-started grid. Cancel every
+        // order we placed and sell back any initial base. Only when rollback is proven
+        // complete may the levels be removed; otherwise keep the bot in `error` state
+        // with the live order IDs so the user can press Stop to finish cleanup.
+        const errMsg = String(e.message || e).slice(0, 300);
+        let levelsNow = [];
+        try { levelsNow = await GridLevel.find({ gridBotId: String(bot._id) }).lean(); } catch (_) { levelsNow = []; }
+        const cancelFailed = [];
+        for (const lv of levelsNow) {
+            if (!lv.orderId) continue;
+            try {
+                const r = await broker.cancelOrder(bot.symbol, lv.orderId);
+                if (r && r.ok === false && !r.gone) cancelFailed.push(String(lv.orderId));
+            } catch (_) { cancelFailed.push(String(lv.orderId)); }
+        }
+        let baseReturned = true;
+        const baseQty = num(bot.initialBaseQty, 0);
+        if (baseQty > 0 && bot.fundingMode === 'quote') {
+            try {
+                const sellQty = stepFloor(baseQty, filters);
+                if (sellQty > 0) await broker.placeMarket({ symbol: bot.symbol, side: 'sell', quantity: sellQty });
+            } catch (_) { baseReturned = false; }
+        }
+        if (!cancelFailed.length && baseReturned) {
+            await GridLevel.deleteMany({ gridBotId: String(bot._id) });
+            await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: `Start failed: ${errMsg}` } });
+            await addLog(bot, 'error', `Could not start grid: ${errMsg}. Placed orders were cancelled and any initial base was returned.`);
+            throw e;
+        }
+        const detail = `Start failed (${errMsg}). Rollback incomplete — live orders may remain: ${cancelFailed.join(', ') || 'none'}; initial base returned: ${baseReturned ? 'yes' : 'no'}. Press Stop to retry cleanup.`;
+        await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'error', lastError: detail.slice(0, 500) } });
+        await addLog(bot, 'error', detail);
+        throw new Error(detail);
     }
     await maybeRecordPnl(bot, await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 }), price, now.getTime(), true);
     await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, totalFees: bot.totalFees, initialBaseQty: bot.initialBaseQty, initialBaseBudget: bot.initialBaseBudget, quoteBudget: bot.quoteBudget, feeRate: bot.feeRate, pnlHistory: bot.pnlHistory, entryFills: bot.entryFills, autoCloseAt: bot.autoCloseAt });

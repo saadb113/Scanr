@@ -68,8 +68,8 @@ function lockBrokerMethods(api, lockKey, names) {
     }
     return wrapped;
 }
-const DEMO_LEVERAGE_LOCKED = ['getBalance', 'getAvailableBalance', 'getQuoteBalance', 'getBaseBalance', 'getPosition', 'setLeverage', 'placeMarket', 'placeLimit', 'placeStopMarket', 'getOrder', 'cancelOrder', 'getOpenOrders'];
-const DEMO_SPOT_LOCKED = ['getSpotBalances', 'getBalance', 'getQuoteBalance', 'getBaseBalance', 'placeMarket', 'placeLimit', 'getOrder', 'cancelOrder', 'getOpenOrders'];
+const DEMO_LEVERAGE_LOCKED = ['getBalance', 'getAvailableBalance', 'getQuoteBalance', 'getBaseBalance', 'getPosition', 'setLeverage', 'placeMarket', 'placeLimit', 'placeStopMarket', 'getOrder', 'getOrderByClientId', 'cancelOrder', 'getOpenOrders'];
+const DEMO_SPOT_LOCKED = ['getSpotBalances', 'getBalance', 'getQuoteBalance', 'getBaseBalance', 'placeMarket', 'placeLimit', 'getOrder', 'getOrderByClientId', 'cancelOrder', 'getOpenOrders'];
 
 function normalizeOrderStatus(status) {
     const s = String(status || '').toUpperCase();
@@ -726,6 +726,12 @@ function makeDemoSpotBroker(userId) {
             const filled = await tryFill(order);
             return mapOrder(filled);
         },
+        async getOrderByClientId(_symbol, clientOrderId) {
+            const order = await DemoOrder.findOne({ userId: uid, orderId: String(clientOrderId || '').slice(0, 64), market: 'spot' }).lean();
+            if (!order) return null;
+            const settled = await tryFill(order);
+            return mapOrder(settled);
+        },
         async cancelOrder(_symbol, orderId) {
             const order = await DemoOrder.findOne({ userId: uid, orderId: String(orderId), market: 'spot' }).lean();
             if (!order) return { ok: false, gone: true };
@@ -1016,6 +1022,11 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             w.orders.push(order);
             await saveWallet(w);
             return { ...mapOrder(order), stopPrice: sp, type: 'STOP_MARKET' };
+        },
+        async getOrderByClientId(_symbol, clientOrderId) {
+            const w = await loadWallet();
+            const order = w.orders.find((o) => o.orderId === String(clientOrderId || '').slice(0, 64));
+            return order ? mapOrder(order) : null;
         },
         async getOrder(symbol, orderId) {
             const w = await loadWallet();

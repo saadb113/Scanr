@@ -298,7 +298,7 @@ const DcaBotSchema = new mongoose.Schema({
     stopLossPct:             { type: Number, default: 0 },           // optional hard stop from blended average; 0 = off
     maxActiveDeals:          { type: Number, default: 1 },           // concurrent deals for this bot (single-pair bots run 1)
     cooldownAfterCloseMinutes: { type: Number, default: 15 },        // wait before the next deal after a close
-    status:                  { type: String, enum: ['running', 'paused', 'stopped'], default: 'stopped', index: true },
+    status:                  { type: String, enum: ['running', 'paused', 'stopped', 'error'], default: 'stopped', index: true },
     startedAt:               { type: Date, default: null },
     stoppedAt:               { type: Date, default: null },
     nextDealAt:              { type: Date, default: null },
@@ -392,7 +392,7 @@ const GridBotSchema = new mongoose.Schema({
     leverage:           { type: Number, default: 1, min: 1, max: 125 },
     trailingUp:         { type: Boolean, default: false },
     trailingDown:       { type: Boolean, default: false },
-    status:             { type: String, enum: ['running', 'paused', 'stopped'], default: 'stopped', index: true },
+    status:             { type: String, enum: ['running', 'paused', 'stopped', 'error'], default: 'stopped', index: true },
     startedAt:          { type: Date, default: null },
     stoppedAt:          { type: Date, default: null },
     lastPollAt:         { type: Date, default: null },
@@ -444,6 +444,8 @@ const GridLevelSchema = new mongoose.Schema({
     price:          { type: Number, required: true },
     side:           { type: String, enum: ['buy', 'sell', ''], default: '' }, // side of the order resting here
     orderId:        { type: String, default: null },
+    clientId:       { type: String, default: '' },   // deterministic client order ID of the current/last placement intent
+    orderSeq:       { type: Number, default: 0 },    // generation counter for client order IDs on this level
     status:         { type: String, enum: ['pending', 'filled', 'empty'], default: 'empty' },
     qty:            { type: Number, default: 0 },                     // resting order quantity
     sourceLevel:    { type: Number, default: null },                  // entry level whose lot this exit order closes

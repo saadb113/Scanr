@@ -140,12 +140,40 @@ function clearResting(level) {
     level.status = level.lotQty > 0 ? 'filled' : 'empty';
 }
 
+// Deterministic client order ID per bot/level/side/generation [GRID-03].
+function nextGridClientId(bot, level, side) {
+    level.orderSeq = (Number(level.orderSeq) || 0) + 1;
+    return `grid-${String(bot._id)}-L${level.levelIndex}-${side === 'buy' ? 'b' : 's'}-${level.orderSeq}`.slice(0, 36);
+}
+// Placement that adopts the existing order when a timeout/duplicate-ID response is
+// returned for the same client ID, instead of placing a second order.
+async function placeLimitIdempotent(broker, symbol, clientId, params) {
+    try { return await broker.placeLimit({ ...params, clientOrderId: clientId }); } catch (error) {
+        if (clientId && typeof broker.getOrderByClientId === 'function') {
+            try { const existing = await broker.getOrderByClientId(symbol, clientId); if (existing && existing.orderId) return existing; } catch (_) { /* keep original error */ }
+        }
+        throw error;
+    }
+}
+
 async function placeEntryOnLevel(bot, level, broker, filters, qtyOverride = null) {
     const qty = qtyOverride != null ? qtyOverride : roundQty(qtyForLevel(bot.investmentAmount, bot.gridCount, level.price), filters);
     if (!(qty > 0)) throw new Error(`Grid order at ${level.price} is below the exchange minimum quantity.`);
-    const res = await broker.placeLimit({ symbol: bot.symbol, side: entrySideForBot(bot), price: level.price, quantity: qty, reduceOnly: false });
-    level.side = entrySideForBot(bot); level.orderId = String(res.orderId); level.qty = Number(res.origQty) || qty;
+    const side = entrySideForBot(bot);
+    const clientId = nextGridClientId(bot, level, side);
+    // Persist the placement intent BEFORE sending it to the exchange.
+    level.side = side; level.orderId = null; level.clientId = clientId; level.qty = qty;
     level.sourceLevel = null; level.status = 'pending';
+    await saveLevel(level);
+    let res;
+    try {
+        res = await placeLimitIdempotent(broker, bot.symbol, clientId, { symbol: bot.symbol, side, price: level.price, quantity: qty, reduceOnly: false });
+    } catch (error) {
+        // Keep the intent for the poll loop to reconcile by client ID when the broker supports lookup.
+        if (typeof broker.getOrderByClientId !== 'function') { clearResting(level); level.clientId = ''; await saveLevel(level); }
+        throw error;
+    }
+    level.orderId = String(res.orderId); level.qty = Number(res.origQty) || qty;
     await saveLevel(level);
     return level;
 }
@@ -154,9 +182,19 @@ async function placeExitOnLevel(bot, target, levels, sourceIdx, broker, filters)
     const lot = levels[sourceIdx];
     const qty = roundQty(lot.lotQty, filters);
     if (!(qty > 0)) return null;
-    const res = await broker.placeLimit({ symbol: bot.symbol, side: exitSideForBot(bot), price: target.price, quantity: qty, reduceOnly: true });
-    target.side = exitSideForBot(bot); target.orderId = String(res.orderId); target.qty = Number(res.origQty) || qty;
+    const side = exitSideForBot(bot);
+    const clientId = nextGridClientId(bot, target, side);
+    target.side = side; target.orderId = null; target.clientId = clientId; target.qty = qty;
     target.sourceLevel = sourceIdx; target.status = 'pending';
+    await saveLevel(target);
+    let res;
+    try {
+        res = await placeLimitIdempotent(broker, bot.symbol, clientId, { symbol: bot.symbol, side, price: target.price, quantity: qty, reduceOnly: true });
+    } catch (error) {
+        if (typeof broker.getOrderByClientId !== 'function') { target.orderId = null; target.clientId = ''; target.side = ''; target.status = 'filled'; await saveLevel(target); }
+        throw error;
+    }
+    target.orderId = String(res.orderId); target.qty = Number(res.origQty) || qty;
     await saveLevel(target);
     return target;
 }
@@ -445,6 +483,26 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
             await initGrid(bot, broker, filters, price, nowMs);
             await saveBot(bot, patch);
             return { ok: true, initialized: true };
+        }
+        // Reconcile levels whose placement intent was persisted but whose order ID was
+        // never confirmed (timeout/crash). Adopt by client ID, or retry the SAME ID [GRID-03].
+        for (const l of levels.filter((x) => x.status === 'pending' && !x.orderId && x.clientId)) {
+            if (typeof broker.getOrderByClientId !== 'function') continue;
+            let existing = null;
+            try { existing = await broker.getOrderByClientId(bot.symbol, l.clientId); } catch (e) {
+                await addLog(bot, 'warn', `Could not check unconfirmed grid order at level ${l.levelIndex}: ${e.message}`);
+                continue;
+            }
+            if (existing && existing.orderId) {
+                l.orderId = String(existing.orderId); l.qty = Number(existing.origQty) || l.qty; await saveLevel(l);
+                await addLog(bot, 'info', `Adopted unconfirmed grid order at level ${l.levelIndex} by client ID.`);
+            } else if (bot.status === 'running') {
+                try {
+                    const res = await placeLimitIdempotent(broker, bot.symbol, l.clientId, { symbol: bot.symbol, side: l.side, price: roundPrice(l.price, filters), quantity: roundQty(l.qty, filters), reduceOnly: l.side === exitSideForBot(bot) && l.sourceLevel != null });
+                    l.orderId = String(res.orderId); l.qty = Number(res.origQty) || l.qty; await saveLevel(l);
+                    await addLog(bot, 'info', `Unconfirmed grid order at level ${l.levelIndex} was re-sent with the same client ID and confirmed.`);
+                } catch (e) { await addLog(bot, 'warn', `Unconfirmed grid order at level ${l.levelIndex} is still waiting for confirmation: ${e.message}`); }
+            }
         }
         // Whole-grid exits (take profit / stop loss / auto-close) — checked before fills.
         if (bot.status === 'running') {
