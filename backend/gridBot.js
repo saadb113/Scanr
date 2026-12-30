@@ -149,9 +149,34 @@ const isShortMode = (bot) => bot.direction === 'short';
 const entrySideForBot = (bot) => (isShortMode(bot) ? 'sell' : 'buy');
 const exitSideForBot = (bot) => (isShortMode(bot) ? 'buy' : 'sell');
 
-async function cancelQuiet(broker, symbol, orderId) {
-    if (!orderId) return;
-    try { await broker.cancelOrder(symbol, orderId); } catch (_) {}
+// GRID-04: cancel one resting level order AND clear its state only when the cancel
+// succeeded (or the order is already gone). A failure keeps the order id on the
+// level so the engine keeps tracking the order and retries on the next pass.
+async function cancelLevel(broker, bot, level) {
+    if (level.orderId) {
+        try {
+            const res = await broker.cancelOrder(bot.symbol, level.orderId);
+            if (res && res.ok === false && !res.gone) throw new Error(`cancel rejected for order ${level.orderId}`);
+        } catch (error) {
+            await addLog(bot, 'warn', `Could not cancel order ${level.orderId} on ${bot.symbol}: ${error.message || error} — order state kept, will retry.`).catch(() => {});
+            return { ok: false, orderId: level.orderId, error: String(error.message || error) };
+        }
+    }
+    clearResting(level);
+    await saveLevel(level);
+    return { ok: true };
+}
+
+// Cancel every level order; throw (without touching bot state) when any cancel fails.
+async function cancelLevelsOrThrow(broker, bot, levels, what) {
+    const failed = [];
+    for (const l of levels) {
+        const r = await cancelLevel(broker, bot, l);
+        if (r && r.ok === false) failed.push(String(l.orderId));
+    }
+    if (failed.length) {
+        throw new Error(`${what}: ${failed.length} resting order(s) could not be cancelled (${failed.join(', ')}). Grid state kept so those orders remain managed; will retry.`);
+    }
 }
 
 function clearResting(level) {
@@ -259,7 +284,7 @@ function closeBehaviorFor(bot, reason) {
 }
 
 async function closeGridLegacy(bot, broker, filters, levels, price, reason, behavior, nowMs) {
-    for (const l of levels) { if (l.orderId) { await cancelQuiet(broker, bot.symbol, l.orderId); } clearResting(l); await saveLevel(l); }
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not close the grid');
     let closedQty = 0;
     if (behavior === 'convert_quote') {
         closedQty = await closeAllLots(bot, levels, broker, filters, price, { reason });
@@ -312,9 +337,7 @@ async function checkPriceExits(bot, broker, filters, levels, price, nowMs) {
 // Place exit orders for every held lot first, then fresh entries on free levels.
 async function rebuildLadder(bot, broker, filters, price, nowMs = Date.now()) {
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    for (const l of levels) {
-        if (l.orderId) { await cancelQuiet(broker, bot.symbol, l.orderId); clearResting(l); await saveLevel(l); }
-    }
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not rebuild the grid ladder');
     const N = levels.length;
     for (const l of levels) {
         if (!(num(l.lotQty, 0) > 0)) continue;
@@ -451,7 +474,7 @@ async function maybeTrail(bot, broker, filters, price, nowMs = Date.now()) {
     if (!shift) return false;
     shift = Math.max(-500, Math.min(500, shift));
 
-    for (const l of levels) { if (l.orderId) { await cancelQuiet(broker, bot.symbol, l.orderId); clearResting(l); await saveLevel(l); } }
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not trail the grid');
     // Closing lots is the safe move when the breakout direction is against inventory
     // (long grid breaking up / short grid breaking down): the lots are in profit.
     const closeLots = (shift > 0 && !short) || (shift < 0 && short);
@@ -746,7 +769,8 @@ async function pauseBotUnlocked(userId, botId) {
     if (bot.status === 'paused') return { ok: true, bot };
     const broker = await resolveBroker(bot);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) });
-    for (const l of levels) { if (l.orderId) { await cancelQuiet(broker, bot.symbol, l.orderId); clearResting(l); await saveLevel(l); } }
+    // GRID-04: pause only when every resting order is confirmed cancelled.
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not pause');
     await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'paused' } });
     await addLog(bot, 'info', 'Grid bot paused — all resting orders cancelled; any held inventory stays open. Resume re-places the ladder.');
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
@@ -778,7 +802,7 @@ async function stopBotUnlocked(userId, botId, { closePosition = false } = {}) {
     const filters = await broker.getFilters(bot.symbol);
     const price = await broker.getPrice(bot.symbol);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    for (const l of levels) { if (l.orderId) { await cancelQuiet(broker, bot.symbol, l.orderId); clearResting(l); await saveLevel(l); } }
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not stop the grid');
     if (closePosition && levels.some((l) => num(l.lotQty, 0) > 0)) {
         try { await closeAllLots(bot, levels, broker, filters, price, { reason: 'bot stop' }); } catch (e) { await addLog(bot, 'warn', `Could not close inventory at stop: ${e.message}`); }
     }
@@ -797,7 +821,7 @@ async function closeAllNowUnlocked(userId, botId) {
     const filters = await broker.getFilters(bot.symbol);
     const price = await broker.getPrice(bot.symbol);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    for (const l of levels) { if (l.orderId) { await cancelQuiet(broker, bot.symbol, l.orderId); clearResting(l); await saveLevel(l); } }
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not close all grid orders');
     await closeAllLots(bot, levels, broker, filters, price, { reason: 'close all' });
     refreshInventory(bot, levels);
     if (bot.status === 'running') await rebuildLadder(bot, broker, filters, price, Date.now());

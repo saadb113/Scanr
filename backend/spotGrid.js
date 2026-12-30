@@ -290,9 +290,22 @@ async function assertNoConflict(userId, symbol, exchangeAccount, excludeId = nul
 }
 
 // ── order placement ──────────────────────────────────────────────────────────
+// GRID-04: cancel a resting level order. A failure is NOT swallowed and the level
+// state is NOT cleared — the order id stays on the level so the engine keeps
+// tracking it (and retries); callers decide whether to abort the operation.
 async function cancelResting(broker, bot, level, keepLot = true) {
-    if (level.orderId) { try { await broker.cancelOrder(bot.symbol, level.orderId); } catch (_) {} }
+    if (level.orderId) {
+        try {
+            const res = await broker.cancelOrder(bot.symbol, level.orderId);
+            if (res && res.ok === false && !res.gone) throw new Error(`cancel rejected for order ${level.orderId}`);
+        } catch (error) {
+            const message = `Could not cancel order ${level.orderId} on ${bot.symbol}: ${error.message || error} — order state kept, will retry.`;
+            await addLog(bot, 'warn', message).catch(() => {});
+            return { ok: false, orderId: level.orderId, error: String(error.message || error) };
+        }
+    }
     clearResting(level, keepLot);
+    return { ok: true };
 }
 
 // Deterministic client order ID per spot-grid bot/level/side/generation [GRID-03].
@@ -679,8 +692,17 @@ async function liquidateInventory(bot, broker, levels, price, filters, reason) {
 }
 
 async function closeGrid(bot, broker, filters, levels, price, reason, behavior, nowMs) {
-    // 1. cancel every resting order (keep lot records until we decide what to do with them)
-    for (const l of levels) await cancelResting(broker, bot, l, true);
+    // 1. cancel every resting order (keep lot records until we decide what to do with them).
+    // GRID-04: if any cancel fails, abort BEFORE touching state — the grid stays open
+    // (status unchanged, levels intact) so the order remains managed and is retried.
+    const cancelFailures = [];
+    for (const l of levels) {
+        const r = await cancelResting(broker, bot, l, true);
+        if (r && r.ok === false) cancelFailures.push(String(l.orderId));
+    }
+    if (cancelFailures.length) {
+        throw new Error(`Could not close the grid: ${cancelFailures.length} resting order(s) could not be cancelled (${cancelFailures.join(', ')}). The grid stays open so those orders remain managed; retrying next poll.`);
+    }
     let sold = 0;
     if (behavior === 'convert_quote') {
         const res = await liquidateInventory(bot, broker, levels, price, filters, reason);
@@ -720,7 +742,10 @@ async function rebuildSpotLadder(bot, broker, filters, price, levels, nowMs, { r
     const inv = inventoryFromLevels(levels);
     // Clear every level's resting order AND lot before redistributing, so a level
     // that turns into a buy after a pause/trail can never keep a stale duplicate lot.
-    for (const l of levels) { await cancelResting(broker, bot, l, false); l.status = 'empty'; l.lotQty = 0; l.lotPrice = 0; l.lotAt = null; await saveLevel(l); }
+    // GRID-04: do not wipe level/lot state when a resting order could not be cancelled.
+    const rebuildFailures = [];
+    for (const l of levels) { const r = await cancelResting(broker, bot, l, false); if (r && r.ok === false) { rebuildFailures.push(String(l.orderId)); continue; } l.status = 'empty'; l.lotQty = 0; l.lotPrice = 0; l.lotAt = null; await saveLevel(l); }
+    if (rebuildFailures.length) throw new Error(`Could not rebuild the grid ladder: ${rebuildFailures.length} resting order(s) could not be cancelled (${rebuildFailures.join(', ')}). State kept; will retry.`);
     const feeRate = clamp(num(bot.feeRate, 0.001), 0, 0.05);
     const buyLevels = levels.filter((l) => l.price < price);
     const sellLevels = levels.filter((l) => l.price >= price);
@@ -768,8 +793,11 @@ async function maybeTrailSpot(bot, broker, filters, price, nowMs) {
     }
     if (!shift) return false;
     shift = clamp(shift, -500, 500);
-    // cancel + shift prices
-    for (const l of levels) await cancelResting(broker, bot, l, true);
+    // cancel + shift prices — GRID-04: never shift prices while an old order may still
+    // be resting (its level would point at the new price). Abort and retry next poll.
+    const trailFailures = [];
+    for (const l of levels) { const r = await cancelResting(broker, bot, l, true); if (r && r.ok === false) trailFailures.push(String(l.orderId)); }
+    if (trailFailures.length) throw new Error(`Could not trail the grid: ${trailFailures.length} resting order(s) could not be cancelled (${trailFailures.join(', ')}). Range unchanged; will retry.`);
     const factor = geometric ? Math.pow(ratio, shift) : null;
     for (const l of levels) { const raw = geometric ? l.price * factor : l.price + shift * spacing; l.price = tickRound(raw, filters); await saveLevel(l); }
     bot.lowerPrice = levels[0].price; bot.upperPrice = levels[levels.length - 1].price;
@@ -1000,7 +1028,11 @@ async function pauseBotUnlocked(userId, botId) {
     if (bot.status === 'paused') return { ok: true, bot };
     const broker = await resolveBroker(bot);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    for (const l of levels) { await cancelResting(broker, bot, l, true); await saveLevel(l); }
+    // GRID-04: pause only when every resting order is confirmed cancelled; otherwise
+    // the bot stays running so the uncancelled orders remain managed.
+    const failed = [];
+    for (const l of levels) { const r = await cancelResting(broker, bot, l, true); await saveLevel(l); if (r && r.ok === false) failed.push(String(l.orderId)); }
+    if (failed.length) throw new Error(`Could not pause: ${failed.length} resting order(s) could not be cancelled (${failed.join(', ')}). The grid stays running so those orders remain managed; try again.`);
     await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'paused' } });
     await addLog(bot, 'info', 'Grid bot paused — resting orders cancelled; base inventory stays attached to its sell levels.');
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
