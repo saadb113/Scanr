@@ -5,6 +5,8 @@ import { useConfirm } from '../components/ConfirmDialog';
 import useFocusTrap from '../utils/useFocusTrap';
 import {
   CHALLENGE_STATUS_META,
+  DAILY_DD_LABEL,
+  TOTAL_DD_LABEL,
   challengeLimits,
   challengeStatus,
   daysLeftFor,
@@ -13,7 +15,7 @@ import {
   fmtSignedMoney,
   formatDateKey,
   formFromChallenge,
-  todayKeyUtc,
+  rulesLocked,
   validateChallengeForm,
 } from '../utils/challenge';
 import './Backtest.css';
@@ -104,8 +106,14 @@ function ChallengeCard({ c, onDelete, onEdit, onOpen, busy }) {
           <button type="button" title="Open summary" aria-label={`Open summary for ${title}`} onClick={() => onOpen(c._id)}>
             <i className="fa-solid fa-arrow-right" />
           </button>
-          <button type="button" title="Edit challenge" aria-label={`Edit ${title}`} onClick={() => onEdit(c)}>
-            <i className="fa-solid fa-pen" />
+          <button
+            type="button"
+            title={rulesLocked(c) ? 'Rules locked — trading has started or the challenge has ended' : 'Edit challenge'}
+            aria-label={`Edit ${title}`}
+            disabled={rulesLocked(c)}
+            onClick={() => onEdit(c)}
+          >
+            <i className={`fa-solid ${rulesLocked(c) ? 'fa-lock' : 'fa-pen'}`} />
           </button>
           <button type="button" className="bt-danger-action" title="Delete challenge" aria-label={`Delete ${title}`} disabled={busy} onClick={() => onDelete(c._id)}>
             <i className={`fa-${busy ? 'solid fa-spinner fa-spin' : 'regular fa-trash-can'}`} />
@@ -228,8 +236,8 @@ function ChallengeWizard({ open, editing, initial, onClose, onSaved }) {
     ['Challenge name', form.title.trim() || 'My Challenge'],
     ['Account size', fmtMoney(size)],
     ['Profit target', `${targetPct}% · ${fmtMoney(target)}`],
-    ['Max daily drawdown', `${dailyPct}% · ${fmtMoney(maxDailyDD)}`],
-    ['Max total drawdown', `${totalPct}% · ${fmtMoney(maxTotalDD)}`],
+    [DAILY_DD_LABEL, `${dailyPct}% · ${fmtMoney(maxDailyDD)}`],
+    [TOTAL_DD_LABEL, `${totalPct}% · ${fmtMoney(maxTotalDD)}`],
     ['Duration', `${Number(form.durationDays) || 0} day${Number(form.durationDays) === 1 ? '' : 's'}`],
     ['Start date', formatDateKey(form.startDate)],
     ['Balance when target is hit', fmtMoney(size + target, 2)],
@@ -266,7 +274,7 @@ function ChallengeWizard({ open, editing, initial, onClose, onSaved }) {
           {step === 1 && (
             <div className="bt-wizard-step active">
               <h3>Choose your account</h3>
-              <p>Mirror the account your prop firm gives you. You can change these numbers any time.</p>
+              <p>Mirror the account your prop firm gives you. Rules lock once trading starts or the challenge ends.</p>
               <div className="bt-form-grid">
                 <label className="field bt-full">
                   <span className="field-label">Challenge name</span>
@@ -318,22 +326,22 @@ function ChallengeWizard({ open, editing, initial, onClose, onSaved }) {
                   <input className="input input-mono" type="number" min="1" max="3650" step="1" value={form.durationDays} onChange={(e) => set({ durationDays: e.target.value })} />
                 </label>
                 <label className="field">
-                  <span className="field-label">Max daily drawdown (%)</span>
+                  <span className="field-label">{DAILY_DD_LABEL} (%)</span>
                   <input className="input input-mono" type="number" min="0.1" max="100" step="0.1" value={form.maxDailyDrawdownPct} onChange={(e) => set({ maxDailyDrawdownPct: e.target.value })} />
                 </label>
                 <label className="field">
-                  <span className="field-label">Max total drawdown (%)</span>
+                  <span className="field-label">{TOTAL_DD_LABEL} (%)</span>
                   <input className="input input-mono" type="number" min="0.1" max="100" step="0.1" value={form.maxTotalDrawdownPct} onChange={(e) => set({ maxTotalDrawdownPct: e.target.value })} />
                 </label>
                 <label className="field bt-full">
                   <span className="field-label">Start date</span>
-                  <input className="input" type="date" value={form.startDate} max={todayKeyUtc()} onChange={(e) => set({ startDate: e.target.value })} />
+                  <input className="input" type="date" value={form.startDate} onChange={(e) => set({ startDate: e.target.value })} />
                 </label>
               </div>
               <div className="bt-review-summary ch-rule-preview">
                 <div className="bt-review-row"><span>Profit target</span><strong>{targetPct}% · {fmtMoney(target)}</strong></div>
-                <div className="bt-review-row"><span>Max daily loss</span><strong>{dailyPct}% · {fmtMoney(maxDailyDD)}</strong></div>
-                <div className="bt-review-row"><span>Max total drawdown</span><strong>{totalPct}% · {fmtMoney(maxTotalDD)}</strong></div>
+                <div className="bt-review-row"><span>{DAILY_DD_LABEL}</span><strong>{dailyPct}% · {fmtMoney(maxDailyDD)}</strong></div>
+                <div className="bt-review-row"><span>{TOTAL_DD_LABEL}</span><strong>{totalPct}% · {fmtMoney(maxTotalDD)}</strong></div>
               </div>
             </div>
           )}
@@ -352,7 +360,7 @@ function ChallengeWizard({ open, editing, initial, onClose, onSaved }) {
               </div>
               <div className="bt-review-note">
                 <i className="fa-solid fa-scale-balanced" />
-                <span>Reaching the profit target passes the challenge. Losing more than the daily or total drawdown limit, or running out of time, fails it.</span>
+                <span>Reaching the profit target passes the challenge. Equity dropping to or beyond the daily (from day-start UTC) or static total drawdown limit, or running out of time, fails it — even if it later recovers.</span>
               </div>
             </div>
           )}
@@ -414,6 +422,7 @@ export default function ChallengeList() {
   const load = useCallback(async () => {
     try {
       const d = await api.get('/api/challenge');
+      if (!d.ok) throw new Error(d.error || 'Failed to load challenges.');
       const list = d.challenges || [];
       setChallenges(list);
       setLoadError('');
@@ -432,7 +441,7 @@ export default function ChallengeList() {
     const editId = searchParams.get('edit');
     if (!editId || !challenges) return;
     const target = challenges.find((c) => c._id === editId);
-    if (target) {
+    if (target && !rulesLocked(target)) {
       setEditing(target);
       setWizardOpen(true);
     }
@@ -513,7 +522,8 @@ export default function ChallengeList() {
     if (!ok) return;
     setDeletingId(id);
     try {
-      await api.del(`/api/challenge/${id}`);
+      const d = await api.del(`/api/challenge/${id}`);
+      if (!d.ok) throw new Error(d.error || 'Could not delete challenge.');
       setChallenges((prev) => (prev || []).filter((c) => c._id !== id));
       notify('Challenge deleted.');
     } catch (e) {

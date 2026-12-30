@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Chart from 'chart.js/auto';
-import { fmtSignedMoney } from '../../utils/challenge';
+import { fmtSignedMoney, formatDateKey } from '../../utils/challenge';
 
 // Daily P&L bars plus the running total line, shared by the challenge summary
 // page and the challenge chart view. Palette follows the app theme live.
@@ -19,7 +19,7 @@ export default function PnlChart({ data, className = '' }) {
   useEffect(() => {
     if (!canvasRef.current || !Array.isArray(data)) return undefined;
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-    const labels = data.map((d) => d.date.slice(5));
+    const labels = data.map((d) => formatDateKey(d.date, { year: 'numeric' })); // full date incl. year, UTC
     const vals = data.map((d) => d.pnl);
     const running = data.map((d) => d.running);
     const colors = vals.map((v) => (v >= 0

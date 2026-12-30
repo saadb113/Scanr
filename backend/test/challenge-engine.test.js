@@ -519,6 +519,9 @@ test('[CHAL-14/15] frontend displays backend verdict; Feb 31 rejected client-sid
     assert.equal(util.rulesLocked({ status: 'active', hasTrades: true }), true);
     assert.equal(util.rulesLocked({ status: 'active', hasTrades: false }), false);
     assert.equal(util.rulesLocked({ status: 'failed', hasTrades: false }), true);
+    // Missing price is an explicit null, never $0 (CHAL-15).
+    assert.equal(util.unrealisedPnl({ side: 'long', entryPrice: 100, quantity: 100, leverage: 1 }, null), null);
+    assert.ok(util.unrealisedPnl({ side: 'long', entryPrice: 100, quantity: 100, leverage: 1 }, 110) > 0);
 });
 
 test('[CHAL-15] model validation rejects invalid payloads', async () => {

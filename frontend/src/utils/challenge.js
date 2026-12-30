@@ -49,6 +49,11 @@ export function deadlineFor(challenge) {
   return start + Math.max(1, Number(challenge?.durationDays) || 30) * DAY_MS;
 }
 
+export function hasChallengeStarted(challenge, now = Date.now()) {
+  const start = dateKeyToUtc(challenge?.startDate);
+  return start == null || now >= start;
+}
+
 export function isChallengeExpired(challenge, now = Date.now()) {
   const deadline = deadlineFor(challenge);
   return deadline != null && now >= deadline;
@@ -180,4 +185,18 @@ export function challengeLimits(challenge) {
     maxDailyDD: size * (Number(challenge?.maxDailyDrawdownPct) || 0) / 100,
     maxTotalDD: size * (Number(challenge?.maxTotalDrawdownPct) || 0) / 100,
   };
+}
+
+// Net unrealised PnL matching the backend cost model (0.05% taker fee per
+// side; funding excluded from the live estimate). Returns null when there is
+// no price — missing data must never render as $0 (CHAL-15).
+export function unrealisedPnl(trade, price) {
+  const cur = Number(price);
+  const entry = Number(trade?.entryPrice) || 0;
+  if (!Number.isFinite(cur) || cur <= 0 || entry <= 0) return null;
+  const dir = trade.side === 'long' ? 1 : -1;
+  const notional = (Number(trade.quantity) || 0) * (Number(trade.leverage) || 1);
+  const gross = ((cur - entry) / entry) * notional * dir;
+  const fees = 0.0005 * notional + 0.0005 * notional * (cur / entry);
+  return Math.max(-(Number(trade.quantity) || 0), gross - fees);
 }

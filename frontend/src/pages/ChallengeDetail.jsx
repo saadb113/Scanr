@@ -10,10 +10,12 @@ import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import {
   challengeStatus,
+  hasChallengeStarted,
   fmtMoney,
   fmtPrice,
   fmtSignedMoney,
   isChallengeExpired,
+  unrealisedPnl,
 } from '../utils/challenge';
 import './ChallengeDetail.css';
 
@@ -31,7 +33,7 @@ async function fetchQuote(symbol) {
   const d = await api.get(`/api/challenge/price?symbol=${encodeURIComponent(symbol)}`);
   const price = Number(d?.price);
   if (!Number.isFinite(price) || price <= 0) throw new Error('No market price available.');
-  return price;
+  return { price, at: Number(d?.at) || Date.now() };
 }
 
 // Terminal-style coin picker (search + list) so the challenge chart and the
@@ -168,10 +170,9 @@ function OpenPositionsTab({ trades, pending, priceMap, onClose, onCancel, busyId
             </thead>
             <tbody>
               {slice.map((t) => {
-                const cur = Number(priceMap[t.symbol]) || Number(t.entryPrice) || 0;
-                const dir = t.side === 'long' ? 1 : -1;
-                const entry = Number(t.entryPrice) || 0;
-                const upnl = entry > 0 ? ((cur - entry) / entry) * (Number(t.quantity) || 0) * (Number(t.leverage) || 1) * dir : 0;
+                const cur = Number(priceMap[t.symbol]);
+                const hasPrice = Number.isFinite(cur) && cur > 0;
+                const upnl = unrealisedPnl(t, hasPrice ? cur : null);
                 return (
                   <tr key={t._id}>
                     <td className="mono strong">{t.symbol}</td>
@@ -179,8 +180,8 @@ function OpenPositionsTab({ trades, pending, priceMap, onClose, onCancel, busyId
                     <td className="mono">{fmtMoney(t.quantity, 0)}</td>
                     <td className="mono">{t.leverage || 1}x</td>
                     <td className="mono">${fmtPrice(t.entryPrice)}</td>
-                    <td className="mono">${fmtPrice(cur)}</td>
-                    <td className={`mono ${upnl >= 0 ? 'green' : 'red'}`}>{fmtSignedMoney(upnl)}</td>
+                    <td className="mono">{hasPrice ? `$${fmtPrice(cur)}` : 'No price'}</td>
+                    <td className={`mono ${upnl == null ? '' : upnl >= 0 ? 'green' : 'red'}`}>{upnl == null ? '—' : fmtSignedMoney(upnl)}</td>
                     <td className="mono cd-sl-tp">{t.sl ? `$${fmtPrice(t.sl)}` : '—'} <span>/</span> {t.tp ? `$${fmtPrice(t.tp)}` : '—'}</td>
                     <td>
                       <button type="button" className="cd-close-btn" disabled={busyId === t._id} onClick={() => onClose(t._id)}>
@@ -251,7 +252,7 @@ function HistoryTab({ trades }) {
               const pnl = Number(t.pnl) || 0;
               const rr = t.rrAchieved == null ? null : Number(t.rrAchieved);
               const dt = t.closedAt
-                ? new Date(t.closedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                ? `${new Date(t.closedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })} UTC`
                 : '—';
               return (
                 <tr key={t._id}>
@@ -290,7 +291,10 @@ function OrderForm({ challengeId, canTrade, symbol, onPlaced, onSymbolChange, on
   const [sl, setSl] = useState('');
   const [tp, setTp] = useState('');
   const [previewPrice, setPreviewPrice] = useState(null);
+  const [previewAt, setPreviewAt] = useState(null);
+  const [previewStale, setPreviewStale] = useState(false);
   const [priceLoading, setPriceLoading] = useState(false);
+  const idempotencyRef = useRef(null);
   const [priceError, setPriceError] = useState('');
   const [placing, setPlacing] = useState(false);
   const [msg, setMsg] = useState(null);
@@ -308,23 +312,30 @@ function OrderForm({ challengeId, canTrade, symbol, onPlaced, onSymbolChange, on
     setPriceLoading(true);
     setPriceError('');
     let cancelled = false;
-    const timer = setTimeout(async () => {
+    const load = async () => {
       try {
-        const price = await fetchQuote(sym);
+        const quote = await fetchQuote(sym);
         if (cancelled || seq !== priceSeqRef.current) return;
-        setPreviewPrice(price);
+        setPreviewPrice(quote.price);
+        setPreviewAt(quote.at);
+        setPreviewStale(Date.now() - quote.at > 15000);
         setPriceError('');
       } catch (e) {
         if (cancelled || seq !== priceSeqRef.current) return;
         setPreviewPrice(null);
+        setPreviewAt(null);
         setPriceError(e.message || 'Could not fetch market price.');
       } finally {
         if (!cancelled && seq === priceSeqRef.current) setPriceLoading(false);
       }
-    }, 450);
+    };
+    const timer = setTimeout(load, 450);
+    // Keep the preview price fresh while the ticket is open (CHAL-15).
+    const poll = setInterval(load, 5000);
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      clearInterval(poll);
     };
   }, [symbol]);
 
@@ -397,6 +408,12 @@ function OrderForm({ challengeId, canTrade, symbol, onPlaced, onSymbolChange, on
     setPlacing(true);
     setMsg(null);
     try {
+      // One idempotency key per order intent: a retry after a network
+      // failure reuses it, so the backend cannot create a duplicate.
+      if (!idempotencyRef.current) {
+        idempotencyRef.current = globalThis.crypto?.randomUUID?.()
+          || `chal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      }
       const d = await api.post(`/api/challenge/${challengeId}/trade/place`, {
         symbol: symbol.trim().toUpperCase(),
         side,
@@ -406,7 +423,9 @@ function OrderForm({ challengeId, canTrade, symbol, onPlaced, onSymbolChange, on
         leverage,
         sl: slNum,
         tp: tpNum,
+        idempotencyKey: idempotencyRef.current,
       });
+      idempotencyRef.current = null;
       const isPending = d.trade?.status === 'pending';
       setMsg({
         ok: true,
@@ -440,7 +459,7 @@ function OrderForm({ challengeId, canTrade, symbol, onPlaced, onSymbolChange, on
         <div className="cd-ended-box">
           <i className="fa-solid fa-lock" />
           <strong>Challenge trading locked</strong>
-          <span>This challenge has ended. You can still review positions and history, and close any open positions.</span>
+          <span>This challenge has ended. Open positions are settled automatically and pending orders cancelled; you can still review history.</span>
         </div>
       </aside>
     );
@@ -469,8 +488,8 @@ function OrderForm({ challengeId, canTrade, symbol, onPlaced, onSymbolChange, on
             placeholder="BTCUSDT"
             onChange={(e) => onSymbolChange?.(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
           />
-          <div className="cd-price-chip">
-            {priceLoading ? <i className="fa-solid fa-spinner fa-spin" /> : previewPrice ? `$${fmtPrice(previewPrice)}` : '—'}
+          <div className="cd-price-chip" title={previewAt ? `Updated ${new Date(previewAt).toLocaleTimeString('en-US', { timeZone: 'UTC' })} UTC` : undefined}>
+            {priceLoading && !previewPrice ? <i className="fa-solid fa-spinner fa-spin" /> : previewPrice ? `$${fmtPrice(previewPrice)}${previewStale ? ' (stale)' : ''}` : '—'}
           </div>
         </div>
         {priceError && <div className="cd-field-err">{priceError}</div>}
@@ -667,7 +686,7 @@ export default function ChallengeDetail() {
     }, 10000);
     challengeTimer = setInterval(() => {
       if (!cancelled) loadChallenge().catch(() => {});
-    }, 60000);
+    }, 15000);
 
     return () => {
       cancelled = true;
@@ -773,7 +792,8 @@ export default function ChallengeDetail() {
 
   const status = challengeStatus(challenge);
   const statusMeta = STATUS_META[status] || STATUS_META['on-track'];
-  const canTrade = challenge.status === 'active' && !isChallengeExpired(challenge);
+  const canTrade = challenge.status === 'active' && !isChallengeExpired(challenge)
+    && hasChallengeStarted(challenge);
 
   return (
     <div className={`cd-page${mobileTradeOpen ? ' mobile-trade-open' : ''}`}>

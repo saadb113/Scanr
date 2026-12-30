@@ -4,6 +4,8 @@ import { api } from '../api/client';
 import PnlChart from '../components/challenge/PnlChart';
 import {
   CHALLENGE_STATUS_META,
+  DAILY_DD_LABEL,
+  TOTAL_DD_LABEL,
   challengeLimits,
   challengeStatus,
   daysLeftFor,
@@ -12,6 +14,8 @@ import {
   fmtSignedMoney,
   formatDateKey,
   isChallengeExpired,
+  rulesLocked,
+  unrealisedPnl,
 } from '../utils/challenge';
 import './Backtest.css';
 import './ChallengeDetail.css';
@@ -42,8 +46,8 @@ export default function ChallengeSummary() {
   const [dailyError, setDailyError] = useState('');
   const [extraError, setExtraError] = useState('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const d = await api.get(`/api/challenge/${id}`);
@@ -54,7 +58,7 @@ export default function ChallengeSummary() {
       setLoading(false);
       return;
     }
-    setLoading(false);
+    if (!silent) setLoading(false);
     // Supporting data must never block the summary — load it in parallel and
     // surface a quiet note if any one of the requests fails.
     const [tradesRes, openRes, dailyRes] = await Promise.allSettled([
@@ -84,6 +88,13 @@ export default function ChallengeSummary() {
 
   useEffect(() => { load(); }, [load]);
 
+  // Keep status/metrics/positions fresh; the backend checker can end the
+  // challenge at any moment (CHAL-14/15).
+  useEffect(() => {
+    const timer = setInterval(() => { load({ silent: true }); }, 15000);
+    return () => clearInterval(timer);
+  }, [load]);
+
   // Opening a challenge card from a scrolled hub should start at the top.
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -109,19 +120,23 @@ export default function ChallengeSummary() {
       losses: losses.length,
       total: closed.length,
       totalPnl,
-      winRate: closed.length ? (wins.length / closed.length) * 100 : 0,
+      winRate: closed.length ? (wins.length / closed.length) * 100 : null,
       avgWin,
       avgLoss,
-      riskReward: avgLoss > 0 ? avgWin / avgLoss : (avgWin > 0 ? Infinity : 0),
+      riskReward: avgLoss > 0 && avgWin > 0 ? avgWin / avgLoss : null,
     };
   }, [closed]);
 
-  const openPnl = useMemo(() => openTrades.reduce((sum, t) => {
-    const cur = Number(prices[t.symbol]) || Number(t.entryPrice) || 0;
-    const entry = Number(t.entryPrice) || 0;
-    const dir = t.side === 'long' ? 1 : -1;
-    return sum + (entry > 0 ? ((cur - entry) / entry) * (Number(t.quantity) || 0) * (Number(t.leverage) || 1) * dir : 0);
-  }, 0), [openTrades, prices]);
+  // Null when any open position has no price: never present missing data as $0.
+  const openPnl = useMemo(() => {
+    let sum = 0;
+    for (const t of openTrades) {
+      const value = unrealisedPnl(t, prices[t.symbol]);
+      if (value == null) return null;
+      sum += value;
+    }
+    return sum;
+  }, [openTrades, prices]);
 
   if (loading) {
     return (
@@ -164,10 +179,10 @@ export default function ChallengeSummary() {
 
   const statCards = [
     { label: 'Total P&L', value: fmtSignedMoney(pnl), tone: pnl >= 0 ? 'pos' : 'neg' },
-    { label: 'Win rate', value: `${stats.winRate.toFixed(1)}%` },
-    { label: 'Risk / reward', value: stats.riskReward === Infinity ? '∞' : stats.riskReward.toFixed(2) },
-    { label: 'Wins', value: stats.wins, tone: 'pos' },
-    { label: 'Losses', value: stats.losses, tone: 'neg' },
+    { label: 'Win rate', value: stats.winRate == null ? '—' : `${stats.winRate.toFixed(1)}%` },
+    { label: 'Risk / reward', value: stats.riskReward == null ? '—' : stats.riskReward.toFixed(2) },
+    { label: 'Wins', value: challenge.wins ?? stats.wins, tone: 'pos' },
+    { label: 'Losses', value: challenge.losses ?? stats.losses, tone: 'neg' },
     { label: 'ROI', value: `${roi >= 0 ? '+' : ''}${roi.toFixed(2)}%`, tone: roi >= 0 ? 'pos' : 'neg' },
   ];
 
@@ -189,9 +204,15 @@ export default function ChallengeSummary() {
         </button>
         <div className="bts-topbar-actions">
           <span className={`bt-status-pill ${statusMeta.pill}`}><i className={`fa-solid ${statusMeta.icon}`} /> {statusMeta.label}</span>
-          <button type="button" className="bts-btn" onClick={() => navigate(`/challenge?edit=${challenge._id}`)}>
-            <i className="fa-solid fa-pen" /> Edit rules
-          </button>
+          {rulesLocked(challenge) ? (
+            <span className="ch-locked-chip" title="Rules lock once trading starts or the challenge ends">
+              <i className="fa-solid fa-lock" /> Rules locked
+            </span>
+          ) : (
+            <button type="button" className="bts-btn" onClick={() => navigate(`/challenge?edit=${challenge._id}`)}>
+              <i className="fa-solid fa-pen" /> Edit rules
+            </button>
+          )}
           {goToChart}
         </div>
       </div>
@@ -235,15 +256,15 @@ export default function ChallengeSummary() {
           <strong className="bts-balance-value">{fmtMoney(balance, 2)}</strong>
           <div className="bts-balance-sub">Starting balance <strong>{fmtMoney(size, 2)}</strong></div>
           <div className="bts-balance-sub">Total P&amp;L <strong className={pnl >= 0 ? 'pos' : 'neg'}>{fmtSignedMoney(pnl)}</strong></div>
-          <div className="bts-balance-sub">Open P&amp;L <strong className={openPnl >= 0 ? 'pos' : 'neg'}>{fmtSignedMoney(openPnl)}</strong></div>
+          <div className="bts-balance-sub">Open P&amp;L <strong className={openPnl == null ? '' : openPnl >= 0 ? 'pos' : 'neg'}>{openPnl == null ? 'No price' : fmtSignedMoney(openPnl)}</strong></div>
           <div className="bts-balance-sub">ROI <strong className={roi >= 0 ? 'pos' : 'neg'}>{roi >= 0 ? '+' : ''}{roi.toFixed(2)}%</strong></div>
         </section>
 
         <section className="bts-card bts-details-card">
           <span className="bts-label">Challenge rules</span>
           <div className="bts-detail-row"><span>Profit target</span><strong>{Number(challenge.profitTargetPct) || 0}% · {fmtMoney(target)}</strong></div>
-          <div className="bts-detail-row"><span>Max daily drawdown</span><strong>{Number(challenge.maxDailyDrawdownPct) || 0}% · {fmtMoney(maxDailyDD)}</strong></div>
-          <div className="bts-detail-row"><span>Max total drawdown</span><strong>{Number(challenge.maxTotalDrawdownPct) || 0}% · {fmtMoney(maxTotalDD)}</strong></div>
+          <div className="bts-detail-row"><span>{DAILY_DD_LABEL}</span><strong>{Number(challenge.maxDailyDrawdownPct) || 0}% · {fmtMoney(maxDailyDD)}</strong></div>
+          <div className="bts-detail-row"><span>{TOTAL_DD_LABEL}</span><strong>{Number(challenge.maxTotalDrawdownPct) || 0}% · {fmtMoney(maxTotalDD)}</strong></div>
           <div className="bts-detail-row"><span>Duration</span><strong>{duration} days</strong></div>
           <div className="bts-detail-row"><span>Days left</span><strong>{daysLeft} of {duration}</strong></div>
         </section>
@@ -262,7 +283,7 @@ export default function ChallengeSummary() {
           </div>
           <div className="ch-meter">
             <div className="ch-meter-head">
-              <span>Daily drawdown</span>
+              <span>Daily drawdown (equity, from day-start UTC)</span>
               <strong style={{ color: ddColor(dailyUsed) }}>{dailyUsed.toFixed(1)}% used</strong>
             </div>
             <div className="ch-meter-track"><i style={{ width: `${dailyUsed}%`, background: ddColor(dailyUsed) }} /></div>
@@ -270,7 +291,7 @@ export default function ChallengeSummary() {
           </div>
           <div className="ch-meter">
             <div className="ch-meter-head">
-              <span>Total drawdown</span>
+              <span>Total drawdown (static, from starting balance)</span>
               <strong style={{ color: ddColor(totalUsed) }}>{totalUsed.toFixed(1)}% used</strong>
             </div>
             <div className="ch-meter-track"><i style={{ width: `${totalUsed}%`, background: ddColor(totalUsed) }} /></div>
@@ -304,10 +325,8 @@ export default function ChallengeSummary() {
             <>
               <div className="ch-open-list">
                 {previewTrades.map((t) => {
-                  const cur = Number(prices[t.symbol]) || Number(t.entryPrice) || 0;
                   const entry = Number(t.entryPrice) || 0;
-                  const dir = t.side === 'long' ? 1 : -1;
-                  const upnl = entry > 0 ? ((cur - entry) / entry) * (Number(t.quantity) || 0) * (Number(t.leverage) || 1) * dir : 0;
+                  const upnl = unrealisedPnl(t, prices[t.symbol]);
                   return (
                     <div className="ch-open-row" key={t._id}>
                       <div className="ch-open-main">
@@ -315,7 +334,7 @@ export default function ChallengeSummary() {
                         <span className={`cd-side-pill ${t.side}`}>{sideLabel(t.side)}</span>
                         <small>{t.leverage || 1}x · entry ${fmtPrice(entry)}</small>
                       </div>
-                      <b className={upnl >= 0 ? 'pos' : 'neg'}>{fmtSignedMoney(upnl)}</b>
+                      <b className={upnl == null ? '' : upnl >= 0 ? 'pos' : 'neg'}>{upnl == null ? 'No price' : fmtSignedMoney(upnl)}</b>
                     </div>
                   );
                 })}
@@ -327,7 +346,7 @@ export default function ChallengeSummary() {
                 )}
               </div>
               <div className="ch-open-foot">
-                <span>Unrealized <strong className={openPnl >= 0 ? 'pos' : 'neg'}>{fmtSignedMoney(openPnl)}</strong></span>
+                <span>Unrealized <strong className={openPnl == null ? '' : openPnl >= 0 ? 'pos' : 'neg'}>{openPnl == null ? 'No price' : fmtSignedMoney(openPnl)}</strong></span>
                 <button type="button" className="bts-btn" onClick={openChart}>Open in chart <i className="fa-solid fa-arrow-right" /></button>
               </div>
             </>
@@ -367,7 +386,7 @@ export default function ChallengeSummary() {
                 const tradePnl = Number(t.pnl) || 0;
                 const rr = t.rrAchieved == null ? null : Number(t.rrAchieved);
                 const when = t.closedAt
-                  ? new Date(t.closedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                  ? `${new Date(t.closedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })} UTC`
                   : '—';
                 const result = tradePnl > 0 ? 'Win' : tradePnl < 0 ? 'Loss' : 'Break-even';
                 return (
