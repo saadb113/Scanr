@@ -3196,6 +3196,8 @@ connectDB()
         // Seed the instrument registry (crypto universe from the frontend lists,
         // plus provisional OANDA forex instruments) without overwriting synced specs.
         try { await instruments.ensureInstrumentSeeds(); } catch (e) { console.warn('[instruments] seed skipped:', e.message); }
+        // Populate real crypto tick/precision from public exchangeInfo (no keys). [SCAN-17]
+        instruments.syncCryptoMetadata().catch((e) => console.warn('[instruments] crypto metadata sync skipped:', e.message));
         await createAdminIfNeeded();
         try { await chatService.ensureSeed(); } catch (e) { console.warn('[chat] seed skipped:', e.message); }
         // Affiliate ledger upkeep: auto-approve commissions past the refund window
