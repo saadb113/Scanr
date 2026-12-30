@@ -46,7 +46,18 @@ export default function AdminAnnouncements() {
     if (l && !l.startsWith('/')) { setFormMsg({ ok: false, text: 'Link must be an internal path starting with / (for example /pricing).' }); return; }
     setSending(true);
     try {
-      const d = await api.post('/api/admin/notifications/announcements', { title: t, body: b, link: l });
+      let d;
+      try {
+        d = await api.post('/api/admin/notifications/announcements', { title: t, body: b, link: l });
+      } catch (err) {
+        // SYS-15: first attempt returns the recipient count without sending — ask explicitly.
+        if (err?.data?.needsConfirmation) {
+          const count = Number(err.data.recipients) || 0;
+          const go = window.confirm(`Send this announcement to ${count} user${count === 1 ? '' : 's'}? It will appear in every recipient's notification inbox.`);
+          if (!go) { setFormMsg({ ok: false, text: 'Announcement not sent.' }); return; }
+          d = await api.post('/api/admin/notifications/announcements', { title: t, body: b, link: l, confirm: true });
+        } else throw err;
+      }
       setFormMsg({ ok: true, text: `Announcement sent to ${d?.recipients ?? 0} user${d?.recipients === 1 ? '' : 's'}${d?.recipients === 0 ? ' (no eligible recipients — everyone may have announcements turned off or be suspended).' : '.'}` });
       setTitle('');
       setMessage('');

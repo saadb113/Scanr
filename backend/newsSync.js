@@ -299,8 +299,14 @@ async function runNewsSync() {
             const existingKeys = new Set(existingRows.map((r) => `${r.external_id}|${r.category_filter}`));
             newItems = ops.filter((it) => !existingKeys.has(`${it.external_id}|${it.category_filter}`));
         }
-        if (writes.length) {
-            await NewsItem.bulkWrite(writes, { ordered: false });
+        // SYS-17: if every feed failed (or returned nothing usable), abort BEFORE any delete —
+        // keep the last-good news instead of pruning/clearing against an empty upstream.
+        if (!feedsOk || !writes.length) {
+            throw new Error(`News sync aborted: ${feedsOk}/${FEEDS.length} feed(s) returned usable items. Last-good news kept.`);
+        }
+        await NewsItem.bulkWrite(writes, { ordered: false });
+        // Retention/pruning only runs on a healthy sync (>= 5 usable items).
+        if (writes.length >= 5) {
             await NewsItem.deleteMany({ published_at: { $lt: new Date(now.getTime() - 30 * 86400000) } });
             const count = await NewsItem.estimatedDocumentCount();
             if (count > MAX_ROWS) {
@@ -312,7 +318,7 @@ async function runNewsSync() {
         if (newItems.length) {
             try { await notifications.notifyNewsItems(newItems); } catch (_) { /* never fail the sync */ }
         }
-        // Remove legacy CryptoPanic rows that are no longer refreshed.
+        // Remove legacy CryptoPanic rows that are no longer refreshed (only after a healthy sync).
         await NewsItem.deleteMany({ external_id: /^cp:/ }).catch(() => {});
 
         const durationMs = Date.now() - started;

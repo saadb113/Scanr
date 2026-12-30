@@ -27,6 +27,7 @@ async function request(path, options = {}) {
     const error = new Error(data?.error || `Request failed (${res.status})`);
     error.status = res.status;
     error.data = data;
+    error.data = data;
     throw error;
   }
   return data;

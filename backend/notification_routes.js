@@ -1,7 +1,8 @@
 'use strict';
 
 const express = require('express');
-const { Notification, User } = require('./models');
+const crypto = require('crypto');
+const { Notification, User, AppSettings } = require('./models');
 const notifications = require('./notifications');
 
 const router = express.Router();
@@ -186,15 +187,30 @@ adminRouter.get('/announcements', async (req, res) => {
 });
 
 // Send an announcement to every eligible user.
+// SYS-15: a broadcast is never sent on the first tap. Without confirm:true the route
+// returns the exact recipient count so the admin UI can ask for explicit confirmation;
+// only confirm:true sends, and every send is audit-logged.
 adminRouter.post('/announcements', async (req, res) => {
     try {
-        const { title, body, message, link } = req.body || {};
+        const { title, body, message, link, confirm } = req.body || {};
+        if (confirm !== true) {
+            const { recipients } = await notifications.announcementRecipients();
+            return res.status(409).json({
+                ok: false, needsConfirmation: true, recipients: recipients.length,
+                error: `This announcement will be sent to ${recipients.length} user${recipients.length === 1 ? '' : 's'}. Confirm to send.`,
+            });
+        }
         const result = await notifications.sendAnnouncement({
             title,
             body: body !== undefined ? body : message,
             link,
             sentBy: req.session.userId,
         });
+        // Audit entry (never contains user secrets).
+        AppSettings.create({
+            key: `admin_audit_announcement_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+            value: JSON.stringify({ action: 'admin_announcement_sent', actorId: String(req.session.userId || ''), recipients: result.recipients ?? result.sent ?? null, title: String(title || '').slice(0, 120), at: new Date().toISOString() }),
+        }).catch(() => {});
         res.json({ ok: true, ...result });
     } catch (e) {
         res.status(e.status || 500).json({ error: e.message });

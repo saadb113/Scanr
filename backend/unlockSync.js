@@ -189,12 +189,21 @@ async function runUnlockSync({ slugs } = {}) {
                         const ids = docs.map((d) => d.external_id);
                         const windowStart = new Date(now.getTime() - config.UNLOCK_PAST_DAYS * 86400000);
                         const windowEnd = new Date(now.getTime() + config.UNLOCK_FUTURE_DAYS * 86400000);
-                        await TokenUnlock.deleteMany({
-                            source: 'defillama',
-                            protocol_slug: slug,
-                            unlock_date: { $gte: windowStart, $lte: windowEnd },
-                            external_id: { $nin: ids },
+                        // SYS-17: only prune stale rows for this protocol when the fresh payload is
+                        // plausibly complete; a sharply smaller response keeps the last-good rows.
+                        const existing = await TokenUnlock.countDocuments({
+                            source: 'defillama', protocol_slug: slug, unlock_date: { $gte: windowStart, $lte: windowEnd }, external_id: { $nin: ids },
                         });
+                        if (existing < 10 || docs.length >= Math.floor(existing * 0.5)) {
+                            await TokenUnlock.deleteMany({
+                                source: 'defillama',
+                                protocol_slug: slug,
+                                unlock_date: { $gte: windowStart, $lte: windowEnd },
+                                external_id: { $nin: ids },
+                            });
+                        } else {
+                            console.warn(`[UnlockSync] ${slug}: payload returned ${docs.length} unlocks vs ${existing} stale rows — skipping prune to keep last-good data.`);
+                        }
                     }
                     total += docs.length;
                     perProtocol.push({ slug, count: docs.length });

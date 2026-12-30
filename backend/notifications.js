@@ -78,8 +78,10 @@ async function isTypeEnabled(userId, type) {
 function sanitizeLink(link) {
     const s = String(link || '').trim();
     if (!s) return '';
-    // Internal routes only (single leading slash, no protocol-relative URLs).
+    // Internal routes only: single leading slash, no protocol-relative URLs, no backslash
+    // (browsers treat "/\\evil.com" like "//evil.com"), no control characters.
     if (!s.startsWith('/') || s.startsWith('//')) return '';
+    if (s.includes('\\') || /[\u0000-\u001f\u007f]/.test(s)) return '';
     return s.slice(0, 400);
 }
 
@@ -214,6 +216,17 @@ async function notifyNewsItems(items, limit = 3) {
 
 // ── Announcements (admin broadcast) ──────────────────────────────────────
 
+// SYS-15: shared recipient calculation used by the confirmation preview and the send.
+async function announcementRecipients() {
+    const users = await User.find({ licenseStatus: { $ne: 'suspended' } }).select('_id').lean();
+    const ids = users.map((u) => String(u._id));
+    const disabled = ids.length
+        ? await Settings.find({ userId: { $in: ids }, 'notifications.announcement': false }).select('userId').lean()
+        : [];
+    const skip = new Set(disabled.map((d) => String(d.userId)));
+    return { ids, recipients: ids.filter((id) => !skip.has(id)) };
+}
+
 async function sendAnnouncement({ title, body, link, sentBy }) {
     const cleanTitle = cleanText(title, 120);
     const cleanBody = cleanText(body, 1000);
@@ -232,13 +245,7 @@ async function sendAnnouncement({ title, body, link, sentBy }) {
     }
 
     // Eligible recipients: every non-suspended user who has announcements enabled.
-    const users = await User.find({ licenseStatus: { $ne: 'suspended' } }).select('_id').lean();
-    const ids = users.map((u) => String(u._id));
-    const disabled = ids.length
-        ? await Settings.find({ userId: { $in: ids }, 'notifications.announcement': false }).select('userId').lean()
-        : [];
-    const skip = new Set(disabled.map((d) => String(d.userId)));
-    const recipients = ids.filter((id) => !skip.has(id));
+    const { recipients } = await announcementRecipients();
 
     const announcement = await Announcement.create({
         title: cleanTitle,
@@ -315,6 +322,7 @@ module.exports = {
     notifyPriceAlert,
     notifyTrade,
     notifyNewsItems,
+    announcementRecipients,
     sendAnnouncement,
     listAnnouncements,
     deleteAnnouncement,

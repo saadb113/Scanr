@@ -174,6 +174,12 @@ async function runMacroSync() {
         }
         const docs = [...byKey.values()];
         if (!docs.length) throw new Error('Economic calendar feed returned no usable events.');
+        // SYS-17 sanity guard: a partial/empty upstream response must never wipe the last-good
+        // calendar. Refuse the run (and its deleteMany below) when the feed drops sharply.
+        const existingCount = await EconomicEvent.countDocuments({ source: 'tradingview' });
+        if (existingCount >= 50 && docs.length < Math.floor(existingCount * 0.5)) {
+            throw new Error(`Calendar sync aborted: feed returned ${docs.length} events vs ${existingCount} stored (possible partial upstream response). Last-good calendar kept.`);
+        }
 
         const ops = docs.map((doc) => ({
             updateOne: {
