@@ -251,6 +251,7 @@ export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senk
     const kijun = new Array(n).fill(null);
     const senkouA = new Array(n).fill(null);
     const senkouB = new Array(n).fill(null);
+    const chikou = new Array(n).fill(null);
     const displacement = kijunPeriod; // senkou spans plot +26 bars ahead
     for (let i = 0; i < n; i += 1) {
         tenkan[i] = midpoint(candles, tenkanPeriod, i);
@@ -262,7 +263,8 @@ export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senk
         senkouA[i] = tenkan[src] != null && kijun[src] != null ? (tenkan[src] + kijun[src]) / 2 : null;
         senkouB[i] = midpoint(candles, senkouBPeriod, src);
     }
-    return { tenkan, kijun, senkouA, senkouB };
+    for (let i = 0; i < n; i += 1) { if (i - displacement >= 0) chikou[i - displacement] = candles[i].close; }
+    return { tenkan, kijun, senkouA, senkouB, chikou };
 }
 
 // Rolling-window VWAP (labelled "VWAP (rolling 20)" in the UI), NOT
