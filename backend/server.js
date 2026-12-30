@@ -137,7 +137,8 @@ notifications.setEmitter((userId, payload) => {
 });
 
 app.use(cors(corsOptions));
-app.use(express.json({ limit: '4mb' }));
+// rawBody retained for affiliate webhook HMAC verification (AFF-09).
+app.use(express.json({ limit: '4mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
 // Gzip JSON responses to browsers that accept it. Large payloads (the Economic
 // Calendar's event list is ~900 KB of JSON, journal/bot-trade histories tens of
@@ -410,10 +411,23 @@ app.post('/api/auth/register', registerRateLimit, async (req, res) => {
         // field forwarded from ?aff=slug) attributes this brand-new account.
         let affiliateResult = { applied: false, reason: 'no_link' };
         try {
-            const affSlug = affiliates.cookieValue(req.headers.cookie, affiliates.AFFILIATE_COOKIE)
-                || (typeof aff === 'string' ? aff.trim().slice(0, 48) : '');
-            if (affSlug) affiliateResult = await affiliates.attributeSignupBySlug(user, affSlug);
+            // AFF-12: explicit ?aff= wins over a stale cookie. AFF-08: a
+            // referral attribution at signup excludes affiliate attribution.
+            const affSlug = (typeof aff === 'string' ? aff.trim().slice(0, 48) : '')
+                || affiliates.cookieValue(req.headers.cookie, affiliates.AFFILIATE_COOKIE);
+            if (referralResult.applied) affiliateResult = { applied: false, reason: 'referral_attributed' };
+            else if (affSlug) {
+                affiliateResult = await affiliates.attributeSignupBySlug(user, affSlug, {
+                    ip: req.ip || req.socket?.remoteAddress || '',
+                    deviceFingerprint: typeof req.body?.deviceFingerprint === 'string' ? req.body.deviceFingerprint.slice(0, 200) : '',
+                });
+            }
         } catch (err) { console.error('[register] affiliate attribution failed:', err.message); affiliateResult = { applied: false, reason: 'error' }; }
+        // AFF-12: attribution cookie is single-use; clear it after signup so
+        // the next person on a shared computer is not attributed.
+        res.setHeader('Set-Cookie', affiliates.clearAttributionCookie({
+            secure: process.env.NODE_ENV === 'production' || /^https:/i.test(String(process.env.FRONTEND_URL || '')),
+        }));
         await regenerateSession(req);
         req.session.userId = user._id.toString();
         req.session.role   = user.role;
@@ -478,6 +492,9 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Set-Cookie', affiliates.clearAttributionCookie({
+        secure: process.env.NODE_ENV === 'production' || /^https:/i.test(String(process.env.FRONTEND_URL || '')),
+    }));
     req.session.destroy(() => res.json({ ok: true }));
 });
 
@@ -3205,6 +3222,8 @@ connectDB()
         try { await chatService.ensureSeed(); } catch (e) { console.warn('[chat] seed skipped:', e.message); }
         // Affiliate ledger upkeep: auto-approve commissions past the refund window
         // and expire stale pending attributions. Runs hourly + once at boot.
+        // AFF-26: maintenance writes are atomic/idempotent across instances.
+        if (!process.env.AFFILIATE_WEBHOOK_SECRET) console.warn('[affiliates] AFFILIATE_WEBHOOK_SECRET is not set — payment webhook will return 503.');
         const runAffiliateMaintenance = () => affiliates.runMaintenance().catch((e) => console.warn('[affiliates] maintenance failed:', e.message));
         runAffiliateMaintenance();
         setInterval(runAffiliateMaintenance, 60 * 60 * 1000).unref?.();
