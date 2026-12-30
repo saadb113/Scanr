@@ -16,7 +16,7 @@ test('Binance API keys are masked and encrypted at rest', () => {
     const plaintext = 'my-secret-api-key-value';
     const encrypted = credentials.encrypt(plaintext);
     assert.notEqual(encrypted, plaintext);
-    assert.ok(encrypted.startsWith('v1.'));
+    assert.ok(/^v[12]\./.test(encrypted), 'stored value must be versioned ciphertext');
     assert.equal(credentials.decrypt(encrypted), plaintext);
 
     // Legacy/plaintext values remain readable.

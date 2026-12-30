@@ -87,6 +87,8 @@ const httpServer = http.createServer(app);
 const PORT  = process.env.PORT || 3000;
 const USER  = 'default';
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+// SYS-09: fail boot in production without a dedicated credential encryption key.
+credentials.assertCredentialsKey();
 // Frontend origin(s) allowed to call this API cross-origin (Vercel frontend
 // talking to this Render backend). Comma-separated for multiple (e.g. a
 // preview deployment URL alongside the production one). Same-origin/local
@@ -546,7 +548,9 @@ const ONBOARDING_GOALS = new Set([
 ]);
 const ONBOARDING_ACCOUNT_CHOICES = new Set(['Binance live', 'OANDA live', 'Scanr demo']);
 
-app.post('/api/onboarding', requireAuth, async (req, res) => {
+// SYS-13: onboarding/tour require the same active-account guard as the rest of the app
+// (suspended/expired users are blocked), and re-running onboarding never resets the demo wallet.
+app.post('/api/onboarding', requireActiveAuth, async (req, res) => {
     try {
         const userId = req.session.userId;
         const body = req.body || {};
@@ -601,13 +605,13 @@ app.post('/api/onboarding', requireAuth, async (req, res) => {
         );
 
         const fresh = await User.findById(userId).select('-password -activeSessionToken').lean();
-        res.json({ ok: true, user: fresh, activeAccount, activeMode: settingsUpdate.activeMode });
+        res.json({ ok: true, user: publicUserDto(fresh), activeAccount, activeMode: settingsUpdate.activeMode });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
 // Mark the Dashboard guided tour as seen (finished or skipped). Kept separate
 // from the onboarding wizard so the tour only starts after the wizard closes.
-app.post('/api/onboarding/tour', requireAuth, async (req, res) => {
+app.post('/api/onboarding/tour', requireActiveAuth, async (req, res) => {
     try {
         const skipped = req.body?.skipped === true;
         await User.findByIdAndUpdate(req.session.userId, {

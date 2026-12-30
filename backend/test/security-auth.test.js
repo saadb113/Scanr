@@ -58,7 +58,7 @@ test('SYS-07: /api/auth/me DTO returns only allow-listed profile fields — neve
 
 test('SYS-01: appPin is masked in public settings; sealed on write; masked/blank save keeps the existing PIN', () => {
     const stored = secretBox.seal('4829');
-    assert.ok(stored.startsWith('v1.'));
+    assert.ok(/^v2\./.test(stored));
     assert.equal(secretBox.open(stored), '4829');
     const pub = secretBox.publicSettings({ appPin: stored, appPassword: 'legacy-password-value', firstName: 'Saad' });
     assert.equal(pub.appPin, '••••••••');

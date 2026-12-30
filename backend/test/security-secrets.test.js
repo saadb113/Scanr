@@ -12,7 +12,7 @@ const { TelegramLinkToken, User, Settings } = require('../models');
 test('SYS-01 secretBox: seals at rest, opens/masks on read, and masked or blank saves never overwrite the secret', () => {
     assert.equal(secretBox.open(''), '');
     const sealed = secretBox.seal('sk-live-super-secret-1234');
-    assert.ok(sealed.startsWith('v1.'), 'stored value must be ciphertext');
+    assert.ok(/^v2\./.test(sealed), 'stored value must be ciphertext');
     assert.ok(!sealed.includes('super-secret'), 'ciphertext must not contain the plaintext');
     assert.equal(secretBox.open(sealed), 'sk-live-super-secret-1234');
     assert.equal(secretBox.mask(sealed), '••••••••1234');
@@ -25,12 +25,12 @@ test('SYS-01 secretBox: seals at rest, opens/masks on read, and masked or blank 
     assert.equal(secretBox.open(secretBox.sealFieldUpdate('', sealed)), 'sk-live-super-secret-1234');
     assert.equal(secretBox.open(secretBox.sealFieldUpdate('••••••••1234', sealed)), 'sk-live-super-secret-1234');
     const upgraded = secretBox.sealFieldUpdate('', 'legacy-plaintext-key');
-    assert.ok(upgraded.startsWith('v1.'), 'legacy plaintext is encrypted on next write');
+    assert.ok(/^v2\./.test(upgraded), 'legacy plaintext is encrypted on next write');
     assert.equal(secretBox.open(upgraded), 'legacy-plaintext-key');
     // Explicit clear removes; a new value replaces and is encrypted.
     assert.equal(secretBox.sealFieldUpdate(null, sealed), '');
     const replaced = secretBox.sealFieldUpdate('new-key-5678', sealed);
-    assert.ok(replaced.startsWith('v1.') && replaced !== sealed);
+    assert.ok(/^v2\./.test(replaced) && replaced !== sealed);
     assert.equal(secretBox.open(replaced), 'new-key-5678');
 });
 
