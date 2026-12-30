@@ -315,6 +315,8 @@ const DcaBotSchema = new mongoose.Schema({
     entryTrigger:            { type: String, enum: ['immediate', 'indicator'], default: 'immediate' },
     entryTimeframe:          { type: String, default: '15m' },
     entryConditions:         { type: [mongoose.Schema.Types.Mixed], default: [] },
+    // DCA-11: pinned copies of the custom indicator definitions used by this bot.
+    entryIndicatorSnapshot:  { type: [mongoose.Schema.Types.Mixed], default: [] },
     triggerState:            { type: mongoose.Schema.Types.Mixed, default: null },
     // DCA-10: an indicator edge that fired while the bot could not open (cooldown, active
     // deal, ambiguous/failed open). { candleOpenTs, expiresAt, detail, createdAt }

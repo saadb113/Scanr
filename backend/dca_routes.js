@@ -59,9 +59,13 @@ function parseConfig(body = {}) {
 
 async function assertCustomIndicators(userId, cfg) {
     const ids = customIndicatorIdsFromConditions(cfg.entryConditions);
-    if (!ids.length) return;
-    const count = await CustomIndicator.countDocuments({ _id: { $in: ids }, userId });
-    if (count !== ids.length) throw new Error('One of the selected custom indicators was not found in your Indicators.');
+    if (!ids.length) { cfg.entryIndicatorSnapshot = []; return; }
+    const defs = await CustomIndicator.find({ _id: { $in: ids }, userId }).lean();
+    const found = new Set((defs || []).map((d) => String(d._id).toLowerCase()));
+    if (!ids.every((id) => found.has(String(id).toLowerCase()))) throw new Error('One of the selected custom indicators was not found in your Indicators.');
+    // DCA-11: freeze the definitions at save/deploy time so later edits/deletes cannot
+    // change or break the running bot's trigger.
+    cfg.entryIndicatorSnapshot = JSON.parse(JSON.stringify(defs || []));
 }
 
 // GET /api/dca — list bots with active deal + stats

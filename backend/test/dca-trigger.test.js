@@ -238,3 +238,37 @@ test('DCA-11: starting a previously saved bot whose entry trigger can never fire
         await assert.rejects(() => dcaBot.startBot('u1', 'legacy1'), /Entry trigger cannot be used at start: .*period must be between 1 and 5000/);
     } finally { DcaBot.findOne = origFindOne; }
 });
+
+test('DCA-11: custom indicator definitions are frozen in a per-bot snapshot and used for trigger evaluation', async () => {
+    const { CustomIndicator } = require('../models');
+    const dcaBot = require('../dcaBot');
+    const id = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+    const def = {
+        _id: id, name: 'Snap', steps: [
+            { id: 'c', type: 'CONSTANT', params: { value: 5 }, inputs: {} },
+            { id: 'out', type: 'OUTPUT', params: { style: 'line', label: 'Snap' }, inputs: { input: 'c' } },
+        ],
+    };
+    const candles = async (_s, _iv, limit) => Array.from({ length: limit }, (_, i) => ({ time: 1700000000000 + i * 300000, open: 100 + i, high: 101 + i, low: 99 + i, close: 100 + i, volume: 1000 }));
+    const conditions = [{ type: `CUSTOM:${id}`, params: { condition: '>', value: 3 } }];
+    // With the pinned snapshot, evaluation succeeds even though the live DB lookup is unavailable.
+    const origFind = CustomIndicator.find;
+    CustomIndicator.find = () => { throw new Error('live custom indicator lookup must not be used'); };
+    try {
+        const res = await strategyBot.evaluateIndicatorConditions({ userId: 'snap-u', symbol: 'BTCUSDT', timeframe: '15m', conditions, candlesFetcherOverride: candles, customDefsOverride: [def] });
+        assert.equal(res.matched, true, `pinned custom indicator should evaluate (detail: ${res.detail})`);
+    } finally { CustomIndicator.find = origFind; }
+
+    // The DCA engine passes the bot's snapshot into evaluateIndicatorConditions.
+    const origEval = strategyBot.evaluateIndicatorConditions;
+    let seen = null;
+    strategyBot.evaluateIndicatorConditions = async (args) => { seen = args; return { matched: false, detail: 'captured', logs: [], price: 100 }; };
+    try {
+        const now = 900000 * 3 + 5000;
+        const bot = { _id: 'snap-bot', userId: 'u1', symbol: 'BTCUSDT', venue: 'binance', direction: 'long', entryTrigger: 'indicator', entryTimeframe: '15m', entryConditions: conditions, entryIndicatorSnapshot: [def], triggerState: null };
+        await dcaBot.evaluateEntryTrigger(bot, now);
+        assert.ok(seen, 'evaluateIndicatorConditions was called');
+        assert.deepEqual(seen.customDefsOverride, [def]);
+        assert.ok(Array.isArray(seen.customDefsOverride) && seen.customDefsOverride[0].steps[0].params.value === 5);
+    } finally { strategyBot.evaluateIndicatorConditions = origEval; }
+});

@@ -3671,7 +3671,7 @@ async function closeTradeManually(userId, tradeId) {
 // precomputation and custom-indicator support as strategy bots. Conditions are
 // AND-combined; the caller (dcaBot) handles false -> true edge detection.
 async function evaluateIndicatorConditions({
-    userId, symbol, timeframe = '15m', conditions = [], market = null, candlesFetcherOverride = null, tradeDir = 'bullish',
+    userId, symbol, timeframe = '15m', conditions = [], market = null, candlesFetcherOverride = null, tradeDir = 'bullish', customDefsOverride = null,
 } = {}) {
     const blocks = (Array.isArray(conditions) ? conditions : [])
         .filter((cond) => cond && typeof cond === 'object' && typeof cond.type === 'string' && cond.type);
@@ -3680,7 +3680,12 @@ async function evaluateIndicatorConditions({
     const candlesFetcher = candlesFetcherOverride
         || ((sym, interval, limit) => fetchCandlesForMarket(marketObj, sym, interval, limit));
     const needed = getNeededPeriods(blocks);
-    const defsById = await loadCustomIndicatorDefs(userId, customIndicatorIdsFromBlocks(blocks));
+    // DCA-11: a DCA bot pins the custom indicator definitions captured when it was
+    // saved/deployed, so editing or deleting the indicator later cannot silently
+    // change or break a live bot's trigger.
+    const defsById = Array.isArray(customDefsOverride)
+        ? new Map((customDefsOverride || []).filter((d) => d && d._id).map((d) => [String(d._id), d]))
+        : await loadCustomIndicatorDefs(userId, customIndicatorIdsFromBlocks(blocks));
     const byTimeframe = await calcIndicatorsForTimeframes(
         symbol, [timeframe], needed.emaPeriods, needed.smaPeriods, needed.mtfTimeframes,
         needed.indicatorParams, candlesFetcher, `dca-trigger:${userId}`,

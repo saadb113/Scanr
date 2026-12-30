@@ -11,7 +11,7 @@
 // exchange order status polling (default every 5 s) — no condition scanning.
 
 const mongoose = require('mongoose');
-const { DcaBot, DcaDeal, BotLog } = require('./models');
+const { DcaBot, DcaDeal, BotLog, CustomIndicator } = require('./models');
 const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
 const strategyBot = require('./strategyBot');
@@ -516,6 +516,7 @@ async function evaluateEntryTrigger(bot, nowMs = Date.now()) {
                 tradeDir,
                 market: { exchange: bot.venue === 'oanda' ? 'oanda' : 'binance', venue: bot.venue || 'binance' },
                 candlesFetcherOverride: triggerCandlesFetcherOverride,
+                customDefsOverride: Array.isArray(bot.entryIndicatorSnapshot) && bot.entryIndicatorSnapshot.length ? bot.entryIndicatorSnapshot : null,
             });
         const current = Boolean(result && result.matched);
         const detail = String(result?.detail || '').slice(0, 500);
@@ -899,6 +900,24 @@ async function startBotUnlocked(userId, botId) {
             triggerCfg.normalizeEntryTriggerConfig({ entryTrigger: bot.entryTrigger, entryTimeframe: bot.entryTimeframe, entryConditions: bot.entryConditions });
         } catch (e) {
             throw new Error(`Entry trigger cannot be used at start: ${e.message}`);
+        }
+        // DCA-11: ensure pinned custom indicator definitions exist for this bot. Older
+        // bots saved before snapshotting get the current definitions frozen at start.
+        const neededIds = triggerCfg.customIndicatorIdsFromConditions(bot.entryConditions);
+        if (neededIds.length) {
+            const snapshot = Array.isArray(bot.entryIndicatorSnapshot) ? [...bot.entryIndicatorSnapshot] : [];
+            const have = new Set(snapshot.map((d) => String(d && d._id).toLowerCase()));
+            const missing = neededIds.filter((id) => !have.has(String(id).toLowerCase()));
+            if (missing.length) {
+                const defs = await CustomIndicator.find({ _id: { $in: missing }, userId }).lean().catch(() => []);
+                const found = new Map((defs || []).map((d) => [String(d._id).toLowerCase(), d]));
+                const absent = missing.filter((id) => !found.has(String(id).toLowerCase()));
+                if (absent.length) throw new Error('Entry trigger cannot be used at start: a selected custom indicator no longer exists. Edit the bot and pick an existing indicator.');
+                snapshot.push(...missing.map((id) => found.get(String(id).toLowerCase())));
+                const frozen = JSON.parse(JSON.stringify(snapshot));
+                await DcaBot.updateOne({ _id: bot._id }, { $set: { entryIndicatorSnapshot: frozen } }).catch(() => {});
+                bot.entryIndicatorSnapshot = frozen;
+            }
         }
     }
     await assertNoConflict(userId, bot.symbol, bot.venue, bot.exchangeAccount, bot._id);
