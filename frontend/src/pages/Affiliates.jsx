@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import MarketingLayout from '../components/MarketingLayout';
 import { api } from '../api/client';
+import { slugify } from '../utils/affiliatePricing';
 import './Affiliates.css';
 
 const PLATFORM_OPTIONS = [
@@ -15,15 +16,9 @@ const PLATFORM_OPTIONS = [
   { value: 'other', label: 'Other' },
 ];
 
-const DEFAULT_DISCOUNT_PCT = 20;
-const DEFAULT_COMMISSION_PCT = 20;
-const ATTRIBUTION_DAYS = 30;
+const FALLBACK_PROGRAMME = { discountPct: 20, commissionPct: 20, attributionDays: 30, clearanceDays: 14 };
 
 const emptyHandle = () => ({ platform: 'instagram', handle: '', followerCount: '' });
-
-function slugify(raw) {
-  return String(raw || '').toLowerCase().trim().replace(/[\s_]+/g, '-').replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').slice(0, 30);
-}
 
 export default function Affiliates() {
   const [params] = useSearchParams();
@@ -39,6 +34,16 @@ export default function Affiliates() {
   const [formError, setFormError] = useState('');
   const [done, setDone] = useState(null);
   const slugReq = useRef(0);
+  const [programme, setProgramme] = useState(FALLBACK_PROGRAMME);
+  useEffect(() => {
+    api.get('/api/public/affiliate/programme')
+      .then((d) => { if (d?.ok) setProgramme({ ...FALLBACK_PROGRAMME, ...d }); })
+      .catch(() => {});
+  }, []);
+  const DEFAULT_DISCOUNT_PCT = programme.discountPct;
+  const DEFAULT_COMMISSION_PCT = programme.commissionPct;
+  const ATTRIBUTION_DAYS = programme.attributionDays;
+  const CLEARANCE_DAYS = programme.clearanceDays;
 
   // Live slug availability check (debounced).
   useEffect(() => {
@@ -74,14 +79,14 @@ export default function Affiliates() {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { setFormError('Enter a valid email address.'); return; }
     if (!cleanedHandles.length) { setFormError('Add at least one social handle so we can review your channels.'); return; }
     if (!slug.trim()) { setFormError('Choose your preferred link name.'); return; }
-    if (slugState.checked === slugify(slug) && slugState.valid && !slugState.available) { setFormError(slugState.error || 'That link name is already taken. Try another.'); return; }
+    if (slugState.checked === slugify(slug) && !slugState.available) { setFormError(slugState.error || 'That link name is already taken. Try another.'); return; }
     if (promoPlan.trim().length < 10) { setFormError('Tell us a little about how you plan to promote Scanr (at least 10 characters).'); return; }
     setSubmitting(true);
     try {
       const res = await api.post('/api/public/affiliate-apply', {
         name: name.trim(), email: email.trim(), socialHandles: cleanedHandles, preferredSlug: slugify(slug), promoPlan: promoPlan.trim(),
       });
-      setDone(res.application || { status: 'pending', message: "Application received! We'll review it and email you within 3-5 business days." });
+      setDone(res.application || { status: 'pending', message: "Application received! Applications are reviewed manually." });
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       setFormError(err.message || 'Could not submit your application. Try again.');
@@ -96,7 +101,7 @@ export default function Affiliates() {
   }
 
   const slugPreview = slugState.linkPreview || (slugify(slug) ? `/r/${slugify(slug)}` : '/r/your-name');
-  const slugTone = !slug.trim() ? '' : slugState.loading ? 'checking' : slugState.available ? 'ok' : slugState.checked === slugify(slug) && slugState.valid ? 'bad' : '';
+  const slugTone = !slug.trim() ? '' : slugState.loading ? 'checking' : slugState.available ? 'ok' : slugState.checked === slugify(slug) && slugState.error ? 'bad' : '';
 
   return (
     <MarketingLayout>
@@ -110,13 +115,13 @@ export default function Affiliates() {
         <section className="afp-hero">
           <span className="afp-chip"><i className="fa-solid fa-handshake" aria-hidden="true" /> Partner Program</span>
           <h1>Earn with <span className="afp-grad">Scanr.</span></h1>
-          <p>Share the trading workspace you already use. Your audience gets a discount, and you earn recurring commission on every payment they make.</p>
+          <p>Share the trading workspace you already use. Your audience gets a discount, and you earn commission on the payments they make.</p>
           <div className="afp-hero-cta">
             <a className="afp-btn primary" href="#apply">Apply to become an affiliate <i className="fa-solid fa-arrow-right" aria-hidden="true" /></a>
             <Link className="afp-btn ghost" to="/pricing">See pricing</Link>
           </div>
           <div className="afp-hero-stats">
-            <div className="afp-hero-stat"><strong>{DEFAULT_COMMISSION_PCT}%</strong><span>recurring commission on net revenue</span></div>
+            <div className="afp-hero-stat"><strong>{DEFAULT_COMMISSION_PCT}%</strong><span>commission on net revenue</span></div>
             <div className="afp-hero-stat"><strong>{DEFAULT_DISCOUNT_PCT}% off</strong><span>for your audience&apos;s first payment</span></div>
             <div className="afp-hero-stat"><strong>{ATTRIBUTION_DAYS} days</strong><span>link attribution window</span></div>
           </div>
@@ -129,7 +134,7 @@ export default function Affiliates() {
             <div className="afp-step"><span className="afp-step-ico"><i className="fa-solid fa-paper-plane" aria-hidden="true" /></span><em>01</em><h3>Apply</h3><p>Tell us about your channels and the link name you want. Applications are reviewed manually.</p></div>
             <div className="afp-step"><span className="afp-step-ico"><i className="fa-solid fa-link" aria-hidden="true" /></span><em>02</em><h3>Get your link &amp; code</h3><p>Once approved you get a personal link (scanr /r/yourname) and a coupon code your audience can use at checkout.</p></div>
             <div className="afp-step"><span className="afp-step-ico"><i className="fa-solid fa-users" aria-hidden="true" /></span><em>03</em><h3>Share Scanr</h3><p>Post a review, tutorial, or trade breakdown. Anyone who signs up through your link or code is attributed to you for {ATTRIBUTION_DAYS} days.</p></div>
-            <div className="afp-step"><span className="afp-step-ico"><i className="fa-solid fa-sack-dollar" aria-hidden="true" /></span><em>04</em><h3>Earn every month</h3><p>You earn commission on the amount your referred users actually pay — after their discount — on their first payment and every renewal that follows.</p></div>
+            <div className="afp-step"><span className="afp-step-ico"><i className="fa-solid fa-sack-dollar" aria-hidden="true" /></span><em>04</em><h3>Earn on payments</h3><p>You earn commission on the amount your referred users actually pay — after their discount.</p></div>
           </div>
         </section>
 
@@ -138,9 +143,9 @@ export default function Affiliates() {
             <h2 id="afp-who">Who is it for?</h2>
             <p>Creators, educators and traders who help people trade smarter.</p>
             <ul className="afp-ticks">
-              <li><i className="fa-solid fa-check" aria-hidden="true" /><span><b>Recurring commission.</b> Paid on the net amount collected each billing cycle, not just the first sale.</span></li>
-              <li><i className="fa-solid fa-check" aria-hidden="true" /><span><b>Your code wins.</b> If someone clicks another partner&apos;s link but uses your code at checkout, you get the credit.</span></li>
-              <li><i className="fa-solid fa-check" aria-hidden="true" /><span><b>Clear refund rules.</b> Commissions clear after a 14-day refund window; refunds and chargebacks are reversed automatically.</span></li>
+              <li><i className="fa-solid fa-check" aria-hidden="true" /><span><b>Commission on net collected.</b> Paid on the amount actually collected after your audience discount.</span></li>
+              <li><i className="fa-solid fa-check" aria-hidden="true" /><span><b>First touch wins.</b> Attribution is set by the first partner link or code; switching needs the user&apos;s explicit confirmation and is capped.</span></li>
+              <li><i className="fa-solid fa-check" aria-hidden="true" /><span><b>Clear refund rules.</b> Commissions clear after the {CLEARANCE_DAYS}-day refund window; refunds and chargebacks are reversed automatically.</span></li>
               <li><i className="fa-solid fa-check" aria-hidden="true" /><span><b>Private dashboard.</b> An unguessable link shows your clicks, signups, conversions, earnings and payouts — no extra login to remember.</span></li>
             </ul>
             <div className="afp-payout-note">
@@ -154,7 +159,7 @@ export default function Affiliates() {
               <div className="afp-done" role="status">
                 <span className="afp-done-ico"><i className="fa-solid fa-circle-check" aria-hidden="true" /></span>
                 <h2>Application received!</h2>
-                <p>{done.message || "Thanks for applying. We'll review your channels and email you within 3-5 business days."}</p>
+                <p>{done.message || "Thanks for applying. Applications are reviewed manually."}</p>
                 <div className="afp-done-meta">
                   <span><i className="fa-solid fa-hourglass-half" aria-hidden="true" /> Status: Pending review</span>
                   <span><i className="fa-solid fa-link" aria-hidden="true" /> Requested link: /r/{slugify(slug)}</span>
@@ -238,9 +243,9 @@ export default function Affiliates() {
         </section>
 
         <section className="afp-faq" aria-label="Programme questions">
-          <div className="afp-faq-item"><h3>How is commission calculated?</h3><p>Commission is a percentage of the net amount your referred user actually pays — after their discount. If they pay $20 on a $25 plan, a 20% partner earns $4 (not $5).</p></div>
-          <div className="afp-faq-item"><h3>Do I earn on renewals?</h3><p>Yes. You earn recurring commission on every billing cycle for as long as the user stays subscribed to a paid plan.</p></div>
-          <div className="afp-faq-item"><h3>When do commissions get paid?</h3><p>Commissions stay pending through a 14-day refund window, then become available for payout. Refunds or chargebacks reverse the matching commission.</p></div>
+          <div className="afp-faq-item"><h3>How is commission calculated?</h3><p>Commission is a percentage of the net amount your referred user actually pays — after their discount. If they pay $20 on a $25 plan, a {DEFAULT_COMMISSION_PCT}% partner earns ${(20 * DEFAULT_COMMISSION_PCT / 100).toFixed(2)}.</p></div>
+          <div className="afp-faq-item"><h3>What payments earn commission?</h3><p>Commission is earned on payments collected from users attributed to you. Scanr lifetime access is a one-time payment, so commission applies to that purchase.</p></div>
+          <div className="afp-faq-item"><h3>When do commissions get paid?</h3><p>Commissions stay pending through the {CLEARANCE_DAYS}-day refund window, then become available for payout. Refunds or chargebacks reverse the matching commission.</p></div>
         </section>
       </div>
     </MarketingLayout>

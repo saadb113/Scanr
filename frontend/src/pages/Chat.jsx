@@ -610,6 +610,26 @@ export default function Chat() {
     }
   }
 
+  // AFF-20: restored share-P&L-to-chat. Figures are computed server-side
+  // from the caller's journal (kind:'pnl'), never supplied by the client.
+  const [pnlPeriod, setPnlPeriod] = useState('30d');
+  const [pnlBusy, setPnlBusy] = useState(false);
+  async function sharePnl() {
+    if (pnlBusy || sending) return;
+    setPnlBusy(true); setError('');
+    try {
+      const view = activeRef.current;
+      const payload = { channel: view.type === 'channel' ? view.id : 'support', kind: 'pnl', period: pnlPeriod };
+      if (view.type === 'thread') payload.userId = view.userId;
+      const res = await api.post('/api/chat/messages', payload);
+      stickRef.current = true;
+      upsertMessage(res.message);
+      loadMeta();
+    } catch (err) {
+      setError(err.message || 'Could not share your P&L card.');
+    } finally { setPnlBusy(false); }
+  }
+
   async function sendReply(body, imageIds = []) {
     const rootId = threadRef.current?.rootId;
     if (threadSending || !rootId) return false;
@@ -916,6 +936,19 @@ export default function Chat() {
                 <i className="fa-solid fa-lock" aria-hidden="true" /> <span>{readOnlyNote}</span>
               </div>
             ) : (
+              <>
+              <div className="cht-pnl-share" style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '6px 12px' }}>
+                <label htmlFor="cht-pnl-period" style={{ fontSize: 12.5 }}>Share journal P&amp;L</label>
+                <select id="cht-pnl-period" value={pnlPeriod} onChange={(e) => setPnlPeriod(e.target.value)} aria-label="P&L period">
+                  <option value="7d">7 days</option>
+                  <option value="30d">30 days</option>
+                  <option value="90d">90 days</option>
+                  <option value="all">All time</option>
+                </select>
+                <button type="button" className="cht-btn sm" disabled={pnlBusy} onClick={sharePnl}>
+                  {pnlBusy ? 'Sharing…' : 'Share P&L card'}
+                </button>
+              </div>
               <Composer
                 key={activeKey}
                 placeholder={placeholder}
@@ -925,6 +958,7 @@ export default function Chat() {
                 note={composeNote}
                 inputRef={taRef}
               />
+              </>
             )}
           </div>
 

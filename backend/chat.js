@@ -59,6 +59,7 @@ const REACTION_ORDER = new Map(REACTIONS.map((r, i) => [r.key, i]));
 const PNL_PERIODS = {
     '7d': { days: 7, label: 'Last 7 days' },
     '30d': { days: 30, label: 'Last 30 days' },
+    '90d': { days: 90, label: 'Last 90 days' },
     'all': { days: null, label: 'All time' },
 };
 

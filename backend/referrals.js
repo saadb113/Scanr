@@ -21,7 +21,8 @@
  */
 
 const crypto = require('crypto');
-const { Referral, ReferralSignup, ReferralReward, User } = require('./models');
+const { Referral, ReferralSignup, ReferralReward, AffiliateAttribution, User } = require('./models');
+const { claimFirstPurchase, getFirstPurchaseClaim, releaseFirstPurchaseClaim } = require('./firstPurchaseClaim');
 
 const DISCOUNT_PCT = 20;          // referred user: % off first paid purchase
 const REWARD_MONTHS = 1;          // referrer: free paid-plan months per paid referral
@@ -219,6 +220,10 @@ async function attributeSignup(newUser, rawCode) {
 async function getDiscountForUser(userId) {
     const signup = await ReferralSignup.findOne({ referredUserId: String(userId) }).lean();
     if (!signup) return { eligible: false, pct: 0, used: false, referrerName: '' };
+    const claim = await getFirstPurchaseClaim(String(userId)).catch(() => null);
+    if (claim && claim.programme !== 'referral') {
+        return { eligible: false, pct: 0, used: true, referrerName: '', reason: 'already_claimed_by_affiliate' };
+    }
     const owner = await User.findById(signup.referrerUserId).select('firstName lastName').lean();
     return {
         eligible: !signup.discountUsed,
@@ -240,13 +245,14 @@ async function getDiscountForUser(userId) {
  *   second reward.
  * - Users who were not referred: nothing to do (`converted: false`).
  */
-async function recordPurchase({ userId, email, plan, amount, currency = 'USD', orderId = '' }) {
+async function recordPurchase({ userId, email, plan, amount, currency = 'USD', orderId = '', paymentId = '' }) {
     const cleanPlan = String(plan ?? '').trim().toLowerCase();
     if (!cleanPlan || cleanPlan.length > PLAN_MAX) return { ok: false, error: 'Enter a plan name.' };
     const original = round2(amount);
     if (!Number.isFinite(original) || original <= 0) return { ok: false, error: 'Enter a valid amount above zero.' };
     const cleanCurrency = String(currency || 'USD').trim().toUpperCase().slice(0, 3) || 'USD';
-    const cleanOrder = String(orderId || '').trim().slice(0, ORDER_ID_MAX);
+    // AFF-08: unified idempotency key with the affiliate hook (paymentId).
+    const cleanOrder = String(orderId || paymentId || '').trim().slice(0, ORDER_ID_MAX) || `manual_${crypto.randomUUID()}`;
 
     let user = null;
     if (userId) user = await User.findById(userId).select('_id email firstName lastName').lean().catch(() => null);
@@ -263,11 +269,26 @@ async function recordPurchase({ userId, email, plan, amount, currency = 'USD', o
         };
     }
 
+    // AFF-08 first-touch: an earlier pending affiliate attribution wins.
+    const affAttr = await AffiliateAttribution.findOne({ userId: uid }).select('attributedAt status').lean().catch(() => null);
+    if (affAttr && affAttr.status === 'pending'
+        && new Date(affAttr.attributedAt).getTime() < new Date(signup.signedUpAt).getTime()) {
+        return { ok: true, converted: false, reason: 'already_claimed_by_affiliate', alreadyConverted: true, signupId: String(signup._id) };
+    }
+    // AFF-08: affiliate programme may already have claimed this first purchase.
+    const existingClaim = await getFirstPurchaseClaim(uid);
+    if (existingClaim && existingClaim.programme !== 'referral') {
+        return { ok: true, converted: false, reason: 'already_claimed_by_affiliate', alreadyConverted: true, signupId: String(signup._id) };
+    }
     const pct = Number(signup.discountPct) || DISCOUNT_PCT;
     const discountAmount = round2(original * pct / 100);
     const chargedAmount = round2(original - discountAmount);
     const now = new Date();
 
+    const claim = await claimFirstPurchase(uid, 'referral', cleanOrder);
+    if (!claim.claimed) {
+        return { ok: true, converted: false, reason: 'already_claimed_by_affiliate', alreadyConverted: true, signupId: String(signup._id) };
+    }
     // Atomic claim: only one concurrent purchase can flip signed_up -> paid.
     const claimed = await ReferralSignup.findOneAndUpdate(
         { _id: signup._id, status: 'signed_up', discountUsed: false },
@@ -289,7 +310,10 @@ async function recordPurchase({ userId, email, plan, amount, currency = 'USD', o
         },
         { new: true }
     );
-    if (!claimed) return { ok: true, converted: false, reason: 'already_converted', alreadyConverted: true };
+    if (!claimed) {
+        if (!claim.alreadyOurs) await releaseFirstPurchaseClaim(uid, 'referral', cleanOrder).catch(() => {});
+        return { ok: true, converted: false, reason: 'already_converted', alreadyConverted: true };
+    }
 
     // Earn the referrer's reward (one per referred signup; signupId is unique).
     let reward = null;
@@ -308,7 +332,12 @@ async function recordPurchase({ userId, email, plan, amount, currency = 'USD', o
         });
     } catch (e) {
         if (e && e.code === 11000) reward = await ReferralReward.findOne({ signupId: claimed._id });
-        else throw e;
+        else {
+            // Roll back conversion + claim so a retry can succeed cleanly.
+            await ReferralSignup.updateOne({ _id: claimed._id }, { $set: { status: 'signed_up', discountUsed: false, convertedAt: null } }).catch(() => {});
+            if (!claim.alreadyOurs) await releaseFirstPurchaseClaim(uid, 'referral', cleanOrder).catch(() => {});
+            throw e;
+        }
     }
     await Promise.all([
         ReferralSignup.updateOne({ _id: claimed._id }, { $set: { rewardId: reward?._id || null } }),

@@ -21,6 +21,29 @@ services:
         sync: false
       - key: FRONTEND_URL
         sync: false
+      # Affiliate programme (AFF-26). Webhook stays 503 until secret is set.
+      - key: AFFILIATE_WEBHOOK_SECRET
+        sync: false
+      - key: AFFILIATE_ATTRIBUTION_DAYS
+        value: "30"
+      - key: AFFILIATE_CLEARANCE_DAYS
+        value: "14"
+      - key: AFFILIATE_DEFAULT_COMMISSION_PCT
+        value: "20"
+      - key: AFFILIATE_DEFAULT_DISCOUNT_PCT
+        value: "20"
+      - key: AFFILIATE_APPLY_MAX
+        value: "5"
+      - key: AFFILIATE_CAPTCHA_SECRET
+        sync: false
+      - key: PUBLIC_ORIGIN
+        sync: false
+      - key: SHARE_TTL_DAYS
+        value: "90"
+      - key: SHARE_MAX_PER_USER
+        value: "100"
+      - key: SHARE_MAX_BYTES_PER_USER
+        value: "52428800"
   - type: web
     name: scanrhq
     runtime: node

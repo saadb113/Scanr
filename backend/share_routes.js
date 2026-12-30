@@ -8,7 +8,7 @@
 
 const express = require('express');
 const crypto = require('crypto');
-const { TradeShare } = require('./models');
+const { TradeShare, JournalTrade, User } = require('./models');
 const { sanitizeTradeCard } = require('./chat');
 const { createRateLimiter } = require('./utils/security');
 
@@ -20,11 +20,15 @@ const MAX_CAPTION = 1000;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
 
+// AFF-07: bounded creation rate + per-user quota + expiry (see POST /trade).
 const shareLimiter = createRateLimiter({
     windowMs: 10 * 60 * 1000,
-    max: 40,
+    max: 10,
     message: 'Too many share links created. Try again in a few minutes.',
 });
+const SHARE_TTL_DAYS = Math.max(1, Math.min(365, parseInt(process.env.SHARE_TTL_DAYS, 10) || 90));
+const SHARE_MAX_PER_USER = Math.max(1, parseInt(process.env.SHARE_MAX_PER_USER, 10) || 100);
+const SHARE_MAX_BYTES_PER_USER = Math.max(1024 * 1024, parseInt(process.env.SHARE_MAX_BYTES_PER_USER, 10) || 50 * 1024 * 1024);
 
 function uid(req) {
     return String(req.appUserId || req.user?.id || req.session?.userId || '');
@@ -68,6 +72,8 @@ function fmtDuration(seconds) {
     return remH && days < 7 ? `${days}d ${remH}h` : `${days} day${days === 1 ? '' : 's'}`;
 }
 function heldSeconds(trade, now = Date.now()) {
+    // AFF-25: frozen snapshot wins; open-trade duration must not drift.
+    if (Number.isFinite(Number(trade?.heldSeconds)) && Number(trade.heldSeconds) > 0) return Number(trade.heldSeconds);
     const start = trade?.openedAt ? new Date(trade.openedAt).getTime() : NaN;
     if (!Number.isFinite(start)) {
         const sec = num(trade?.durationSec);
@@ -102,6 +108,48 @@ function cleanCaption(raw) {
         .slice(0, MAX_CAPTION);
 }
 
+// AFF-19: full PNG chunk walk with CRC checks; ancillary/metadata chunks and
+// any trailing (polyglot) bytes are stripped, so only a clean PNG is stored.
+const PNG_KEEP_CHUNKS = new Set(['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND']);
+const CRC_TABLE = (() => {
+    const table = new Int32Array(256);
+    for (let n = 0; n < 256; n += 1) {
+        let c = n;
+        for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        table[n] = c;
+    }
+    return table;
+})();
+function pngCrc(buf) {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+}
+function cleanPng(buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 33 || !buffer.subarray(0, 8).equals(PNG_MAGIC)) return null;
+    const parts = [PNG_MAGIC];
+    let offset = 8;
+    let sawIdat = false;
+    let sawIend = false;
+    let first = true;
+    while (offset + 12 <= buffer.length) {
+        const len = buffer.readUInt32BE(offset);
+        const type = buffer.toString('ascii', offset + 4, offset + 8);
+        if (!/^[A-Za-z]{4}$/.test(type) || offset + 12 + len > buffer.length) return null;
+        if (first && type !== 'IHDR') return null;
+        first = false;
+        const data = buffer.subarray(offset + 8, offset + 8 + len);
+        const crc = buffer.readUInt32BE(offset + 8 + len);
+        if (pngCrc(buffer.subarray(offset + 4, offset + 8 + len)) !== crc) return null;
+        if (type === 'IDAT') sawIdat = true;
+        if (PNG_KEEP_CHUNKS.has(type)) parts.push(buffer.subarray(offset, offset + 12 + len));
+        offset += 12 + len;
+        if (type === 'IEND') { sawIend = true; break; }
+    }
+    if (!sawIdat || !sawIend) return null;
+    return Buffer.concat(parts);
+}
+
 function parsePngDataUrl(raw) {
     if (typeof raw !== 'string') return { error: 'Share image is required.' };
     const m = /^data:image\/png;base64,([A-Za-z0-9+/=\s]+)$/.exec(raw.trim());
@@ -115,13 +163,27 @@ function parsePngDataUrl(raw) {
     const width = buffer.readUInt32BE(16);
     const height = buffer.readUInt32BE(20);
     if (width !== 1200 || height !== 900) return { error: 'Share image must be 1200×900.' };
-    return { buffer, width, height };
+    const cleaned = cleanPng(buffer);
+    if (!cleaned) return { error: 'Share image is not a valid PNG.' };
+    return { buffer: cleaned, width, height };
 }
 
+function configuredOrigin() {
+    const raw = String(process.env.PUBLIC_ORIGIN || process.env.FRONTEND_URL || '').split(',')[0].trim();
+    try {
+        const u = new URL(raw);
+        if (u.protocol === 'https:' || u.protocol === 'http:') return u.origin;
+    } catch { /* fall through */ }
+    return '';
+}
 function requestOrigin(req) {
-    const protoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
-    const proto = protoRaw === 'http' ? 'http' : 'https';
-    let host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    // AFF-19/AFF-29: canonical/OG origin pinned to configuration; request
+    // Host / x-forwarded-host is never trusted (cache-poisoning defence).
+    const pinned = configuredOrigin();
+    if (pinned) return pinned;
+    if (process.env.NODE_ENV === 'production') return 'https://scanr.me';
+    const proto = String(req?.protocol || 'http').toLowerCase() === 'https' ? 'https' : 'http';
+    let host = String(req?.headers?.host || 'localhost:3000').split(',')[0].trim();
     if (!/^[a-z0-9.\-:[\]]+$/i.test(host)) host = 'localhost:3000';
     return `${proto}://${host}`;
 }
@@ -179,7 +241,7 @@ footer{margin-top:22px;text-align:center;font-size:12px;line-height:1.6;color:#7
 @media (max-width:560px){.page{padding:18px 12px 30px}.card{padding:10px;border-radius:16px}.panel{padding:12px 2px 0}.socials{grid-template-columns:repeat(2,minmax(0,1fr))}.btn{flex:1 1 auto}}
 `;
 
-function sharePageHtml({ origin, id, trade, caption, createdAt }) {
+function sharePageHtml({ origin, id, trade, caption, createdAt, verified = false }) {
     const pageUrl = `${origin}/s/${id}`;
     const imageUrl = `${origin}/s/${id}/image.png`;
     const up = num(trade.pnl) >= 0;
@@ -200,7 +262,7 @@ function sharePageHtml({ origin, id, trade, caption, createdAt }) {
 <title>${esc(title)}</title>
 <meta name="description" content="${esc(description)}">
 <link rel="canonical" href="${esc(pageUrl)}">
-<meta name="robots" content="index,follow">
+<meta name="robots" content="noindex,nofollow">
 <meta name="theme-color" content="#08080b">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Scanr">
@@ -225,7 +287,7 @@ function sharePageHtml({ origin, id, trade, caption, createdAt }) {
 <div class="page">
   <header class="top">
     <a class="brand" href="/"><span class="mark" aria-hidden="true">S</span><span>Scanr</span></a>
-    <span class="badge">Shared P&amp;L card</span>
+    <span class="badge">${verified ? 'Verified against journal' : 'Unverified, user-supplied'}</span>
   </header>
   <main class="card">
     <img class="shot" src="/s/${esc(id)}/image.png" width="1200" height="900" alt="${esc(headline)}">
@@ -249,7 +311,7 @@ function sharePageHtml({ origin, id, trade, caption, createdAt }) {
       <a class="soc" data-social="reddit" href="${esc(links.reddit)}" target="_blank" rel="noopener noreferrer">Reddit</a>
     </div>
   </section>
-  <footer>Scanr — scanner, strategy builder, backtesting, journal &amp; terminal in one trading workspace.<br><span style="color:${accent}">●</span> Shared from Scanr · ${esc(trade.market)}</footer>
+  <footer>${verified ? 'Trade verified against the owner\'s Scanr journal.' : 'Unverified, user-supplied figures — not checked against exchange or journal records.'}<br>Scanr — scanner, strategy builder, backtesting, journal &amp; terminal in one trading workspace.<br><span style="color:${accent}">●</span> Shared from Scanr · ${esc(trade.market)}</footer>
 </div>
 <script>
 (function () {
@@ -279,17 +341,24 @@ function notFoundHtml() {
 
 // ── Public: share page + image (no login; social crawlers fetch these) ──────
 
+function isLiveShare(doc, now = Date.now()) {
+    if (!doc || doc.deletedAt) return false;
+    if (doc.expiresAt && new Date(doc.expiresAt).getTime() <= now) return false;
+    return true;
+}
+
 publicRouter.get('/:id/image.png', async (req, res) => {
     try {
         const id = String(req.params.id || '');
         if (!ID_RE.test(id)) return res.status(404).type('text/plain').send('Not found');
-        // Not .lean(): Mongoose casts the stored Binary to a Node Buffer on the document.
-        const doc = await TradeShare.findById(id).select('image imageMime createdAt');
-        if (!doc || !doc.image) return res.status(404).type('text/plain').send('Not found');
+        const doc = await TradeShare.findById(id).select('image imageMime createdAt expiresAt deletedAt');
+        if (!doc || !doc.image || !isLiveShare(doc)) return res.status(404).type('text/plain').send('Not found');
         const bytes = Buffer.isBuffer(doc.image) ? doc.image : Buffer.from(doc.image);
         res.setHeader('Content-Type', doc.imageMime || 'image/png');
         res.setHeader('Content-Length', String(bytes.length));
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        // AFF-06: short cache so owner/admin revocation actually takes effect.
+        res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Last-Modified', new Date(doc.createdAt || Date.now()).toUTCString());
         return res.status(200).end(bytes);
     } catch (e) {
@@ -301,56 +370,124 @@ publicRouter.get('/:id', async (req, res) => {
     try {
         const id = String(req.params.id || '');
         if (!ID_RE.test(id)) return res.status(404).type('html').send(notFoundHtml());
-        const doc = await TradeShare.findById(id).select('trade caption createdAt').lean();
-        if (!doc) return res.status(404).type('html').send(notFoundHtml());
+        const doc = await TradeShare.findById(id).select('trade caption createdAt expiresAt deletedAt verified').lean();
+        if (!doc || !isLiveShare(doc)) return res.status(404).type('html').send(notFoundHtml());
         const origin = requestOrigin(req);
-        const html = sharePageHtml({ origin, id, trade: doc.trade, caption: doc.caption || defaultCaption(doc.trade), createdAt: doc.createdAt });
-        res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+        const html = sharePageHtml({
+            origin, id, trade: doc.trade,
+            caption: doc.caption || defaultCaption(doc.trade),
+            createdAt: doc.createdAt, verified: !!doc.verified,
+        });
+        res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         return res.type('html').send(html);
     } catch (e) {
         return res.status(500).type('html').send(notFoundHtml());
     }
 });
 
-// ── Signed-in: create a share link ───────────────────────────────────────────
+// ── Signed-in: create / delete a share link ──────────────────────────────────
+
+/**
+ * AFF-06 verification: when the client references a journal trade it owns,
+ * numbers are taken from the journal record server-side. Otherwise the card
+ * is stored and labelled unverified/user-supplied.
+ */
+async function verifyAgainstJournal(owner, rawTrade, trade) {
+    const journalId = String(rawTrade?.journalTradeId || rawTrade?.journalId || '').trim();
+    if (!/^[a-f\d]{24}$/i.test(journalId)) return { verified: false, trade, journalTradeId: '' };
+    const doc = await JournalTrade.findOne({ _id: journalId, userId: owner }).lean().catch(() => null);
+    if (!doc) return { verified: false, trade, journalTradeId: '' };
+    const entry = Number(doc.entryPrice) || 0;
+    const exit = Number(doc.exitPrice) || 0;
+    const qty = Number(doc.quantity) || 0;
+    const pnl = Number(doc.pnl) || 0;
+    const basis = entry * qty;
+    return {
+        verified: true,
+        journalTradeId: journalId,
+        trade: {
+            ...trade,
+            symbol: String(doc.symbol || trade.symbol).toUpperCase(),
+            side: doc.side === 'SHORT' ? 'SHORT' : 'LONG',
+            status: doc.status === 'open' ? 'open' : 'closed',
+            entryPrice: entry,
+            exitPrice: exit,
+            leverage: Math.max(1, Math.round(Number(doc.leverage) || 1)),
+            qty,
+            pnl,
+            pnlPct: basis > 0 ? Math.round((pnl / basis) * 10000) / 100 : trade.pnlPct,
+            openedAt: doc.openedAt ? new Date(doc.openedAt).toISOString() : trade.openedAt,
+            closedAt: doc.closedAt ? new Date(doc.closedAt).toISOString() : trade.closedAt,
+        },
+    };
+}
 
 router.post('/trade', shareLimiter((req) => uid(req) || req.ip), async (req, res) => {
     try {
         const owner = uid(req);
         if (!owner) return res.status(401).json({ ok: false, error: 'Sign in to share your trade.' });
-        const trade = sanitizeTradeCard(req.body?.trade);
-        if (!trade) return res.status(400).json({ ok: false, error: 'This trade P&L card could not be shared.' });
+        const sanitized = sanitizeTradeCard(req.body?.trade);
+        if (!sanitized) return res.status(400).json({ ok: false, error: 'This trade P&L card could not be shared.' });
+        const { verified, trade, journalTradeId } = await verifyAgainstJournal(owner, req.body?.trade, sanitized);
+        // AFF-25: freeze held duration into the snapshot.
+        trade.heldSeconds = Math.round(heldSeconds(trade));
         const caption = cleanCaption(req.body?.caption) || defaultCaption(trade);
         const png = parsePngDataUrl(req.body?.image);
         if (png.error) return res.status(400).json({ ok: false, error: png.error });
-
-        let id = '';
-        for (let i = 0; i < 5; i += 1) {
-            const candidate = crypto.randomBytes(9).toString('base64url');
-            // eslint-disable-next-line no-await-in-loop
-            if (!(await TradeShare.exists({ _id: candidate }))) { id = candidate; break; }
-        }
-        if (!id) return res.status(500).json({ ok: false, error: 'Could not create a share link. Try again.' });
-
-        const doc = await TradeShare.create({
-            _id: id,
-            userId: owner,
-            trade,
-            caption,
-            image: png.buffer,
-            imageMime: 'image/png',
-            imageSize: png.buffer.length,
-            createdAt: new Date(),
-        });
+        const imageHash = crypto.createHash('sha256').update(png.buffer).digest('hex');
         const origin = requestOrigin(req);
+
+        // AFF-07 dedupe: identical image for this user is stored once.
+        const dupe = await TradeShare.findOne({ userId: owner, imageHash, deletedAt: null })
+            .select('_id createdAt expiresAt verified').lean();
+        if (dupe && isLiveShare(dupe)) {
+            return res.status(200).json({
+                ok: true, id: dupe._id, duplicate: true, verified: !!dupe.verified,
+                path: `/s/${dupe._id}`, imagePath: `/s/${dupe._id}/image.png`,
+                url: `${origin}/s/${dupe._id}`, imageUrl: `${origin}/s/${dupe._id}/image.png`,
+                createdAt: dupe.createdAt, expiresAt: dupe.expiresAt,
+            });
+        }
+        // AFF-07 quota: count + bytes per user (live shares only).
+        const usage = await TradeShare.aggregate([
+            { $match: { userId: owner, deletedAt: null, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] } },
+            { $group: { _id: null, count: { $sum: 1 }, bytes: { $sum: '$imageSize' } } },
+        ]);
+        const count = usage[0]?.count || 0;
+        const bytes = usage[0]?.bytes || 0;
+        if (count >= SHARE_MAX_PER_USER || bytes + png.buffer.length > SHARE_MAX_BYTES_PER_USER) {
+            return res.status(413).json({
+                ok: false,
+                error: `Share storage quota reached (${SHARE_MAX_PER_USER} cards / ${Math.round(SHARE_MAX_BYTES_PER_USER / 1048576)} MB). Delete old share cards first.`,
+            });
+        }
+
+        const expiresAt = new Date(Date.now() + SHARE_TTL_DAYS * 86400000);
+        let doc = null;
+        // AFF-25: retry with a fresh id on collision instead of 500ing.
+        for (let i = 0; i < 6 && !doc; i += 1) {
+            const id = crypto.randomBytes(9).toString('base64url');
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                doc = await TradeShare.create({
+                    _id: id, userId: owner, trade, caption,
+                    image: png.buffer, imageMime: 'image/png', imageSize: png.buffer.length,
+                    imageHash, verified,
+                    verificationStatus: verified ? 'verified' : 'unverified',
+                    journalTradeId, expiresAt, createdAt: new Date(),
+                });
+            } catch (e) {
+                if (!e || e.code !== 11000) throw e;
+            }
+        }
+        if (!doc) return res.status(500).json({ ok: false, error: 'Could not create a share link. Try again.' });
+        console.info(`[share] created id=${doc._id} verified=${verified} bytes=${png.buffer.length}`);
         return res.status(201).json({
-            ok: true,
-            id,
-            path: `/s/${id}`,
-            imagePath: `/s/${id}/image.png`,
-            url: `${origin}/s/${id}`,
-            imageUrl: `${origin}/s/${id}/image.png`,
-            createdAt: doc.createdAt,
+            ok: true, id: doc._id, verified,
+            path: `/s/${doc._id}`, imagePath: `/s/${doc._id}/image.png`,
+            url: `${origin}/s/${doc._id}`, imageUrl: `${origin}/s/${doc._id}/image.png`,
+            createdAt: doc.createdAt, expiresAt: doc.expiresAt,
         });
     } catch (e) {
         console.error('[share] create failed:', e.message);
@@ -358,17 +495,33 @@ router.post('/trade', shareLimiter((req) => uid(req) || req.ip), async (req, res
     }
 });
 
-// Revoke a share link (owner only) [CHART-21].
+/**
+ * Revoke/delete a share link [CHART-21 + AFF-06]: the owner can revoke
+ * their own link and an admin can take down any link. The public page and
+ * image 404 immediately (short cache, see above). Response carries both
+ * `revoked` (CHART-21 shape) and `deleted` (AFF-06 shape).
+ */
 router.delete('/trade/:id', async (req, res) => {
     try {
         const owner = uid(req);
         if (!owner) return res.status(401).json({ ok: false, error: 'Sign in to manage share links.' });
         const id = String(req.params.id || '');
         if (!ID_RE.test(id)) return res.status(404).json({ ok: false, error: 'Share link not found.' });
-        const deleted = await TradeShare.findOneAndDelete({ _id: id, userId: owner });
-        if (!deleted) return res.status(404).json({ ok: false, error: 'Share link not found.' });
-        return res.json({ ok: true, revoked: id });
+        const doc = await TradeShare.findById(id).select('userId deletedAt');
+        if (!doc || doc.deletedAt) return res.status(404).json({ ok: false, error: 'Share link not found.' });
+        if (String(doc.userId) !== owner) {
+            const me = await User.findById(owner).select('role').lean().catch(() => null);
+            if (!me || me.role !== 'admin') return res.status(403).json({ ok: false, error: 'Only the owner or an admin can remove this share.' });
+        }
+        const result = await TradeShare.deleteOne({ _id: id });
+        if (!result || result.deletedCount === 0) return res.status(404).json({ ok: false, error: 'Share link not found.' });
+        return res.json({ ok: true, revoked: id, deleted: true });
     } catch { return res.status(500).json({ ok: false, error: 'Could not revoke share link.' }); }
 });
 
-module.exports = { publicRouter, router, defaultCaption, cleanCaption, parsePngDataUrl, _internal: { fmtPct, fmtPrice, fmtDuration, fmtSignedMoney, socialLinks, sharePageHtml } };
+module.exports = {
+    publicRouter, router, defaultCaption, cleanCaption, parsePngDataUrl, cleanPng,
+    requestOrigin, configuredOrigin, isLiveShare, heldSeconds,
+    SHARE_TTL_DAYS, SHARE_MAX_PER_USER, SHARE_MAX_BYTES_PER_USER,
+    _internal: { fmtPct, fmtPrice, fmtDuration, fmtSignedMoney, socialLinks, sharePageHtml },
+};

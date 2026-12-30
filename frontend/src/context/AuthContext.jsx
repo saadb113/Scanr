@@ -48,6 +48,8 @@ export function AuthProvider({ children }) {
   }, [refreshUser]);
 
   const logout = useCallback(async () => {
+    // AFF-02: saved promo code never survives logout/account change.
+    try { localStorage.removeItem('scanr_promo_code'); } catch { /* ignore */ }
     await api.post('/api/auth/logout');
     setUser(null);
   }, []);

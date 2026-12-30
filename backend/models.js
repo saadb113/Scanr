@@ -1009,9 +1009,17 @@ const TradeShareSchema = new mongoose.Schema({
     image:      { type: Buffer, required: true },
     imageMime:  { type: String, default: 'image/png' },
     imageSize:  { type: Number, default: 0 },
+    imageHash:  { type: String, default: '', index: true },
+    verified:   { type: Boolean, default: false },
+    verificationStatus: { type: String, enum: ['verified', 'unverified'], default: 'unverified' },
+    journalTradeId: { type: String, default: '' },
+    expiresAt:  { type: Date, default: null },
+    deletedAt:  { type: Date, default: null },
     createdAt:  { type: Date, default: Date.now },
 }, { versionKey: false });
 TradeShareSchema.index({ userId: 1, createdAt: -1 });
+TradeShareSchema.index({ userId: 1, imageHash: 1 });
+TradeShareSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 // ── Influencer / affiliate programme (manually approved partners) ───────────
 // One application per influencer. `slug` (link /r/<slug>), `couponCode` and
@@ -1024,7 +1032,7 @@ const AffiliateSchema = new mongoose.Schema({
     slug:           { type: String },             // omitted until approved (sparse-unique)
     couponCode:     { type: String },             // e.g. TRADEWITHALI20 (sparse-unique)
     discountPct:    { type: Number, default: 20, min: 0, max: 90 },
-    commissionPct:  { type: Number, default: 20, min: 0, max: 90 },
+    commissionPct:  { type: Number, default: 20, min: 0, max: 80 }, // AFF-21: single cap, matches service MAX_COMMISSION_PCT
     status:         { type: String, enum: ['pending', 'approved', 'suspended', 'rejected'], default: 'pending', index: true },
     payoutMethod:   { type: String, enum: ['bank', 'jazzcash', 'easypaisa', 'paypal', 'crypto'], default: 'bank' },
     payoutDetails:  { type: String, default: '' }, // AES-256-GCM encrypted (utils/credentials)
@@ -1039,10 +1047,24 @@ const AffiliateSchema = new mongoose.Schema({
     rejectedAt:     { type: Date, default: null },
     rejectedReason: { type: String, default: '' },
     suspendedAt:    { type: Date, default: null },
+    emailNormalized: { type: String, default: '', index: true },
+    slugAliases:    { type: [String], default: [] },
+    couponAliases:  { type: [String], default: [] },
+    tokenHash:      { type: String, default: '' },
+    tokenExpiresAt: { type: Date, default: null },
+    tokenRevokedAt: { type: Date, default: null },
+    dashboardLastAccessAt: { type: Date, default: null },
+    paymentIdentityHashes: { type: [String], default: [] },
 }, { timestamps: true });
 AffiliateSchema.index({ slug: 1 }, { unique: true, sparse: true });
 AffiliateSchema.index({ couponCode: 1 }, { unique: true, sparse: true });
 AffiliateSchema.index({ token: 1 }, { unique: true, sparse: true });
+AffiliateSchema.index({ tokenHash: 1 }, { unique: true, sparse: true });
+// AFF-14: one live application per normalised email / requested slug.
+// Migration: dedupe existing pending/approved/suspended rows and backfill
+// emailNormalized before building these indexes in production.
+AffiliateSchema.index({ emailNormalized: 1 }, { unique: true, partialFilterExpression: { emailNormalized: { $gt: '' }, status: { $in: ['pending', 'approved', 'suspended'] } } });
+AffiliateSchema.index({ requestedSlug: 1 }, { unique: true, partialFilterExpression: { requestedSlug: { $gt: '' }, status: { $in: ['pending', 'approved'] } } });
 AffiliateSchema.index({ status: 1, appliedAt: -1 });
 
 // One attribution per referred user. The checkout coupon code wins over an
@@ -1056,6 +1078,14 @@ const AffiliateAttributionSchema = new mongoose.Schema({
     attributedAt:   { type: Date, default: Date.now },
     expiresAt:      { type: Date, required: true },
     firstPaymentAt: { type: Date, default: null },
+    switchCount:    { type: Number, default: 0 },
+    originalExpiresAt: { type: Date, default: null },
+    discountPctSnapshot: { type: Number, default: null },
+    attributionDaysSnapshot: { type: Number, default: null },
+    reviewRequired: { type: Boolean, default: false },
+    reviewReason:   { type: String, default: '' },
+    signupIpHash:   { type: String, default: '' },
+    deviceFingerprintHash: { type: String, default: '' },
 }, { timestamps: true });
 AffiliateAttributionSchema.index({ affiliateId: 1, status: 1 });
 
@@ -1065,7 +1095,7 @@ AffiliateAttributionSchema.index({ affiliateId: 1, status: 1 });
 const AffiliateCommissionSchema = new mongoose.Schema({
     affiliateId:           { type: mongoose.Schema.Types.ObjectId, ref: 'Affiliate', required: true, index: true },
     referredUserId:        { type: String, required: true, index: true },
-    subscriptionPaymentId: { type: String, required: true, unique: true },
+    subscriptionPaymentId: { type: String, required: true }, // unique per user, see index below (AFF-09)
     plan:                  { type: String, default: 'pro' },
     currency:              { type: String, default: 'USD' },
     grossAmountCharged:    { type: Number, required: true },
@@ -1073,7 +1103,7 @@ const AffiliateCommissionSchema = new mongoose.Schema({
     netAmountPaid:         { type: Number, required: true },
     commissionPct:         { type: Number, required: true },
     commissionAmount:      { type: Number, required: true },
-    status:                { type: String, enum: ['pending', 'approved', 'paid', 'reversed'], default: 'pending', index: true },
+    status:                { type: String, enum: ['pending', 'approved', 'paid', 'reversed', 'held'], default: 'pending', index: true },
     periodStart:           { type: Date, default: null },
     periodEnd:             { type: Date, default: null },
     note:                  { type: String, default: '' },
@@ -1082,8 +1112,16 @@ const AffiliateCommissionSchema = new mongoose.Schema({
     paidAt:                { type: Date, default: null },
     reversedAt:            { type: Date, default: null },
     reversalReason:        { type: String, default: '' },
+    provider:              { type: String, default: '' },
+    isFirstPayment:        { type: Boolean, default: false },
+    wasPaid:               { type: Boolean, default: false },
+    clawbackAmount:        { type: Number, default: 0 },
+    clawbackSettledAmount: { type: Number, default: 0 },
 }, { timestamps: true });
 AffiliateCommissionSchema.index({ affiliateId: 1, status: 1, createdAt: -1 });
+// AFF-09 migration: drop the old global unique index on subscriptionPaymentId,
+// then build this scoped one (existing rows are already globally unique).
+AffiliateCommissionSchema.index({ referredUserId: 1, subscriptionPaymentId: 1 }, { unique: true });
 
 const AffiliatePayoutSchema = new mongoose.Schema({
     affiliateId:     { type: mongoose.Schema.Types.ObjectId, ref: 'Affiliate', required: true, index: true },
@@ -1095,8 +1133,14 @@ const AffiliatePayoutSchema = new mongoose.Schema({
     note:            { type: String, default: '' },
     paidAt:          { type: Date, default: Date.now },
     paidBy:          { type: String, default: '' },
+    grossTotalAmount: { type: Number, default: null },
+    clawbackDeducted: { type: Number, default: 0 },
+    clawbackNote:    { type: String, default: '' },
 }, { timestamps: true });
 AffiliatePayoutSchema.index({ affiliateId: 1, paidAt: -1 });
+// AFF-04: payout reference is the idempotency key per affiliate.
+// Migration: dedupe duplicate (affiliateId,payoutReference) rows first.
+AffiliatePayoutSchema.index({ affiliateId: 1, payoutReference: 1 }, { unique: true });
 
 // ── Chart preferences (persisted indicator selection / timeframe / tool style) ──
 const ChartPrefsSchema = new mongoose.Schema({
@@ -1418,6 +1462,18 @@ module.exports = {
     AffiliateAttribution: mongoose.model('AffiliateAttribution', AffiliateAttributionSchema),
     AffiliateCommission: mongoose.model('AffiliateCommission', AffiliateCommissionSchema),
     AffiliatePayout:     mongoose.model('AffiliatePayout',     AffiliatePayoutSchema),
+    // AFF-08: single first-purchase claim shared by referral + affiliate hooks.
+    FirstPurchaseClaim: mongoose.model('FirstPurchaseClaim', new mongoose.Schema({
+        userId:    { type: String, required: true, unique: true },
+        programme: { type: String, enum: ['affiliate', 'referral'], required: true },
+        paymentId: { type: String, default: '' },
+        claimedAt: { type: Date, default: Date.now },
+    }, { timestamps: true })),
+    // AFF-14: persistent (multi-instance) affiliate-apply rate-limit attempts.
+    AffiliateApplyAttempt: mongoose.model('AffiliateApplyAttempt', new mongoose.Schema({
+        keyHash:   { type: String, required: true, index: true },
+        createdAt: { type: Date, default: Date.now, expires: 3600 },
+    }, { versionKey: false })),
 
     // Saved chart preferences (indicators, timeframe, drawing style).
     ChartPrefs:          mongoose.model('ChartPrefs',          ChartPrefsSchema),
