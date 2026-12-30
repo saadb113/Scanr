@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d, d5e5784, fcf8fa7, 9d854b2, cbbf222, 78af5bd, ff6dd93, 3419567, f98a96a, 954d9ac, 3882010, 90b50b0, 8d2d3fc, 2256fd3, 115161b, 3da5070.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79, 2ae9a4e, 5e11307, 03a6ec2, 95d586d, d5e5784, fcf8fa7, 9d854b2, cbbf222, 78af5bd, ff6dd93, 3419567, f98a96a, 954d9ac, 3882010, 90b50b0, 8d2d3fc, 2256fd3, 115161b, 3da5070, 96bacc5.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 68 DONE, 487 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 71 DONE, 484 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -37,13 +37,13 @@ BOT-29 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 BOT-30 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | ATR period collision across blocks
 BOT-31 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Balance-fetch fallbacks invent sizing
 BOT-32 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | OANDA protection calculated from stale signal price, not actual fill
-BOT-33 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Daily drawdown 0/off becomes 50 on save; negative limit disables guard
+BOT-33 | DONE | commit 96bacc5 | backend/test/bot-hardening-batch.test.js | Daily/max drawdown save semantics: backend create and update reject negative or non-finite limits with 400 ("must be 0 (off) or a positive number"), while explicit 0 stays 0 (guard off) and 50 stays 50. Frontend Strategy builder loads an explicit 0 as "0" (no || 50), sends blank as default 50, rejects negatives before saving, and preserves numeric values exactly. Tests cover create/update 0/50/negative and frontend round-trip contract. | Daily drawdown 0/off becomes 50 on save; negative limit disables guard
 BOT-34 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | One bot per user, in-process timers, no distributed lock; log caps fire-and-forget
 BOT-35 | DONE | commit 7cbd2a8 | retired by BOT-04 | Autopilot code unreachable. | Autopilot miscellaneous defects
 BOT-36 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day-agent code unreachable. | Day Agent miscellaneous defects
 BOT-37 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | TradingView webhook defects
 BOT-38 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Journal bot mirroring misses old trades and starves
-BOT-39 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Dead direct-execution `executeSignal` remains
+BOT-39 | DONE | commit 96bacc5 | backend/test/bot-hardening-batch.test.js | Removed the dead Bybit-only executeSignal direct-execution function, its trade fallback branch/response and now-unused direct-execution imports from tradingViewWebhook.js; handlers reject mode 'trade' on config save and alert intake, and any unexpected mode returns 400 Unsupported webhook mode. Tests assert no executeSignal/order-helper path remains and trade mode is still rejected. | Dead direct-execution `executeSignal` remains
 BOT-40 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | AgentTrade `closedAt` is String with no default; resume query fragile
 BOT-41 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | OANDA bot orders send positionFill REDUCE_ONLY when reduceOnly; normal entries stay DEFAULT; truthful reduceOnly flag on stop. | OANDA bot orders ignore reduceOnly; TP/stop can open a new position
 BOT-42 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | OANDA instrument lookup handles the raw array: XAU tick 0.01, fractional tradeUnitsPrecision step, minimumTradeSize enforced. | OANDA instrument lookup always returns null
@@ -70,7 +70,7 @@ BOT-62 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 BOT-63 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Single-process boot/mount; register slug attribution bypasses click proof
 BOT-64 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Bot infra cleanups: missing closeMarket, cache-defeating broker recreation, BotPerformance stale selection, hub tag keys
 BOT-65 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js source-checked | Hedge-mode STOP_MARKET now sends positionSide + quantity WITHOUT reduceOnly; one-way sends sized reduceOnly (no closePosition). Live testnet verification still advised. | Binance hedge-mode STOP_MARKET with reduceOnly + positionSide rejected/ignored
-BOT-66 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Binance signed() treats `{code:200}` success as error
+BOT-66 | DONE | commit 96bacc5 | backend/test/bot-hardening-batch.test.js | New utils/binanceResult.isBinanceErrorPayload treats a payload code as an error only when it is missing a numeric 200 (code 200 / '200' = success; negative codes remain errors with code+message). All shared signed-result checks (botBroker futures+spot, journal_sync, server, strategyBot) use the helper instead of "code !== undefined"; Binance credential test accepts code 200 as authenticated. Tests cover code 200, string 200, negative codes and source wiring. | Binance signed() treats `{code:200}` success as error
 BOT-67 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | OANDA 5dp prices for XAU/XAG/JPY rejected, leaving positions unprotected
 BOT-68 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Binance getOpenOrders may not surface botBroker algo stops
 BOT-69 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Demo wallet document growth slows every poll
