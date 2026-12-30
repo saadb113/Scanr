@@ -103,7 +103,12 @@ test('the real scan cycle evaluates an entry rule and stays alert-only without e
 
     try {
         await __test.runScanCycle('scan-user-1', async () => candles);
-        assert.equal(captured.trades.length, 0, 'alert-only scan must not create a BotTrade');
+        // BOT-07/08: alert-only entries are now recorded as simulated BotTrades
+        // so they can be closed by exits and deduplicated per candle. No
+        // exchange order is ever placed.
+        assert.equal(captured.trades.length, 1, 'alert-only scan should record one simulated BotTrade');
+        assert.equal(captured.trades[0].conditionsMet.alertOnly, true);
+        assert.equal(captured.trades[0].status, 'open');
         assert.equal(captured.updates.length, 0, 'alert-only scan must not touch exchange trades');
         assert.ok(captured.logs.some((line) => line.includes('alert-only')), 'entry should be logged as alert-only');
         assert.equal(__test.bots.get('scan-user-1').status, 'idle');
@@ -130,7 +135,14 @@ test('the real scan cycle closes through an EXIT_POSITION action', async () => {
         await __test.runScanCycle('scan-user-2', async () => candles);
         assert.ok(captured.logs.some((line) => line.includes('exit-action')), 'exit action should be logged');
         assert.equal(captured.trades.length, 0, 'exit must not create a new trade');
-        assert.equal(captured.updates.length, 0, 'alert-only exit must not call the exchange close');
+        // BOT-07: the alert-only exit closes the recorded trade in Scanr, with
+        // no exchange order (store is null here).
+        assert.equal(captured.updates.length, 1, 'alert-only exit must close the recorded BotTrade');
+        const [filter, update] = captured.updates[0];
+        assert.equal(filter._id, 'trade1');
+        assert.equal(update.status, 'closed');
+        assert.equal(update.conditionsMet.closeSource, 'alert_only');
+        assert.ok(Number.isFinite(update.exitPrice) && update.exitPrice > 0);
     } finally {
         restore();
         __test.bots.delete('scan-user-2');

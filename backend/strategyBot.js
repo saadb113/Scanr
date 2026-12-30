@@ -1254,21 +1254,32 @@ function getEntryLeverage(entryBlock) {
     return Number.isFinite(raw) ? Math.min(125, Math.max(1, Math.round(raw))) : 1;
 }
 
+const ACTIONABLE_ACTION_TYPES = ['ENTER_POSITION', 'ENTER_LONG', 'ENTER_SHORT', 'EXIT_POSITION', 'ALERT_ONLY'];
+
+function isActionableAction(block) {
+    return Boolean(block) && ACTIONABLE_ACTION_TYPES.includes(block.type);
+}
+
 function isActionableBranch(ifBlock) {
-    return (ifBlock.actions || []).some((block) => (
-        ['ENTER_POSITION', 'ENTER_LONG', 'ENTER_SHORT', 'EXIT_POSITION', 'ALERT_ONLY'].includes(block.type)
-    ));
+    return (ifBlock.actions || []).some((block) => isActionableAction(block));
 }
 
 // Walk an IF / ELSE IF / ELSE chain, including nested children. Returns the
 // deepest matching branch (or the parent when no child is actionable).
+//
+// BOT-10: a branch that matches but carries no actionable action must NOT
+// consume the chain and hide later actionable branches. `actionFilter` lets a
+// caller look for a specific action (used by exits so an entry branch above an
+// exit branch can never starve the exit).
 function findMatchingIfBranch(ifBlocks, ind, options = {}) {
     const {
         filters = [],
         depth = 1,
         skipFilters = false,
         parentTradeDir = 'bullish',
+        actionFilter = null,
     } = options;
+    const acceptsAction = (block) => (actionFilter ? actionFilter(block) : isActionableAction(block));
 
     let chainMatched = false;
 
@@ -1312,8 +1323,10 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
         }
 
         if (!condMet) continue;
-        chainMatched = true;
-        ind.tradeDir = tradeDir;
+        // ELSE is the negation of the preceding conditions: once any IF/ELSE IF
+        // condition matched (even if it carried no relevant action) ELSE must
+        // not run. Later IF / ELSE IF branches are still evaluated below.
+        if (ifBlock.type !== 'else') chainMatched = true;
 
         let result = {
             ifBlock,
@@ -1322,7 +1335,7 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
             depth,
             blockEvalStr,
             path: [ifBlock],
-            hasAction: isActionableBranch(ifBlock),
+            hasAction: actions.some(acceptsAction),
         };
 
         if (ifBlock.children?.length && depth < 3) {
@@ -1331,6 +1344,7 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
                 depth: depth + 1,
                 skipFilters,
                 parentTradeDir: tradeDir,
+                actionFilter,
             });
             if (child?.hasAction) {
                 result = {
@@ -1340,6 +1354,12 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
             }
         }
 
+        // BOT-10: matched but nothing actionable to do here — keep walking so a
+        // later branch (else-if / else / exit) still gets its turn.
+        if (!result.hasAction) continue;
+
+        chainMatched = true;
+        ind.tradeDir = tradeDir;
         return result;
     }
 
@@ -1347,10 +1367,13 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
 }
 
 function findExitAction(ifBlocks, ind, parentTradeDir = 'bullish') {
+    // Only accept branches that actually carry EXIT_POSITION; a matching entry
+    // branch higher in the chain must not hide a lower exit branch.
     const branch = findMatchingIfBranch(ifBlocks, ind, {
         filters: [],
         skipFilters: true,
         parentTradeDir,
+        actionFilter: (block) => block?.type === 'EXIT_POSITION',
     });
     if (!branch) return null;
 
@@ -1361,6 +1384,36 @@ function findExitAction(ifBlocks, ind, parentTradeDir = 'bullish') {
         }
     }
     return null;
+}
+
+// Timestamp of the last closed candle behind an indicator snapshot. Used to
+// make entries candle-unique (BOT-08/09): one entry per strategy+symbol+branch
+// per closed candle, and no same-candle re-entry after a close.
+function lastClosedCandleTime(ind) {
+    const candles = ind?.candles5m;
+    if (!Array.isArray(candles) || !candles.length) return null;
+    const time = Number(candles[candles.length - 1]?.time);
+    return Number.isFinite(time) && time > 0 ? time : null;
+}
+
+// True when this strategy already signalled/traded this symbol on this exact
+// closed candle (BOT-08/09). Any status counts: a closed trade from the same
+// candle still blocks a second entry until a new candle closes.
+async function findPriorSignalTrade(userId, strategyId, symbol, signalCandleTime) {
+    try {
+        const query = BotTrade.findOne({
+            userId,
+            strategyId,
+            symbol,
+            'conditionsMet.signalCandleTime': signalCandleTime,
+        });
+        const doc = query && typeof query.select === 'function'
+            ? await query.select('_id status').lean()
+            : await query;
+        return doc || null;
+    } catch (_) {
+        return null;
+    }
 }
 
 // ── Per-coin indicators ──────────────────────────────────────
@@ -2593,7 +2646,9 @@ function resolveCloseType(trade, exitPrice) {
 
 async function checkClosedTrades(userId, store, strategyId, market = null) {
     if (!store) return;
-    const openTrades = await BotTrade.find({ userId, strategyId, status: 'open' }).lean().catch(() => []);
+    // BOT-07: alert-only trades never exist on the exchange — only the scan's
+    // own exit logic may close them, never exchange reconciliation.
+    const openTrades = await BotTrade.find({ userId, strategyId, status: 'open', 'conditionsMet.alertOnly': { $ne: true } }).lean().catch(() => []);
     if (!openTrades.length) return;
 
     // If the position API is unavailable, do NOT assume every trade closed.
@@ -2701,7 +2756,9 @@ const _reconcileAt = new Map();
 const _reconcileInFlight = new Map();
 
 async function _reconcileOpenTradesNow(userId) {
-    const openTrades = await BotTrade.find({ userId, status: 'open' }).lean();
+    // Alert-only trades are simulated records with no exchange position —
+    // reconciling them against the exchange would fabricate a close (BOT-07).
+    const openTrades = await BotTrade.find({ userId, status: 'open', 'conditionsMet.alertOnly': { $ne: true } }).lean();
     if (!openTrades.length) return { checked: 0, closed: 0, trades: [] };
 
     const strategyIds = [...new Set(openTrades.map((trade) => String(trade.strategyId)))];
@@ -2809,12 +2866,47 @@ async function reconcileOpenTrades(userId, { throttleMs = 0 } = {}) {
 // Returns true when the position was actually closed (or alerted in alert-only
 // mode), false when the exchange close failed and the trade should be retried.
 async function closeStrategyPosition(userId, strategyId, symbol, openPos, ind, alertOnly, reason, store) {
+    const isAlertTrade = Boolean(alertOnly) || openPos?.conditionsMet?.alertOnly === true;
     addLog(userId, 'signal', `${symbol} — ${reason}, closing position`);
     emit(userId, 'strategy:conditions_met', { symbol, side: 'EXIT', conditions: reason });
 
-    if (alertOnly) {
-        await consumeExternalSignal(ind._pendingSignal, strategyId);
-        return true;
+    // BOT-07: alert-only exits close the recorded (simulated) BotTrade exactly
+    // like a live exit — minus the exchange order — so the record does not stay
+    // open forever, re-firing alerts and blocking new entries.
+    if (isAlertTrade) {
+        const exitPrice = Number(ind?.price) || Number(openPos.entryPrice) || 0;
+        const qty = Number(openPos.quantity) || 0;
+        let pnl = qty > 0
+            ? (exitPrice - Number(openPos.entryPrice)) * qty * (openPos.side === 'LONG' ? 1 : -1)
+            : 0;
+        if (!Number.isFinite(pnl)) pnl = 0;
+        const closedAt = new Date();
+        const conditionsMet = {
+            ...(openPos.conditionsMet || {}),
+            closeSource: 'alert_only',
+            exitReason: reason,
+            alertExit: true,
+        };
+        try {
+            // Only the open -> closed transition writes: a repeated scan can
+            // never close the same alert trade twice.
+            const updated = await BotTrade.updateOne(
+                { _id: openPos._id, status: 'open' },
+                { status: 'closed', closedAt, exitPrice, pnl, conditionsMet },
+            );
+            if (updated && updated.modifiedCount === 0) return true; // already closed by a concurrent scan
+            await consumeExternalSignal(ind._pendingSignal, strategyId);
+            addLog(userId, 'trade', `${symbol} alert exit @ ${exitPrice} | PnL: ${pnl.toFixed(4)} USDT (alert-only — no order placed)`);
+            emit(userId, 'strategy:trade_closed', { symbol, type: 'alert_exit', pnl, exitPrice });
+            await sendStrategyAlert(
+                userId,
+                `🔔 STRATEGY EXIT ALERT — ${symbol}\nReason: ${reason}\nPrice: ${exitPrice}\n${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`,
+            ).catch(() => {});
+            return true;
+        } catch (e) {
+            addLog(userId, 'error', `Alert exit bookkeeping failed ${symbol}: ${e.message}`);
+            return false;
+        }
     }
 
     try {
@@ -3204,25 +3296,64 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                     const isExitAction = actions.some(b => b.type === 'EXIT_POSITION');
                     const branchInd = matchedBranch.frame || ind;
                     const blockEvalStr = matchedBranch.blockEvalStr;
+                    const signalCandleTime = lastClosedCandleTime(branchInd) ?? lastClosedCandleTime(ind);
 
                     if (!entryBlock && isExitAction) {
                         addLog(userId, 'info', `${sym} matched an exit action but no position is open — nothing to do`);
                     } else if (!entryBlock && !isAlertOnly) {
                         addLog(userId, 'warn', `${sym} matched ${ifBlock.type.toUpperCase()} but has no entry action — skipping`);
                     } else {
+                        // BOT-08/09: one signal per strategy+symbol per closed candle.
+                        // An open trade already blocks this symbol above; this also
+                        // blocks re-entry on the candle where a trade just closed
+                        // (TP/SL/exit) and stops alert-only entries re-alerting on the
+                        // same candle. A new closed candle allows entry again.
+                        if (signalCandleTime != null) {
+                            const priorSignal = await findPriorSignalTrade(userId, bot.strategyId, sym, signalCandleTime);
+                            if (priorSignal) {
+                                addLog(userId, 'info', `${sym} already signalled on this candle — waiting for a new closed candle before re-entry`);
+                                continue;
+                            }
+                        }
+
                         const entryDir = getEntryDirection(entryBlock) || 'bullish';
                         const side = entryDir === 'bearish' ? 'Sell' : 'Buy';
                         const dir  = entryDir === 'bearish' ? 'SHORT' : 'LONG';
                         const leverage = getEntryLeverage(entryBlock);
+                        const branchPath = (matchedBranch.path || []).map((block) => block.timeframe || 'primary');
+                        const isForex = strategyExchange === 'oanda';
+                        const timeExitBars = Math.max(0, Math.round(Number(entryBlock?.params?.timeExitBars) || 0));
 
                         emit(userId, 'strategy:conditions_met', { symbol: sym, side: dir, conditions: blockEvalStr });
 
                         if (isAlertOnly) {
+                            // BOT-07/08: record the alert as a simulated BotTrade so the
+                            // exit logic can close it and the alert fires once per signal.
+                            try {
+                                await BotTrade.create({
+                                    userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
+                                    entryPrice: branchInd.price, sl: null, tp: null, quantity: 0, units: 0,
+                                    assetClass: isForex ? 'forex' : 'crypto', leverage: 1, status: 'open',
+                                    conditionsMet: {
+                                        conditions: blockEvalStr,
+                                        depth: matchedBranch.depth,
+                                        timeframes: branchPath,
+                                        alertOnly: true,
+                                        signalCandleTime,
+                                        timeExitBars,
+                                    },
+                                });
+                            } catch (e) {
+                                addLog(userId, 'error', `Alert record failed ${sym}: ${e.message} — alert skipped to avoid duplicates`);
+                                continue;
+                            }
                             addLog(userId, 'signal', `${sym} matched ${ifBlock.type.toUpperCase()} (${blockEvalStr}) → alert-only`);
                             try {
                                 await sendStrategyAlert(userId, `🔔 STRATEGY ALERT — ${sym}\nStrategy: ${strategy.name}\nSignal: ${dir}\nBlock: ${ifBlock.type}\nPrice: ${branchInd.price}\n${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })} PKT`);
                             } catch (_) {}
                             await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
+                            foundSignals++;
+                            positionsOpen += 1;
                         } else {
                             // Daily drawdown is checked once at the start of the scan.
                             // Place order using the matched IF branch's timeframe
@@ -3234,8 +3365,6 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                                     userId, sym, side, branchInd.price, branchInd.atr, actions, store, ind._pendingSignal
                                 );
                                 await consumeExternalSignal(ind._pendingSignal, bot.strategyId);
-                                const branchPath = (matchedBranch.path || []).map((block) => block.timeframe || 'primary');
-                                const isForex = strategyExchange === 'oanda';
                                 await BotTrade.create({
                                     userId, strategyId: bot.strategyId, exchange: strategyExchange, symbol: sym, side: dir,
                                     entryPrice: entryPrice || branchInd.price, sl, tp, quantity: qty,
@@ -3249,7 +3378,8 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                                         entryOrderId: orderId || '',
                                         tradeId: tradeId || '',
                                         accountCurrency: accountCurrency || '',
-                                        timeExitBars: Math.max(0, Math.round(Number(getEntryBlock(actions)?.params?.timeExitBars) || 0)),
+                                        signalCandleTime,
+                                        timeExitBars,
                                     },
                                 });
                                 const sizeLabel = isForex ? `${qty} units` : `Qty: ${qty}`;
@@ -3609,6 +3739,28 @@ async function closeTradeManually(userId, tradeId, { markOnly = false } = {}) {
         addLog(userId, 'warn', `${trade.symbol} marked closed in Scanr only — verify the position on the exchange.`);
         return updated;
     }
+    // BOT-07: an alert-only trade is a simulated record with no exchange
+    // position — closing it needs no store and places no order.
+    if (trade.conditionsMet?.alertOnly === true) {
+        let exitPrice = trade.entryPrice;
+        try {
+            exitPrice = (await getLastPrice(trade.symbol)) || trade.entryPrice;
+        } catch (_) {}
+        const qty = Number(trade.quantity) || 0;
+        let pnl = qty > 0
+            ? (exitPrice - Number(trade.entryPrice)) * qty * (trade.side === 'LONG' ? 1 : -1)
+            : 0;
+        if (!Number.isFinite(pnl)) pnl = 0;
+        const conditionsMet = { ...(trade.conditionsMet || {}), closeSource: 'alert_only', manuallyClosed: true };
+        const updated = await BotTrade.findByIdAndUpdate(
+            trade._id,
+            { status: 'closed', exitPrice, closedAt: new Date(), pnl, conditionsMet },
+            { new: true },
+        ).lean();
+        addLog(userId, 'trade', `${trade.symbol} alert trade closed manually @ ${exitPrice} (alert-only — no order placed)`);
+        return updated;
+    }
+
     // BOT-16: fail closed when there is no execution store; never invent an exit fill.
     if (!store) {
         throw new Error('Execution account is not connected, so the position cannot be closed on the exchange. Reconnect the account, or use "Mark closed in Scanr only" if you already closed it on the exchange.');
