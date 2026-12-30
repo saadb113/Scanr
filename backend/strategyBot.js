@@ -3572,6 +3572,15 @@ async function startBot(userId, strategyId, { resetDrawdown = false } = {}) {
         const runStartedAt = resetDrawdown
             ? new Date()
             : (previous?.runStartedAt ? new Date(previous.runStartedAt) : new Date(0));
+        // BOT-13: one active strategy per account, enforced at write time. Any
+        // stale active flag on another strategy is cleared before the target is
+        // activated so DB state, boot-resume and the UI agree on which strategy
+        // is live.
+        const ownerId = previous?.userId || userId;
+        await Strategy.updateMany(
+            { userId: ownerId, _id: { $ne: strategyId }, isActive: true },
+            { isActive: false, isPaused: false },
+        ).catch(() => {});
         await Strategy.findByIdAndUpdate(strategyId, { isActive: true, isPaused: false, runStartedAt });
 
         const strategy = await Strategy.findById(strategyId).lean();
@@ -3693,13 +3702,43 @@ function getLogs(userId) {
     return botLogs.get(userId) || [];
 }
 
-async function resumeActiveBots() {
+// BOT-13: the engine runs ONE active strategy per account (bots is keyed by
+// userId). If the database somehow holds several isActive=true strategies for
+// one user, choose deterministically: the most recently updated strategy wins
+// (tie-break: higher _id). Everything else is reported as a duplicate.
+function pickActiveStrategyPerUser(active) {
+    const sorted = [...(active || [])].sort((a, b) => {
+        const au = new Date(a?.updatedAt || 0).getTime();
+        const bu = new Date(b?.updatedAt || 0).getTime();
+        if (au !== bu) return bu - au;
+        return String(b?._id || '').localeCompare(String(a?._id || ''));
+    });
+    const winnerByUser = new Map();
+    for (const s of sorted) {
+        if (!winnerByUser.has(s.userId)) winnerByUser.set(s.userId, s);
+    }
+    return {
+        winners: [...winnerByUser.values()],
+        duplicates: sorted.filter((s) => winnerByUser.get(s.userId) !== s),
+        winnerFor: (userId) => winnerByUser.get(userId) || null,
+    };
+}
+
+async function resumeActiveBots({ start = startBot, pause = pauseBot } = {}) {
     try {
         const active = await Strategy.find({ isActive: true }).lean();
-        for (const s of active) {
+        const { winners, duplicates, winnerFor } = pickActiveStrategyPerUser(active);
+        // Clear stale duplicate active flags first so nothing can resume them
+        // later, and tell the user in the bot log which one was kept.
+        for (const dup of duplicates) {
+            await Strategy.updateOne({ _id: dup._id }, { $set: { isActive: false, isPaused: false } }).catch(() => {});
+            const kept = winnerFor(dup.userId);
+            addLog(dup.userId, 'warn', `"${dup.name}" was also marked active at startup but this account runs one strategy — deactivated in favour of "${kept?.name}".`);
+        }
+        for (const s of winners) {
             addLog(s.userId, 'info', `Resuming bot from restart — strategy: ${s.name}`);
-            await startBot(s.userId, String(s._id));
-            if (s.isPaused) await pauseBot(s.userId);
+            await start(s.userId, String(s._id));
+            if (s.isPaused) await pause(s.userId);
         }
     } catch (e) {
         console.error('[strategyBot] resumeActiveBots error:', e.message);
@@ -3925,6 +3964,7 @@ module.exports = {
         getBinanceStoreForUser, getExecutionStore, getExchangePositions,
         getBinancePositions, closeBinancePosition, placeBinanceOrder,
         getActualCloseResult, resolveCloseType,
+        pickActiveStrategyPerUser, resumeActiveBots,
     },
 };
 
