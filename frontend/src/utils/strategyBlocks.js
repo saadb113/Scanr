@@ -638,3 +638,49 @@ export const BLOCK_DEFS = {
     defaults: {}, params: [], summary: () => 'ELSE block',
   },
 };
+
+// ── Single-source generators for Strategy AI [CHART-28] ──────────────────────
+// AI spec / sanitiser rules / labels / zones are derived from BLOCK_DEFS so
+// coverage is always 51/51 and cannot drift from the builder catalog.
+const optionValues = (options) => (options || []).map((o) => (o && typeof o === 'object' ? o.value : o));
+
+export function buildBlockSpec() {
+  const lines = ['STRATEGY BLOCKS (generated from the builder catalog; zones in brackets)'];
+  for (const [type, def] of Object.entries(BLOCK_DEFS)) {
+    const params = (def.params || []).map((p) => {
+      if (p.type === 'select') return `${p.key} ${optionValues(p.options).map((v) => `"${v}"`).join('|')}`;
+      if (p.type === 'number') return `${p.key} ${p.min ?? ''}-${p.max ?? ''}`;
+      return `${p.key} text`;
+    }).join(', ');
+    lines.push(`  ${type} [${(def.zones || []).join('/')}] ${def.label} { ${params} } defaults ${JSON.stringify(def.defaults || {})}`);
+  }
+  lines.push('  Logic: IF / ELSE_IF / ELSE are branch types in ifBlocks (type "if"|"elseif"|"else"), not condition blocks.');
+  return lines.join('\n');
+}
+
+export function buildBlockParams() {
+  const out = {};
+  for (const [type, def] of Object.entries(BLOCK_DEFS)) {
+    out[type] = {};
+    for (const p of def.params || []) {
+      const defVal = def.defaults?.[p.key];
+      if (p.type === 'number') out[type][p.key] = { kind: 'number', def: defVal ?? p.min ?? 0, min: p.min, max: p.max };
+      else if (p.type === 'select') out[type][p.key] = { kind: 'enum', def: defVal ?? optionValues(p.options)[0], options: optionValues(p.options) };
+      else out[type][p.key] = { kind: 'string', def: defVal ?? '', maxLength: 200 };
+    }
+  }
+  return out;
+}
+
+export const BLOCK_LABELS = Object.fromEntries(
+  Object.entries(BLOCK_DEFS).map(([type, def]) => [type, def.label]),
+);
+export const FILTER_ONLY_BLOCKS = new Set(
+  Object.entries(BLOCK_DEFS).filter(([, d]) => d.zones?.length === 1 && d.zones[0] === 'filters').map(([t]) => t),
+);
+export const CONDITION_ONLY_BLOCKS = new Set(
+  Object.entries(BLOCK_DEFS).filter(([, d]) => d.zones?.length === 1 && d.zones[0] === 'conditions').map(([t]) => t),
+);
+export const ACTION_ONLY_BLOCKS = new Set(
+  Object.entries(BLOCK_DEFS).filter(([, d]) => d.zones?.includes('actions')).map(([t]) => t),
+);

@@ -345,3 +345,19 @@ export function shareFileName(trade) {
   const pct = Math.abs(Number(trade?.pnlPct) || 0).toFixed(0);
   return `scanr-${sym}-${Number(trade?.pnl) >= 0 ? 'profit' : 'loss'}-${pct}pct.png`;
 }
+
+/** Compose URL for each platform. `url` is the public /s/:id share link (may be ''). */
+export function socialTarget(key, caption, url) {
+  const enc = encodeURIComponent;
+  const title = (String(caption || '').split('\n')[0] || 'My trade on Scanr').slice(0, 110);
+  const textWithLink = url ? `${caption}\n${url}` : caption;
+  switch (key) {
+    case 'x': return `https://twitter.com/intent/tweet?text=${enc(caption)}${url ? `&url=${enc(url)}` : ''}`;
+    case 'facebook': return url ? `https://www.facebook.com/sharer/sharer.php?u=${enc(url)}` : 'https://www.facebook.com/';
+    case 'linkedin': return url ? `https://www.linkedin.com/sharing/share-offsite/?url=${enc(url)}` : 'https://www.linkedin.com/feed/';
+    case 'whatsapp': return `https://wa.me/?text=${enc(textWithLink)}`;
+    case 'telegram': return url ? `https://t.me/share/url?url=${enc(url)}&text=${enc(caption)}` : null;
+    case 'reddit': return url ? `https://www.reddit.com/submit?url=${enc(url)}&title=${enc(title)}` : 'https://www.reddit.com/';
+    default: return null;
+  }
+}

@@ -43,11 +43,25 @@ import {
   buildSeriesData, createMainSeries, lastDisplayCandle, ALT_CHART_TYPES,
   isChartType, DEFAULT_CHART_TYPE, DEFAULT_CHART_FAVORITES,
 } from './chartTypes';
+import {
+  candlesSignature, sameLastCandle, createGenerationGuard, rangeFrame,
+  sanitizeFilename, pricePrecision, tailCandles, closedCandleKey, volumeUnreliable,
+} from './chartLogic';
 import './ScanrChart.css';
+
+// Isolated clock so the 1s tick does not rerender the chart [CHART-27].
+function ClockLabel({ tzMode }) {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return <span className="sc-tz-clock">{tzMode === 'utc' ? now.toISOString().slice(11, 19) : now.toLocaleTimeString('en-GB', { hour12: false })}</span>;
+}
 
 const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
 const HEX_RE = /^#[0-9a-f]{6}$/i;
-const PREFS_KEY = 'scanr-chart-prefs';
+const prefsKeyFor = (scope) => `scanr-chart-prefs:${scope}`;
 
 // Altrady Charts dark-theme tokens (from the live chart's computed CSS variables).
 const ADC = {
@@ -112,8 +126,8 @@ function normalizeTfFavorites(list) {
 
 const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-function readLocalPrefs() {
-  try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {}; } catch { return {}; }
+function readLocalPrefs(scope) {
+  try { return JSON.parse(localStorage.getItem(prefsKeyFor(scope)) || '{}') || {}; } catch { return {}; }
 }
 
 function fmtSmartPrice(value, isForex, fxPrecision) {
@@ -202,6 +216,7 @@ export default function ScanrChart({
   pickPrice = false,
   onPickPrice = null,
   forcedTimeframe = null,
+  scope = null,
 }) {
   const rootRef = useRef(null);
   const containerRef = useRef(null);
@@ -239,8 +254,15 @@ export default function ScanrChart({
   const autoLoadArmedRef = useRef(false);
   const armTimerRef = useRef(null);
   const panesCollapsedRef = useRef(false);
+  const genGuardRef = useRef(createGenerationGuard());
+  const pollInFlightRef = useRef(false);
+  const pollSeqRef = useRef(0);
+  const rangeAbortRef = useRef(null);
+  const customCacheRef = useRef(new Map());
 
-  const localPrefs = useMemo(() => readLocalPrefs(), []);
+  const chartScope = scope || (forcedTimeframe ? 'grid-setup' : 'terminal');
+  const instanceId = useMemo(() => `chart-${Math.random().toString(36).slice(2, 9)}`, []);
+  const localPrefs = useMemo(() => readLocalPrefs(chartScope), [chartScope]);
   const forcedTf = forcedTimeframe && CHART_TIMEFRAMES.some((t) => t.label === forcedTimeframe) ? forcedTimeframe : null;
   const savedTimeframeRef = useRef(CHART_TIMEFRAMES.some((t) => t.label === localPrefs.timeframe) ? localPrefs.timeframe : null);
   const [timeframe, setTimeframe] = useState(() => (
@@ -281,17 +303,21 @@ export default function ScanrChart({
   const [levels, setLevels] = useState({ sl: 0, tp: 0 });
   const [savingProtection, setSavingProtection] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const [prefsError, setPrefsError] = useState(false);
+  const prefsVersionRef = useRef(0);
+  const [historyCandles, setHistoryCandles] = useState(() => (Number.isInteger(localPrefs.historyCandles) ? localPrefs.historyCandles : INITIAL_HISTORY));
+  const [seriesVersion, setSeriesVersion] = useState(0);
+  const [rangeBusy, setRangeBusy] = useState(false);
+  const [rangeLabel, setRangeLabel] = useState('');
   const [drawTool, setDrawTool] = useState('cursor');
   const [drawColor, setDrawColor] = useState(() => (HEX_RE.test(localPrefs.drawColor || '') ? localPrefs.drawColor : '#155dfc'));
   const [drawWidth, setDrawWidth] = useState(() => (Number.isFinite(Number(localPrefs.drawWidth)) ? clampNum(Math.round(Number(localPrefs.drawWidth)), 1, 4) : 1));
   const [drawingsHidden, setDrawingsHidden] = useState(() => localPrefs.drawingsVisible === false);
   const [drawingsLocked, setDrawingsLocked] = useState(() => localPrefs.drawingsLocked === true);
-  const [magnet, setMagnet] = useState(false);
+  const [magnet, setMagnet] = useState('off'); // off | weak | strong [CHART-16]
   const [fullscreen, setFullscreen] = useState(false);
   const [activeRange, setActiveRange] = useState(null);
   const [olderBusy, setOlderBusy] = useState(false);
-  const [clockUtc, setClockUtc] = useState(() => new Date().toISOString().slice(11, 19));
-  const [clockLocal, setClockLocal] = useState(() => new Date().toLocaleTimeString('en-GB', { hour12: false }));
   const [tzMode, setTzMode] = useState('utc');
   const [axisW, setAxisW] = useState(56);
   const [autoScaleOn, setAutoScaleOn] = useState(true);
@@ -303,6 +329,7 @@ export default function ScanrChart({
   const [scaleSettingsOpen, setScaleSettingsOpen] = useState(false);
   const levelsRef = useRef(levels);
   levelsRef.current = levels;
+  const hoverCandleRef = useRef(null);
 
   const isForex = exchange === 'oanda' || exchange === 'forex';
   const venue = isForex
@@ -315,7 +342,6 @@ export default function ScanrChart({
     : /^(XAU_)/.test(String(symbol || '').toUpperCase()) ? 2
       : /^(XAG_)/.test(String(symbol || '').toUpperCase()) ? 3 : 5;
   const timeframeMinutes = timeframeSpec(timeframe).minutes;
-  const clock = tzMode === 'utc' ? clockUtc : clockLocal;
   // Header quick timeframes = starred favourites ∪ the active timeframe, in the
   // standard Altrady order (1m 5m 15m 30m 1h 4h 1d).
   const quickTfs = useMemo(() => {
@@ -325,12 +351,15 @@ export default function ScanrChart({
   }, [tfFavorites, timeframe]);
 
   const formatPrice = useCallback((v) => fmtSmartPrice(v, isForex, fxPrecision), [isForex, fxPrecision]);
+  const pickTimeframe = useCallback((tf) => { if (!forcedTf) setTimeframe(tf); }, [forcedTf]);
+  useEffect(() => { if (forcedTf && timeframe !== forcedTf) setTimeframe(forcedTf); }, [forcedTf, timeframe]);
   const activeCursorMode = isCursorTool(drawTool) ? (TOOL_SPECS[drawTool]?.cursor || 'cross') : 'cross';
   const layerTool = isCursorTool(drawTool) ? 'cursor' : drawTool;
 
   const layer = useDrawingLayer({
     stageRef, svgRef, chartRef, seriesRef: candlesSeriesRef, candlesRef: candlesDataRef,
-    symbol, timeframe, timeframeMinutes,
+    symbol, timeframe, timeframeMinutes, exchange, category, testnet,
+    instanceId, logScale, tickSize: Number(gridOverlay?.tickSize) || 0, tzMode,
     tool: layerTool,
     setTool: (next) => { if (next === 'cursor' && isCursorTool(drawTool)) return; setDrawTool(next); },
     color: drawColor, width: drawWidth,
@@ -340,7 +369,7 @@ export default function ScanrChart({
   const {
     drawings, selectedId, select, count: drawingCount, canUndo, canRedo, undo, redo,
     clearAll, applyStyleToSelected, bringToFront, deleteSelected, syncState, dragging, textEditor,
-    setTextEditorValue, commitTextEditor, cancelTextEditor,
+    setTextEditorValue, commitTextEditor, cancelTextEditor, retryLoad: retryDrawingsLoad,
   } = layer;
 
   const updateAxisW = useCallback(() => {
@@ -478,20 +507,28 @@ export default function ScanrChart({
     const old = candlesSeriesRef.current;
     let prevPriceFormat = null;
     try { prevPriceFormat = old?.options?.().priceFormat || null; } catch { /* ignore */ }
+    // Create the new series BEFORE removing the old; on throw keep the old
+    // series and surface the error [CHART-08].
+    let next = null;
+    try { next = createMainSeries(chart, type); } catch { next = null; }
+    if (!next) {
+      setChartError(`Could not switch to ${type} chart; keeping previous type.`);
+      setChartType(mainTypeRef.current);
+      return;
+    }
+    if (prevPriceFormat) { try { next.applyOptions({ priceFormat: prevPriceFormat }); } catch { /* ignore */ } }
+    const list = candlesDataRef.current;
+    try { if (list.length) next.setData(buildSeriesData(type, list)); } catch { /* ignore */ }
     if (lastPriceLineRef.current && old) {
       try { old.removePriceLine(lastPriceLineRef.current); } catch { /* already gone */ }
       lastPriceLineRef.current = null;
     }
-    try { if (old) chart.removeSeries(old); } catch { /* already gone */ }
-    let next = null;
-    try { next = createMainSeries(chart, type); } catch { next = null; }
-    if (!next) return;
-    if (prevPriceFormat) { try { next.applyOptions({ priceFormat: prevPriceFormat }); } catch { /* ignore */ } }
+    priceLinesRef.current = [];
+    gridLinesRef.current = [];
+    try { if (old && old !== next) chart.removeSeries(old); } catch { /* already gone */ }
     candlesSeriesRef.current = next;
     mainTypeRef.current = type;
-    const list = candlesDataRef.current;
     if (list.length) {
-      try { next.setData(buildSeriesData(type, list)); } catch { /* ignore */ }
       const shownLast = lastDisplayCandle(type, list);
       if (shownLast) {
         try {
@@ -502,8 +539,7 @@ export default function ScanrChart({
       }
     }
     setHoverCandle(null);
-    // Re-run indicator effects (re-attaches custom indicator zones to the new
-    // series) and re-read the legend for Heikin Ashi values.
+    setSeriesVersion((v) => v + 1); // re-attach ENTRY/SL/TP/grid lines [CHART-08]
     setCandlesRev((v) => v + 1);
   }, [chartType]);
 
@@ -516,41 +552,58 @@ export default function ScanrChart({
     return () => { cancelled = true; };
   }, []);
 
-  // Chart preferences: local mirror first, server copy wins when present.
+  // Chart preferences: scoped per mount-context [CHART-04]; saving only
+  // after a successful GET for this scope [CHART-03].
   useEffect(() => {
     let alive = true;
     const applyPrefs = (p) => {
       if (!p || typeof p !== 'object') return;
+      if (Number.isFinite(Number(p._version))) prefsVersionRef.current = Number(p._version);
       if (Array.isArray(p.indicators)) {
         setActiveIndicators(p.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 40));
       }
       if (CHART_TIMEFRAMES.some((t) => t.label === p.timeframe)) { savedTimeframeRef.current = p.timeframe; if (!forcedTf) setTimeframe(p.timeframe); }
       if (HEX_RE.test(p.drawColor || '')) setDrawColor(p.drawColor);
-      if (Number.isFinite(Number(p.drawWidth))) setDrawWidth(clampNum(Math.round(Number(p.drawWidth)), 1, 4));
+      if (Number.isInteger(p.drawWidth)) setDrawWidth(clampNum(p.drawWidth, 1, 4));
       if (typeof p.drawingsVisible === 'boolean') setDrawingsHidden(!p.drawingsVisible);
       if (typeof p.drawingsLocked === 'boolean') setDrawingsLocked(p.drawingsLocked);
+      if (Number.isInteger(p.historyCandles)) setHistoryCandles(Math.max(300, Math.min(MAX_HISTORY, p.historyCandles)));
       if (isChartType(p.chartType)) setChartType(p.chartType);
       if (Array.isArray(p.chartFavorites)) setChartFavorites([...new Set(p.chartFavorites.filter(isChartType))].slice(0, 16));
       if (Array.isArray(p.tfFavorites)) setTfFavorites(normalizeTfFavorites(p.tfFavorites));
     };
-    try { applyPrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* ignore */ }
-    api.get('/api/chart/prefs')
-      .then((d) => { if (!alive) return; if (d?.prefs && Object.keys(d.prefs).length) applyPrefs(d.prefs); setPrefsLoaded(true); })
-      .catch(() => { if (alive) setPrefsLoaded(true); });
+    try { applyPrefs(JSON.parse(localStorage.getItem(prefsKeyFor(chartScope)) || '{}')); } catch { /* ignore */ }
+    api.get(`/api/chart/prefs?scope=${encodeURIComponent(chartScope)}`)
+      .then((d) => {
+        if (!alive) return;
+        if (d?.prefs && Object.keys(d.prefs).length) applyPrefs(d.prefs);
+        setPrefsError(false);
+        setPrefsLoaded(true);
+      })
+      .catch(() => { if (alive) { setPrefsError(true); setPrefsLoaded(false); } });
     return () => { alive = false; };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chartScope]);
 
   useEffect(() => {
-    if (!prefsLoaded) return undefined;
+    if (!prefsLoaded || prefsError) return undefined;
     const prefs = {
       indicators: activeIndicators, timeframe: forcedTf ? (savedTimeframeRef.current || '5m') : timeframe, drawColor, drawWidth,
-      drawingsVisible: !drawingsHidden, drawingsLocked, historyCandles: INITIAL_HISTORY,
+      drawingsVisible: !drawingsHidden, drawingsLocked, historyCandles,
       chartType, chartFavorites, tfFavorites,
     };
-    try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
-    const id = setTimeout(() => { api.put('/api/chart/prefs', { prefs }).catch(() => {}); }, 450);
+    try { localStorage.setItem(prefsKeyFor(chartScope), JSON.stringify(prefs)); } catch { /* ignore */ }
+    const id = setTimeout(() => {
+      api.put('/api/chart/prefs', { prefs, scope: chartScope, baseVersion: prefsVersionRef.current })
+        .then((d) => { if (Number.isFinite(Number(d?.prefs?._version))) prefsVersionRef.current = Number(d.prefs._version); })
+        .catch((e) => {
+          if (e?.status === 409 && Number.isFinite(Number(e.data?.prefs?._version))) {
+            prefsVersionRef.current = Number(e.data.prefs._version); // next edit merges on fresh base
+          }
+        });
+    }, 450);
     return () => clearTimeout(id);
-  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites]);
+  }, [prefsLoaded, prefsError, chartScope, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites, historyCandles, forcedTf]);
 
   // Every tool belongs to a rail group; selecting a tool from a flyout makes it
   // that group's active face (Altrady behaviour: the main icon becomes the tool).
@@ -568,14 +621,6 @@ export default function ScanrChart({
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
 
-  useEffect(() => {
-    const id = setInterval(() => {
-      const now = new Date();
-      setClockUtc(now.toISOString().slice(11, 19));
-      setClockLocal(now.toLocaleTimeString('en-GB', { hour12: false }));
-    }, 1000);
-    return () => clearInterval(id);
-  }, []);
 
   // Close popovers on outside click / Escape.
   useEffect(() => {
@@ -607,6 +652,20 @@ export default function ScanrChart({
     return () => document.removeEventListener('keydown', onKey);
   }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen]);
 
+  // Timezone applies to axis + crosshair, not only the clock [CHART-19].
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const fmtT = (t) => {
+      const d = new Date((typeof t === 'number' ? t : timeToUnix(t) || 0) * 1000);
+      const opts = tzMode === 'utc' ? { timeZone: 'UTC' } : {};
+      return d.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', ...opts });
+    };
+    try {
+      chart.applyOptions({ localization: { timeFormatter: fmtT }, timeScale: { tickMarkFormatter: fmtT } });
+    } catch { /* formatter unsupported */ }
+  }, [tzMode]);
+
   // Price scale mode (A = auto fit, L = logarithmic).
   useEffect(() => {
     const chart = chartRef.current;
@@ -636,6 +695,13 @@ export default function ScanrChart({
       entry.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
       builtinSeriesRef.current.delete(id);
     }
+    // Remove now-empty indicator panes and restore stretch [CHART-23].
+    try {
+      const panes = chart.panes();
+      for (let i = panes.length - 1; i >= 1; i -= 1) {
+        if (!panes[i].getSeries().length) chart.removePane(i);
+      }
+    } catch { /* pane API unavailable */ }
     const readout = {};
     for (const id of wanted) {
       const spec = buildChartIndicator(id, candles);
@@ -670,14 +736,21 @@ export default function ScanrChart({
       } else {
         spec.series.forEach((s, i) => { try { prev.series[i]?.setData(s.data); } catch { /* ignore */ } });
       }
-      // Legend readout: last finite value of each series, coloured like the line.
+      // Legend follows the hovered candle, else last [CHART-24].
       const reg = CHART_INDICATORS.find((i) => i.id === id);
       const parts = legendNameParts(reg || { id });
+      const hoverTime = hoverCandleRef.current?.time;
       const values = spec.series.map((s) => {
         let val = null;
-        for (let k = s.data.length - 1; k >= 0; k -= 1) {
-          const p = s.data[k];
-          if (p && Number.isFinite(p.value)) { val = p.value; break; }
+        if (hoverTime != null) {
+          const pt = s.data.find((d) => d.time === hoverTime);
+          if (pt && Number.isFinite(pt.value)) val = pt.value;
+        }
+        if (val == null) {
+          for (let k = s.data.length - 1; k >= 0; k -= 1) {
+            const pt = s.data[k];
+            if (pt && Number.isFinite(pt.value)) { val = pt.value; break; }
+          }
         }
         return { color: s.options?.color || reg?.color || ADC.brand, text: fmtIndValue(val) };
       });
@@ -688,7 +761,8 @@ export default function ScanrChart({
       const lastC = candles[candles.length - 1];
       const up = lastC.close >= lastC.open;
       nextRows.push({
-        id: 'volume', name: 'Volume', params: '', title: 'Volume',
+        id: 'volume', name: volumeUnreliable(candles, isForex) ? 'Volume (estimated)' : 'Volume', params: '',
+        title: volumeUnreliable(candles, isForex) ? 'Volume estimated/unavailable for this market' : 'Volume',
         values: [{ color: up ? 'rgba(55,203,149,0.5)' : 'rgba(241,89,89,0.5)', text: fmtCompactVol(lastC.volume) }],
       });
     }
@@ -696,12 +770,22 @@ export default function ScanrChart({
       if (reg.id === 'volume') continue;
       if (readout[reg.id]) nextRows.push(readout[reg.id]);
     }
-    setLegendRows((prev) => (JSON.stringify(prev) === JSON.stringify(nextRows) ? prev : nextRows));
+    setLegendRows((prev) => {
+      const same = prev.length === nextRows.length && prev.every((r, i) => r.id === nextRows[i].id
+        && r.values.every((v, j) => v.text === nextRows[i].values[j]?.text));
+      return same ? prev : nextRows;
+    });
     balancePanes();
     updateAxisW();
-  }, [activeIndicators, balancePanes, updateAxisW]);
+  }, [activeIndicators, balancePanes, updateAxisW, isForex]);
 
   useEffect(() => { applyBuiltinIndicators(); }, [applyBuiltinIndicators, candlesRev]);
+  useEffect(() => {
+    if (hoverCandleRef.current?.time !== hoverCandle?.time) {
+      hoverCandleRef.current = hoverCandle;
+      applyBuiltinIndicators();
+    }
+  }, [hoverCandle, applyBuiltinIndicators]);
 
   // Volume visibility (kept as its own bottom histogram overlay)
   useEffect(() => {
@@ -730,10 +814,18 @@ export default function ScanrChart({
       if (!activeIds.includes(id) || !customIndicators.some((x) => String(x._id) === id)) removeEntry(id);
     }
     if (!activeIds.length) { setCustomRows((prev) => (prev.length ? [] : prev)); return undefined; }
-    const candles = customCandlesRef.current;
-    if (!candles?.length) return undefined;
+    const candlesAll = customCandlesRef.current;
+    if (!candlesAll?.length) return undefined;
+    // Tail window only [CHART-09]: never POST 20k candles per indicator.
+    const candles = tailCandles(candlesAll, 1000);
     const list = customIndicators.filter((ind) => activeIds.includes(String(ind._id)));
-    if (!list.length) return undefined;
+    if (!list.length) {
+      // Prune prefs referencing deleted custom indicators [CHART-23].
+      if (customIndicators.length && activeIds.length) {
+        setActiveIndicators((cur) => cur.filter((id) => !String(id).startsWith('custom:') || customIndicators.some((x) => `custom:${x._id}` === id)));
+      }
+      return undefined;
+    }
     let cancelled = false;
     const req = ++customReqRef.current;
     const priceRange = candlePriceRange(candles);
@@ -831,17 +923,32 @@ export default function ScanrChart({
       pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color);
     };
 
-    (async () => {
-      for (const ind of list) {
-        try {
-          const d = await api.post('/api/indicators/preview', { name: ind.name, steps: ind.steps, candles, allowLookAhead: false });
-          if (cancelled || req !== customReqRef.current) return;
-          if (d?.result) draw(ind, d.result);
-        } catch { /* skip this custom indicator */ }
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [activeIndicators, customIndicators, candlesRev, balancePanes]);
+    // Debounce/coalesce revisions + cache by closed-candle key [CHART-09].
+    const timer = setTimeout(() => {
+      (async () => {
+        await Promise.all(list.map(async (ind) => {
+          const cacheKey = `${ind._id}|${closedCandleKey(candlesAll, `${symbol}|${timeframe}`)}`;
+          try {
+            let result = customCacheRef.current.get(cacheKey);
+            if (!result) {
+              const d = await api.post('/api/indicators/preview', { name: ind.name, steps: ind.steps, candles, allowLookAhead: false });
+              result = d?.result;
+              if (result) customCacheRef.current.set(cacheKey, result);
+            }
+            if (cancelled || req !== customReqRef.current) return;
+            if (result) draw(ind, result);
+          } catch {
+            if (cancelled || req !== customReqRef.current) return;
+            // Preview failure: hide stale series + error badge [CHART-23].
+            removeEntry(String(ind._id));
+            setCustomRows((prev) => [...prev.filter((r) => r.id !== `custom:${ind._id}`),
+              { id: `custom:${ind._id}`, name: ind.output?.label || ind.name || 'Custom', params: '', title: 'Custom indicator failed to compute', values: [{ color: '#f15959', text: 'error' }] }]);
+          }
+        }));
+      })();
+    }, 350);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [activeIndicators, customIndicators, candlesRev, balancePanes, symbol, timeframe]);
 
   // ── apply candles to chart ────────────────────────────────────────────────────
   const visibleBarsForWidth = useCallback(() => {
@@ -866,8 +973,7 @@ export default function ScanrChart({
     // 5–6 for SOL/DOGE, 9–10 for micro-price coins like PEPE) so the axis,
     // last-price tag and grid TP/SL labels never collapse to 0.00.
     if (!isForex && last && Number(last.close) > 0) {
-      const px = Math.abs(Number(last.close));
-      const precision = px >= 1 ? 2 : px >= 0.1 ? 4 : Math.min(12, Math.max(5, -Math.floor(Math.log10(px)) + 3));
+      const precision = pricePrecision(last.close, Number(gridOverlay?.tickSize) || 0); // [CHART-19]
       try {
         const curFmt = candlesSeriesRef.current.options?.()?.priceFormat || null;
         if (!curFmt || curFmt.precision !== precision) {
@@ -875,7 +981,7 @@ export default function ScanrChart({
         }
       } catch { /* ignore */ }
     }
-    const sig = last ? `${nextCandles.length}:${first?.time}:${last.time}:${last.close}` : '';
+    const sig = candlesSignature(nextCandles); // full OHLCV of last two [CHART-11]
     if (sig !== customSigRef.current) {
       customSigRef.current = sig;
       setCandlesRev((v) => v + 1);
@@ -912,78 +1018,93 @@ export default function ScanrChart({
     ));
     updateAxisW();
     armTimerRef.current = setTimeout(() => { autoLoadArmedRef.current = true; }, 650);
-  }, [visibleBarsForWidth, updateAxisW]);
+  }, [visibleBarsForWidth, updateAxisW, isForex, gridOverlay]);
 
-  // Initial history load (deep) + live poll that keeps older bars intact.
+  // Initial history load + live poll, generation-guarded [CHART-01/02].
   useEffect(() => {
     if (!symbol) return undefined;
-    let cancelled = false;
+    const gen = genGuardRef.current.next();
+    const isCurrent = () => genGuardRef.current.isCurrent(gen);
+    const ctrl = new AbortController();
+    let initialDone = false;
+    // Clear synchronously: never show previous symbol under new label.
+    candlesDataRef.current = [];
+    customCandlesRef.current = [];
+    try { candlesSeriesRef.current?.setData([]); volumeRef.current?.setData([]); } catch { /* ignore */ }
+    setHoverCandle(null);
     setLoading(true);
     setChartError('');
     setActiveRange(null);
+    setRangeLabel('');
     setOlderBusy(false);
     hasMoreRef.current = true;
     loadingOlderRef.current = false;
     rangeLoadingRef.current = false;
+    rangeAbortRef.current?.abort();
     customSigRef.current = '';
+    customCacheRef.current.clear();
 
     (async () => {
       try {
         const { candles, hasMore: more } = await fetchInitialCandles({
-          exchange, category, testnet, symbol, timeframe, count: INITIAL_HISTORY,
+          exchange, category, testnet, symbol, timeframe, count: historyCandles, signal: ctrl.signal,
         });
-        if (cancelled || !candlesSeriesRef.current) return;
+        if (!isCurrent() || !candlesSeriesRef.current) return;
         hasMoreRef.current = !!more;
         if (isForex) {
           candlesSeriesRef.current.applyOptions({ priceFormat: { type: 'price', precision: fxPrecision, minMove: 10 ** -fxPrecision } });
         }
         applyCandles(candles || [], { resetView: true });
+        initialDone = true;
         setLoading(false);
         setChartError('');
       } catch (error) {
-        if (cancelled) return;
+        if (!isCurrent() || ctrl.signal.aborted) return;
         setLoading(false);
         setChartError(error.message || 'Chart unavailable');
       }
     })();
 
     const timer = setInterval(async () => {
-      if (cancelled || loadingOlderRef.current || rangeLoadingRef.current) return;
+      // Poll only after initial load for this generation; single in-flight;
+      // sequence check so a slow older poll never overwrites newer [CHART-02].
+      if (!isCurrent() || !initialDone || pollInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return; // offscreen pause [CHART-27]
+      if (loadingOlderRef.current || rangeLoadingRef.current) return;
+      pollInFlightRef.current = true;
+      const seq = ++pollSeqRef.current;
       try {
-        const latest = await pollLatestCandles({ exchange, category, testnet, symbol, timeframe, limit: 300 });
-        if (cancelled || !latest.length || !candlesSeriesRef.current) return;
+        const latest = await pollLatestCandles({ exchange, category, testnet, symbol, timeframe, limit: 300, signal: ctrl.signal });
+        if (!isCurrent() || seq !== pollSeqRef.current || !latest.length || !candlesSeriesRef.current) return;
         const existing = candlesDataRef.current;
         const lastExisting = existing[existing.length - 1];
         const lastNew = latest[latest.length - 1];
-        if (lastExisting && lastNew && lastExisting.time === lastNew.time
-          && lastExisting.close === lastNew.close && lastExisting.high === lastNew.high
-          && lastExisting.low === lastNew.low && lastExisting.volume === lastNew.volume
-          && existing.length >= latest.length) return;
-        const merged = mergeCandleSets(existing, latest);
-        if (merged.length === existing.length && lastExisting && lastNew
-          && lastExisting.time === lastNew.time && lastExisting.close === lastNew.close
-          && lastExisting.high === lastNew.high && lastExisting.low === lastNew.low) return;
-        applyCandles(merged);
-      } catch { /* keep showing the last good candles */ }
+        if (sameLastCandle(lastExisting, lastNew) && existing.length >= latest.length) return;
+        applyCandles(mergeCandleSets(existing, latest));
+      } catch { /* keep showing the last good candles */ } finally {
+        pollInFlightRef.current = false;
+      }
     }, 6000);
 
-    return () => { cancelled = true; clearInterval(timer); };
-  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision, applyCandles]);
+    return () => { ctrl.abort(); clearInterval(timer); };
+  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision, applyCandles, historyCandles]);
 
   // Load one older page (1,000 bars) while preserving the visible window.
   // Hard cap: 20,000 candles per chart.
-  const loadOlderHistory = useCallback(async () => {
+  const loadOlderHistory = useCallback(async (signal = null, onProgress = null) => {
     const chart = chartRef.current;
     const current = candlesDataRef.current;
     if (loadingOlderRef.current || !hasMoreRef.current || current.length >= MAX_HISTORY || !chart) return 0;
     const wantCount = Math.min(OLDER_PAGE, MAX_HISTORY - current.length);
+    const gen = genGuardRef.current.current();
     loadingOlderRef.current = true;
     setOlderBusy(true);
     try {
       const oldest = current[0];
       const { candles: olderRaw, hasMore: morePage } = await fetchInitialCandles({
-        exchange, category, testnet, symbol, timeframe, count: wantCount, before: oldest.time,
+        exchange, category, testnet, symbol, timeframe, count: wantCount, before: oldest.time, signal, onProgress,
       });
+      if (!genGuardRef.current.isCurrent(gen)) return 0; // stale symbol/tf [CHART-01]
       const older = (olderRaw || []).filter((c) => c.time < oldest.time);
       if (!older.length) {
         hasMoreRef.current = false;
@@ -998,8 +1119,10 @@ export default function ScanrChart({
       hasMoreRef.current = !!morePage && merged.length < MAX_HISTORY && older.length >= 10;
       return added;
     } catch { return 0; } finally {
-      loadingOlderRef.current = false;
-      setOlderBusy(false);
+      if (genGuardRef.current.isCurrent(gen)) {
+        loadingOlderRef.current = false;
+        setOlderBusy(false);
+      }
     }
   }, [symbol, timeframe, exchange, category, testnet, applyCandles]);
   loadOlderRef.current = loadOlderHistory;
@@ -1008,40 +1131,36 @@ export default function ScanrChart({
   // (up to 20,000 candles) then frames the requested window.
   async function applyRange(key) {
     const chart = chartRef.current;
-    if (!chart || !candlesDataRef.current.length || rangeLoadingRef.current) return;
+    if (!chart || !candlesDataRef.current.length) return;
+    if (rangeLoadingRef.current) { rangeAbortRef.current?.abort(); return; } // click again cancels
+    const gen = genGuardRef.current.current();
+    const ctrl = new AbortController();
+    rangeAbortRef.current = ctrl;
     setActiveRange(key);
     rangeLoadingRef.current = true;
+    setRangeBusy(true);
     try {
-      if (key === 'ALL') {
-        let guard = 0;
-        while (hasMoreRef.current && candlesDataRef.current.length < MAX_HISTORY && guard < 26) {
-          // eslint-disable-next-line no-await-in-loop
-          const added = await loadOlderHistory();
-          guard += 1;
-          if (!added) break;
-        }
-        const n = candlesDataRef.current.length;
-        chart.timeScale().setVisibleLogicalRange({ from: 0, to: n + 2 });
-        return;
-      }
-      const def = CHART_RANGES.find((r) => r.key === key);
-      if (!def) return;
-      const sec = key === 'YTD'
-        ? Math.max(86400, (Date.now() - Date.UTC(new Date().getUTCFullYear(), 0, 1)) / 1000)
-        : def.seconds;
-      const bars = Math.ceil(sec / (timeframeMinutes * 60));
-      const target = Math.min(MAX_HISTORY, bars + 2);
+      let frame = rangeFrame(candlesDataRef.current, key);
       let guard = 0;
-      while (candlesDataRef.current.length < target && hasMoreRef.current && guard < 26) {
+      while (frame && (key === 'ALL' ? hasMoreRef.current : frame.needsOlder)
+        && candlesDataRef.current.length < MAX_HISTORY && guard < 26) {
+        if (ctrl.signal.aborted || !genGuardRef.current.isCurrent(gen)) return;
         // eslint-disable-next-line no-await-in-loop
-        const added = await loadOlderHistory();
+        const added = await loadOlderHistory(ctrl.signal, ({ loaded }) => {
+          setRangeLabel(`Loading history… ${candlesDataRef.current.length + loaded} bars (click range again to cancel)`);
+        });
         guard += 1;
         if (!added) break;
+        frame = rangeFrame(candlesDataRef.current, key);
       }
-      const n = candlesDataRef.current.length;
-      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - bars), to: n + 6 });
+      if (!genGuardRef.current.isCurrent(gen) || !frame) return;
+      chart.timeScale().setVisibleLogicalRange({ from: frame.from, to: frame.to });
+      setRangeLabel(frame.label ? `${key}: ${frame.label}` : '');
     } finally {
-      rangeLoadingRef.current = false;
+      if (genGuardRef.current.isCurrent(gen)) {
+        rangeLoadingRef.current = false;
+        setRangeBusy(false);
+      }
     }
   }
 
@@ -1061,7 +1180,7 @@ export default function ScanrChart({
     addLine(entry, '#2b7fff', 'ENTRY', LineStyle.Solid);
     addLine(levels.sl, '#ef5350', 'SL', LineStyle.Dashed);
     addLine(levels.tp, '#26a69a', 'TP', LineStyle.Dashed);
-  }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp]);
+  }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp, seriesVersion]);
 
   // ── Spot Grid overlays (buy/sell levels + TP/SL) on top of the Terminal chart ──
   const gridOverlayKey = useMemo(() => {
@@ -1120,7 +1239,7 @@ export default function ScanrChart({
         series.applyOptions({ autoscaleInfoProvider: undefined });
       }
     } catch { /* autoscale hint is best-effort */ }
-  }, [gridOverlayKey, candlesRev]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [gridOverlayKey, candlesRev, seriesVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Eyedropper: when armed, the next click on the Terminal chart reports the
   // clicked price (series.coordinateToPrice) back to the Spot Grid setup form.
@@ -1347,6 +1466,27 @@ export default function ScanrChart({
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
   }
 
+  // Keyboard-accessible level editing [CHART-22]: arrows nudge, Shift = 10x.
+  function nudgeLevel(type, event) {
+    const dir = event.key === 'ArrowUp' ? 1 : event.key === 'ArrowDown' ? -1 : 0;
+    if (!dir) return;
+    event.preventDefault();
+    const cur = levelsRef.current[type];
+    if (!(cur > 0)) return;
+    const step = Math.abs(cur) * 0.001 * (event.shiftKey ? 10 : 1) * dir;
+    const next = { ...levelsRef.current, [type]: cur + step };
+    setLevels(next);
+    if (onUpdateProtection) onUpdateProtection(next).catch(() => {});
+  }
+  function nudgeGrid(type, event) {
+    const dir = event.key === 'ArrowUp' ? 1 : event.key === 'ArrowDown' ? -1 : 0;
+    if (!dir || !onGridLevelChange || !gridOverlay) return;
+    event.preventDefault();
+    const cur = Number(gridOverlay[type]) || 0;
+    if (!(cur > 0)) return;
+    const tick = Number(gridOverlay.tickSize) || Math.abs(cur) * 0.001;
+    onGridLevelChange(type, cur + tick * (event.shiftKey ? 10 : 1) * dir);
+  }
   function toggleIndicator(id) {
     setActiveIndicators((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
   }
@@ -1437,17 +1577,50 @@ export default function ScanrChart({
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
     else el.requestFullscreen?.().catch(() => {});
   }
-  function downloadScreenshot() {
+  async function downloadScreenshot() {
     const chart = chartRef.current;
     if (!chart) return;
     try {
-      const canvas = chart.takeScreenshot();
-      canvas.toBlob((blob) => {
+      // Composite chart canvas + SVG drawings + legend/chips [CHART-15].
+      const base = chart.takeScreenshot();
+      const stage = stageRef.current;
+      const out = document.createElement('canvas');
+      out.width = base.width; out.height = base.height;
+      const ctx = out.getContext('2d');
+      ctx.drawImage(base, 0, 0);
+      const scaleX = stage?.clientWidth ? base.width / stage.clientWidth : 1;
+      const scaleY = stage?.clientHeight ? base.height / stage.clientHeight : 1;
+      const svg = svgRef.current;
+      if (svg && stage) {
+        const clone = svg.cloneNode(true);
+        clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        clone.setAttribute('width', String(stage.clientWidth));
+        clone.setAttribute('height', String(stage.clientHeight));
+        const svgUrl = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(clone)], { type: 'image/svg+xml;charset=utf-8' }));
+        try {
+          const img = new Image();
+          await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = svgUrl; });
+          ctx.drawImage(img, 0, 0, base.width, base.height);
+        } catch { /* drawings overlay best-effort */ } finally { URL.revokeObjectURL(svgUrl); }
+      }
+      // Legend + position chip as text (DOM chips are not in the canvas).
+      ctx.save();
+      ctx.scale(scaleX, scaleY);
+      ctx.fillStyle = 'rgba(12,12,13,0.82)';
+      ctx.fillRect(8, 8, 320, 44);
+      ctx.fillStyle = '#f4f4f5';
+      ctx.font = '600 13px Roboto, sans-serif';
+      ctx.fillText(`${displaySymbol} · ${timeframe} · ${venueLine}`, 14, 26);
+      ctx.font = '12px Roboto, sans-serif';
+      if (legendCandle) ctx.fillText(`O ${fmtLevel(legendCandle.open)}  H ${fmtLevel(legendCandle.high)}  L ${fmtLevel(legendCandle.low)}  C ${fmtLevel(legendCandle.close)}`, 14, 44);
+      if (position) ctx.fillText(`${isLong ? 'LONG' : 'SHORT'} entry ${fmtLevel(entry)}${levels.sl ? ` SL ${fmtLevel(levels.sl)}` : ''}${levels.tp ? ` TP ${fmtLevel(levels.tp)}` : ''}`, 14, 68);
+      ctx.restore();
+      out.toBlob((blob) => {
         if (!blob) return;
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${displaySymbol}_${timeframe}.png`;
+        a.download = `${sanitizeFilename(displaySymbol)}_${timeframe}.png`;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -1591,7 +1764,7 @@ export default function ScanrChart({
           <button type="button" className="sc-tb-symbol" title={`${displaySymbol} · ${venueLine}`} tabIndex={-1} aria-label={`Symbol ${displaySymbol}`}>
             {displaySymbol}
           </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Compare or Add Symbol" title="Compare or Add Symbol — use the Terminal market selector to switch symbol" disabled>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Compare or Add Symbol" title="Compare or Add Symbol — coming soon (use the Terminal market selector to switch symbol)" disabled>
             <AdcIcon name="compare" />
           </button>
           <span className="sc-top-div" aria-hidden="true" />
@@ -1603,7 +1776,7 @@ export default function ScanrChart({
                 data-tf={tf}
                 className={`sc-tf-btn${timeframe === tf ? ' active' : ''}`}
                 aria-pressed={timeframe === tf}
-                onClick={() => { setTimeframe(tf); setTfMenuOpen(false); }}
+                disabled={!!forcedTf} title={forcedTf ? `Timeframe locked to ${forcedTf}` : undefined} onClick={() => { pickTimeframe(tf); setTfMenuOpen(false); }}
               >
                 {tf}
               </button>
@@ -1614,7 +1787,8 @@ export default function ScanrChart({
               type="button"
               className={`sc-tb-caret sc-tf-more${tfMenuOpen ? ' active' : ''}`}
               aria-label={`Change Period (${timeframe})`}
-              title="Change Period"
+              title={forcedTf ? `Timeframe locked to ${forcedTf}` : 'Change Period'}
+              disabled={!!forcedTf}
               aria-haspopup="listbox"
               aria-expanded={tfMenuOpen}
               onClick={toggleTfMenu}
@@ -1639,7 +1813,7 @@ export default function ScanrChart({
                             aria-checked={active}
                             data-tf={label}
                             className={`sc-tf-pick${active ? ' active' : ''}`}
-                            onClick={() => { setTimeframe(label); setTfMenuOpen(false); }}
+                            disabled={!!forcedTf} title={forcedTf ? `Timeframe locked to ${forcedTf}` : undefined} onClick={() => { pickTimeframe(label); setTfMenuOpen(false); }}
                           >
                             {label}
                           </button>
@@ -1723,18 +1897,18 @@ export default function ScanrChart({
           <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Redo" title={canRedo ? 'Redo drawing (Ctrl+Shift+Z)' : 'Redo'} disabled={!canRedo} onClick={redo}>
             <AdcIcon name="redo" />
           </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Indicator templates" title="Indicator templates — not available in Scanr yet" disabled>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Indicator templates" title="Indicator templates — coming soon" disabled>
             <AdcIcon name="templates" />
           </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Pick replay start-time" title="Replay — not available in Scanr yet" disabled>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Pick replay start-time" title="Replay — coming soon" disabled>
             <AdcIcon name="replay" />
           </button>
         </div>
         <div className="sc-topbar-right">
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Chart layout" title="Chart layout — not available in Scanr yet" disabled>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Chart layout" title="Chart layout — coming soon" disabled>
             <AdcIcon name="chartLayout" />
           </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Layout menu" title="Chart layout menu — not available in Scanr yet" disabled>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Layout menu" title="Chart layout menu — coming soon" disabled>
             <AdcIcon name="layoutMenu" />
           </button>
           <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Full Screen" title={fullscreen ? 'Exit full screen' : 'Full Screen'} onClick={toggleFullscreen}>
@@ -1940,11 +2114,11 @@ export default function ScanrChart({
               <div className={`sc-tool-row${railOpen === 'magnet' ? ' is-open' : ''}`}>
                 <button
                   type="button"
-                  className={`sc-rail-btn${magnet ? ' active' : ''}`}
-                  aria-label="Magnet"
-                  title="Magnet — snap to OHLC prices"
-                  aria-pressed={magnet}
-                  onClick={() => setMagnet((v) => !v)}
+                  className={`sc-rail-btn${magnet !== 'off' ? ' active' : ''}`}
+                  aria-label={`Magnet: ${magnet}`}
+                  title={`Magnet (${magnet}) — weak: hovered candle OHLC, strong: nearest OHLC nearby`}
+                  aria-pressed={magnet !== 'off'}
+                  onClick={() => setMagnet((v) => (v === 'off' ? 'weak' : v === 'weak' ? 'strong' : 'off'))}
                 >
                   <AdcIcon name="magnet" />
                 </button>
@@ -1961,18 +2135,18 @@ export default function ScanrChart({
                 </button>
                 {railOpen === 'magnet' && (
                   <div className="sc-rail-menu sc-rail-menu-sm" role="menu" aria-label="Magnet tools" data-rail-menu="magnet" style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
-                    {['Weak Magnet', 'Strong Magnet'].map((label) => (
+                    {[['weak', 'Weak Magnet'], ['strong', 'Strong Magnet']].map(([mode, label]) => (
                       <button
                         key={label}
                         type="button"
                         role="menuitemradio"
-                        aria-checked={magnet}
-                        className={`sc-rail-item${magnet ? ' active' : ''}`}
-                        onClick={() => { setMagnet(true); setRailOpen(null); }}
+                        aria-checked={magnet === mode}
+                        className={`sc-rail-item${magnet === mode ? ' active' : ''}`}
+                        onClick={() => { setMagnet(mode); setRailOpen(null); }}
                       >
                         <AdcIcon name="magnet" className="sc-rail-item-ico" />
                         <span>{label}</span>
-                        {magnet && <ChartIcon name="check" size={14} />}
+                        {magnet === mode && <ChartIcon name="check" size={14} />}
                       </button>
                     ))}
                   </div>
@@ -1980,7 +2154,7 @@ export default function ScanrChart({
               </div>
 
               <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Stay in Drawing Mode: Off" title="Stay in Drawing Mode — not available in Scanr yet" disabled>
+                <button type="button" className="sc-rail-btn" aria-label="Stay in Drawing Mode: Off" title="Stay in Drawing Mode — coming soon" disabled>
                   <AdcIcon name="stayDrawing" />
                 </button>
               </div>
@@ -2067,17 +2241,17 @@ export default function ScanrChart({
               <div className="sc-rail-div" aria-hidden="true" />
 
               <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Hide favourites bar" title="Favourites bar — not available in Scanr yet" disabled>
+                <button type="button" className="sc-rail-btn" aria-label="Hide favourites bar" title="Favourites bar — coming soon" disabled>
                   <AdcIcon name="favBar" />
                 </button>
               </div>
               <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Flywheel (`)" title="Flywheel — not available in Scanr yet" disabled>
+                <button type="button" className="sc-rail-btn" aria-label="Flywheel (`)" title="Flywheel — coming soon" disabled>
                   <AdcIcon name="flywheel" />
                 </button>
               </div>
               <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Object tree" title="Object tree — not available in Scanr yet" disabled>
+                <button type="button" className="sc-rail-btn" aria-label="Object tree" title="Object tree — coming soon" disabled>
                   <AdcIcon name="objectTree" />
                 </button>
               </div>
@@ -2087,7 +2261,26 @@ export default function ScanrChart({
 
         {/* ── chart plot + bottom range bar ── */}
         <div className="sc-plot-wrap">
-          <div ref={stageRef} className={`sc-stage term-chart-stage${drawTool !== 'cursor' ? ' draw-mode' : ''}`} data-tool={drawTool} data-cursor={activeCursorMode}>
+          <div
+            ref={stageRef}
+            className={`sc-stage term-chart-stage${drawTool !== 'cursor' ? ' draw-mode' : ''}`}
+            data-tool={drawTool}
+            data-cursor={activeCursorMode}
+            tabIndex={0}
+            role="application"
+            aria-label="Price chart. Arrow keys pan, plus and minus zoom."
+            title="Chart: ←/→ pan, +/− zoom"
+            onKeyDown={(event) => {
+              const ts = chartRef.current?.timeScale();
+              const r = ts?.getVisibleLogicalRange();
+              if (!ts || !r) return;
+              const span = r.to - r.from;
+              if (event.key === 'ArrowLeft') { event.preventDefault(); ts.setVisibleLogicalRange({ from: r.from - span * 0.1, to: r.to - span * 0.1 }); }
+              else if (event.key === 'ArrowRight') { event.preventDefault(); ts.setVisibleLogicalRange({ from: r.from + span * 0.1, to: r.to + span * 0.1 }); }
+              else if (event.key === '+' || event.key === '=') { event.preventDefault(); zoomBy(0.8); }
+              else if (event.key === '-') { event.preventDefault(); zoomBy(1.25); }
+            }}
+          >
             <div ref={containerRef} className="sc-canvas term-chart-canvas" />
             <svg ref={svgRef} className="sc-draw-svg" aria-hidden="true" />
             {textEditor && (
@@ -2118,6 +2311,8 @@ export default function ScanrChart({
                     <span className="sc-legend-tf">{timeframe}</span>
                     <span className="sc-legend-dot">•</span>
                     <span className="sc-legend-venue">{venueLine}</span>
+                    {chartType === 'heikin_ashi' && <span className="sc-legend-venue">Heikin Ashi (synthetic) · real last {fmtLevel(candlesDataRef.current[candlesDataRef.current.length - 1]?.close)}</span>}
+                    {legendCandle && <span className="sc-legend-venue">{new Date(legendCandle.time * 1000).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', ...(tzMode === 'utc' ? { timeZone: 'UTC' } : {}) })}{hoverCandle ? '' : ' · forming candle included'}</span>}
                   </div>
                   {legendCandle && (
                     <div className={`sc-legend-ohlc ${legendUp ? 'is-up' : 'is-down'}`}>
@@ -2278,9 +2473,12 @@ export default function ScanrChart({
                 className={`term-grid-handle ${type}`}
                 data-grid-handle={type}
                 role="slider"
-                aria-label={`Drag ${label.toLowerCase()}`}
+                tabIndex={0}
+                aria-label={`${label.toLowerCase()} level (arrow keys to adjust)`}
                 aria-valuenow={Math.round((Number(gridOverlay[type]) || 0) * 1e8) / 1e8}
-                title={`Drag to move ${label.toLowerCase()}`}
+                aria-valuetext={fmtLevel(Number(gridOverlay[type]) || 0)}
+                title={`Drag or use arrow keys to move ${label.toLowerCase()}`}
+                onKeyDown={(event) => nudgeGrid(type, event)}
                 onPointerDown={(event) => beginGridDrag(type, event)}
                 onPointerMove={moveGridDrag}
                 onPointerUp={endGridDrag}
@@ -2294,7 +2492,13 @@ export default function ScanrChart({
               <div
                 ref={slRowRef}
                 className="term-level-row sl"
-                title="Drag to move stop loss"
+                role="slider"
+                tabIndex={0}
+                aria-label="stop loss level (arrow keys to adjust)"
+                aria-valuenow={levels.sl}
+                aria-valuetext={fmtLevel(levels.sl)}
+                title="Drag or use arrow keys to move stop loss"
+                onKeyDown={(event) => nudgeLevel('sl', event)}
                 onPointerDown={(event) => beginDrag('sl', event)}
                 onPointerMove={moveDrag}
                 onPointerUp={endDrag}
@@ -2308,7 +2512,13 @@ export default function ScanrChart({
               <div
                 ref={tpRowRef}
                 className="term-level-row tp"
-                title="Drag to move take profit"
+                role="slider"
+                tabIndex={0}
+                aria-label="take profit level (arrow keys to adjust)"
+                aria-valuenow={levels.tp}
+                aria-valuetext={fmtLevel(levels.tp)}
+                title="Drag or use arrow keys to move take profit"
+                onKeyDown={(event) => nudgeLevel('tp', event)}
                 onPointerDown={(event) => beginDrag('tp', event)}
                 onPointerMove={moveDrag}
                 onPointerUp={endDrag}
@@ -2337,6 +2547,18 @@ export default function ScanrChart({
               </div>
             )}
 
+            {prefsError && (
+              <div className="sc-error term-chart-error" role="alert">
+                Chart preferences could not be loaded — changes are not being saved.
+                <button type="button" onClick={() => window.location.reload()}>Retry</button>
+              </div>
+            )}
+            {syncState === 'error' && (
+              <div className="sc-error term-chart-error" role="alert">
+                Drawings could not be loaded/saved — edits are kept locally, not overwritten.
+                <button type="button" onClick={() => retryDrawingsLoad?.()}>Retry</button>
+              </div>
+            )}
             {loading && <div className="sc-loading"><i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Loading {displaySymbol} {timeframe}…</div>}
             {chartError && !loading && <div className="sc-error term-chart-error"><i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {chartError}</div>}
           </div>
@@ -2350,13 +2572,14 @@ export default function ScanrChart({
                   type="button"
                   data-range={r.key}
                   className={activeRange === r.key ? 'active' : ''}
-                  disabled={rangeLoadingRef.current && activeRange === r.key}
+                  aria-pressed={activeRange === r.key}
                   onClick={() => applyRange(r.key)}
-                  title={r.key === 'ALL' ? 'Show all loaded history (loads older candles up to 20,000)' : `Show the last ${r.label}`}
+                  title={rangeBusy && activeRange === r.key ? 'Loading… click again to cancel' : r.key === 'ALL' ? 'Show all loaded history (loads older candles up to 20,000)' : `Show the last ${r.label}`}
                 >
                   <span>{r.label}</span>
                 </button>
               ))}
+              {rangeLabel && <span className="sc-range-label" role="status">{rangeLabel}</span>}
             </div>
 
             <div className="sc-bb-wrap sc-goto-wrap" ref={gotoRef}>
@@ -2422,7 +2645,7 @@ export default function ScanrChart({
                 onClick={() => setTzMode((m) => (m === 'utc' ? 'local' : 'utc'))}
               >
                 <span className="sc-tz-inner">
-                  <span className="sc-tz-clock">{clock}</span>
+                  <ClockLabel tzMode={tzMode} />
                   {tzMode === 'utc' ? 'UTC' : 'Local'}
                 </span>
               </button>
