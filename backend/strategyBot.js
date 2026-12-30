@@ -1396,6 +1396,23 @@ function lastClosedCandleTime(ind) {
     return Number.isFinite(time) && time > 0 ? time : null;
 }
 
+// BOT-29: number of CLOSED bars on the strategy timeframe since a position was
+// opened. A bar counts once it closes after the entry moment (a mid-bar entry
+// counts the bar it entered in when that bar closes). Pure candle timestamps —
+// never wall-clock time from the entry second.
+function countClosedBarsSince(closedCandles, openedAtMs, tfMs) {
+    const opened = Number(openedAtMs);
+    const step = Number(tfMs);
+    if (!Array.isArray(closedCandles) || !(opened > 0) || !(step > 0)) return 0;
+    let count = 0;
+    for (const candle of closedCandles) {
+        const t = Number(candle?.time);
+        if (!Number.isFinite(t)) continue;
+        if (t + step > opened) count += 1;
+    }
+    return count;
+}
+
 // True when this strategy already signalled/traded this symbol on this exact
 // closed candle (BOT-08/09). Any status counts: a closed trade from the same
 // candle still blocks a second entry until a new candle closes.
@@ -1935,22 +1952,55 @@ async function placeOandaOrder(userId, symbol, side, price, atr, actions, store,
         && sizing.marginRequired > account.marginAvailable + 0.01) {
         throw new Error(`Insufficient OANDA margin: needs ${sizing.marginRequired.toFixed(2)} ${currency}, ${account.marginAvailable.toFixed(2)} ${currency} available.`);
     }
-    const protection = forexMath.resolveForexProtection({
-        side, price, atr, entryBlock, units: sizing.units, quoteToAccountRate: quoteRate,
-    });
+    // BOT-32: send the market order WITHOUT attached protection first, then
+    // anchor SL/TP distances to the price the order actually filled at.
+    // stopLossOnFill/takeProfitOnFill computed from the stale signal price put
+    // the stop/target the wrong distance away whenever the market had moved.
     const result = await oanda.placeOrder(store, {
-        symbol, side, type: 'MARKET', units: sizing.units, price: null,
-        sl: protection.sl, tp: protection.tp, instrument: inst,
+        symbol, side, type: 'MARKET', units: sizing.units, price: null, instrument: inst,
     });
     if (!result.filled) throw new Error('OANDA did not fill the market order.');
+    const fillPrice = Number(result.price) || 0;
+    const tradeId = result.tradeId ? String(result.tradeId) : '';
+    const closeUnprotected = async (why) => {
+        // Fail closed: never leave a live position without its stop/target.
+        try {
+            if (tradeId) await oanda.closeTrade(store, tradeId, 'ALL');
+            else await oanda.closePosition(store, symbol, { side });
+        } catch (_) { /* the original reason is reported below */ }
+        throw new Error(`${why}; the position was closed immediately.`);
+    };
+    if (!(fillPrice > 0)) await closeUnprotected('OANDA did not return a fill price to anchor protection on');
+
+    const protection = forexMath.resolveForexProtection({
+        side, price: fillPrice, atr, entryBlock, units: sizing.units, quoteToAccountRate: quoteRate,
+    });
+    const isBuy = String(side).toLowerCase() === 'buy';
+    if (protection.sl != null && (isBuy ? !(protection.sl < fillPrice) : !(protection.sl > fillPrice))) {
+        await closeUnprotected('OANDA stop-loss resolved on the wrong side of the fill price');
+    }
+    if (protection.tp != null && (isBuy ? !(protection.tp > fillPrice) : !(protection.tp < fillPrice))) {
+        await closeUnprotected('OANDA take-profit resolved on the wrong side of the fill price');
+    }
+    try {
+        if (tradeId) {
+            await oanda.setTradeProtection(store, tradeId, { sl: protection.sl, tp: protection.tp, symbol, instrument: inst });
+        } else {
+            // Fill response had no trade id: fall back to side-scoped trade protection.
+            await oanda.setProtection(store, symbol, { sl: protection.sl, tp: protection.tp, side });
+        }
+    } catch (error) {
+        await closeUnprotected(`OANDA protection order failed (${error.message})`);
+    }
+
     return {
         orderId: result.orderId || '',
-        tradeId: result.tradeId || '',
+        tradeId,
         sl: protection.sl,
         tp: protection.tp,
         qty: sizing.units,
         units: sizing.units,
-        entryPrice: result.price || price,
+        entryPrice: fillPrice,
         leverage: 0,
         assetClass: 'forex',
         accountCurrency: currency,
@@ -3225,13 +3275,16 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                     ind.tradeDir = openPos.side === 'SHORT' ? 'bearish' : 'bullish';
                     let exitReason = null;
 
-                    // 0) Optional time-based exit: close after N closed bars.
+                    // 0) Optional time-based exit: close after N closed bars on the
+                    // strategy timeframe (BOT-29 — counted from closed candles, not
+                    // wall-clock time since entry, so a mid-bar entry waits for whole
+                    // bars and a scan delay can never trigger it early).
                     const timeExitBars = Math.max(0, Math.round(Number(openPos.conditionsMet?.timeExitBars) || 0));
                     if (timeExitBars > 0) {
-                        const tfKey = String(strategy.timeframe || '5m');
+                        const tfKey = String(strategy.timeframe || '5m').toLowerCase();
                         const tfMs = { '1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '2h': 7200000, '4h': 14400000, '1d': 86400000 }[tfKey] || 300000;
-                        const openedMs = new Date(openPos.openedAt || openPos.createdAt).getTime();
-                        const barsHeld = Number.isFinite(openedMs) ? Math.floor((Date.now() - openedMs) / tfMs) : 0;
+                        const openedMs = new Date(openPos.openedAt || openPos.createdAt || 0).getTime();
+                        const barsHeld = countClosedBarsSince(ind.candles5m, openedMs, tfMs);
                         if (barsHeld >= timeExitBars) exitReason = `time-exit (${timeExitBars} bars)`;
                     }
 
@@ -3965,6 +4018,7 @@ module.exports = {
         getBinancePositions, closeBinancePosition, placeBinanceOrder,
         getActualCloseResult, resolveCloseType,
         pickActiveStrategyPerUser, resumeActiveBots,
+        placeOandaOrder, placeOrder, countClosedBarsSince,
     },
 };
 

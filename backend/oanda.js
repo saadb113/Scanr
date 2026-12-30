@@ -733,6 +733,32 @@ async function setProtection(store, symbol, { sl, tp, side = '' } = {}) {
     return { ok: true, results };
 }
 
+// BOT-32: trade-scoped SL/TP on ONE OANDA trade (PUT /trades/{id}/orders).
+// Unlike setProtection (symbol/side sweep) this can only touch the trade the
+// caller just opened, and it reports OANDA's reject transactions explicitly.
+async function setTradeProtection(store, tradeId, { sl = null, tp = null, symbol = '', instrument = null } = {}) {
+    const id = String(tradeId || '');
+    if (!id) throw new Error('OANDA trade id is required to set protection.');
+    const inst = instrument || (symbol ? await require('./instruments').getInstrument(symbol) : null);
+    const body = {};
+    if (sl != null) {
+        if (!(Number(sl) > 0)) throw new Error('Stop-loss price must be positive.');
+        body.stopLoss = { price: inst ? formatPrice(sl, inst) : String(sl), timeInForce: 'GTC' };
+    }
+    if (tp != null) {
+        if (!(Number(tp) > 0)) throw new Error('Take-profit price must be positive.');
+        body.takeProfit = { price: inst ? formatPrice(tp, inst) : String(tp), timeInForce: 'GTC' };
+    }
+    if (!Object.keys(body).length) return { ok: true, tradeId: id };
+    const data = await request(store, 'PUT', accountPath(store, `/trades/${encodeURIComponent(id)}/orders`), { body });
+    const rejected = data?.stopLossOrderRejectTransaction || data?.takeProfitOrderRejectTransaction
+        || data?.takeProfitOrderCancelRejectTransaction || data?.stopLossOrderCancelRejectTransaction;
+    if (rejected) {
+        throw oandaError({ errorMessage: rejected.reason || 'OANDA rejected the SL/TP for the trade.' }, 400);
+    }
+    return { ok: true, tradeId: id };
+}
+
 async function getTrade(store, tradeId) {
     const data = await request(store, 'GET', accountPath(store, `/trades/${encodeURIComponent(tradeId)}`));
     const t = data.trade;
@@ -925,6 +951,7 @@ module.exports = {
     closeTrade,
     closePosition,
     setProtection,
+    setTradeProtection,
     getTrade,
     getTrades,
     getTransactionsRange,
