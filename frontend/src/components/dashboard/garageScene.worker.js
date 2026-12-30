@@ -1,4 +1,4 @@
-﻿// OffscreenCanvas worker for the dashboard 3D garage. Running three.js here
+// OffscreenCanvas worker for the dashboard 3D garage. Running three.js here
 // keeps the GLB download/parse and shader compile off the page's main thread,
 // so scrolling/clicking stays smooth while the car loads.
 //

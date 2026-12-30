@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import { bybitRequest } from '../../utils/bybit';
 import CoinIcon from '../CoinIcon';
