@@ -12,11 +12,15 @@
 import { fetchBinanceKlines, fetchBinanceSpotKlines, fetchBybitKlines } from './bybit';
 
 export const REASON_LABEL = {
-    SL: 'SL hit',
-    TP: 'TP hit',
+    SL: 'Stop loss',
+    TP: 'Take profit',
+    sl_hit: 'Stop loss',
+    tp_hit: 'Take profit',
     manual: 'Manual close',
     liquidation: 'Liquidated',
     canceled: 'Canceled',
+    grid: 'Grid cycle',
+    unknown: 'Close reason unknown',
     other: 'Other',
 };
 
@@ -33,7 +37,9 @@ export function activeTerminalTimeframe() {
 export function venueLabel(exchange, venue) {
     if (exchange === 'binance') return venue === 'demo' ? 'Binance Demo' : 'Binance';
     if (exchange === 'bybit') return venue === 'demo' ? 'Bybit Demo' : 'Bybit';
-    return '';
+    if (exchange === 'oanda') return venue === 'demo' ? 'OANDA Demo' : venue === 'practice' ? 'OANDA Practice' : 'OANDA';
+    if (exchange === 'demo') return 'Demo';
+    return exchange ? String(exchange) : '';
 }
 
 // What is on the screen in the terminal right now, as a PNG data URL. Only the
@@ -423,7 +429,8 @@ export function renderChartSnapshotPng(chart) {
         const lastT = candles[n - 1].time;
         const indexNear = (value) => {
             const t = new Date(value).getTime() / 1000;
-            if (!Number.isFinite(t) || t < firstT || t > lastT + 60) return -1;
+            const tfSec = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }[tf] || 300;
+            if (!Number.isFinite(t) || t < firstT || t > lastT + tfSec) return -1;
             let best = 0;
             let bestD = Infinity;
             for (let i = 0; i < n; i += 1) {
