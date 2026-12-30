@@ -57,6 +57,7 @@ export default function AdminAffiliates() {
   const [reverseReason, setReverseReason] = useState('');
   const [reverseBusy, setReverseBusy] = useState(false);
   const [oneTimeToken, setOneTimeToken] = useState('');
+  const [detailPage, setDetailPage] = useState(1);
   const [payForm, setPayForm] = useState({ email: '', grossAmount: '', currency: 'USD', paymentId: '', plan: 'lifetime' });
   const [refundForm, setRefundForm] = useState({ paymentId: '', reason: '' });
 
@@ -83,18 +84,18 @@ export default function AdminAffiliates() {
   }, []);
   useEffect(() => { load(); }, [load]);
 
-  const refreshDetail = useCallback(async (id) => {
+  const refreshDetail = useCallback(async (id, page = 1) => {
     if (!id) return null;
     try {
-      const d = await api.get(`/api/admin/affiliates/${id}`);
+      const d = await api.get(`/api/admin/affiliates/${id}?page=${page}&pageSize=50`);
       setDetail(d);
       return d;
     } catch (e) { setNotice({ kind: 'err', text: e.message || 'Could not refresh affiliate.' }); return null; }
   }, []);
 
   async function openDetail(id) {
-    setDetailLoading(true); setDetail(null); setSel(new Set()); setNotice(null);
-    await refreshDetail(id);
+    setDetailLoading(true); setDetail(null); setSel(new Set()); setNotice(null); setDetailPage(1);
+    await refreshDetail(id, 1);
     setDetailLoading(false);
   }
   function closeDetail() { setDetail(null); setSel(new Set()); setPayoutOpen(false); setReverseFor(null); load(); }
@@ -387,6 +388,13 @@ export default function AdminAffiliates() {
           )}
         </div>
 
+        {(detail.pagination?.commissions?.hasMore || detailPage > 1) && (
+          <div className="adm-acts" style={{ marginBottom: 10 }}>
+            <button type="button" className="adm-act-btn info" disabled={detailPage <= 1} onClick={() => { const pg = detailPage - 1; setDetailPage(pg); refreshDetail(a.id, pg); }}>Previous page</button>
+            <span>Page {detailPage} of {Math.max(1, Math.ceil((detail.pagination?.commissions?.total || 0) / 50))}</span>
+            <button type="button" className="adm-act-btn info" disabled={!detail.pagination?.commissions?.hasMore} onClick={() => { const pg = detailPage + 1; setDetailPage(pg); refreshDetail(a.id, pg); }}>Next page</button>
+          </div>
+        )}
         <div className="adm-card">
           <div className="adm-card-title">Record payment / refund / maintenance</div>
           <p className="ada-hint">Billing webhook is the normal path; these controls use the same validated hooks. Payment ID is required and idempotent.</p>
