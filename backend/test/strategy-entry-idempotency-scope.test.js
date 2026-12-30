@@ -559,6 +559,31 @@ test('BOT-03: Binance close is the recorded quantity (not the whole symbol) and 
     }
 });
 
+test('BOT-31: balance-fetch failure places no Binance order and fails with a clear reason; pct sizing without balance is 0', async () => {
+    const originalSigned = binance.signedRequest;
+    const calls = [];
+    binance.signedRequest = async ({ method, path, params }) => {
+        calls.push({ method, path, params });
+        if (path === '/fapi/v2/account') return { ok: false, status: 503, data: { msg: 'account endpoint unavailable' } };
+        throw new Error(`Unexpected Binance call ${method} ${path}`);
+    };
+    try {
+        await assert.rejects(
+            () => __test.placeBinanceOrder('u1', 'BTCUSDT', 'Buy', 100, 1, [ENTER_BLOCK], binanceStore('nobal')),
+            /Could not read the Binance account balance to size the order — no order was placed \(account endpoint unavailable\)/,
+        );
+        assert.equal(calls.some((c) => c.path === '/fapi/v1/order'), false, 'no order request is sent when the balance cannot be read');
+    } finally {
+        binance.signedRequest = originalSigned;
+    }
+    // Legacy percentage sizing without a balance returns 0 (never the old 0.01 default).
+    assert.equal(__test.calculateQuantity({ params: { type: 'pct_capital', value: 10 } }, 50, null), 0);
+    assert.equal(__test.calculateQuantity({ params: { type: 'fixed_usdt', value: 100 } }, 50, null), 2, 'fixed-USDT sizing needs no balance');
+    assert.equal(__test.calculateEntryQuantity({ type: 'ENTER_POSITION', params: { sizeType: 'pct_capital', sizeValue: 10 } }, 50, null, 0), 0, 'percent-of-capital entry sizing without balance is 0');
+    assert.equal(__test.calculateEntryQuantity(null, 50, null, 0), 0.01, 'legacy strategies with no entry block keep the documented 0.01 default');
+    assert.equal(__test.calculateEntryQuantity({ type: 'ENTER_POSITION', params: { sizeType: 'risk_pct', sizeValue: 1, stopMode: 'percent', slPct: 1 } }, 50, null, 0), 0, 'risk sizing without balance is 0');
+});
+
 test('DASH-07: a partial Binance close is reported and leaves the recorded protection in place', async () => {
     const originalSigned = binance.signedRequest;
     const calls = [];

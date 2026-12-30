@@ -600,7 +600,7 @@ test('exit actions, position sizing and trading hours are correct', () => {
     // Position sizing
     assert.equal(calculateQuantity({ params: { type: 'fixed_usdt', value: 100 } }, 50), 2);
     assert.equal(calculateQuantity({ params: { type: 'pct_capital', value: 10 } }, 50, 1000), 2);
-    assert.equal(calculateQuantity({ params: { type: 'pct_capital', value: 10 } }, 50), 0.01, 'missing balance fallback');
+    assert.equal(calculateQuantity({ params: { type: 'pct_capital', value: 10 } }, 50), 0, 'BOT-31: missing balance never invents a size');
     assert.equal(calculateQuantity(null, 50), 0.01, 'default size');
 
     // Trading-hour windows, including overnight

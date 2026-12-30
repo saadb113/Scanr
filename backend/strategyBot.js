@@ -1933,7 +1933,9 @@ function calculateQuantity(sizeBlock, price, balance = null) {
     } else if (balance != null) {
         qty = (balance * value / 100) / price;
     } else {
-        return 0.01;
+        // BOT-31: percentage-of-capital sizing without a known balance must never
+        // invent a default quantity — return 0 so the caller refuses the order.
+        return 0;
     }
     return Number.isFinite(qty) && qty > 0 ? parseFloat(qty.toFixed(6)) : 0;
 }
@@ -1971,7 +1973,8 @@ function calculateEntryQuantity(entryBlock, price, balance = null, atr = 0) {
     } else if (balance != null) {
         margin = balance * value / 100;
     } else {
-        return 0.01;
+        // BOT-31: percentage sizing needs a known balance — never invent a size.
+        return 0;
     }
     if (balance != null && balance > 0) margin = Math.min(margin, balance);
     const qty = (margin * leverage) / price;
@@ -2134,11 +2137,17 @@ async function placeBinanceOrder(userId, symbol, side, price, atr, actions, stor
         ? String(opts.clientOrderId).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 36)
         : '';
 
+    // BOT-31: the balance is required to size the order safely. If it cannot be
+    // read, fail closed with a clear reason instead of guessing a quantity.
     let balance = 0;
+    let balanceError = '';
     try {
         const account = await binanceSigned(store, 'GET', '/fapi/v2/account');
         balance = Number(account.availableBalance) || Number(account.totalWalletBalance) || 0;
-    } catch (_) { /* fall through with the default size */ }
+    } catch (error) { balanceError = error.message; }
+    if (balanceError) {
+        throw new Error(`Could not read the Binance account balance to size the order — no order was placed (${balanceError}).`);
+    }
 
     let qty = calculateEntryQuantity(sizeSource, price, balance, atr);
     qty = Number(binanceApi.roundDownToStep(qty, filters.stepSize));
@@ -2441,14 +2450,19 @@ async function placeOrder(userId, symbol, side, price, atr, actions, store, sign
     // Fetch the available balance once — needed for % sizing and to keep a
     // fixed margin from exceeding the account.
     let balance = null;
+    let balanceError = '';
     try {
         const balRes = await bybitRequest(
             store.apiKey, store.apiSecret, store.env,
             'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }
         );
         balance = +balRes?.result?.list?.[0]?.totalAvailableBalance;
-        if (!Number.isFinite(balance)) balance = null;
-    } catch (_) { /* fall back to the default size */ }
+        if (!Number.isFinite(balance)) { balance = null; balanceError = 'balance missing in the exchange response'; }
+    } catch (error) { balanceError = error.message; }
+    // BOT-31: no balance → no order (never fall back to a guessed default size).
+    if (balanceError || balance == null) {
+        throw new Error(`Could not read the Bybit account balance to size the order — no order was placed (${balanceError || 'empty balance response'}).`);
+    }
 
     const qty = calculateEntryQuantity(sizeSource, price, balance, atr);
     if (!Number.isFinite(qty) || qty <= 0) {
