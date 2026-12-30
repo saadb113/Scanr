@@ -27,7 +27,7 @@
 // (completed buy→sell cycles), BotLog.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const { GridBot, GridLevel, GridFill, BotLog } = require('./models');
+const { GridBot, GridLevel, GridFill, BotLog, DcaBot } = require('./models');
 const brokerLib = require('./botBroker');
 
 let _io = null;
@@ -269,14 +269,23 @@ async function maybeRecordPnl(bot, levels, price, nowMs, force = false) {
 }
 
 // Refuse a second active grid on the same market + account for the same user.
+// DCA-03: covers every grid (spot + classic, including an error-state bot whose live
+// orders may remain) and active DCA bots on that account+symbol.
 async function assertNoConflict(userId, symbol, exchangeAccount, excludeId = null) {
+    const account = String(exchangeAccount || 'binance:mainnet');
+    const sym = String(symbol || '').toUpperCase();
     const query = {
-        userId: String(userId), spotGrid: true, symbol: String(symbol || '').toUpperCase(),
-        exchangeAccount: String(exchangeAccount || 'binance:mainnet'), status: { $in: ['running', 'paused'] },
+        userId: String(userId), symbol: sym,
+        exchangeAccount: account, status: { $in: ['running', 'paused', 'error'] },
     };
     if (excludeId) query._id = { $ne: excludeId };
     const clash = await GridBot.findOne(query).select('_id name').lean();
-    if (clash) throw new Error(`You already have an active grid bot for ${String(symbol || '').toUpperCase()} on this account. Stop or delete "${clash.name || 'your grid bot'}" before starting another.`);
+    if (clash) throw new Error(`You already have an active grid bot for ${sym} on this account. Stop or delete "${clash.name || 'your grid bot'}" before starting another.`);
+    const dcaClash = await DcaBot.findOne({
+        userId: String(userId), symbol: sym, exchangeAccount: account,
+        status: { $in: ['running', 'paused'] },
+    }).select('_id name').lean();
+    if (dcaClash) throw new Error(`You already have an active DCA bot for ${sym} on this account. Stop or delete "${dcaClash.name || 'your DCA bot'}" before starting a grid bot.`);
 }
 
 // ── order placement ──────────────────────────────────────────────────────────

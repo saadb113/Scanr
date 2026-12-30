@@ -11,7 +11,7 @@
 // exchange order status polling (default every 5 s) — no condition scanning.
 
 const mongoose = require('mongoose');
-const { DcaBot, DcaDeal, BotLog, CustomIndicator } = require('./models');
+const { DcaBot, DcaDeal, BotLog, CustomIndicator, GridBot } = require('./models');
 const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
 const strategyBot = require('./strategyBot');
@@ -176,6 +176,15 @@ async function assertNoConflict(userId, symbol, venue, exchangeAccount, excludeI
     if (excludeId) query._id = { $ne: excludeId };
     const clash = await DcaBot.findOne(query).select('_id name').lean();
     if (clash) throw new Error(`You already have an active DCA bot for ${String(symbol || '').toUpperCase()} on this account. Stop or delete "${clash.name || 'your DCA bot'}" before starting another.`);
+    // DCA-03: a DCA deal and a grid ladder on the same account+symbol would share the
+    // net exchange position, so one engine's exits could consume the other's quantity.
+    // Refuse the overlap instead of letting them interfere.
+    const gridClash = await GridBot.findOne({
+        userId: String(userId), symbol: String(symbol || '').toUpperCase(),
+        exchangeAccount: String(exchangeAccount || (v === 'oanda' ? 'oanda:live' : 'binance:mainnet')),
+        status: { $in: ['running', 'paused', 'error'] },
+    }).select('_id name').lean();
+    if (gridClash) throw new Error(`You already have an active grid bot for ${String(symbol || '').toUpperCase()} on this account. Stop or delete "${gridClash.name || 'your grid bot'}" before starting a DCA bot.`);
 }
 
 async function resolveBroker(bot) {

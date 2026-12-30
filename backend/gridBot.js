@@ -10,7 +10,7 @@
 // records each completed buy→sell / sell→buy cycle in GridFill for profit and
 // journal tracking, and can trail the whole range when price breaks out.
 
-const { GridBot, GridLevel, GridFill, BotLog } = require('./models');
+const { GridBot, GridLevel, GridFill, BotLog, DcaBot } = require('./models');
 const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
 
@@ -122,6 +122,24 @@ async function addLog(bot, levelType, message) {
 async function resolveBroker(bot) {
     if (brokerOverride) return brokerOverride(bot);
     return brokerLib.getBroker(bot.userId, bot.venue, bot.exchangeAccount);
+}
+
+// DCA-03: one active bot per user+market+account across grid and DCA engines.
+async function assertNoConflict(userId, symbol, exchangeAccount, excludeId = null) {
+    const account = String(exchangeAccount || 'binance:mainnet');
+    const sym = String(symbol || '').toUpperCase();
+    const query = {
+        userId: String(userId), symbol: sym, exchangeAccount: account,
+        status: { $in: ['running', 'paused', 'error'] },
+    };
+    if (excludeId) query._id = { $ne: excludeId };
+    const clash = await GridBot.findOne(query).select('_id name').lean();
+    if (clash) throw new Error(`You already have an active grid bot for ${sym} on this account. Stop or delete "${clash.name || 'your grid bot'}" before starting another.`);
+    const dcaClash = await DcaBot.findOne({
+        userId: String(userId), symbol: sym, exchangeAccount: account,
+        status: { $in: ['running', 'paused'] },
+    }).select('_id name').lean();
+    if (dcaClash) throw new Error(`You already have an active DCA bot for ${sym} on this account. Stop or delete "${dcaClash.name || 'your DCA bot'}" before starting a grid bot.`);
 }
 
 const roundPrice = (price, filters) => Number(binanceApi.roundToTick(price, filters.tickSize || 0.0001));
@@ -635,6 +653,9 @@ async function startBotUnlocked(userId, botId) {
     // Only a stopped bot can be started. A running/paused bot already owns a live
     // ladder; re-starting would orphan it and wipe its accounting [GRID-01].
     if (bot.status !== 'stopped') throw new Error('This grid bot is already active. Stop it before starting a new run.');
+    // DCA-03: refuse to start a classic grid on a market+account already owned by another
+    // grid or by an active DCA bot (shared net position would cross-consume exits).
+    await assertNoConflict(userId, bot.symbol, bot.exchangeAccount || (bot.venue === 'oanda' ? 'oanda:live' : 'binance:mainnet'), bot._id);
     const broker = await resolveBroker(bot);
     const filters = await broker.getFilters(bot.symbol);
     const price = await broker.getPrice(bot.symbol);
@@ -816,7 +837,7 @@ async function resumeActiveBots() {
 
 module.exports = {
     setIO, setBrokerFactory, startEngine, stopEngine, resumeActiveBots,
-    startBot, pauseBot, resumeBot, stopBot, closeAllNow, deleteBot, pollBot, pollAll, addLog,
+    startBot, pauseBot, resumeBot, stopBot, closeAllNow, deleteBot, pollBot, pollAll, addLog, assertNoConflict,
     computeGridLevels, qtyForLevel, previewGrid,
     __test: {
         computeGridLevels, qtyForLevel, previewGrid, initGrid, rebuildLadder, maybeTrail, handleLevelFill,

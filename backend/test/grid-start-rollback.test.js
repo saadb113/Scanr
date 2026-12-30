@@ -5,7 +5,7 @@
 // the live order IDs. Fakes only — no network, no DB.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { GridBot, GridLevel, GridFill, BotLog } = require('../models');
+const { GridBot, GridLevel, GridFill, BotLog, DcaBot } = require('../models');
 const spotGrid = require('../spotGrid');
 const gridBot = require('../gridBot');
 
@@ -26,9 +26,10 @@ function installFakes(bot) {
         gbUpdateOne: GridBot.updateOne, gbDeleteOne: GridBot.deleteOne,
         glFind: GridLevel.find, glUpdateOne: GridLevel.updateOne, glInsertMany: GridLevel.insertMany, glDeleteMany: GridLevel.deleteMany,
         gfFind: GridFill.find, gfFindOne: GridFill.findOne, gfCreate: GridFill.create, gfDeleteMany: GridFill.deleteMany,
-        logCreate: BotLog.create,
+        logCreate: BotLog.create, dcaFindOne: DcaBot.findOne,
     };
     const state = { bot: clone(bot), levels: [], seq: 0, logs: [], deletedLevels: 0 };
+    DcaBot.findOne = () => query(null); // no competing DCA bot in these rollback tests
     GridBot.findOne = (f) => query(matches(state.bot, f) ? clone(state.bot) : null);
     GridBot.findById = () => query(clone(state.bot));
     GridBot.findOneAndUpdate = (f, u) => {
@@ -55,7 +56,7 @@ function installFakes(bot) {
             Object.assign(GridBot, { findOne: orig.gbFindOne, findById: orig.gbFindById, findOneAndUpdate: orig.gbFindOneAndUpdate, updateOne: orig.gbUpdateOne, deleteOne: orig.gbDeleteOne });
             Object.assign(GridLevel, { find: orig.glFind, updateOne: orig.glUpdateOne, insertMany: orig.glInsertMany, deleteMany: orig.glDeleteMany });
             Object.assign(GridFill, { find: orig.gfFind, findOne: orig.gfFindOne, create: orig.gfCreate, deleteMany: orig.gfDeleteMany });
-            BotLog.create = orig.logCreate;
+            BotLog.create = orig.logCreate; DcaBot.findOne = orig.dcaFindOne;
         },
     };
 }
