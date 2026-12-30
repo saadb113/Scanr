@@ -26,6 +26,7 @@ const allModels = require('./models');
 const uploadsAuth = require('./uploadsAuth');
 const userDeletion = require('./userDeletion');
 const secretBox = require('./utils/secretBox');
+const pricingSettings = require('./utils/pricingSettings');
 const { createTelegramLinkToken } = require('./utils/telegramLink');
 const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
@@ -966,7 +967,8 @@ const ADMIN_SETTING_KEYS = {
     pricePlanPKR: { max: 30 },
     pricing_lifetime_original: { max: 30 },
     pricing_lifetime_discounted: { max: 30 },
-    pricing_discount_label: { max: 80 },
+    // SYS-25: validated by utils/pricingSettings (plain text, <= 60 chars, real discount only).
+    pricing_discount_label: { max: 200 },
 };
 
 app.post('/api/admin/settings', requireAdmin, async (req, res) => {
@@ -984,10 +986,18 @@ app.post('/api/admin/settings', requireAdmin, async (req, res) => {
         if (!Object.keys(updates).length) {
             return res.status(400).json({ ok: false, error: 'No settings to save.' });
         }
-        for (const key of ['pricing_lifetime_original', 'pricing_lifetime_discounted']) {
-            const value = updates[key];
-            if (value !== undefined && value !== '' && !(Number.isFinite(Number(value)) && Number(value) >= 0)) {
-                return res.status(400).json({ ok: false, error: 'Pricing values must be positive numbers.' });
+        // SYS-25: validate the effective pricing offer (original > discounted > 0, or no
+        // discount) and the label against the currently stored values before saving.
+        const pricingKeys = ['pricing_lifetime_original', 'pricing_lifetime_discounted', 'pricing_discount_label'];
+        if (pricingKeys.some((k) => updates[k] !== undefined)) {
+            try {
+                const stored = await AppSettings.find({ key: { $in: pricingKeys } }).lean().catch(() => []);
+                const current = {};
+                (stored || []).forEach((d) => { current[d.key] = d.value; });
+                const normalized = pricingSettings.validatePricingUpdate(updates, current);
+                Object.assign(updates, normalized);
+            } catch (e) {
+                return res.status(400).json({ ok: false, error: e.message });
             }
         }
         let restartTelegram = false;
@@ -1034,21 +1044,7 @@ app.get('/api/settings/pricing', async (req, res) => {
         }).lean();
         const map = {};
         docs.forEach((d) => { map[d.key] = d.value; });
-        const originalNum = Number(map.pricing_lifetime_original);
-        const original = Number.isFinite(originalNum) && originalNum > 0 ? originalNum : 49;
-        const discRaw = map.pricing_lifetime_discounted;
-        const discountedNum = discRaw !== undefined && discRaw !== '' ? Number(discRaw) : NaN;
-        const discounted = Number.isFinite(discountedNum) && discountedNum > 0 && discountedNum < original ? discountedNum : null;
-        const displayPrice = discounted ?? original;
-        res.json({
-            lifetime: {
-                original,
-                discounted,
-                displayPrice,
-                discountPct: discounted != null ? Math.round(((original - discounted) / original) * 100) : null,
-            },
-            discountLabel: map.pricing_discount_label || 'Limited Time Offer',
-        });
+        res.json(pricingSettings.resolvePricing(map));
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
