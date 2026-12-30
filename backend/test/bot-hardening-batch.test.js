@@ -62,12 +62,18 @@ test('BOT-33: strategy save rejects negative drawdown limits and preserves 0 (of
         assert.equal(out.statusCode, 400);
         assert.equal(created.length, 0);
         // Create: explicit 0 stays 0 (guard off), 50 stays 50.
-        out = await invoke('post', '/', { body: { name: 'Off', dailyDrawdownLimit: 0, maxDrawdownLimit: 0, coins: ['BTCUSDT'] } });
-        assert.equal(out.statusCode, 200);
+        // BOT-26/STRAT-04: a valid strategy needs explicit rules with an entry action.
+        const okBlocks = {
+            filters: [],
+            ifBlocks: [{ type: 'if', conditions: [{ type: 'RSI', params: { period: 14, condition: '<', value: 30 } }], actions: [{ type: 'ENTER_POSITION', params: { direction: 'long', sizeType: 'fixed_usdt', sizeValue: 100, leverage: 1 } }] }],
+            exitConditions: [],
+        };
+        out = await invoke('post', '/', { body: { name: 'Off', dailyDrawdownLimit: 0, maxDrawdownLimit: 0, coins: ['BTCUSDT'], blocks: okBlocks } });
+        assert.equal(out.statusCode, 200, out.body && out.body.error);
         assert.equal(created[0].dailyDrawdownLimit, 0);
         assert.equal(created[0].maxDrawdownLimit, 0);
-        out = await invoke('post', '/', { body: { name: 'On', dailyDrawdownLimit: 50, coins: ['BTCUSDT'] } });
-        assert.equal(out.statusCode, 200);
+        out = await invoke('post', '/', { body: { name: 'On', dailyDrawdownLimit: 50, coins: ['BTCUSDT'], blocks: okBlocks } });
+        assert.equal(out.statusCode, 200, out.body && out.body.error);
         assert.equal(created[1].dailyDrawdownLimit, 50);
     } finally { Strategy.create = origCreate; }
 

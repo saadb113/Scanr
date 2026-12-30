@@ -1,0 +1,1517 @@
+{
+  "RSI": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 500
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "<",
+          ">",
+          "=",
+          "<=",
+          ">="
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": 0,
+        "max": 100
+      }
+    ]
+  },
+  "RSI_CROSS": {
+    "zones": [
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 500
+      },
+      {
+        "key": "level",
+        "type": "number",
+        "min": 0,
+        "max": 100
+      },
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "cross_above",
+          "cross_below"
+        ]
+      }
+    ]
+  },
+  "MACD_CROSS": {
+    "zones": [
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "bullish",
+          "bearish"
+        ]
+      }
+    ]
+  },
+  "MACD_HIST": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above",
+          "below"
+        ]
+      }
+    ]
+  },
+  "EMA_CROSS": {
+    "zones": [
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "maType",
+        "type": "select",
+        "options": [
+          "EMA",
+          "SMA"
+        ]
+      },
+      {
+        "key": "fastPeriod",
+        "type": "number",
+        "min": 1,
+        "max": 500
+      },
+      {
+        "key": "slowPeriod",
+        "type": "number",
+        "min": 1,
+        "max": 500
+      },
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "above",
+          "below"
+        ]
+      }
+    ]
+  },
+  "PRICE_EMA": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "maType",
+        "type": "select",
+        "options": [
+          "EMA",
+          "SMA"
+        ]
+      },
+      {
+        "key": "period",
+        "type": "number",
+        "min": 1,
+        "max": 500
+      },
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "above",
+          "below"
+        ]
+      }
+    ]
+  },
+  "BB": {
+    "zones": [
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "mult",
+        "type": "number",
+        "min": 0.1,
+        "max": 20
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above_upper",
+          "below_lower"
+        ]
+      }
+    ]
+  },
+  "DONCHIAN": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 300
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          {
+            "value": "breakout_high",
+            "label": "Breaks above N-bar high"
+          },
+          {
+            "value": "breakout_low",
+            "label": "Breaks below N-bar low"
+          }
+        ]
+      }
+    ]
+  },
+  "VOLUME_SPIKE": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "multiplier",
+        "type": "number",
+        "min": 1,
+        "max": 20
+      }
+    ]
+  },
+  "ATR": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 1,
+        "max": 100
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          ">",
+          "<",
+          ">=",
+          "<="
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": 0,
+        "max": 9999999
+      }
+    ]
+  },
+  "STOCHASTIC": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "kPeriod",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "dPeriod",
+        "type": "number",
+        "min": 1,
+        "max": 50
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "k_cross_above_d",
+          "k_cross_below_d",
+          "k_below",
+          "k_above",
+          "kd_both_below",
+          "kd_both_above"
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": 0,
+        "max": 100
+      }
+    ]
+  },
+  "ADX": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          ">",
+          "<",
+          ">=",
+          "<="
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": 0,
+        "max": 100
+      }
+    ]
+  },
+  "DMI": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "bullish",
+          "bearish"
+        ]
+      }
+    ]
+  },
+  "SUPERTREND": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 1,
+        "max": 100
+      },
+      {
+        "key": "multiplier",
+        "type": "number",
+        "min": 0.5,
+        "max": 10
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "bullish",
+          "bearish",
+          "flip_bullish",
+          "flip_bearish"
+        ]
+      }
+    ]
+  },
+  "ICHIMOKU": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "tenkan",
+        "type": "number",
+        "min": 2,
+        "max": 100
+      },
+      {
+        "key": "kijun",
+        "type": "number",
+        "min": 2,
+        "max": 100
+      },
+      {
+        "key": "senkouB",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above_cloud",
+          "below_cloud",
+          "in_cloud",
+          "tk_cross_above",
+          "tk_cross_below"
+        ]
+      }
+    ]
+  },
+  "VWAP": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 500
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above",
+          "below",
+          "cross_above",
+          "cross_below"
+        ]
+      }
+    ]
+  },
+  "STOCH_RSI": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "rsiPeriod",
+        "type": "number",
+        "min": 2,
+        "max": 100
+      },
+      {
+        "key": "stochPeriod",
+        "type": "number",
+        "min": 2,
+        "max": 100
+      },
+      {
+        "key": "kPeriod",
+        "type": "number",
+        "min": 1,
+        "max": 50
+      },
+      {
+        "key": "dPeriod",
+        "type": "number",
+        "min": 1,
+        "max": 50
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "k_cross_above_d",
+          "k_cross_below_d",
+          "k_below",
+          "k_above",
+          "kd_both_below",
+          "kd_both_above"
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": 0,
+        "max": 100
+      }
+    ]
+  },
+  "CCI": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above",
+          "below",
+          "cross_above",
+          "cross_below"
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": -500,
+        "max": 500
+      }
+    ]
+  },
+  "WILLIAMS_R": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above",
+          "below"
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": -100,
+        "max": 0
+      }
+    ]
+  },
+  "MFI": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "period",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above",
+          "below"
+        ]
+      },
+      {
+        "key": "value",
+        "type": "number",
+        "min": 0,
+        "max": 100
+      }
+    ]
+  },
+  "OBV": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "emaPeriod",
+        "type": "number",
+        "min": 2,
+        "max": 200
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "above_ema",
+          "below_ema",
+          "rising",
+          "falling"
+        ]
+      }
+    ]
+  },
+  "PSAR": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "step",
+        "type": "number",
+        "min": 0.001,
+        "max": 1
+      },
+      {
+        "key": "max",
+        "type": "number",
+        "min": 0.01,
+        "max": 2
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          "bullish",
+          "bearish",
+          "flip_bullish",
+          "flip_bearish"
+        ]
+      }
+    ]
+  },
+  "CANDLE_PATTERN": {
+    "zones": [
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "pattern",
+        "type": "select",
+        "options": [
+          "hammer",
+          "shooting_star",
+          "doji",
+          "bullish_engulfing",
+          "bearish_engulfing",
+          "morning_star",
+          "evening_star",
+          "pinbar"
+        ]
+      }
+    ]
+  },
+  "NEAR_SUPPORT": {
+    "zones": [
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "pct",
+        "type": "number",
+        "min": 0.1,
+        "max": 20
+      }
+    ]
+  },
+  "NEAR_RESISTANCE": {
+    "zones": [
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "pct",
+        "type": "number",
+        "min": 0.1,
+        "max": 20
+      }
+    ]
+  },
+  "HIGHER_HIGH": {
+    "zones": [
+      "conditions"
+    ],
+    "params": []
+  },
+  "LOWER_LOW": {
+    "zones": [
+      "conditions"
+    ],
+    "params": []
+  },
+  "TREND_4H": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "bullish",
+          "bearish",
+          "neutral"
+        ]
+      }
+    ]
+  },
+  "TREND_1H": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "bullish",
+          "bearish",
+          "neutral"
+        ]
+      }
+    ]
+  },
+  "TREND_MTF": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "timeframe",
+        "type": "select",
+        "options": [
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "4h",
+          "1D",
+          "1W"
+        ]
+      },
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "bullish",
+          "bearish",
+          "any"
+        ]
+      }
+    ]
+  },
+  "TREND_ALIGN": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "tfA",
+        "type": "select",
+        "options": [
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "4h",
+          "1D",
+          "1W"
+        ]
+      },
+      {
+        "key": "tfB",
+        "type": "select",
+        "options": [
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "4h",
+          "1D",
+          "1W"
+        ]
+      },
+      {
+        "key": "alignment",
+        "type": "select",
+        "options": [
+          "full",
+          "partial"
+        ]
+      }
+    ]
+  },
+  "TRADING_HOURS": {
+    "zones": [
+      "filters"
+    ],
+    "params": [
+      {
+        "key": "timezone",
+        "type": "select",
+        "options": [
+          {
+            "value": "UTC",
+            "label": "UTC"
+          },
+          {
+            "value": "Asia/Karachi",
+            "label": "Karachi · PKT"
+          },
+          {
+            "value": "Asia/Dubai",
+            "label": "Dubai · GST"
+          },
+          {
+            "value": "Asia/Kolkata",
+            "label": "Kolkata · IST"
+          },
+          {
+            "value": "Asia/Singapore",
+            "label": "Singapore · SGT"
+          },
+          {
+            "value": "Asia/Tokyo",
+            "label": "Tokyo · JST"
+          },
+          {
+            "value": "Europe/London",
+            "label": "London · GMT/BST"
+          },
+          {
+            "value": "Europe/Berlin",
+            "label": "Berlin · CET"
+          },
+          {
+            "value": "America/New_York",
+            "label": "New York · ET"
+          },
+          {
+            "value": "America/Chicago",
+            "label": "Chicago · CT"
+          },
+          {
+            "value": "America/Los_Angeles",
+            "label": "Los Angeles · PT"
+          },
+          {
+            "value": "Australia/Sydney",
+            "label": "Sydney · AET"
+          }
+        ]
+      },
+      {
+        "key": "startHour",
+        "type": "number",
+        "min": 0,
+        "max": 23
+      },
+      {
+        "key": "endHour",
+        "type": "number",
+        "min": 0,
+        "max": 23
+      }
+    ]
+  },
+  "DAY_OF_WEEK": {
+    "zones": [
+      "filters"
+    ],
+    "params": [
+      {
+        "key": "days",
+        "type": "text"
+      }
+    ]
+  },
+  "TRADINGVIEW_SIGNAL": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "signal",
+        "type": "text"
+      },
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          "buy",
+          "sell",
+          "close",
+          "any"
+        ]
+      },
+      {
+        "key": "maxAge",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      }
+    ]
+  },
+  "ENTER_POSITION": {
+    "zones": [
+      "actions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "long",
+            "label": "Long (buy)"
+          },
+          {
+            "value": "short",
+            "label": "Short (sell)"
+          }
+        ]
+      },
+      {
+        "key": "sizeType",
+        "type": "select",
+        "options": [
+          {
+            "value": "pct_capital",
+            "label": "% of equity (margin)"
+          },
+          {
+            "value": "fixed_usdt",
+            "label": "Fixed USDT (margin)"
+          },
+          {
+            "value": "risk_pct",
+            "label": "Risk % of equity (via stop distance)"
+          }
+        ]
+      },
+      {
+        "key": "sizeValue",
+        "type": "number",
+        "min": 0.01,
+        "max": 10000000
+      },
+      {
+        "key": "leverage",
+        "type": "number",
+        "min": 1,
+        "max": 125
+      },
+      {
+        "key": "stopMode",
+        "type": "select",
+        "options": [
+          {
+            "value": "pnl",
+            "label": "Fixed USDT loss (PnL)"
+          },
+          {
+            "value": "atr",
+            "label": "ATR multiple (volatility)"
+          },
+          {
+            "value": "percent",
+            "label": "% from entry price"
+          }
+        ]
+      },
+      {
+        "key": "slPnl",
+        "type": "number",
+        "min": 0,
+        "max": 10000000
+      },
+      {
+        "key": "slPct",
+        "type": "number",
+        "min": 0.01,
+        "max": 50
+      },
+      {
+        "key": "atrPeriod",
+        "type": "number",
+        "min": 1,
+        "max": 100
+      },
+      {
+        "key": "atrMult",
+        "type": "number",
+        "min": 0.1,
+        "max": 10
+      },
+      {
+        "key": "tpMode",
+        "type": "select",
+        "options": [
+          {
+            "value": "pnl",
+            "label": "Fixed USDT profit (PnL)"
+          },
+          {
+            "value": "rr",
+            "label": "Risk : Reward multiple of SL"
+          },
+          {
+            "value": "atr",
+            "label": "ATR multiple"
+          }
+        ]
+      },
+      {
+        "key": "tpPnl",
+        "type": "number",
+        "min": 0,
+        "max": 10000000
+      },
+      {
+        "key": "tpRr",
+        "type": "number",
+        "min": 0.1,
+        "max": 100
+      },
+      {
+        "key": "tpAtrMult",
+        "type": "number",
+        "min": 0.1,
+        "max": 20
+      },
+      {
+        "key": "timeExitBars",
+        "type": "number",
+        "min": 0,
+        "max": 10000
+      }
+    ]
+  },
+  "SMC_FVG_PRICE": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish FVG (demand)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish FVG (supply)"
+          }
+        ]
+      },
+      {
+        "key": "minGapMode",
+        "type": "select",
+        "options": [
+          {
+            "value": "atr",
+            "label": "ATR multiple"
+          },
+          {
+            "value": "percent",
+            "label": "% of price"
+          }
+        ]
+      },
+      {
+        "key": "minGap",
+        "type": "number",
+        "min": 0,
+        "max": 50
+      },
+      {
+        "key": "fillPct",
+        "type": "number",
+        "min": 1,
+        "max": 100
+      }
+    ]
+  },
+  "SMC_FVG_MITIGATED": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish FVG (demand)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish FVG (supply)"
+          }
+        ]
+      },
+      {
+        "key": "minGapMode",
+        "type": "select",
+        "options": [
+          {
+            "value": "atr",
+            "label": "ATR multiple"
+          },
+          {
+            "value": "percent",
+            "label": "% of price"
+          }
+        ]
+      },
+      {
+        "key": "minGap",
+        "type": "number",
+        "min": 0,
+        "max": 50
+      },
+      {
+        "key": "fillPct",
+        "type": "number",
+        "min": 1,
+        "max": 100
+      }
+    ]
+  },
+  "SMC_FVG_COUNT": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "both",
+            "label": "Both directions"
+          },
+          {
+            "value": "bullish",
+            "label": "Bullish FVG only"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish FVG only"
+          }
+        ]
+      },
+      {
+        "key": "condition",
+        "type": "select",
+        "options": [
+          ">=",
+          ">",
+          "<=",
+          "<",
+          "="
+        ]
+      },
+      {
+        "key": "count",
+        "type": "number",
+        "min": 0,
+        "max": 100
+      },
+      {
+        "key": "minGapMode",
+        "type": "select",
+        "options": [
+          {
+            "value": "atr",
+            "label": "ATR multiple"
+          },
+          {
+            "value": "percent",
+            "label": "% of price"
+          }
+        ]
+      },
+      {
+        "key": "minGap",
+        "type": "number",
+        "min": 0,
+        "max": 50
+      },
+      {
+        "key": "fillPct",
+        "type": "number",
+        "min": 1,
+        "max": 100
+      }
+    ]
+  },
+  "SMC_PRICE_IN_OB": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish OB (demand)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish OB (supply)"
+          }
+        ]
+      },
+      {
+        "key": "impulseMult",
+        "type": "number",
+        "min": 0.1,
+        "max": 20
+      },
+      {
+        "key": "confirmBars",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      },
+      {
+        "key": "mitigationMode",
+        "type": "select",
+        "options": [
+          {
+            "value": "wick",
+            "label": "Wick touch"
+          },
+          {
+            "value": "close",
+            "label": "Close through zone"
+          }
+        ]
+      }
+    ]
+  },
+  "SMC_OB_MITIGATED": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish OB (demand)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish OB (supply)"
+          }
+        ]
+      },
+      {
+        "key": "impulseMult",
+        "type": "number",
+        "min": 0.1,
+        "max": 20
+      },
+      {
+        "key": "confirmBars",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      },
+      {
+        "key": "mitigationMode",
+        "type": "select",
+        "options": [
+          {
+            "value": "wick",
+            "label": "Wick touch"
+          },
+          {
+            "value": "close",
+            "label": "Close through zone"
+          }
+        ]
+      }
+    ]
+  },
+  "SMC_OB_CONFIRMED": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish OB (demand)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish OB (supply)"
+          }
+        ]
+      },
+      {
+        "key": "impulseMult",
+        "type": "number",
+        "min": 0.1,
+        "max": 20
+      },
+      {
+        "key": "confirmBars",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      }
+    ]
+  },
+  "SMC_BOS": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish BOS"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish BOS"
+          }
+        ]
+      },
+      {
+        "key": "strength",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      }
+    ]
+  },
+  "SMC_CHOCH": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish CHoCH (bias flips up)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish CHoCH (bias flips down)"
+          }
+        ]
+      },
+      {
+        "key": "strength",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      }
+    ]
+  },
+  "SMC_STRUCTURE_BIAS": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "bias",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish"
+          },
+          {
+            "value": "neutral",
+            "label": "Neutral"
+          }
+        ]
+      },
+      {
+        "key": "strength",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      }
+    ]
+  },
+  "SMC_LIQUIDITY_SWEEP": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "bullish",
+            "label": "Bullish sweep (takes lows, closes back above)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish sweep (takes highs, closes back below)"
+          }
+        ]
+      },
+      {
+        "key": "strength",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      }
+    ]
+  },
+  "SMC_PREMIUM_DISCOUNT": {
+    "zones": [
+      "filters",
+      "conditions"
+    ],
+    "params": [
+      {
+        "key": "zone",
+        "type": "select",
+        "options": [
+          {
+            "value": "premium",
+            "label": "Premium (upper half)"
+          },
+          {
+            "value": "discount",
+            "label": "Discount (lower half)"
+          },
+          {
+            "value": "equilibrium",
+            "label": "Equilibrium (midpoint band)"
+          }
+        ]
+      },
+      {
+        "key": "strength",
+        "type": "number",
+        "min": 1,
+        "max": 10
+      },
+      {
+        "key": "equilibriumBand",
+        "type": "number",
+        "min": 0,
+        "max": 50
+      }
+    ]
+  },
+  "EXIT_POSITION": {
+    "zones": [
+      "actions"
+    ],
+    "params": []
+  },
+  "ALERT_ONLY": {
+    "zones": [
+      "actions"
+    ],
+    "params": []
+  },
+  "IF": {
+    "zones": [
+      "actions"
+    ],
+    "params": []
+  },
+  "ELSE_IF": {
+    "zones": [
+      "actions"
+    ],
+    "params": []
+  },
+  "ELSE": {
+    "zones": [
+      "actions"
+    ],
+    "params": []
+  }
+}

@@ -67,8 +67,22 @@ test('BOT-27: creating a strategy rejects unknown or cross-venue accounts with 4
         ];
         for (const [body, expected] of cases) {
             const before = created;
-            const out = await invoke('post', '/', { body });
-            assert.equal(out.statusCode, 200, `expected 200 for ${body.assetClass}/${body.exchangeAccount || '(empty)'}`);
+            // BOT-26/STRAT-04: a valid strategy needs explicit coins + rules too.
+            const payload = {
+                ...body,
+                coins: body.assetClass === 'forex' ? ['EUR_USD'] : ['BTCUSDT'],
+                blocks: {
+                    filters: [],
+                    ifBlocks: [{
+                        type: 'if',
+                        conditions: [{ type: 'RSI', params: { period: 14, condition: '<', value: 30 } }],
+                        actions: [{ type: 'ENTER_POSITION', params: { direction: 'long', sizeType: 'fixed_usdt', sizeValue: 100, leverage: 1, stopMode: 'percent', slPct: 1, tpMode: 'rr', tpRr: 2 } }],
+                    }],
+                    exitConditions: [],
+                },
+            };
+            const out = await invoke('post', '/', { body: payload });
+            assert.equal(out.statusCode, 200, `expected 200 for ${body.assetClass}/${body.exchangeAccount || '(empty)'}: ${out.body && out.body.error}`);
             assert.equal(created, before + 1);
             assert.equal(out.body.strategy.exchangeAccount, expected);
         }

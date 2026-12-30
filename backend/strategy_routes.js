@@ -4,6 +4,7 @@ const express    = require('express');
 const router     = express.Router();
 const bot        = require('./strategyBot');
 const instruments = require('./instruments');
+const blockRegistry = require('./utils/blockRegistry');
 const { Strategy, BotTrade, BotLog, StrategyBacktest } = require('./models');
 const { getOandaStore } = require('./utils/oandaStore');
 
@@ -399,12 +400,23 @@ router.post('/', async (req, res) => {
             dailyDd = normalizeRiskDrawdown(dailyDrawdownLimit, 50, 'Daily drawdown limit');
             maxDd = normalizeRiskDrawdown(maxDrawdownLimit, 0, 'Max drawdown limit');
         } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        // BOT-26 / STRAT-04: full server-side validation against the block registry —
+        // unknown blocks, invalid params, a missing entry action, a leveraged/forex entry
+        // without a stop, and empty/unknown/mismatched symbols are rejected with
+        // field-level errors before anything is saved (no silent coin defaults).
+        const coinsList = normalizeCoins(coins, cls);
+        const blockErrors = blockRegistry.validateBlocks(blocks, { cls }).errors;
+        const coinErrors = await blockRegistry.validateCoins(coinsList, cls);
+        const editErrors = [...blockErrors, ...coinErrors];
+        if (editErrors.length) {
+            return res.status(400).json({ ok: false, error: editErrors.map((e) => e.message).join(' '), errors: editErrors });
+        }
         const s = await Strategy.create({
             userId: req.session.userId,
             name: String(name || '').trim().slice(0, 120) || 'My Strategy',
-            blocks: blocks || { filters: [], conditions: [], actions: [] },
+            blocks,
             pineScript: pineScript || '',
-            coins: normalizeCoins(coins || (cls === 'forex' ? ['EUR_USD'] : []), cls),
+            coins: coinsList,
             timeframe: primaryTimeframe,
             extraTimeframes: normalizeExtraTimeframes(primaryTimeframe, (extraTimeframes || []).filter((tf) => cls !== 'forex' || FX_TIMEFRAMES.has(String(tf).toLowerCase()))),
             scanInterval: normalizeScanInterval(scanInterval),
@@ -457,6 +469,13 @@ router.put('/:id', async (req, res) => {
         if (problem) return res.status(400).json({ ok: false, error: problem });
         if (update.name !== undefined) update.name = String(update.name || '').trim().slice(0, 120) || 'My Strategy';
         if (update.coins !== undefined) update.coins = normalizeCoins(update.coins, assetClass);
+        // BOT-26 / STRAT-04: edited rules / symbols go through the same registry validation.
+        const ruleErrors = [];
+        if (update.blocks !== undefined) ruleErrors.push(...blockRegistry.validateBlocks(update.blocks, { cls: assetClass }).errors);
+        if (update.coins !== undefined) ruleErrors.push(...await blockRegistry.validateCoins(update.coins, assetClass));
+        if (ruleErrors.length) {
+            return res.status(400).json({ ok: false, error: ruleErrors.map((e) => e.message).join(' '), errors: ruleErrors });
+        }
         if (update.exchange !== undefined || update.exchangeAccount !== undefined) {
             const rawAccount = update.exchangeAccount !== undefined ? update.exchangeAccount : existing.exchangeAccount;
             let account;
