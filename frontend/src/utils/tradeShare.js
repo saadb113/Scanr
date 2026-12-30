@@ -73,7 +73,8 @@ export function fmtDuration(seconds) {
   return remH && days < 7 ? `${days}d ${remH}h` : `${days} day${days === 1 ? '' : 's'}`;
 }
 
-export function buildTradeCard({ status, symbol, display, side, market, currency = 'USDT', leverage = 1, entryPrice = 0, exitPrice = 0, markPrice = 0, pnl = 0, pnlPct = 0, qty = 0, fees = 0, openedAt = null, closedAt = null, closeReason = '', durationSec = null } = {}) {
+const safeIso = (v) => { const d = v ? new Date(v) : null; return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null; };
+export function buildTradeCard({ status, symbol, display, side, market, currency = 'USDT', leverage = 1, entryPrice = 0, exitPrice = 0, markPrice = 0, pnl = 0, pnlPct = 0, qty = 0, fees = 0, openedAt = null, closedAt = null, closeReason = '', durationSec = null, pnlIsGross = false } = {}) {
   const sym = String(symbol || '').toUpperCase().replace(/[^A-Z0-9_/.-]/g, '');
   if (!sym) return null;
   const open = status === 'open';
@@ -93,8 +94,9 @@ export function buildTradeCard({ status, symbol, display, side, market, currency
     pnlPct: num(pnlPct),
     qty: num(qty),
     fees: Math.abs(num(fees)),
-    openedAt: openedAt ? new Date(openedAt).toISOString() : null,
-    closedAt: open ? null : (closedAt ? new Date(closedAt).toISOString() : new Date().toISOString()),
+    openedAt: safeIso(openedAt),
+    closedAt: open ? null : (safeIso(closedAt) || new Date().toISOString()),
+    pnlIsGross: Boolean(pnlIsGross),
     closeReason: String(closeReason || '').slice(0, 20),
   };
   if (Number.isFinite(Number(durationSec)) && Number(durationSec) > 0) card.durationSec = Number(durationSec);
@@ -122,8 +124,11 @@ export function buildPositionTrade(p, { market = 'Binance Futures', currency = '
 /** Card payload from a closed-trade history row. */
 export function buildHistoryTrade(t, { market = 'Binance Futures', currency = 'USDT', assetClass = 'crypto' } = {}) {
   if (!t) return null;
-  // History `side` is the closing order side: SELL closes a LONG, BUY closes a SHORT.
-  const positionSide = t.positionSide || (String(t.side).toUpperCase() === 'SELL' ? 'LONG' : 'SHORT');
+  // Explicit LONG/SHORT is the position side (journal rows) and must never be
+  // inverted; BUY/SELL history rows carry the closing order side.
+  const rawSide = String(t.side || '').toUpperCase();
+  const positionSide = t.positionSide
+    || (rawSide === 'LONG' || rawSide === 'SHORT' ? rawSide : rawSide === 'SELL' ? 'LONG' : 'SHORT');
   const entry = num(t.entryPrice);
   const exit = num(t.exitPrice ?? t.price);
   const qty = num(t.qty ?? t.size);
@@ -132,8 +137,16 @@ export function buildHistoryTrade(t, { market = 'Binance Futures', currency = 'U
   const fees = num(t.fees ?? t.fee);
   let pnlPct = Number(t.pnlPct);
   if (!Number.isFinite(pnlPct) || (pnlPct === 0 && pnl !== 0)) {
-    const margin = entry > 0 && qty > 0 ? (entry * qty) / leverage : 0;
-    pnlPct = margin > 0 ? (pnl / margin) * 100 : (entry > 0 ? ((exit - entry) / entry) * 100 * (positionSide === 'LONG' ? 1 : -1) : 0);
+    // Forex/inverse: margin in account currency needs quote conversion.
+    let rate = num(t.quoteToAccountRate, 0);
+    if (!(rate > 0) && assetClass === 'forex' && entry > 0) {
+      const [base, quote] = String(t.symbol || '').toUpperCase().split('_');
+      const acct = String(t.currency || 'USD').toUpperCase();
+      rate = quote === acct ? 1 : base === acct ? 1 / entry : 0;
+    }
+    if (!(rate > 0)) rate = 1;
+    const margin = num(t.margin, 0) || (entry > 0 && qty > 0 ? (entry * qty * rate) / leverage : 0);
+    pnlPct = margin > 0 ? (pnl / margin) * 100 : 0;
   }
   const cur = t.currency || (assetClass === 'forex' ? 'USD' : currency);
   const opened = t.openedAt ? new Date(t.openedAt) : null;
@@ -143,20 +156,21 @@ export function buildHistoryTrade(t, { market = 'Binance Futures', currency = 'U
     entryPrice: entry, exitPrice: exit, pnl, pnlPct, qty, fees,
     openedAt: opened && !Number.isNaN(opened.getTime()) ? opened : null,
     closedAt: Number.isNaN(closed.getTime()) ? new Date() : closed,
-    closeReason: t.closeReason || '',
+    closeReason: t.closeReason || '', pnlIsGross: Boolean(t.pnlIsGross ?? t.grossPnl != null),
   });
 }
 
 export function tradeCaption(trade) {
   if (!trade) return '';
-  const up = Number(trade.pnl) >= 0;
+  const up = Number(trade.pnl) > 0;
+  const flat = Number(trade.pnl) === 0;
   const sym = trade.displaySymbol || displaySymbol(trade.symbol);
   const pct = fmtPct(trade.pnlPct);
-  const state = trade.status === 'open' ? (up ? 'running in profit' : 'running in loss') : (up ? 'closed in profit' : 'closed in loss');
+  const state = flat ? 'closed at breakeven' : trade.status === 'open' ? (up ? 'running in profit' : 'running in loss') : (up ? 'closed in profit' : 'closed in loss');
   const exitLabel = trade.status === 'open' ? 'Mark' : 'Exit';
   const lines = [
     `${up ? '✅' : '🔻'} ${trade.market} · ${sym} ${sideLabel(trade.side)} ${state} ${pct}`,
-    `${trade.status === 'open' ? 'Unrealized' : 'Net'} P&L: ${fmtSignedMoney(trade.pnl, trade.currency)} · Entry ${fmtPrice(trade.entryPrice)} · ${exitLabel} ${fmtPrice(trade.status === 'open' ? trade.markPrice : trade.exitPrice)}`,
+    `${trade.status === 'open' ? 'Unrealized' : trade.pnlIsGross ? 'Gross' : 'Net'} P&L: ${fmtSignedMoney(trade.pnl, trade.currency)} · Entry ${fmtPrice(trade.entryPrice)} · ${exitLabel} ${fmtPrice(trade.status === 'open' ? trade.markPrice : trade.exitPrice)}`,
     `Held ${fmtDuration(heldSeconds(trade))}${trade.leverage > 1 ? ` · ${trade.leverage}x` : ''} · Shared from Scanr`,
     '#trading #crypto #scanr',
   ];

@@ -43,7 +43,7 @@ function toLocalInput(value) {
   if (!value) return '';
   const d = new Date(value);
   const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 // Reads an image file as a data URL. The backend accepts PNG/JPG/WebP up to
@@ -70,6 +70,7 @@ function loadImageElement(src) {
 async function prepareScreenshot(file) {
   if (!file) return '';
   if (!/^image\//.test(file.type || '')) throw new Error('Pick an image file.');
+  if (file.size > 12 * 1024 * 1024) throw new Error('Image is too large. Crop it or take a smaller screenshot.');
   const raw = await readFileAsDataUrl(file);
   const supported = /^data:image\/(png|jpe?g|webp);base64,/i.test(raw);
   if (supported && file.size <= 2 * 1024 * 1024) return raw;
@@ -109,6 +110,8 @@ function emptyForm(isForex = false) {
     closedAt: '',
     pnl: '',
     fees: '',
+    quoteToAccountRate: '',
+    accountCurrency: isForex ? 'USD' : '',
     setup: '',
     emotion: '',
     rating: '0',
@@ -135,6 +138,8 @@ function entryToForm(trade) {
     closedAt: trade.closedAt ? toLocalInput(trade.closedAt) : '',
     pnl: trade.pnl ? String(trade.pnl) : '',
     fees: trade.fees ? String(trade.fees) : '',
+    quoteToAccountRate: trade.quoteToAccountRate ? String(trade.quoteToAccountRate) : '',
+    accountCurrency: trade.accountCurrency || '',
     setup: trade.setup || '',
     emotion: trade.emotion || '',
     rating: String(trade.rating || 0),
@@ -163,6 +168,9 @@ function JournalContent() {
   const [dateBasis, setDateBasis] = useState(() => (initialParams.get('basis') === 'closed' ? 'closed' : 'opened'));
   const [viewMode, setViewMode] = useState(() => (initialParams.get('view') === 'table' ? 'table' : 'cards'));
   const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [serverPageCount, setServerPageCount] = useState(1);
+  const loadSeqRef = useRef(0);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
@@ -191,6 +199,7 @@ function JournalContent() {
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current; // stale poll responses never overwrite newer filters
     try {
       const params = new URLSearchParams();
       if (statusFilter !== 'all') params.set('status', statusFilter);
@@ -200,9 +209,14 @@ function JournalContent() {
       if (toDate) params.set('to', new Date(toDate).toISOString());
       if (dateBasis === 'closed') params.set('basis', 'closed');
       params.set('assetClass', isForex ? 'forex' : 'crypto');
+      params.set('limit', String(JOURNAL_PAGE_SIZE));
+      params.set('page', String(page));
       const data = await api.get(`/api/journal${params.toString() ? `?${params}` : ''}`);
+      if (seq !== loadSeqRef.current) return;
       const list = data.trades || [];
       setTrades(list);
+      setTotal(Number(data.total) || list.length);
+      setServerPageCount(Math.max(1, Number(data.pageCount) || 1));
       setStats(data.stats || null);
       // Drop ticks for entries that are no longer in the list (filtered out,
       // deleted, or closed) so a bulk delete can never hit something unseen.
@@ -216,11 +230,11 @@ function JournalContent() {
       setSelected((prev) => (prev ? (list.find((t) => t._id === prev._id) || prev) : prev));
       setError('');
     } catch (e) {
-      setError(e.message || 'Could not load your journal.');
+      if (seq === loadSeqRef.current) setError(e.message || 'Could not load your journal.');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [debouncedQ, statusFilter, sourceFilter, fromDate, toDate, dateBasis, isForex]);
+  }, [debouncedQ, statusFilter, sourceFilter, fromDate, toDate, dateBasis, isForex, page]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -345,8 +359,18 @@ function JournalContent() {
     }
     const direction = form.side === 'SHORT' ? -1 : 1;
     const fees = Math.abs(Number(form.fees) || 0);
-    // Stored P&L is net of fees (same as auto-journaled trades).
-    const pnl = (exit - entry) * qty * direction - fees;
+    let rate = 1;
+    if (isForex) {
+      const [base, quote] = form.symbol.trim().toUpperCase().split('_');
+      const acct = (form.accountCurrency || 'USD').toUpperCase();
+      rate = Number(form.quoteToAccountRate) || (quote === acct ? 1 : base === acct ? 1 / exit : 0);
+      if (!rate) {
+        setFormError(`Enter the ${quote}→${acct} rate so P&L converts to your account currency.`);
+        return;
+      }
+    }
+    // Stored P&L is net of fees, in account currency (same as auto trades).
+    const pnl = (exit - entry) * qty * direction * rate - fees;
     setField('pnl', pnl.toFixed(2));
     setFormError('');
   }
@@ -384,8 +408,11 @@ function JournalContent() {
         leverage: Number(form.leverage) || 1,
         stopLoss: Number(form.stopLoss) || 0,
         takeProfit: Number(form.takeProfit) || 0,
-        pnl: Number(form.pnl) || 0,
-        fees: Number(form.fees) || 0,
+        pnl: form.pnl === '' ? undefined : Number(form.pnl) || 0,
+        calculatePnl: form.pnl === '' && form.status === 'closed',
+        fees: Math.abs(Number(form.fees) || 0),
+        quoteToAccountRate: Number(form.quoteToAccountRate) || 0,
+        accountCurrency: form.accountCurrency || (isForex ? 'USD' : ''),
         rating: Number(form.rating) || 0,
         openedAt: form.openedAt ? new Date(form.openedAt).toISOString() : new Date().toISOString(),
         closedAt: form.closedAt ? new Date(form.closedAt).toISOString() : null,
@@ -465,7 +492,7 @@ function JournalContent() {
       start.setDate(start.getDate() - (preset === '7d' ? 6 : 29));
       start.setHours(0, 0, 0, 0);
     }
-    end.setHours(23, 59, 0, 0);
+    end.setHours(23, 59, 59, 999);
     setFromDate(toLocalInput(start));
     setToDate(toLocalInput(end));
   }
@@ -520,12 +547,9 @@ function JournalContent() {
   }
 
   const rows = useMemo(() => trades, [trades]);
-  const pageCount = Math.max(1, Math.ceil(rows.length / JOURNAL_PAGE_SIZE));
+  const pageCount = serverPageCount;
   const pageSafe = Math.min(page, pageCount);
-  const pageRows = useMemo(
-    () => rows.slice((pageSafe - 1) * JOURNAL_PAGE_SIZE, pageSafe * JOURNAL_PAGE_SIZE),
-    [rows, pageSafe],
-  );
+  const pageRows = rows; // server-side page (JRNL-11)
 
   useEffect(() => { setPage(1); }, [q, statusFilter, sourceFilter, fromDate, toDate]);
   useEffect(() => { if (page > pageCount) setPage(pageCount); }, [page, pageCount]);
@@ -553,12 +577,12 @@ function JournalContent() {
           <div className="j-stat">
             <span><i className="fa-solid fa-layer-group" /> Trades</span>
             <strong>{stats ? stats.total : '—'}</strong>
-            <small>{stats ? `${stats.open} open` : '—'}</small>
+            <small>{stats ? `${stats.open} open · ${stats.pending || 0} pending · ${stats.cancelled || 0} cancelled` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-bullseye" /> Win rate</span>
             <strong>{stats ? (stats.winRate == null ? '—' : `${stats.winRate}%`) : '—'}</strong>
-            <small>{stats ? `${stats.wins}W / ${stats.losses}L` : '—'}</small>
+            <small>{stats ? `${stats.wins}W / ${stats.losses}L / ${stats.breakevens || 0}BE (BE excluded)` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-chart-line" /> Net P&amp;L</span>
@@ -568,7 +592,7 @@ function JournalContent() {
           <div className="j-stat">
             <span><i className="fa-solid fa-scale-balanced" /> Avg R</span>
             <strong>{stats ? (stats.avgR == null ? '—' : stats.avgR) : '—'}</strong>
-            <small>{stats ? `profit factor ${stats.profitFactor ?? '—'}` : '—'}</small>
+            <small>{stats ? `profit factor ${stats.profitFactorInfinite ? '∞ (no losses)' : stats.profitFactor ?? '—'}` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-trophy" /> Best / worst</span>
@@ -641,7 +665,7 @@ function JournalContent() {
           <label className="j-date">
             <span>From</span>
             <input
-              type="datetime-local"
+              type="datetime-local" step="1"
               value={fromDate}
               max={toDate || undefined}
               onChange={(e) => setFromDate(e.target.value)}
@@ -651,7 +675,7 @@ function JournalContent() {
           <label className="j-date">
             <span>to</span>
             <input
-              type="datetime-local"
+              type="datetime-local" step="1"
               value={toDate}
               min={fromDate || undefined}
               onChange={(e) => setToDate(e.target.value)}
@@ -669,7 +693,7 @@ function JournalContent() {
             <button type="button" className="j-chip" onClick={() => applyPreset('30d')}>30D</button>
             <button type="button" className="j-chip" onClick={() => applyPreset('all')}>All time</button>
           </div>
-          <span className="j-count">{rows.length} {rows.length === 1 ? 'entry' : 'entries'}</span>
+          <span className="j-count">{total} {total === 1 ? 'entry' : 'entries'}</span>
         </div>
       </div>
 
@@ -677,7 +701,7 @@ function JournalContent() {
         <div className="j-bulkbar" role="toolbar" aria-label="Selection actions">
           <span className="j-bulk-count"><b>{selectedIds.size}</b> selected</span>
           <button type="button" className="j-btn j-btn-sm" onClick={toggleSelectAll} disabled={!rows.length || bulkDeleting}>
-            {allVisibleSelected ? 'Deselect all' : `Select all (${rows.length})`}
+            {allVisibleSelected ? 'Deselect page' : `Select page (${rows.length} of ${total})`}
           </button>
           <button type="button" className="j-btn j-btn-sm danger" onClick={removeSelected} disabled={!selectedIds.size || bulkDeleting}>
             <i className="fa-solid fa-trash-can" /> {bulkDeleting ? 'Deleting…' : `Delete selected${selectedIds.size ? ` (${selectedIds.size})` : ''}`}
@@ -725,17 +749,18 @@ function JournalContent() {
             </thead>
             <tbody>
               {pageRows.map((trade) => {
-                const win = Number(trade.pnl) > 0;
+                const win = trade.status === 'closed' && Number(trade.pnl) > 0;
+                const flat = trade.status === 'closed' && Number(trade.pnl) === 0;
                 const checked = selectedIds.has(trade._id);
                 const reason = trade.status === 'closed' ? REASON_LABEL[trade.closeReason] : '';
                 const statusLabel = trade.status === 'closed'
                   ? `Closed${reason ? ` · ${reason}` : ''}`
                   : trade.status === 'pending' ? 'Limit · waiting' : trade.status === 'cancelled' ? 'Canceled' : 'Open';
-                const statusTone = trade.status === 'closed' ? (Number(trade.pnl) >= 0 ? 'pos' : 'neg') : trade.status === 'open' ? 'open' : 'muted';
+                const statusTone = trade.status === 'closed' ? (Number(trade.pnl) > 0 ? 'pos' : Number(trade.pnl) < 0 ? 'neg' : 'muted') : trade.status === 'open' ? 'open' : 'muted';
                 return (
                   <tr
                     key={trade._id}
-                    className={`${win ? 'win' : trade.status === 'closed' ? 'loss' : ''}${selectMode && checked ? ' selected' : ''}`}
+                    className={`${win ? 'win' : flat ? 'flat' : trade.status === 'closed' ? 'loss' : ''}${selectMode && checked ? ' selected' : ''}`}
                     onClick={() => (selectMode ? toggleSelect(trade._id) : setSelected(trade))}
                     tabIndex={0}
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (selectMode) toggleSelect(trade._id); else setSelected(trade); } }}
@@ -775,7 +800,8 @@ function JournalContent() {
       ) : (
         <section className="j-list">
           {pageRows.map((trade) => {
-            const win = Number(trade.pnl) > 0;
+            const win = trade.status === 'closed' && Number(trade.pnl) > 0;
+            const flat = trade.status === 'closed' && Number(trade.pnl) === 0;
             const shots = trade.screenshots || [];
             const thumb = (shots.find((s) => s.kind === 'entry') || shots[0])?.url;
             const reason = trade.status === 'closed' ? REASON_LABEL[trade.closeReason] : '';
@@ -786,7 +812,7 @@ function JournalContent() {
                 role={selectMode ? undefined : 'button'}
                 tabIndex={selectMode ? undefined : 0}
                 aria-label={selectMode ? undefined : `${trade.symbol} ${trade.side} journal entry — open details`}
-                className={`j-card${win ? ' win' : trade.status === 'closed' ? ' loss' : ''}${selectMode ? ' selecting' : ''}${selectMode && checked ? ' selected' : ''}`}
+                className={`j-card${win ? ' win' : flat ? ' flat' : trade.status === 'closed' ? ' loss' : ''}${selectMode ? ' selecting' : ''}${selectMode && checked ? ' selected' : ''}`}
                 onClick={() => (selectMode ? toggleSelect(trade._id) : setSelected(trade))}
                 onKeyDown={selectMode ? undefined : (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelected(trade); } }}
               >
@@ -838,10 +864,10 @@ function JournalContent() {
         </section>
       )}
 
-      {!loading && rows.length > JOURNAL_PAGE_SIZE && (
+      {!loading && total > JOURNAL_PAGE_SIZE && (
         <nav className="j-pagination" aria-label="Journal pagination">
           <span className="j-page-info">
-            Showing <b>{(pageSafe - 1) * JOURNAL_PAGE_SIZE + 1}–{Math.min(pageSafe * JOURNAL_PAGE_SIZE, rows.length)}</b> of <b>{rows.length}</b> entries
+            Showing <b>{total ? (pageSafe - 1) * JOURNAL_PAGE_SIZE + 1 : 0}–{Math.min(pageSafe * JOURNAL_PAGE_SIZE, total)}</b> of <b>{total}</b> entries
           </span>
           <div className="j-page-btns">
             <button type="button" className="j-btn j-btn-sm" disabled={pageSafe <= 1} onClick={() => setPage(Math.max(1, pageSafe - 1))}>
@@ -887,6 +913,11 @@ function JournalContent() {
               <div><span>Opened</span><b>{fmtDate(selected.openedAt)}</b></div>
               <div><span>Closed</span><b>{fmtDate(selected.closedAt)}</b></div>
               <div><span>Fees</span><b>${(Number(selected.fees) || 0).toFixed(2)}</b></div>
+              <div><span>Funding</span><b>{selected.funding ? fmtSigned(selected.funding) : '—'}</b></div>
+              {(selected.partialCloses || []).length > 0 && (
+                <div><span>Partial closes</span><b>{selected.partialCloses.map((pc) => `${pc.qty} @ ${pc.exitPrice} (${fmtSigned(pc.pnl)})`).join(' · ')}</b></div>
+              )}
+              {selected.needsReview && <div><span>Sync</span><b>{selected.syncWarning || 'Needs review'}</b></div>}
               <div><span>{selected.exchange ? 'Venue' : 'Setup'}</span><b>{selected.exchange ? `${venueLabel(selected.exchange, selected.venue)}${selected.timeframe ? ` · ${selected.timeframe}` : ''}` : (selected.setup || '—')}</b></div>
               <div><span>{selected.exchange ? 'Setup' : 'Emotion'}</span><b>{selected.exchange ? (selected.setup || '—') : (selected.emotion || '—')}</b></div>
               {selected.exchange ? (
@@ -953,25 +984,28 @@ function JournalContent() {
               <button type="button" className="j-close" onClick={() => setFormOpen(false)} aria-label="Close" disabled={saving}><i className="fa-solid fa-xmark" /></button>
             </div>
 
+            {editing && editing.source !== 'manual' && (
+              <p className="j-muted">Auto entry: prices, quantity, status and P&amp;L are synced from the exchange and locked. Notes, tags, setup, emotion, grade and screenshots are yours to edit.</p>
+            )}
             <div className="j-form">
               <label>Symbol
-                <input autoFocus value={form.symbol} onChange={(e) => setField('symbol', e.target.value.toUpperCase())} placeholder={isForex ? 'EUR_USD' : 'BTCUSDT'} />
+                <input autoFocus disabled={Boolean(editing && editing.source !== 'manual')} value={form.symbol} onChange={(e) => setField('symbol', e.target.value.toUpperCase())} placeholder={isForex ? 'EUR_USD' : 'BTCUSDT'} />
               </label>
               <label>Side
-                <select value={form.side} onChange={(e) => setField('side', e.target.value)}>
+                <select disabled={Boolean(editing && editing.source !== 'manual')} value={form.side} onChange={(e) => setField('side', e.target.value)}>
                   <option value="LONG">Long</option>
                   <option value="SHORT">Short</option>
                 </select>
               </label>
               <label>Market
-                <select value={form.market} onChange={(e) => setField('market', e.target.value)}>
+                <select disabled={Boolean(editing && editing.source !== 'manual')} value={form.market} onChange={(e) => setField('market', e.target.value)}>
                   <option value="futures">Futures</option>
                   <option value="spot">Spot</option>
                   {isForex && <option value="forex">Forex</option>}
                 </select>
               </label>
               <label>Status
-                <select value={form.status} onChange={(e) => setField('status', e.target.value)}>
+                <select disabled={Boolean(editing && editing.source !== 'manual')} value={form.status} onChange={(e) => setField('status', e.target.value)}>
                   {form.status === 'pending' && <option value="pending">Waiting for fill (limit)</option>}
                   {form.status === 'cancelled' && <option value="cancelled">Canceled</option>}
                   <option value="open">Open</option>
@@ -980,41 +1014,46 @@ function JournalContent() {
               </label>
 
               <label>Entry price
-                <input type="number" step="any" value={form.entryPrice} onChange={(e) => setField('entryPrice', e.target.value)} />
+                <input type="number" step="any" disabled={Boolean(editing && editing.source !== 'manual')} value={form.entryPrice} onChange={(e) => setField('entryPrice', e.target.value)} />
               </label>
               <label>Exit price
-                <input type="number" step="any" value={form.exitPrice} onChange={(e) => setField('exitPrice', e.target.value)} />
+                <input type="number" step="any" disabled={Boolean(editing && editing.source !== 'manual')} value={form.exitPrice} onChange={(e) => setField('exitPrice', e.target.value)} />
               </label>
               <label>Quantity
-                <input type="number" step="any" value={form.quantity} onChange={(e) => setField('quantity', e.target.value)} />
+                <input type="number" step="any" disabled={Boolean(editing && editing.source !== 'manual')} value={form.quantity} onChange={(e) => setField('quantity', e.target.value)} />
               </label>
               <label>Leverage
-                <input type="number" min="1" max="125" step="1" value={form.leverage} onChange={(e) => setField('leverage', e.target.value)} />
+                <input type="number" min="1" max="125" step="1" disabled={Boolean(editing && editing.source !== 'manual')} value={form.leverage} onChange={(e) => setField('leverage', e.target.value)} />
               </label>
 
               <label>Stop loss
-                <input type="number" step="any" value={form.stopLoss} onChange={(e) => setField('stopLoss', e.target.value)} />
+                <input type="number" step="any" disabled={Boolean(editing && editing.source !== 'manual')} value={form.stopLoss} onChange={(e) => setField('stopLoss', e.target.value)} />
               </label>
               <label>Take profit
-                <input type="number" step="any" value={form.takeProfit} onChange={(e) => setField('takeProfit', e.target.value)} />
+                <input type="number" step="any" disabled={Boolean(editing && editing.source !== 'manual')} value={form.takeProfit} onChange={(e) => setField('takeProfit', e.target.value)} />
               </label>
               <label>Opened
-                <input type="datetime-local" value={form.openedAt} onChange={(e) => setField('openedAt', e.target.value)} />
+                <input type="datetime-local" step="1" value={form.openedAt} onChange={(e) => setField('openedAt', e.target.value)} />
               </label>
               <label>Closed
-                <input type="datetime-local" value={form.closedAt} onChange={(e) => setField('closedAt', e.target.value)} />
+                <input type="datetime-local" step="1" value={form.closedAt} onChange={(e) => setField('closedAt', e.target.value)} />
               </label>
 
               <label className="j-wide">Net P&amp;L ({isForex ? 'account ccy' : 'USDT'})
                 <div className="j-inline">
-                  <input type="number" step="any" value={form.pnl} onChange={(e) => setField('pnl', e.target.value)} />
+                  <input type="number" step="any" disabled={Boolean(editing && editing.source !== 'manual')} value={form.pnl} onChange={(e) => setField('pnl', e.target.value)} />
                   <button type="button" className="j-btn" onClick={calculatePnl}>Calculate</button>
                 </div>
               </label>
               <label>Fees ({isForex ? 'account ccy' : 'USDT'})
-                <input type="number" step="any" value={form.fees} onChange={(e) => setField('fees', e.target.value)} />
+                <input type="number" step="any" disabled={Boolean(editing && editing.source !== 'manual')} value={form.fees} onChange={(e) => setField('fees', e.target.value)} />
               </label>
 
+              {isForex && (
+                <label>Quote→account rate
+                  <input type="number" step="any" value={form.quoteToAccountRate} onChange={(e) => setField('quoteToAccountRate', e.target.value)} placeholder="e.g. GBP→USD 1.27" />
+                </label>
+              )}
               <label>Setup / strategy
                 <input value={form.setup} onChange={(e) => setField('setup', e.target.value)} placeholder="e.g. RSI reversal, breakout" />
               </label>

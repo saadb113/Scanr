@@ -19,7 +19,7 @@ const {
     AgentSettings, AgentSession, AgentTrade, AgentState,
     FundedChallenge, ChallengeTrade, Contact,
     Strategy, BotTrade, PriceAlert, AiProvider, CopilotUsage,
-    OandaStore, DemoAccount, DemoPosition, DemoOrder, DemoTrade,
+    OandaStore, DemoAccount, DemoPosition, DemoOrder, DemoTrade, JournalTrade,
 } = require('./models');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
@@ -246,9 +246,17 @@ io.on('connection', socket => {
     }
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
-// Journal screenshots contain private trade data — require a signed-in session.
-app.use('/uploads', (req, res, next) => {
+// Journal screenshots contain private trade data — require a signed-in session
+// AND ownership of the specific file (JRNL-10): knowing another user's
+// /uploads/journal/<name> URL must not grant read access.
+app.use('/uploads', async (req, res, next) => {
     if (!req.session || !req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
+    const journalMatch = decodeURIComponent(req.path || '').match(/^\/journal\/([A-Za-z0-9._-]+)$/);
+    if (journalMatch) {
+        const url = `/uploads/journal/${journalMatch[1]}`;
+        const owned = await JournalTrade.exists({ userId: req.session.userId, 'screenshots.url': url }).catch(() => null);
+        if (!owned) return res.status(404).json({ error: 'Not found' });
+    }
     next();
 }, express.static(path.join(__dirname, 'uploads'), { index: false, dotfiles: 'deny' }));
 

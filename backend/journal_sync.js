@@ -18,8 +18,10 @@ const binanceApi = require('./binance');
 const oanda = require('./oanda');
 const { getOandaStore } = require('./utils/oandaStore');
 const charts = require('./journal_charts');
+const logic = require('./journal_logic');
 
 const running = new Set();
+const syncCursors = new Map(); // per-user rotating cursor so >500 open entries all reconcile over successive passes
 let syncingAll = false;
 const SYNC_CONCURRENCY = Math.max(1, Math.min(16, Number(process.env.JOURNAL_SYNC_CONCURRENCY) || 4));
 const SYMBOL_RE = /^[A-Z0-9_]{2,24}$/;
@@ -168,30 +170,126 @@ async function inferExchangeContext(trade) {
 
 // ── Close reason ───────────────────────────────────────────────────────────
 
-function classifyClose({ rawType, side, exitPrice, stopLoss, takeProfit }) {
-    const t = String(rawType || '').toUpperCase().replace(/[^A-Z]/g, '');
-    if (t.includes('LIQUIDATION') || t.includes('ADL')) return 'liquidation';
-    if (t.includes('TAKEPROFIT')) return 'TP';
-    if (t.includes('STOPLOSS') || t.includes('STOPMARKET') || t.includes('STOPLIMIT') || t.includes('STOP')) return 'SL';
-    // No usable order type (triggered algo orders sometimes only appear as
-    // fills): fall back to how close the exit landed to the recorded SL / TP.
-    const tol = 0.0012;
-    const sl = Number(stopLoss) || 0;
-    const tp = Number(takeProfit) || 0;
-    const px = Number(exitPrice) || 0;
-    if (px > 0) {
-        if (side === 'LONG') {
-            if (tp > 0 && px >= tp * (1 - tol)) return 'TP';
-            if (sl > 0 && px <= sl * (1 + tol)) return 'SL';
-        } else {
-            if (tp > 0 && px <= tp * (1 + tol)) return 'TP';
-            if (sl > 0 && px >= sl * (1 - tol)) return 'SL';
-        }
-    }
-    return 'manual';
-}
+function classifyClose(args) { return logic.classifyClose(args); }
 
 // ── Binance USDⓈ-M futures ─────────────────────────────────────────────────
+
+
+// ── Shared allocation helpers (JRNL-01/02/04/06/07/16) ─────────────────────
+async function siblingEntries(trade) {
+    return JournalTrade.find({
+        userId: trade.userId, symbol: trade.symbol, side: trade.side, source: 'terminal',
+        exchange: trade.exchange, market: trade.market, venue: trade.venue || '',
+        status: { $in: ['open', 'pending', 'closed'] },
+    }).sort({ openedAt: 1 }).lean().catch(() => []);
+}
+function consumedFromSiblings(siblings, excludeId) {
+    const consumed = {};
+    for (const sib of siblings || []) {
+        if (String(sib._id) === String(excludeId)) continue;
+        for (const a of sib.closingFillAllocations || []) {
+            if (a.fillId) consumed[a.fillId] = (consumed[a.fillId] || 0) + (Number(a.qty) || 0);
+        }
+    }
+    return consumed;
+}
+function allocationEntries(siblings, trade, ownQty) {
+    const list = (siblings && siblings.length ? siblings : [trade])
+        .filter((t) => t.status === 'open' || String(t._id) === String(trade._id)) // unfilled pending siblings never consume closing fills
+        .map((t) => ({
+            id: String(t._id), side: t.side, orderId: t.orderId,
+            quantity: String(t._id) === String(trade._id) && ownQty > 0 ? ownQty : Number(t.quantity) || 0,
+            openedAt: t.openedAt, filledAt: t.filledAt, closedAt: t.closedAt,
+        }))
+        .filter((t) => t.quantity > 0);
+    if (!list.some((t) => t.id === String(trade._id)) && ownQty > 0) {
+        list.push({ id: String(trade._id), side: trade.side, orderId: trade.orderId, quantity: ownQty, openedAt: trade.openedAt, filledAt: trade.filledAt });
+    }
+    return list;
+}
+function freezeInitial(trade, patch) {
+    const merged = { ...trade.toObject ? trade.toObject() : trade, ...patch };
+    if (!(merged.initialStopLoss > 0) && merged.stopLoss > 0) patch.initialStopLoss = merged.stopLoss;
+    if (!(merged.initialTakeProfit > 0) && merged.takeProfit > 0) patch.initialTakeProfit = merged.takeProfit;
+    const risk = logic.initialRisk({ ...merged, ...patch, rate: merged.quoteToAccountRate });
+    if (risk > 0) patch.initialRisk = risk;
+    patch.rMultiple = logic.rMultipleFor({ ...merged, ...patch });
+    return patch;
+}
+async function recordPartial(trade, res, { entryPrice, entryFee = 0, funding = 0, spot = false, warning }) {
+    const events = logic.partialCloseEvents(res.allocations, { entryPrice, side: trade.side, spot });
+    const gross = spot ? events.reduce((sum, e) => sum + e.pnl + e.fees, 0) : res.realized;
+    const patch = {
+        status: 'open',
+        partialCloses: events,
+        closingFillAllocations: res.allocations,
+        remainingQuantity: logic.round(res.remainingQty),
+        exitPrice: res.exitQty > 0 ? round(res.exitPrice) : (Number(trade.exitPrice) || 0),
+        pnl: round(gross - entryFee - res.fees + funding),
+        fees: round(entryFee + res.fees),
+        funding: round(funding),
+        syncWarning: warning || '',
+        needsReview: Boolean(warning),
+        syncedAt: new Date(),
+    };
+    freezeInitial(trade, patch);
+    const doc = await JournalTrade.findOneAndUpdate(
+        { _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: patch }, { new: true });
+    return Boolean(doc);
+}
+// Paginated Binance userTrades (JRNL-04): walk fromId until a short page.
+async function fetchBinanceTrades(store, sym, params = {}, market = 'futures') {
+    const path = market === 'spot' ? '/api/v3/myTrades' : '/fapi/v1/userTrades';
+    const seen = new Map();
+    let fromId = null;
+    for (let page = 0; page < 50; page += 1) {
+        const q = { symbol: sym, ...params, limit: 1000 };
+        if (fromId != null) q.fromId = fromId;
+        const raw = await bnRequest(store, 'GET', path, q, market);
+        const batch = Array.isArray(raw) ? raw : [];
+        let added = 0;
+        for (const f of batch) { const id = String(f.id ?? `${f.orderId}:${f.time}`); if (!seen.has(id)) { seen.set(id, f); added += 1; } }
+        if (batch.length < 1000 || !added) break;
+        const lastId = Number(batch[batch.length - 1].id);
+        if (!Number.isFinite(lastId) || lastId === fromId) break;
+        fromId = lastId;
+    }
+    return [...seen.values()];
+}
+// Paginated Binance income (funding / realised / commission).
+async function fetchBinanceIncome(store, sym, incomeType, startTime, endTime) {
+    const seen = new Map();
+    let cursor = Math.max(0, startTime || 0);
+    for (let page = 0; page < 50; page += 1) {
+        const q = { symbol: sym, incomeType, startTime: cursor, limit: 1000 };
+        if (endTime) q.endTime = endTime;
+        const raw = await bnRequest(store, 'GET', '/fapi/v1/income', q);
+        const batch = Array.isArray(raw) ? raw : [];
+        let added = 0;
+        for (const r of batch) { const id = String(r.tranId ?? `${r.time}:${r.income}`); if (!seen.has(id)) { seen.set(id, r); added += 1; } }
+        if (batch.length < 1000 || !added) break;
+        cursor = Math.max(...batch.map((r) => Number(r.time) || 0));
+    }
+    return [...seen.values()];
+}
+async function binanceFundingFor(store, trade, siblings, entryQty, firstEntryTime, lastFillTime) {
+    try {
+        const rows = await fetchBinanceIncome(store, trade.symbol, 'FUNDING_FEE', firstEntryTime, lastFillTime);
+        const entries = allocationEntries(siblings, trade, entryQty)
+            .map((e) => (e.id === String(trade._id) ? { ...e, closedAt: new Date(lastFillTime || Date.now()) } : e));
+        const totals = logic.allocateFunding(entries, rows.map((r) => ({ time: Number(r.time), income: Number(r.income) || 0 })));
+        return totals.get(String(trade._id)) || 0;
+    } catch (_) { return 0; }
+}
+function normalizeBinanceFill(f) {
+    return {
+        id: String(f.id ?? `${f.orderId}:${f.time}:${f.qty}`), orderId: String(f.orderId || ''),
+        side: String(f.side || '').toUpperCase(), qty: Number(f.qty) || 0,
+        price: Number(f.price) || 0, time: Number(f.time) || 0,
+        realizedPnl: Number(f.realizedPnl) || 0, commission: Number(f.commission) || 0,
+        positionSide: f.positionSide || '', reduceOnly: f.reduceOnly,
+    };
+}
 
 function mapBinancePositions(risk, algos) {
     return (Array.isArray(risk) ? risk : [])
@@ -219,8 +317,7 @@ function mapBinancePositions(risk, algos) {
 async function binanceEntryFillInfo(store, sym, orderId) {
     let fills = [];
     try {
-        const raw = await bnRequest(store, 'GET', '/fapi/v1/userTrades', { symbol: sym, orderId, limit: 100 });
-        fills = Array.isArray(raw) ? raw : [];
+        fills = await fetchBinanceTrades(store, sym, { orderId });
     } catch (_) { fills = []; }
     const times = fills.map((f) => Number(f.time) || 0).filter(Boolean);
     let filledAt = times.length ? new Date(Math.min(...times)) : null;
@@ -281,8 +378,9 @@ async function syncBinanceTrade(trade, ctx) {
             patch.entryChart = null;
             if (info && info.avgPrice > 0) patch.entryPrice = round(info.avgPrice);
         }
-        if (live.avgPrice > 0 && Math.abs(live.avgPrice - (Number(trade.entryPrice) || 0)) > 1e-9) patch.entryPrice = round(live.avgPrice);
-        if (live.size > 0 && Math.abs(live.size - (Number(trade.quantity) || 0)) > 1e-12) patch.quantity = live.size;
+        // Aggregate position size/avg entry belong to ALL scale-in entries
+        // combined — copying them into each entry double-counts (JRNL-01).
+        // This entry keeps its own order quantity and fill price.
         if (live.leverage > 0 && live.leverage !== (Number(trade.leverage) || 1)) patch.leverage = live.leverage;
         if (ctx.algosOk) {
             if (Math.abs((live.stopLoss || 0) - (Number(trade.stopLoss) || 0)) > 1e-9) patch.stopLoss = live.stopLoss || 0;
@@ -301,9 +399,30 @@ async function syncBinanceTrade(trade, ctx) {
                     try { await charts.ensureChart(doc, 'entry'); } catch (_) {}
                 }
             } else {
-                await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: patch });
+                await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: freezeInitial(trade, patch) });
             }
         }
+        // Partial close while a position remains (JRNL-07): if sibling entries
+        // claim more quantity than the live position, closing fills exist.
+        try {
+            const siblings = await siblingEntries(trade);
+            const claimed = siblings.filter((t) => ['open', 'pending'].includes(t.status))
+                .reduce((sum, t) => sum + (Number(t.quantity) || 0), 0);
+            if (claimed > live.size + 1e-9 && trade.orderId && trade.status === 'open') {
+                const entryFills = await fetchBinanceTrades(store, sym, { orderId: trade.orderId }).catch(() => []);
+                const entryQty = entryFills.reduce((sum, f) => sum + (Number(f.qty) || 0), 0) || Number(trade.quantity) || 0;
+                const firstTime = entryFills.length ? Math.min(...entryFills.map((f) => Number(f.time) || Infinity)) : new Date(trade.openedAt).getTime();
+                const allFills = await fetchBinanceTrades(store, sym, { startTime: Math.max(0, firstTime) }).catch(() => []);
+                const { results } = logic.allocateClosingFills(
+                    allocationEntries(siblings, trade, entryQty), allFills.map(normalizeBinanceFill),
+                    { consumed: consumedFromSiblings(siblings, trade._id) });
+                const res = results.get(String(trade._id));
+                if (res && res.exitQty > 1e-9 && !res.complete) {
+                    const entryFee = entryFills.reduce((sum, f) => sum + Math.abs(Number(f.commission) || 0), 0);
+                    await recordPartial(trade, res, { entryPrice: Number(trade.entryPrice) || 0, entryFee });
+                }
+            }
+        } catch (_) { /* partial detection retries next pass */ }
         return false;
     }
 
@@ -344,10 +463,7 @@ async function syncBinanceTrade(trade, ctx) {
 
     // Entry filled (or partially filled). Pull the exchange fills.
     let entryFills = [];
-    try {
-        const raw = await bnRequest(store, 'GET', '/fapi/v1/userTrades', { symbol: sym, orderId: trade.orderId, limit: 100 });
-        entryFills = Array.isArray(raw) ? raw : [];
-    } catch (_) { entryFills = []; }
+    try { entryFills = await fetchBinanceTrades(store, sym, { orderId: trade.orderId }); } catch (_) { entryFills = []; }
 
     const executedQty = entryOrder ? Number(entryOrder.executedQty) || 0 : 0;
     if (!entryFills.length && !(executedQty > 0)) {
@@ -355,8 +471,8 @@ async function syncBinanceTrade(trade, ctx) {
         // look for the entry's own fills in the recent trade window instead.
         const since = new Date(trade.openedAt).getTime() - 5 * 60000;
         try {
-            const raw = await bnRequest(store, 'GET', '/fapi/v1/userTrades', { symbol: sym, startTime: Math.max(0, since), limit: 1000 });
-            entryFills = (Array.isArray(raw) ? raw : []).filter((f) => String(f.orderId) === String(trade.orderId));
+            const raw = await fetchBinanceTrades(store, sym, { startTime: Math.max(0, since) });
+            entryFills = raw.filter((f) => String(f.orderId) === String(trade.orderId));
         } catch (_) { /* leave empty */ }
         if (!entryFills.length) return false; // nothing confirms a fill yet
     }
@@ -374,65 +490,40 @@ async function syncBinanceTrade(trade, ctx) {
     const entryOrderId = String(trade.orderId);
     const closeSide = side === 'LONG' ? 'SELL' : 'BUY';
 
-    // Closing fills: opposite side, after the entry, from any other order.
+    // Closing fills allocated FIFO across sibling entries, honouring
+    // positionSide (hedge mode), excluding fills already consumed by other
+    // entries; a flip's excess quantity is never forced into this entry.
+    const siblings = await siblingEntries(trade);
     let allFills = [];
-    try {
-        const raw = await bnRequest(store, 'GET', '/fapi/v1/userTrades', { symbol: sym, startTime: Math.max(0, firstEntryTime - 60000), limit: 1000 });
-        allFills = Array.isArray(raw) ? raw : [];
-    } catch (_) { allFills = []; }
-
-    const closingFills = allFills
-        .filter((f) => String(f.side).toUpperCase() === closeSide
-            && String(f.orderId) !== entryOrderId
-            && Number(f.time) >= firstEntryTime - 5000
-            && Number(f.qty) > 0)
-        .sort((a, b) => Number(a.time) - Number(b.time));
-
-    let remaining = entryQty;
-    let exitQty = 0;
-    let exitQuote = 0;
-    let realized = 0;
-    let exitFee = 0;
-    let lastFillTime = 0;
-    let closeOrderId = '';
-    for (const f of closingFills) {
-        if (remaining <= 1e-12) break;
-        const fillQty = Number(f.qty) || 0;
-        if (!(fillQty > 0)) continue;
-        const take = Math.min(fillQty, remaining);
-        const ratio = take / fillQty;
-        exitQty += take;
-        exitQuote += (Number(f.price) || 0) * take;
-        realized += (Number(f.realizedPnl) || 0) * ratio;
-        exitFee += Math.abs(Number(f.commission) || 0) * ratio;
-        remaining -= take;
-        lastFillTime = Math.max(lastFillTime, Number(f.time) || 0);
-        closeOrderId = String(f.orderId);
-    }
-
-    let exitPrice = exitQty > 0 ? exitQuote / exitQty : 0;
+    try { allFills = await fetchBinanceTrades(store, sym, { startTime: Math.max(0, firstEntryTime) }); } catch (_) { allFills = []; }
+    const { results } = logic.allocateClosingFills(
+        allocationEntries(siblings, trade, entryQty), allFills.map(normalizeBinanceFill),
+        { consumed: consumedFromSiblings(siblings, trade._id) });
+    const alloc = results.get(String(trade._id));
+    const exitQty = alloc ? alloc.exitQty : 0;
+    const realized = alloc ? alloc.realized : 0;
+    const exitFee = alloc ? alloc.fees : 0;
+    const lastFillTime = alloc ? alloc.lastFillTime : 0;
+    const closeOrderId = alloc ? alloc.closeOrderId : '';
+    let exitPrice = alloc ? alloc.exitPrice : 0;
 
     if (!(exitQty > 0)) {
-        // No closing fills visible (some demo/triggered closes only show in
-        // income). Only close when income confirms realised P&L after entry.
-        let income = [];
-        try {
-            const raw = await bnRequest(store, 'GET', '/fapi/v1/income', { symbol: sym, incomeType: 'REALIZED_PNL', startTime: Math.max(0, firstEntryTime), limit: 200 });
-            income = Array.isArray(raw) ? raw : [];
-        } catch (_) { income = []; }
-        if (!income.length) return false; // cannot confirm the close — leave it for the next pass
-        realized = income.reduce((s, r) => s + (Number(r.income) || 0), 0);
-        lastFillTime = Math.max(...income.map((r) => Number(r.time) || 0));
-        let commRows = [];
-        try {
-            const raw = await bnRequest(store, 'GET', '/fapi/v1/income', { symbol: sym, incomeType: 'COMMISSION', startTime: Math.max(0, firstEntryTime - 1000), limit: 200 });
-            commRows = Array.isArray(raw) ? raw : [];
-        } catch (_) { commRows = []; }
-        const totalCommission = commRows.reduce((s, r) => s + Math.abs(Number(r.income) || 0), 0);
-        exitFee = Math.max(0, totalCommission - entryFee);
-        // Reconstruct the average exit from the realised P&L: pnl = (exit-entry)*qty*dir
-        exitPrice = entryAvg + realized / (entryQty * (side === 'LONG' ? 1 : -1));
+        // No closing fills: symbol-wide income fallback is removed (JRNL-05) —
+        // it imported other trades' PnL. Flag for review instead of guessing.
+        await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } },
+            { $set: { needsReview: true, syncWarning: 'Position gone but no closing fills found; flagged for review instead of using symbol-wide income.', syncedAt: new Date() } }).catch(() => {});
+        return false;
     }
+    if (!logic.canFinaliseClose(exitQty, entryQty) || (executedQty > 0 && entryQty < executedQty - 1e-9)) {
+        // Incomplete/truncated data must not finalise a partial close (JRNL-04);
+        // record the partial exit events and stay open (JRNL-07).
+        const funding = await binanceFundingFor(store, trade, siblings, entryQty, firstEntryTime, lastFillTime);
+        return recordPartial(trade, alloc, {
+            entryPrice: entryAvg, entryFee, funding,
+            warning: 'Closing fills do not yet cover the full entry quantity; entry left open pending complete data.',
+        });
+    }
+    const funding = await binanceFundingFor(store, trade, siblings, entryQty, firstEntryTime, lastFillTime);
 
     // What kind of order closed it? Prefer the exchange's own order type.
     let rawType = '';
@@ -455,19 +546,25 @@ async function syncBinanceTrade(trade, ctx) {
     const closeReason = classifyClose({ rawType, side, exitPrice, stopLoss, takeProfit });
 
     const fees = entryFee + exitFee;
-    const pnl = realized - fees; // net of commissions, matching the journal's Net P&L
-    const patch = {
+    const pnl = realized - fees + funding; // net of commissions and funding (JRNL-06)
+    const patch = freezeInitial(trade, {
         status: 'closed',
         entryPrice: round(entryAvg),
         quantity: entryQty,
+        remainingQuantity: 0,
         exitPrice: round(exitPrice),
         pnl: round(pnl),
         fees: round(fees),
+        funding: round(funding),
+        partialCloses: logic.partialCloseEvents(alloc.allocations, { entryPrice: entryAvg, side }),
+        closingFillAllocations: alloc.allocations,
+        needsReview: false,
+        syncWarning: '',
         closedAt: new Date(lastFillTime || Date.now()),
         closeOrderId,
         closeReason,
         syncedAt: new Date(),
-    };
+    });
 
     const doc = await JournalTrade.findOneAndUpdate(
         { _id: trade._id, status: { $in: ['open', 'pending'] } },
@@ -487,19 +584,46 @@ async function syncBinanceTrade(trade, ctx) {
 }
 
 // ── Binance Spot ──────────────────────────────────────────────────────────
-// Spot holdings have no exchange position to watch, so only a resting spot
-// limit order needs syncing: wait for its fill, then journal the entry at the
-// real fill price/time. (Closing a spot holding stays a manual journal action.)
+// Spot: resting limit orders sync to their fill; open holdings reconcile
+// sells FIFO so partial/full spot closes journal with realised PnL (JRNL-19).
 
 async function syncBinanceSpotTrade(trade, ctx) {
-    if (trade.status !== 'pending' || !trade.orderId) return false;
     const store = ctx.store;
+    // Open spot holding: reconcile sells FIFO against entries (JRNL-19).
+    if (trade.status === 'open') {
+        const siblings = await siblingEntries(trade);
+        const since = new Date(trade.filledAt || trade.openedAt).getTime();
+        let fills = [];
+        try { fills = await fetchBinanceTrades(store, trade.symbol, { startTime: Math.max(0, since) }, 'spot'); } catch (_) { return false; }
+        const { results } = logic.allocateClosingFills(
+            allocationEntries(siblings, trade, Number(trade.quantity) || 0),
+            fills.map(normalizeBinanceFill),
+            { consumed: consumedFromSiblings(siblings, trade._id), spot: true });
+        const res = results.get(String(trade._id));
+        if (!res || !(res.exitQty > 1e-9)) return false;
+        const events = logic.partialCloseEvents(res.allocations, { entryPrice: Number(trade.entryPrice) || 0, side: trade.side, spot: true });
+        const pnl = events.reduce((sum, e) => sum + e.pnl, 0);
+        if (!res.complete) {
+            return recordPartial(trade, res, { entryPrice: Number(trade.entryPrice) || 0, spot: true });
+        }
+        const patch = freezeInitial(trade, {
+            status: 'closed', exitPrice: round(res.exitPrice), remainingQuantity: 0,
+            pnl: round(pnl), fees: round(res.fees), partialCloses: events,
+            closingFillAllocations: res.allocations, closeOrderId: res.closeOrderId,
+            closeReason: 'manual', closedAt: new Date(res.lastFillTime || Date.now()),
+            needsReview: false, syncWarning: '', syncedAt: new Date(),
+        });
+        const doc = await JournalTrade.findOneAndUpdate(
+            { _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: patch }, { new: true });
+        if (doc) { try { await charts.ensureChart(doc, 'exit'); } catch (_) {} }
+        return Boolean(doc);
+    }
+    if (trade.status !== 'pending' || !trade.orderId) return false;
     let order = null;
     try {
         order = await bnRequest(store, 'GET', '/api/v3/order', { symbol: trade.symbol, orderId: trade.orderId }, 'spot');
     } catch (_) { order = null; }
     if (!order) return false;
-
     const status = String(order.status || '').toUpperCase();
     const executed = Number(order.executedQty) || 0;
     const quote = Number(order.cummulativeQuoteQty) || 0;
@@ -507,16 +631,11 @@ async function syncBinanceSpotTrade(trade, ctx) {
     const fills = Array.isArray(order.fills) ? order.fills : [];
     const times = fills.map((f) => Number(f.time) || 0).filter(Boolean);
     const filledAt = new Date(times.length ? Math.min(...times) : (Number(order.updateTime) || Number(order.time) || Date.now()));
-
     if (status === 'FILLED' || (['CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH'].includes(status) && executed > 0)) {
-        const patch = { status: 'open', filledAt, openedAt: filledAt, entryChart: null };
+        const patch = { status: 'open', filledAt, openedAt: filledAt, entryChart: null, quantity: executed, remainingQuantity: executed };
         if (avg > 0) patch.entryPrice = round(avg);
-        patch.quantity = executed;
         const doc = await JournalTrade.findOneAndUpdate(
-            { _id: trade._id, status: { $in: ['open', 'pending'] } },
-            { $set: patch },
-            { new: true },
-        );
+            { _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: freezeInitial(trade, patch) }, { new: true });
         if (!doc) return false;
         try { await charts.ensureChart(doc, 'entry'); } catch (_) {}
         return true;
@@ -530,8 +649,7 @@ async function syncBinanceSpotTrade(trade, ctx) {
     if (!(executed > 0) && ['CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH'].includes(status)) {
         const res = await JournalTrade.updateOne(
             { _id: trade._id, status: { $in: ['open', 'pending'] } },
-            { $set: { status: 'cancelled', closeReason: 'canceled', closedAt: new Date(Number(order.updateTime) || Date.now()) } },
-        );
+            { $set: { status: 'cancelled', closeReason: 'canceled', closedAt: new Date(Number(order.updateTime) || Date.now()) } });
         return res.modifiedCount > 0;
     }
     return false;
@@ -618,11 +736,14 @@ async function syncBybitTrade(trade, ctx) {
         const lev = Number(live.leverage) || 1;
         const sl = Number(live.stopLoss) || 0;
         const tp = Number(live.takeProfit) || 0;
-        if (avg > 0 && Math.abs(avg - (Number(trade.entryPrice) || 0)) > 1e-9) patch.entryPrice = round(avg);
-        if (size > 0 && Math.abs(size - (Number(trade.quantity) || 0)) > 1e-12) patch.quantity = size;
+        // Aggregate position avg/size are shared by scale-in entries — never
+        // copied into each entry (JRNL-01). Own order qty/fill price stand.
+        void avg; void size;
         if (lev > 0 && lev !== (Number(trade.leverage) || 1)) patch.leverage = lev;
-        if (Math.abs(sl - (Number(trade.stopLoss) || 0)) > 1e-9 && sl > 0) patch.stopLoss = sl;
-        if (Math.abs(tp - (Number(trade.takeProfit) || 0)) > 1e-9 && tp > 0) patch.takeProfit = tp;
+        // Current SL/TP cleared when the venue reports none, same as Binance;
+        // initial SL/TP/risk stay frozen for R (JRNL-16).
+        if (Math.abs(sl - (Number(trade.stopLoss) || 0)) > 1e-9) patch.stopLoss = sl;
+        if (Math.abs(tp - (Number(trade.takeProfit) || 0)) > 1e-9) patch.takeProfit = tp;
         if (Object.keys(patch).length) {
             if (wasPending || !trade.filledAt) {
                 const doc = await JournalTrade.findOneAndUpdate(
@@ -634,7 +755,7 @@ async function syncBybitTrade(trade, ctx) {
                     try { await charts.ensureChart(doc, 'entry'); } catch (_) {}
                 }
             } else {
-                await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: patch });
+                await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: freezeInitial(trade, patch) });
             }
         }
         return false;
@@ -674,43 +795,71 @@ async function syncBybitTrade(trade, ctx) {
         }
     }
 
-    // Closed position: Bybit's closed-P&L ledger is the authoritative source.
-    const openedMs = new Date(trade.openedAt).getTime();
+    // Closed position: Bybit's closed-P&L ledger, allocated by identity/time/
+    // quantity across sibling entries. Entry quantity is this entry's own —
+    // never records[0].qty (a partial first close truncated the trade).
+    const openedMs = new Date(trade.filledAt || trade.openedAt).getTime();
     let records = [];
     try {
-        const res = await bybitRequest(creds, 'GET', '/v5/position/closed-pnl', { category: 'linear', symbol: sym, limit: 100 });
-        records = (res?.result?.data || []).filter((r) => Number(r.createdTime || r.updatedTime) >= openedMs - 60000);
+        let cursor = '';
+        for (let page = 0; page < 20; page += 1) {
+            const q = { category: 'linear', symbol: sym, limit: 100, startTime: openedMs };
+            if (cursor) q.cursor = cursor;
+            const res = await bybitRequest(creds, 'GET', '/v5/position/closed-pnl', q);
+            records.push(...(res?.result?.data || res?.result?.list || []));
+            cursor = res?.result?.nextPageCursor || '';
+            if (!cursor) break;
+        }
     } catch (_) { records = []; }
-    if (!records.length) return false; // ledger not ready yet — next pass
+    records = records.filter((r) => Number(r.createdTime || r.updatedTime) >= openedMs);
+    if (!records.length) return false;
 
-    records.sort((a, b) => Number(a.createdTime || a.updatedTime) - Number(b.createdTime || b.updatedTime));
-
-    const entryQty = Number(records[0].qty || records[0].closedSize) || Number(trade.quantity) || 0;
-    let remaining = entryQty > 0 ? entryQty : Infinity;
-    let exitQty = 0;
-    let exitQuote = 0;
-    let realized = 0;
-    let fees = 0;
-    let lastTime = 0;
-    let closeOrderId = '';
-    let entryAvg = Number(trade.entryPrice) || 0;
-    for (const r of records) {
-        if (remaining <= 1e-12) break;
-        const qty = Number(r.qty || r.closedSize) || 0;
-        if (!(qty > 0)) continue;
-        const take = Math.min(qty, remaining);
-        const ratio = take / qty;
-        exitQty += take;
-        exitQuote += (Number(r.avgExitPrice) || 0) * take;
-        realized += (Number(r.closedPnl) || 0) * ratio;
-        fees += ((Math.abs(Number(r.openFee) || 0)) + (Math.abs(Number(r.exitFee) || 0))) * ratio;
-        remaining -= take;
-        lastTime = Math.max(lastTime, Number(r.updatedTime || r.createdTime) || 0);
-        closeOrderId = String(r.orderId || '');
-        if (Number(r.avgEntryPrice) > 0) entryAvg = Number(r.avgEntryPrice);
+    let entryQty = Number(trade.quantity) || 0;
+    if (trade.orderId) {
+        try {
+            const res = await bybitRequest(creds, 'GET', '/v5/order/history', { category: 'linear', symbol: sym, orderId: trade.orderId });
+            const cum = Number(res?.result?.list?.[0]?.cumExecQty) || 0;
+            if (cum > 0) entryQty = cum;
+        } catch (_) { /* journal quantity stands */ }
     }
-    if (!(exitQty > 0)) return false;
-    const exitPrice = exitQuote / exitQty;
+    if (!(entryQty > 0)) return false;
+    const siblings = await siblingEntries(trade);
+    const { results } = logic.allocateBybitClosed(
+        allocationEntries(siblings, trade, entryQty), records,
+        { consumed: consumedFromSiblings(siblings, trade._id) });
+    const alloc = results.get(String(trade._id));
+    if (!alloc || !(alloc.exitQty > 0)) {
+        await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } },
+            { $set: { needsReview: true, syncWarning: 'Closed-PnL records do not match this entry; flagged for review.', syncedAt: new Date() } }).catch(() => {});
+        return false;
+    }
+    const exitQty = alloc.exitQty;
+    const realized = alloc.realized;
+    const fees = alloc.fees;
+    const lastTime = alloc.lastFillTime;
+    const closeOrderId = alloc.closeOrderId;
+    const entryAvg = Number(trade.entryPrice) || 0;
+    const exitPrice = alloc.exitPrice;
+    // Funding (settlement) for the position lifetime, allocated across entries.
+    let funding = 0;
+    try {
+        const res = await bybitRequest(creds, 'GET', '/v5/account/transaction-log', {
+            category: 'linear', type: 'SETTLEMENT', symbol: sym, startTime: openedMs, endTime: lastTime || Date.now(), limit: 50,
+        });
+        const rows = (res?.result?.list || []).map((r) => ({
+            time: Number(r.transactionTime) || 0,
+            income: Number(r.funding ?? r.cashFlow) || 0,
+        }));
+        const entries = allocationEntries(siblings, trade, entryQty)
+            .map((e) => (e.id === String(trade._id) ? { ...e, closedAt: new Date(lastTime || Date.now()) } : e));
+        funding = logic.allocateFunding(entries, rows).get(String(trade._id)) || 0;
+    } catch (_) { funding = 0; }
+    if (!logic.canFinaliseClose(exitQty, entryQty)) {
+        return recordPartial(trade, alloc, {
+            entryPrice: entryAvg, funding,
+            warning: 'Bybit closed-PnL does not yet cover the full entry quantity; entry left open pending complete data.',
+        });
+    }
 
     let rawType = '';
     if (closeOrderId) {
@@ -728,23 +877,29 @@ async function syncBybitTrade(trade, ctx) {
     const stopLoss = Number(trade.stopLoss) || 0;
     const takeProfit = Number(trade.takeProfit) || 0;
     const closeReason = classifyClose({ rawType, side, exitPrice, stopLoss, takeProfit });
-    const pnl = realized - fees;
+    const pnl = realized - fees + funding;
 
     const doc = await JournalTrade.findOneAndUpdate(
         { _id: trade._id, status: { $in: ['open', 'pending'] } },
         {
-            $set: {
+            $set: freezeInitial(trade, {
                 status: 'closed',
                 entryPrice: round(entryAvg),
-                quantity: entryQty > 0 ? entryQty : exitQty,
+                quantity: entryQty,
+                remainingQuantity: 0,
                 exitPrice: round(exitPrice),
                 pnl: round(pnl),
                 fees: round(fees),
+                funding: round(funding),
+                partialCloses: logic.partialCloseEvents(alloc.allocations, { entryPrice: entryAvg, side }),
+                closingFillAllocations: alloc.allocations,
+                needsReview: false,
+                syncWarning: '',
                 closedAt: new Date(lastTime || Date.now()),
                 closeOrderId,
                 closeReason,
                 syncedAt: new Date(),
-            },
+            }),
         },
         { new: true },
     );
@@ -759,31 +914,66 @@ async function syncBybitTrade(trade, ctx) {
 }
 
 // ── Bybit Spot ────────────────────────────────────────────────────────────
-// Same as Binance Spot: follow a resting spot limit order until it fills.
+// Same as Binance Spot: resting limit fill + open-holding sell reconciliation.
 
 async function syncBybitSpotTrade(trade, ctx) {
-    if (trade.status !== 'pending' || !trade.orderId) return false;
     const creds = ctx.store;
+    if (trade.status === 'open') {
+        const siblings = await siblingEntries(trade);
+        const since = new Date(trade.filledAt || trade.openedAt).getTime();
+        let rows = [];
+        try {
+            let cursor = '';
+            for (let page = 0; page < 20; page += 1) {
+                const q = { category: 'spot', symbol: trade.symbol, startTime: since, limit: 100 };
+                if (cursor) q.cursor = cursor;
+                const res = await bybitRequest(creds, 'GET', '/v5/execution/list', q);
+                rows.push(...(res?.result?.list || []));
+                cursor = res?.result?.nextPageCursor || '';
+                if (!cursor) break;
+            }
+        } catch (_) { return false; }
+        const fills = rows.map((x) => ({
+            id: String(x.execId || `${x.orderId}:${x.execTime}`), orderId: String(x.orderId || ''),
+            side: String(x.side || '').toUpperCase(), qty: Number(x.execQty) || 0,
+            price: Number(x.execPrice) || 0, time: Number(x.execTime) || 0,
+            realizedPnl: 0, commission: Number(x.execFee) || 0,
+        }));
+        const { results } = logic.allocateClosingFills(
+            allocationEntries(siblings, trade, Number(trade.quantity) || 0), fills,
+            { consumed: consumedFromSiblings(siblings, trade._id), spot: true });
+        const res = results.get(String(trade._id));
+        if (!res || !(res.exitQty > 1e-9)) return false;
+        const events = logic.partialCloseEvents(res.allocations, { entryPrice: Number(trade.entryPrice) || 0, side: trade.side, spot: true });
+        if (!res.complete) return recordPartial(trade, res, { entryPrice: Number(trade.entryPrice) || 0, spot: true });
+        const patch = freezeInitial(trade, {
+            status: 'closed', exitPrice: round(res.exitPrice), remainingQuantity: 0,
+            pnl: round(events.reduce((sum, e) => sum + e.pnl, 0)), fees: round(res.fees),
+            partialCloses: events, closingFillAllocations: res.allocations,
+            closeOrderId: res.closeOrderId, closeReason: 'manual',
+            closedAt: new Date(res.lastFillTime || Date.now()), needsReview: false, syncWarning: '', syncedAt: new Date(),
+        });
+        const doc = await JournalTrade.findOneAndUpdate(
+            { _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: patch }, { new: true });
+        if (doc) { try { await charts.ensureChart(doc, 'exit'); } catch (_) {} }
+        return Boolean(doc);
+    }
+    if (trade.status !== 'pending' || !trade.orderId) return false;
     let order = null;
     try {
         const res = await bybitRequest(creds, 'GET', '/v5/order/realtime', { category: 'spot', symbol: trade.symbol, orderId: trade.orderId });
         order = res?.result?.list?.[0] || null;
     } catch (_) { order = null; }
     if (!order) return false;
-
     const status = String(order.orderStatus || '');
     const executed = Number(order.cumExecQty) || 0;
     const avg = Number(order.avgPrice) || 0;
     const filledAt = new Date(Number(order.updatedTime) || Date.now());
-
     if (status === 'Filled' || (['Cancelled', 'PartiallyFilledCanceled', 'Rejected'].includes(status) && executed > 0)) {
-        const patch = { status: 'open', filledAt, openedAt: filledAt, entryChart: null, quantity: executed };
+        const patch = { status: 'open', filledAt, openedAt: filledAt, entryChart: null, quantity: executed, remainingQuantity: executed };
         if (avg > 0) patch.entryPrice = round(avg);
         const doc = await JournalTrade.findOneAndUpdate(
-            { _id: trade._id, status: { $in: ['open', 'pending'] } },
-            { $set: patch },
-            { new: true },
-        );
+            { _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: freezeInitial(trade, patch) }, { new: true });
         if (!doc) return false;
         try { await charts.ensureChart(doc, 'entry'); } catch (_) {}
         return true;
@@ -797,8 +987,7 @@ async function syncBybitSpotTrade(trade, ctx) {
     if (!(executed > 0) && ['Cancelled', 'Rejected', 'Deactivated', 'Expired'].includes(status)) {
         const res = await JournalTrade.updateOne(
             { _id: trade._id, status: { $in: ['open', 'pending'] } },
-            { $set: { status: 'cancelled', closeReason: 'canceled', closedAt: new Date(Number(order.updatedTime) || Date.now()) } },
-        );
+            { $set: { status: 'cancelled', closeReason: 'canceled', closedAt: new Date(Number(order.updatedTime) || Date.now()) } });
         return res.modifiedCount > 0;
     }
     return false;
@@ -811,12 +1000,12 @@ async function syncBybitSpotTrade(trade, ctx) {
 async function syncOandaTrade(trade, { store }) {
     if (!store) return false;
     let changed = false;
-    // Pending limit order: find its fill transaction and trade id.
     if (!trade.tradeId) {
         if (!trade.orderId) return false;
         let fillTx = null;
         try {
-            const txs = await oanda.getTransactionsRange(store, { days: 30, type: 'ORDER_FILL' });
+            // 180d is the transactions-range cap; paginated inside getTransactionsRange.
+            const txs = await oanda.getTransactionsRange(store, { days: 180, type: 'ORDER_FILL' });
             fillTx = [...txs].reverse().find((tx) => String(tx.orderID || '') === String(trade.orderId));
         } catch (_) { /* keep pending */ }
         if (!fillTx) {
@@ -830,52 +1019,78 @@ async function syncOandaTrade(trade, { store }) {
                     await trade.save();
                     return true;
                 }
-            } catch (_) { /* order may have filled and no longer be pending */ }
+            } catch (_) { /* order may have filled */ }
             return false;
         }
+        const agg = logic.aggregateOandaFill(fillTx); // ALL closed legs, not [0]
         const opened = fillTx.tradeOpened || null;
-        const closed = Array.isArray(fillTx.tradesClosed) ? fillTx.tradesClosed[0] : null;
-        const tid = opened?.tradeID || closed?.tradeID || null;
+        const tid = opened?.tradeID || agg.tradeIds[0] || null;
         trade.quantity = Math.abs(Number(opened?.units || fillTx.units || trade.quantity)) || trade.quantity;
-        trade.entryPrice = Number(fillTx.price) || trade.entryPrice;
-        trade.fees = Math.abs(Number(fillTx.commission) || 0);
-        const filledAt = fillTx.time ? new Date(fillTx.time) : new Date();
+        trade.entryPrice = agg.price || trade.entryPrice;
+        trade.fees = agg.commission;
+        const filledAt = agg.time || new Date();
         trade.filledAt = filledAt;
-        trade.openedAt = trade.openedAt || filledAt;
+        trade.openedAt = filledAt; // fill time, not placement time (JRNL-20)
         trade.status = 'open';
         if (tid) trade.tradeId = String(tid);
+        if (agg.closedUnits > 0 && agg.closedUnits < trade.quantity) {
+            trade.remainingQuantity = trade.quantity - agg.closedUnits;
+            trade.partialCloses = [{
+                qty: agg.closedUnits, exitPrice: agg.price,
+                pnl: logic.round(agg.realizedPL + agg.financing, 2), fees: 0,
+                closedAt: filledAt, orderId: String(trade.orderId || ''), fillId: String(fillTx.id || ''),
+            }];
+        }
         trade.syncedAt = new Date();
         changed = true;
-        if (!tid) {
-            if (changed) await trade.save();
-            return changed;
-        }
+        if (!tid) { await trade.save(); return changed; }
     }
 
     const t = await oanda.getTrade(store, trade.tradeId);
     if (t.symbol) trade.symbol = t.symbol;
-    if (t.stopLoss > 0) trade.stopLoss = t.stopLoss;
-    if (t.takeProfit > 0) trade.takeProfit = t.takeProfit;
+    // Current SL/TP cleared when venue reports none; initial frozen (JRNL-16).
+    trade.stopLoss = t.stopLoss || 0;
+    trade.takeProfit = t.takeProfit || 0;
+    if (!(trade.initialStopLoss > 0) && trade.stopLoss > 0) trade.initialStopLoss = trade.stopLoss;
+    if (!(trade.initialTakeProfit > 0) && trade.takeProfit > 0) trade.initialTakeProfit = trade.takeProfit;
     if (t.state === 'CLOSED') {
         const exitPrice = Number(t.averageClosePrice) || trade.exitPrice || Number(t.price) || trade.entryPrice;
         trade.exitPrice = exitPrice;
-        trade.pnl = round((Number(t.realizedPL) || 0) + (Number(t.financing) || 0), 2);
+        // Closing commission: sum ORDER_FILL transactions that closed this trade.
+        let closingCommission = 0;
+        try {
+            const txs = await oanda.getTransactionsRange(store, { days: 180, type: 'ORDER_FILL' });
+            for (const tx of txs) {
+                const agg = logic.aggregateOandaFill(tx);
+                if ((tx.tradesClosed || []).some((c) => String(c.tradeID) === String(trade.tradeId))) {
+                    closingCommission += agg.commission;
+                }
+            }
+        } catch (_) { /* entry fees stand; warning below if unknown */ }
+        trade.fees = logic.round((Number(trade.fees) || 0) + closingCommission, 2);
+        trade.funding = logic.round(Number(t.financing) || 0, 2);
+        trade.pnl = logic.round((Number(t.realizedPL) || 0) + (Number(t.financing) || 0) - closingCommission, 2);
         trade.closedAt = t.closeTime ? new Date(t.closeTime) : new Date();
+        if (t.openTime) { trade.openedAt = new Date(t.openTime); trade.filledAt = trade.filledAt || new Date(t.openTime); }
         trade.status = 'closed';
-        const sl = Number(trade.stopLoss) || 0;
-        const tp = Number(trade.takeProfit) || 0;
-        const isLong = String(trade.side).toUpperCase() === 'LONG';
-        if (sl > 0 && (isLong ? exitPrice <= sl * 1.0002 : exitPrice >= sl * 0.9998)) trade.closeReason = 'SL';
-        else if (tp > 0 && (isLong ? exitPrice >= tp * 0.9998 : exitPrice <= tp * 1.0002)) trade.closeReason = 'TP';
-        else trade.closeReason = trade.closeReason || 'manual';
+        trade.remainingQuantity = 0;
+        trade.closeReason = classifyClose({
+            rawType: '', side: trade.side, exitPrice,
+            stopLoss: trade.initialStopLoss || trade.stopLoss, takeProfit: trade.initialTakeProfit || trade.takeProfit,
+        });
         changed = true;
         try { await charts.ensureChart(trade, 'exit'); } catch (_) {}
     } else if (t.state === 'OPEN') {
         trade.entryPrice = Number(t.price) || trade.entryPrice;
         if (t.initialUnits > 0) trade.quantity = t.initialUnits;
+        if (t.currentUnits >= 0) trade.remainingQuantity = t.currentUnits;
+        if (t.openTime && !trade.filledAt) { trade.filledAt = new Date(t.openTime); trade.openedAt = new Date(t.openTime); }
         trade.status = 'open';
         changed = true;
     }
+    const risk = logic.initialRisk({ ...trade.toObject(), rate: trade.quoteToAccountRate });
+    if (risk > 0) trade.initialRisk = risk;
+    trade.rMultiple = logic.rMultipleFor(trade.toObject());
     if (changed) {
         trade.syncedAt = new Date();
         await trade.save();
@@ -887,101 +1102,84 @@ async function syncOandaTrade(trade, { store }) {
 
 // ── Scanr demo terminal trades ────────────────────────────────────────────────
 function demoCloseReason(reason) {
-    const r = String(reason || '').toLowerCase();
-    if (r === 'sl') return 'sl_hit';
-    if (r === 'tp') return 'tp_hit';
-    return 'manual';
+    return logic.normalizeCloseReason(reason) || 'manual'; // SL/TP, not sl_hit/tp_hit (JRNL-21)
 }
 
 async function syncDemoTrade(trade, { userId }) {
     const orderId = String(trade.orderId || '');
     if (!orderId) return false;
-    if (trade.status === 'pending') {
-        const [pos, closed, order] = await Promise.all([
-            DemoPosition.findOne({ userId, orderId }).lean(),
-            DemoTrade.findOne({ userId, orderId }).sort({ closedAt: -1 }).lean(),
-            DemoOrder.findOne({ userId, orderId }).lean(),
-        ]);
-        if (pos) {
-            await JournalTrade.updateOne({ _id: trade._id }, {
-                $set: {
-                    status: 'open',
-                    entryPrice: Number(pos.entryPrice) || Number(trade.entryPrice) || 0,
-                    quantity: Number(pos.qty) || Number(trade.quantity) || 0,
-                    filledAt: pos.openedAt || new Date(),
-                    stopLoss: Number(pos.sl) || Number(trade.stopLoss) || 0,
-                    takeProfit: Number(pos.tp) || Number(trade.takeProfit) || 0,
-                    syncedAt: new Date(),
-                },
-            });
-            return true;
+    const [pos, closedRows, order] = await Promise.all([
+        DemoPosition.findOne({ userId, orderId }).lean(),
+        DemoTrade.find({ userId, orderId }).sort({ closedAt: 1 }).lean(),
+        DemoOrder.findOne({ userId, orderId }).lean(),
+    ]);
+    const agg = logic.aggregateDemoCloses(closedRows, pos); // all partials, not latest only
+    if (pos) {
+        const patch = {
+            status: 'open',
+            entryPrice: Number(pos.entryPrice) || Number(trade.entryPrice) || 0,
+            quantity: Number(trade.quantity) || Number(pos.qty) || 0,
+            remainingQuantity: Number(pos.qty) || 0,
+            filledAt: trade.filledAt || pos.openedAt || new Date(),
+            stopLoss: Number(pos.sl) || 0,
+            takeProfit: Number(pos.tp) || 0,
+            syncedAt: new Date(),
+        };
+        if (agg.qty > 0) { // partial closes recorded stepwise (JRNL-07/20)
+            patch.partialCloses = agg.events;
+            patch.pnl = agg.pnl;
+            patch.fees = agg.fees;
+            patch.exitPrice = round(agg.exitPrice);
         }
-        if (closed) {
-            await JournalTrade.updateOne({ _id: trade._id }, {
-                $set: {
-                    status: 'closed',
-                    entryPrice: Number(closed.entryPrice) || Number(trade.entryPrice) || 0,
-                    exitPrice: Number(closed.exitPrice) || 0,
-                    quantity: Number(closed.qty) || Number(trade.quantity) || 0,
-                    pnl: Number(closed.pnl) || 0,
-                    fees: Number(closed.fee) || 0,
-                    closedAt: closed.closedAt || new Date(),
-                    filledAt: closed.openedAt || closed.createdAt || new Date(),
-                    closeReason: demoCloseReason(closed.closeReason),
-                    syncedAt: new Date(),
-                },
-            });
-            return true;
-        }
-        if (!order) {
-            await JournalTrade.updateOne({ _id: trade._id, status: 'pending' }, {
-                $set: { status: 'cancelled', closedAt: new Date(), closeReason: 'canceled', syncedAt: new Date() },
-            }).catch(() => {});
-            return true;
-        }
-        return false;
+        freezeInitial(trade, patch);
+        await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: patch });
+        return true;
     }
-    if (trade.status === 'open') {
-        const closed = await DemoTrade.findOne({ userId, orderId }).sort({ closedAt: -1 }).lean();
-        if (closed) {
-            await JournalTrade.updateOne({ _id: trade._id }, {
-                $set: {
-                    status: 'closed',
-                    exitPrice: Number(closed.exitPrice) || 0,
-                    pnl: Number(closed.pnl) || 0,
-                    fees: Number(closed.fee) || 0,
-                    closedAt: closed.closedAt || new Date(),
-                    closeReason: demoCloseReason(closed.closeReason),
-                    syncedAt: new Date(),
-                },
-            });
-            return true;
-        }
-        const pos = await DemoPosition.findOne({ userId, orderId }).lean();
-        if (pos) {
-            const patch = {};
-            if (Number(pos.entryPrice) && Math.abs(Number(pos.entryPrice) - (Number(trade.entryPrice) || 0)) > 1e-9) patch.entryPrice = Number(pos.entryPrice);
-            if (Number(pos.sl) && Number(pos.sl) !== Number(trade.stopLoss)) patch.stopLoss = Number(pos.sl);
-            if (Number(pos.tp) && Number(pos.tp) !== Number(trade.takeProfit)) patch.takeProfit = Number(pos.tp);
-            if (Object.keys(patch).length) {
-                patch.syncedAt = new Date();
-                await JournalTrade.updateOne({ _id: trade._id }, { $set: patch });
-                return true;
-            }
-        }
+    if (closedRows.length) {
+        const first = closedRows[0];
+        const patch = freezeInitial(trade, {
+            status: 'closed',
+            entryPrice: Number(first.entryPrice) || Number(trade.entryPrice) || 0,
+            exitPrice: round(agg.exitPrice),
+            quantity: Number(trade.quantity) || agg.qty,
+            remainingQuantity: 0,
+            pnl: agg.pnl,
+            fees: agg.fees,
+            partialCloses: agg.events,
+            closedAt: agg.closedAt || new Date(),
+            filledAt: trade.filledAt || first.openedAt || first.createdAt || new Date(),
+            closeReason: agg.closeReason || 'manual',
+            needsReview: false, syncWarning: '',
+            syncedAt: new Date(),
+        });
+        await JournalTrade.updateOne({ _id: trade._id, status: { $in: ['open', 'pending'] } }, { $set: patch });
+        return true;
+    }
+    if (!order && trade.status === 'pending') {
+        // Missing demo order flags review instead of cancelling (JRNL-20): the
+        // order may have filled and been cleaned up, or never existed.
+        await JournalTrade.updateOne({ _id: trade._id, status: 'pending' }, {
+            $set: { needsReview: true, syncWarning: 'Demo order not found; flagged for review instead of cancelling.', syncedAt: new Date() },
+        }).catch(() => {});
+        return true;
     }
     return false;
 }
 
-async function syncUserJournal(userId, { symbol = '' } = {}) {
-    if (!userId) return { updated: [], skipped: true };
-    if (running.has(userId)) return { updated: [], skipped: true };
-    running.add(userId);
-    try {
+async function syncUserJournalBatch(userId, { symbol = '', after = null } = {}) {
+    {
         const filter = { userId, status: { $in: ['open', 'pending'] }, source: 'terminal' };
         if (symbol && SYMBOL_RE.test(String(symbol).toUpperCase())) filter.symbol = String(symbol).toUpperCase();
-        const trades = await JournalTrade.find(filter).sort({ openedAt: -1 }).limit(25);
-        if (!trades.length) return { updated: [] };
+        // Oldest-first cursor batches (JRNL-12): older entries reconcile first
+        // and successive batches cover the whole backlog, not just newest 25.
+        if (after) {
+            filter.$or = [
+                { openedAt: { $gt: after.openedAt } },
+                { openedAt: after.openedAt, _id: { $gt: after.id } },
+            ];
+        }
+        const trades = await JournalTrade.find(filter).sort({ openedAt: 1, _id: 1 }).limit(25);
+        if (!trades.length) return { updated: [], count: 0, after: null };
 
         // Older entries may not carry their exchange yet — work it out first.
         for (const trade of trades) {
@@ -1033,7 +1231,7 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
             }
         }
 
-        const bnSpot = liveTrades.filter((t) => t.exchange === 'binance' && t.market === 'spot' && t.orderId && t.status === 'pending');
+        const bnSpot = liveTrades.filter((t) => t.exchange === 'binance' && t.market === 'spot' && (t.orderId || t.status === 'open'));
         if (bnSpot.length) {
             const store = await binanceCredsFor(userId);
             if (store) {
@@ -1061,7 +1259,7 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
             }
         }
 
-        const bySpot = liveTrades.filter((t) => t.exchange === 'bybit' && t.market === 'spot' && t.orderId && t.status === 'pending');
+        const bySpot = liveTrades.filter((t) => t.exchange === 'bybit' && t.market === 'spot' && (t.orderId || t.status === 'open'));
         if (bySpot.length) {
             const creds = await bybitCredsFor(userId);
             if (creds) {
@@ -1110,6 +1308,30 @@ async function syncUserJournal(userId, { symbol = '' } = {}) {
             }
         }
 
+        const last = trades[trades.length - 1];
+        return { updated, count: trades.length, after: { openedAt: last.openedAt, id: last._id } };
+    }
+}
+
+async function syncUserJournal(userId, { symbol = '' } = {}) {
+    if (!userId) return { updated: [], skipped: true };
+    if (running.has(userId)) return { updated: [], skipped: true };
+    running.add(userId);
+    try {
+        const updated = [];
+        let after = symbol ? null : (syncCursors.get(userId) || null);
+        let exhausted = false;
+        for (let batch = 0; batch < 20; batch += 1) { // up to 500 entries per pass
+            const res = await syncUserJournalBatch(userId, { symbol, after });
+            updated.push(...res.updated);
+            if (res.count < 25) { exhausted = true; break; }
+            after = res.after;
+        }
+        if (!symbol) {
+            // Resume after the last processed entry next pass; wrap when done.
+            if (exhausted) syncCursors.delete(userId);
+            else if (after) syncCursors.set(userId, after);
+        }
         return { updated };
     } finally {
         running.delete(userId);
@@ -1157,4 +1379,5 @@ module.exports = {
     startJournalSync,
     classifyClose,
     inferExchangeContext,
+    _test: { allocateClosingFills: logic.allocateClosingFills, demoCloseReason },
 };
