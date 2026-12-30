@@ -3,6 +3,8 @@
 const express = require('express');
 const router = express.Router();
 const dcaBot = require('./dcaBot');
+const botBroker = require('./botBroker');
+const instruments = require('./instruments');
 const { DcaBot, DcaDeal, BotLog, CustomIndicator } = require('./models');
 const strategyBot = require('./strategyBot');
 const { normalizeEntryTriggerConfig, customIndicatorIdsFromConditions } = require('./utils/dcaTrigger');
@@ -10,6 +12,30 @@ const { requireProAccess, num, clamp, isObjectId, normalizeAccount } = require('
 
 const notFound = (res) => res.status(404).json({ ok: false, error: 'Not found' });
 const SYMBOL_RE = /^[A-Z0-9_]{4,24}$/;
+
+// DCA-29: a shape-valid but unknown / delisted / wrong-venue symbol must be rejected
+// at deploy (and edit) time — not accepted and left to fail every poll once running.
+async function assertSymbolTradable(userId, cfg) {
+    const mongoose = require('mongoose');
+    let inst = instruments.seedInstrumentFor(cfg.symbol);
+    if (!inst && mongoose.connection && mongoose.connection.readyState === 1) {
+        try { inst = await instruments.getInstrument(cfg.symbol); } catch (_) { inst = null; }
+    }
+    if (!inst) throw new Error(`"${cfg.symbol}" is not a known instrument — check the symbol.`);
+    const isForexInst = inst.assetClass === 'forex';
+    if (cfg.venue === 'oanda' && !isForexInst) throw new Error(`"${cfg.symbol}" is not an OANDA forex/metals instrument.`);
+    if (cfg.venue !== 'oanda' && isForexInst) throw new Error(`"${cfg.symbol}" is a forex symbol — deploy it on the OANDA venue instead.`);
+    let broker;
+    try { broker = await botBroker.getBroker(userId, cfg.venue, cfg.exchangeAccount); }
+    catch (e) { throw new Error(e.message || 'Execution account is not connected.'); }
+    let filters = null;
+    try { filters = await broker.getFilters(cfg.symbol); }
+    catch (e) { throw new Error(`"${cfg.symbol}" is not tradable on ${cfg.venue === 'oanda' ? 'OANDA' : 'Binance'} right now (${e.message || 'unknown symbol'}).`); }
+    if (!filters || !(Number(filters.stepSize) > 0) || !(Number(filters.tickSize) > 0)) {
+        throw new Error(`"${cfg.symbol}" is not tradable on ${cfg.venue === 'oanda' ? 'OANDA' : 'Binance'} right now (no market filters returned).`);
+    }
+    return true;
+}
 
 function parseConfig(body = {}) {
     const rawSymbol = String(body.symbol || '').trim().toUpperCase();
@@ -96,6 +122,7 @@ router.post('/', async (req, res) => {
                 return res.status(400).json({ ok: false, error: `Connect ${cfg.venue === 'oanda' ? 'OANDA Live' : 'Binance'} in Settings → Integrations, or choose Scanr Demo (paper) as the account to paper-trade this bot.` });
             }
         }
+        await assertSymbolTradable(req.session.userId, cfg);
         await dcaBot.assertNoConflict(req.session.userId, cfg.symbol, cfg.venue, cfg.exchangeAccount);
         bot = await DcaBot.create({ userId: req.session.userId, ...cfg, status: 'stopped' });
         const result = await dcaBot.startBot(req.session.userId, bot._id);
@@ -131,6 +158,8 @@ router.put('/:id', async (req, res) => {
         }
         let cfg;
         try { cfg = parseConfig({ ...existing, ...req.body }); await assertCustomIndicators(req.session.userId, cfg); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        // DCA-29: edits (symbol / venue / account) go through the same tradability check.
+        try { await assertSymbolTradable(req.session.userId, cfg); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         try { await dcaBot.assertNoConflict(req.session.userId, cfg.symbol, cfg.venue, cfg.exchangeAccount, existing._id); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         // Editing and polling must not interleave. The engine exposes its per-bot lock.
         const result = await dcaBot.withBotLock(String(existing._id), async () => {
@@ -202,3 +231,4 @@ router.get('/logs', async (req, res) => {
 
 module.exports = router;
 module.exports.parseConfig = parseConfig;
+module.exports.assertSymbolTradable = assertSymbolTradable;
