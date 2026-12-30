@@ -306,6 +306,84 @@ test('BOT-56/DCA-05: OANDA fill lookup has no 30-minute cliff, walks every page,
     }
 });
 
+test('BOT-02/GRID-03: Binance futures retry with the same clientOrderId adopts the existing order (timeout then duplicate)', async () => {
+    const originalFetch = global.fetch;
+    const originalFilters = binanceApi.getExchangeFilters;
+    binanceApi.getExchangeFilters = async () => ({ stepSize: 0.001, tickSize: 0.01 });
+    const serverOrders = new Map();
+    let posts = 0; let failFirstPost = true;
+    let nextId = 7001;
+    global.fetch = async (url, options = {}) => {
+        const u = new URL(String(url));
+        const method = String(options.method || 'GET').toUpperCase();
+        const json = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
+        if (u.pathname === '/fapi/v1/time') return json(200, { serverTime: Date.now() });
+        if (u.pathname === '/fapi/v1/positionSide/dual') return json(200, { dualSidePosition: false });
+        if (method === 'POST' && u.pathname === '/fapi/v1/order') {
+            posts += 1;
+            const cid = u.searchParams.get('newClientOrderId');
+            assert.equal(cid, 'grid-bot-1-L5-buy');
+            if (serverOrders.has(cid)) return json(400, { code: -4116, msg: 'ClientOrderId is duplicate.' });
+            const order = { orderId: nextId++, clientOrderId: cid, symbol: u.searchParams.get('symbol'), side: u.searchParams.get('side'), type: u.searchParams.get('type'), status: 'NEW', price: u.searchParams.get('price'), origQty: u.searchParams.get('quantity'), executedQty: '0', avgPrice: '0', updateTime: '1' };
+            serverOrders.set(cid, order);
+            if (failFirstPost) { failFirstPost = false; throw new Error('socket hang up after exchange accepted the order'); }
+            return json(200, order);
+        }
+        if (method === 'GET' && u.pathname === '/fapi/v1/order') {
+            const cid = u.searchParams.get('origClientOrderId');
+            if (cid) { const o = serverOrders.get(cid); return o ? json(200, o) : json(400, { code: -2013, msg: 'Order does not exist.' }); }
+            return json(200, {});
+        }
+        return json(200, {});
+    };
+    try {
+        const broker = brokerLib.__test.makeBinanceBroker({ apiKey: 'k'.repeat(24), apiSecret: 's'.repeat(24) });
+        await assert.rejects(() => broker.placeLimit({ symbol: 'BTCUSDT', side: 'buy', price: 100, quantity: 0.01, clientOrderId: 'grid-bot-1-L5-buy' }), /socket hang up/);
+        const adopted = await broker.placeLimit({ symbol: 'BTCUSDT', side: 'buy', price: 100, quantity: 0.01, clientOrderId: 'grid-bot-1-L5-buy' });
+        assert.equal(adopted.orderId, '7001');
+        assert.equal(adopted.status, 'OPEN');
+        assert.equal(serverOrders.size, 1, 'exactly one exchange order exists');
+        assert.equal(posts, 2, 'retry hit duplicate rejection and adopted; no third placement');
+        const byCid = await broker.getOrderByClientId('BTCUSDT', 'grid-bot-1-L5-buy');
+        assert.equal(byCid.orderId, '7001');
+        assert.equal(await broker.getOrderByClientId('BTCUSDT', 'no-such-order'), null);
+    } finally { global.fetch = originalFetch; binanceApi.getExchangeFilters = originalFilters; }
+});
+
+test('BOT-02/DCA-06: paper brokers treat the same clientOrderId as the same order (no duplicate fill or double reserve)', async () => {
+    const fake = installFakeDemoModels();
+    const originalPrice = demoBroker.getPrice;
+    const originalFilters = binanceApi.getExchangeFilters;
+    demoBroker.getPrice = async () => 100;
+    binanceApi.getExchangeFilters = async () => ({ stepSize: 0.001, tickSize: 0.01, minQty: 0.001, minNotional: 0 });
+    try {
+        // Leverage/dca paper wallet: repeated market order = one fill.
+        const b = brokerLib.__test.makeDemoDcaBroker('user-cid-1');
+        const first = await b.placeMarket({ symbol: 'BTCUSDT', side: 'buy', quantity: 0.01, clientOrderId: 'dca-deal1-base' });
+        const second = await b.placeMarket({ symbol: 'BTCUSDT', side: 'buy', quantity: 0.01, clientOrderId: 'dca-deal1-base' });
+        assert.equal(second.orderId, first.orderId);
+        const pos = await b.getPosition('BTCUSDT');
+        assert.ok(Math.abs(pos.size - 0.01) < 1e-9, `duplicate fill happened: ${pos.size}`);
+        // Repeated limit order = one resting order, one margin reservation.
+        const lim1 = await b.placeLimit({ symbol: 'ETHUSDT', side: 'buy', price: 90, quantity: 0.1, clientOrderId: 'dca-deal1-s1' });
+        const lim2 = await b.placeLimit({ symbol: 'ETHUSDT', side: 'buy', price: 90, quantity: 0.1, clientOrderId: 'dca-deal1-s1' });
+        assert.equal(lim2.orderId, lim1.orderId);
+        const open = await b.getOpenOrders('ETHUSDT');
+        assert.equal(open.length, 1);
+        // Spot paper wallet: retry of the same client ID returns the same order and locks funds once.
+        const s = brokerLib.__test.makeDemoSpotBroker('user-cid-2');
+        const l1 = await s.placeLimit({ symbol: 'BTCUSDT', side: 'buy', price: 90, quantity: 1, clientOrderId: 'spot-grid-1-L3-buy' });
+        const l2 = await s.placeLimit({ symbol: 'BTCUSDT', side: 'buy', price: 90, quantity: 1, clientOrderId: 'spot-grid-1-L3-buy' });
+        assert.equal(l2.orderId, l1.orderId);
+        assert.ok(Math.abs((await s.getBalance()) - 9910) < 1e-6, 'quote must be locked once (10000 - 90)');
+        assert.equal((await s.getOpenOrders('BTCUSDT')).length, 1);
+    } finally {
+        demoBroker.getPrice = originalPrice;
+        binanceApi.getExchangeFilters = originalFilters;
+        fake.restore();
+    }
+});
+
 test('BOT-46: demo spot fill vs cancel settles the wallet exactly once', async () => {
     const fake = installFakeDemoModels();
     const originalPrice = demoBroker.getPrice;

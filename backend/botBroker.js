@@ -21,6 +21,20 @@ const { DemoAccount, DemoOrder } = require('./models');
 
 const TERMINAL_ORDER_STATES = new Set(['FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH']);
 
+// Client order IDs make every placement idempotent: the same logical order always
+// carries the same ID, so a timeout/retry can adopt the existing order instead of
+// creating a second one [BOT-02, DCA-06, GRID-03].
+function clientIdFor(clientOrderId, maxLen = 36) {
+    if (clientOrderId == null || clientOrderId === '') return '';
+    const clean = String(clientOrderId).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, maxLen);
+    return clean || '';
+}
+function isDuplicateClientIdError(error) {
+    const msg = String(error?.message || '');
+    const code = Number(error?.code);
+    return code === -4116 || code === -2010 || code === 10001 || /duplicate.*(client|order)|client.*(order)?id.*(already|duplicate|used)/i.test(msg);
+}
+
 // Fail closed: an unknown side must never silently become a BUY.
 function normalizeSide(side) {
     const s = String(side == null ? '' : side).trim().toLowerCase();
@@ -128,16 +142,18 @@ function makeBinanceBroker(store) {
             }
             return { size, side: size > 0 ? 'long' : size < 0 ? 'short' : 'flat', entryPrice: entry, unrealizedPnl: pnl };
         },
-        async placeMarket({ symbol, side, quantity, reduceOnly = false }) {
+        async placeMarket({ symbol, side, quantity, reduceOnly = false, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
             if (!(Number(qty) > 0)) throw new Error('Order quantity is too small after exchange lot-size rounding.');
             const dual = await dualMode();
+            const cid = clientIdFor(clientOrderId, 36);
             const params = {
                 symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'MARKET',
                 quantity: qty, newOrderRespType: 'RESULT',
             };
+            if (cid) params.newClientOrderId = cid;
             if (dual) {
                 // One-way only for bot orders is not guaranteed; hedge mode needs positionSide.
                 // Closing/default direction is inferred from reduceOnly: sell closes LONG, buy closes SHORT.
@@ -145,7 +161,11 @@ function makeBinanceBroker(store) {
             } else {
                 if (reduceOnly) params.reduceOnly = 'true';
             }
-            const order = await signed('POST', '/fapi/v1/order', params);
+            let order;
+            try { order = await signed('POST', '/fapi/v1/order', params); } catch (error) {
+                if (cid && isDuplicateClientIdError(error)) order = await signed('GET', '/fapi/v1/order', { symbol, origClientOrderId: cid });
+                else throw error;
+            }
             const detail = await signed('GET', '/fapi/v1/order', { symbol, orderId: order.orderId }).catch(() => order);
             const avgPrice = Number(detail.avgPrice) || Number(order.avgPrice) || Number(detail.price) || 0;
             const executedQty = Number(detail.executedQty) || Number(order.executedQty) || Number(qty) || 0;
@@ -163,20 +183,26 @@ function makeBinanceBroker(store) {
                 commission, side: s, type: 'MARKET',
             };
         },
-        async placeLimit({ symbol, side, price, quantity, reduceOnly = false }) {
+        async placeLimit({ symbol, side, price, quantity, reduceOnly = false, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
             const px = binanceApi.roundToTick(price, filters.tickSize);
             if (!(Number(qty) > 0) || !(Number(px) > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
             const dual = await dualMode();
+            const cid = clientIdFor(clientOrderId, 36);
             const params = {
                 symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'LIMIT', timeInForce: 'GTC',
                 quantity: qty, price: px, newOrderRespType: 'RESULT',
             };
+            if (cid) params.newClientOrderId = cid;
             if (dual) params.positionSide = reduceOnly ? (s === 'buy' ? 'SHORT' : 'LONG') : (s === 'buy' ? 'LONG' : 'SHORT');
             else if (reduceOnly) params.reduceOnly = 'true';
-            const order = await signed('POST', '/fapi/v1/order', params);
+            let order;
+            try { order = await signed('POST', '/fapi/v1/order', params); } catch (error) {
+                if (cid && isDuplicateClientIdError(error)) order = await signed('GET', '/fapi/v1/order', { symbol, origClientOrderId: cid });
+                else throw error;
+            }
             return {
                 orderId: String(order.orderId || ''),
                 status: normalizeOrderStatus(order.status || 'NEW'),
@@ -187,7 +213,7 @@ function makeBinanceBroker(store) {
                 side: s, type: 'LIMIT',
             };
         },
-        async placeStopMarket({ symbol, side, stopPrice, quantity }) {
+        async placeStopMarket({ symbol, side, stopPrice, quantity, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const trigger = binanceApi.roundToTick(stopPrice, filters.tickSize);
@@ -196,10 +222,12 @@ function makeBinanceBroker(store) {
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
             if (!(Number(qty) > 0)) throw new Error('Stop-loss quantity is required and must be above the exchange lot size.');
             const dual = await dualMode();
+            const cid = clientIdFor(clientOrderId, 36);
             const params = {
                 symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'STOP_MARKET',
                 stopPrice: trigger, workingType: 'MARK_PRICE', quantity: qty,
             };
+            if (cid) params.newClientOrderId = cid;
             if (dual) {
                 // Hedge mode: positionSide selects the leg to close. Binance rejects
                 // reduceOnly in hedge mode; positionSide + the opposite side is already reduce-only.
@@ -207,7 +235,11 @@ function makeBinanceBroker(store) {
             } else {
                 params.reduceOnly = 'true';
             }
-            const order = await signed('POST', '/fapi/v1/order', params);
+            let order;
+            try { order = await signed('POST', '/fapi/v1/order', params); } catch (error) {
+                if (cid && isDuplicateClientIdError(error)) order = await signed('GET', '/fapi/v1/order', { symbol, origClientOrderId: cid });
+                else throw error;
+            }
             return { orderId: String(order.orderId || ''), status: normalizeOrderStatus(order.status || 'NEW'), stopPrice: Number(trigger), origQty: Number(order.origQty) || Number(qty), side: s, type: 'STOP_MARKET', reduceOnly: true };
         },
         async getOrder(symbol, orderId) {
@@ -251,7 +283,20 @@ function makeBinanceBroker(store) {
                 orderId: String(o.orderId), side: /sell/i.test(o.side) ? 'sell' : 'buy', price: Number(o.price) || 0,
                 origQty: Number(o.origQty) || 0, executedQty: Number(o.executedQty) || 0, type: String(o.type || ''),
                 stopPrice: Number(o.stopPrice) || 0, status: normalizeOrderStatus(o.status || 'NEW'),
+                clientOrderId: String(o.clientOrderId || ''),
             }));
+        },
+        // Look an order up by the deterministic client ID (used to reconcile after a timeout/restart).
+        async getOrderByClientId(symbol, clientOrderId) {
+            const cid = clientIdFor(clientOrderId, 36);
+            if (!cid) return null;
+            try {
+                const order = await signed('GET', '/fapi/v1/order', { symbol, origClientOrderId: cid });
+                return order ? await this.getOrder(symbol, order.orderId) : null;
+            } catch (error) {
+                if (Number(error?.code) === -2013 || /unknown order|order does not exist|not found/i.test(String(error?.message || ''))) return null;
+                throw error;
+            }
         },
     };
 }
@@ -319,26 +364,48 @@ function makeBinanceSpotBroker(store) {
             const row = (Array.isArray(account.balances) ? account.balances : []).find((b) => b.asset === asset);
             return row ? Number(row.free) || 0 : 0;
         },
-        async placeMarket({ symbol, side, quantity }) {
+        async placeMarket({ symbol, side, quantity, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
             if (!(Number(qty) > 0)) throw new Error('Order quantity is too small after exchange lot-size rounding.');
-            const order = await signed('POST', '/api/v3/order', { symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'MARKET', quantity: qty, newOrderRespType: 'FULL' });
+            const cid = clientIdFor(clientOrderId, 36);
+            const params = { symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'MARKET', quantity: qty, newOrderRespType: 'FULL' };
+            if (cid) params.newClientOrderId = cid;
+            let order;
+            try { order = await signed('POST', '/api/v3/order', params); } catch (error) {
+                if (cid && isDuplicateClientIdError(error)) order = await signed('GET', '/api/v3/order', { symbol, origClientOrderId: cid });
+                else throw error;
+            }
             const mapped = mapSpotOrder(order);
             if (!(mapped.avgPrice > 0)) mapped.avgPrice = Number(await this.getPrice(symbol)) || 0;
             return mapped;
         },
-        async placeLimit({ symbol, side, price, quantity }) {
+        async placeLimit({ symbol, side, price, quantity, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const filters = await filtersFor(symbol);
             const qty = binanceApi.roundDownToStep(quantity, filters.stepSize);
             const px = binanceApi.roundToTick(price, filters.tickSize);
             if (!(Number(qty) > 0) || !(Number(px) > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
-            const order = await signed('POST', '/api/v3/order', { symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'LIMIT', timeInForce: 'GTC', quantity: qty, price: px, newOrderRespType: 'RESULT' });
+            const cid = clientIdFor(clientOrderId, 36);
+            const params = { symbol, side: s === 'buy' ? 'BUY' : 'SELL', type: 'LIMIT', timeInForce: 'GTC', quantity: qty, price: px, newOrderRespType: 'RESULT' };
+            if (cid) params.newClientOrderId = cid;
+            let order;
+            try { order = await signed('POST', '/api/v3/order', params); } catch (error) {
+                if (cid && isDuplicateClientIdError(error)) order = await signed('GET', '/api/v3/order', { symbol, origClientOrderId: cid });
+                else throw error;
+            }
             return { orderId: String(order.orderId || ''), status: normalizeOrderStatus(order.status || 'NEW'), price: Number(order.price) || Number(px), origQty: Number(order.origQty) || Number(qty), executedQty: Number(order.executedQty) || 0, avgPrice: Number(order.price) || Number(px), side: s, type: 'LIMIT' };
         },
         async getOrder(symbol, orderId) { return mapSpotOrder(await signed('GET', '/api/v3/order', { symbol, orderId })); },
+        async getOrderByClientId(symbol, clientOrderId) {
+            const cid = clientIdFor(clientOrderId, 36);
+            if (!cid) return null;
+            try { return mapSpotOrder(await signed('GET', '/api/v3/order', { symbol, origClientOrderId: cid })); } catch (error) {
+                if (Number(error?.code) === -2013 || /unknown order|order does not exist|not found/i.test(String(error?.message || ''))) return null;
+                throw error;
+            }
+        },
         async cancelOrder(symbol, orderId) {
             try { await signed('DELETE', '/api/v3/order', { symbol, orderId }); return { ok: true, orderId: String(orderId) }; }
             catch (error) {
@@ -434,23 +501,23 @@ function makeOandaBroker(store) {
             }
             return { size, side: size > 0 ? 'long' : size < 0 ? 'short' : 'flat', entryPrice: entry, unrealizedPnl: pnl };
         },
-        async placeMarket({ symbol, side, quantity, reduceOnly = false }) {
+        async placeMarket({ symbol, side, quantity, reduceOnly = false, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const units = await unitsFor(symbol, Number(quantity));
-            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'MARKET', units, instrument: await instrumentFor(symbol), reduceOnly: !!reduceOnly });
+            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'MARKET', units, instrument: await instrumentFor(symbol), reduceOnly: !!reduceOnly, clientOrderId });
             return { orderId: String(res.orderId || res.tradeId || ''), status: normalizeOrderStatus(res.status || 'FILLED'), avgPrice: Number(res.price) || 0, executedQty: Number(res.units) || units, commission: Math.abs(Number(res.commission) || 0), side: s, type: 'MARKET', reduceOnly: !!reduceOnly };
         },
-        async placeLimit({ symbol, side, price, quantity, reduceOnly = false }) {
+        async placeLimit({ symbol, side, price, quantity, reduceOnly = false, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const units = await unitsFor(symbol, Number(quantity));
-            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'LIMIT', units, price, instrument: await instrumentFor(symbol), reduceOnly: !!reduceOnly });
+            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'LIMIT', units, price, instrument: await instrumentFor(symbol), reduceOnly: !!reduceOnly, clientOrderId });
             return { orderId: String(res.orderId || ''), status: normalizeOrderStatus(res.status || 'PENDING'), price: Number(res.price) || Number(price), origQty: Number(res.units) || units, executedQty: 0, avgPrice: 0, side: s, type: 'LIMIT', reduceOnly: !!reduceOnly };
         },
-        async placeStopMarket({ symbol, side, stopPrice, quantity }) {
+        async placeStopMarket({ symbol, side, stopPrice, quantity, clientOrderId = '' }) {
             const s = normalizeSide(side);
             const units = await unitsFor(symbol, Number(quantity));
             // A bot stop is always an exit: REDUCE_ONLY means it can never open or flip a position.
-            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'STOP', units, price: stopPrice, instrument: await instrumentFor(symbol), reduceOnly: true });
+            const res = await oanda.placeOrder(store, { symbol, side: s, type: 'STOP', units, price: stopPrice, instrument: await instrumentFor(symbol), reduceOnly: true, clientOrderId });
             return { orderId: String(res.orderId || ''), status: normalizeOrderStatus(res.status || 'PENDING'), stopPrice: Number(stopPrice), price: Number(stopPrice), origQty: Number(res.units) || units, executedQty: 0, avgPrice: 0, side: s, type: 'STOP', reduceOnly: true };
         },
         async getOrder(symbol, orderId) {
@@ -508,7 +575,19 @@ function makeOandaBroker(store) {
                 orderId: String(o.orderId || o.id || ''), side: /sell/i.test(o.side) ? 'sell' : 'buy',
                 price: Number(o.price) || 0, origQty: Number(o.qty ?? o.units) || 0, executedQty: 0,
                 type: String(o.orderType || 'LIMIT'), stopPrice: 0, status: normalizeOrderStatus(o.orderStatus || 'PENDING'),
+                clientOrderId: String(o.clientOrderId || o.clientExtensions?.id || ''),
             }));
+        },
+        async getOrderByClientId(symbol, clientOrderId) {
+            const row = await oanda.findOpenOrderByClientId(store, clientOrderId);
+            if (!row) return null;
+            if (symbol && String(row.symbol || '').toUpperCase() !== String(symbol).toUpperCase()) return null;
+            return {
+                orderId: String(row.orderId || row.id || ''), status: normalizeOrderStatus(row.orderStatus || 'PENDING'),
+                price: Number(row.price) || 0, avgPrice: 0, origQty: Number(row.qty ?? row.units) || 0, executedQty: 0,
+                side: /sell/i.test(row.side) ? 'sell' : 'buy', commission: 0, type: String(row.orderType || 'LIMIT'),
+                stopPrice: 0, clientOrderId: String(clientOrderId || ''),
+            };
         },
     };
 }
@@ -594,8 +673,12 @@ function makeDemoSpotBroker(userId) {
         async getBalance() { const w = await loadWallet(); return Number(w.quote) || 0; },
         async getQuoteBalance() { const w = await loadWallet(); return Number(w.quote) || 0; },
         async getBaseBalance(asset) { const w = await loadWallet(); return Number(w.assets?.[asset]) || 0; },
-        async placeMarket({ symbol, side, quantity }) {
+        async placeMarket({ symbol, side, quantity, clientOrderId = '' }) {
             const sym = String(symbol).toUpperCase(); const { base } = splitSpotSymbol(sym); const s = normalizeSide(side);
+            if (clientOrderId) {
+                const prior = await DemoOrder.findOne({ userId: uid, orderId: String(clientOrderId).slice(0, 64), market: 'spot' }).lean();
+                if (prior) return mapOrder(prior);
+            }
             const filters = await binanceApi.getExchangeFilters(sym, false, 'spot');
             const qty = Number(binanceApi.roundDownToStep(quantity, filters.stepSize));
             if (!(qty > 0)) throw new Error('Order quantity is too small after exchange lot-size rounding.');
@@ -607,15 +690,19 @@ function makeDemoSpotBroker(userId) {
                 if ((Number(w.assets[base]) || 0) + 1e-9 < qty) throw new Error(`Insufficient Scanr Demo ${base} balance.`);
                 w.assets[base] = clean((Number(w.assets[base]) || 0) - qty); w.quote = clean(w.quote + qty * fill * (1 - DEMO_SPOT_FEE));
             }
-            const orderId = `DSP-${await nextSeq()}-${Math.random().toString(36).slice(2, 6)}`;
+            const orderId = clientOrderId ? String(clientOrderId).slice(0, 64) : `DSP-${await nextSeq()}-${Math.random().toString(36).slice(2, 6)}`;
             // Persist the executed order BEFORE moving the paper wallet, so a DB
             // failure cannot leave funds moved with no order record.
             await DemoOrder.create({ userId: uid, orderId, symbol: sym, assetClass: 'crypto', market: 'spot', side: s === 'buy' ? 'Buy' : 'Sell', orderType: 'Market', price: fill, qty, leverage: 1, status: 'filled', source: 'gridbot', avgPrice: fill });
             await saveWallet(w);
             return { orderId, status: 'FILLED', avgPrice: fill, price: fill, origQty: qty, executedQty: qty, commission: 0, side: s, type: 'MARKET' };
         },
-        async placeLimit({ symbol, side, price, quantity }) {
+        async placeLimit({ symbol, side, price, quantity, clientOrderId = '' }) {
             const sym = String(symbol).toUpperCase(); const { base } = splitSpotSymbol(sym); const s = normalizeSide(side);
+            if (clientOrderId) {
+                const prior = await DemoOrder.findOne({ userId: uid, orderId: String(clientOrderId).slice(0, 64), market: 'spot' }).lean();
+                if (prior) return mapOrder(prior);
+            }
             const filters = await binanceApi.getExchangeFilters(sym, false, 'spot');
             const qty = Number(binanceApi.roundDownToStep(quantity, filters.stepSize));
             const px = Number(binanceApi.roundToTick(price, filters.tickSize));
@@ -628,7 +715,7 @@ function makeDemoSpotBroker(userId) {
                 if ((Number(w.assets[base]) || 0) + 1e-9 < qty) throw new Error(`Insufficient Scanr Demo ${base} balance for this sell order.`);
                 w.assets[base] = clean(w.assets[base] - qty); w.lockedAssets[base] = clean((Number(w.lockedAssets[base]) || 0) + qty);
             }
-            const orderId = `DSL-${await nextSeq()}-${Math.random().toString(36).slice(2, 6)}`;
+            const orderId = clientOrderId ? String(clientOrderId).slice(0, 64) : `DSL-${await nextSeq()}-${Math.random().toString(36).slice(2, 6)}`;
             await DemoOrder.create({ userId: uid, orderId, symbol: sym, assetClass: 'crypto', market: 'spot', side: s === 'buy' ? 'Buy' : 'Sell', orderType: 'Limit', price: px, qty, leverage: 1, status: 'open', source: 'gridbot' });
             await saveWallet(w);
             return { orderId, status: 'NEW', price: px, origQty: qty, executedQty: 0, avgPrice: 0, side: s, type: 'LIMIT' };
@@ -753,7 +840,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
         return reserved;
     }
     function availableMargin(w) { return w.quote - usedMargin(w) - reservedMargin(w); }
-    function nextOrderId(w) { w.seq += 1; return `DPM-${w.seq}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
+    function nextOrderId(w, clientOrderId = '') { if (clientOrderId) return String(clientOrderId).slice(0, 64); w.seq += 1; return `DPM-${w.seq}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
     function mapOrder(o) {
         const raw = String(o.status || 'NEW').toUpperCase();
         const status = raw === 'FILLED' ? 'FILLED' : (raw === 'CANCELED' || raw === 'CANCELLED' ? 'CANCELED' : 'NEW');
@@ -840,7 +927,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             await saveWallet(w);
             return { ok: true, leverage: w.leverage };
         },
-        async placeMarket({ symbol, side, quantity, reduceOnly = false }) {
+        async placeMarket({ symbol, side, quantity, reduceOnly = false, clientOrderId = '' }) {
             const sym = String(symbol || '').toUpperCase();
             const s = normalizeSide(side);
             const filters = await getFilters(sym);
@@ -848,6 +935,9 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             if (!(qty > 0)) throw new Error('Order quantity is too small after exchange lot-size rounding.');
             const mark = await markPrice(sym);
             const w = await loadWallet();
+            // Idempotent retry: the same client order ID returns the existing order
+            // instead of filling a second time.
+            if (clientOrderId) { const prior = w.orders.find((o) => o.orderId === String(clientOrderId).slice(0, 64)); if (prior) return { ...mapOrder(prior), type: 'MARKET' }; }
             const leverage = orderLeverage(w);
             if (reduceOnly) {
                 const pos = w.positions[sym];
@@ -862,7 +952,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
                 if (required > free + 0.01) throw new Error(`Insufficient Scanr Demo balance: this order needs ${required.toFixed(2)} ${unit} margin, ${Math.max(0, free).toFixed(2)} ${unit} is available.`);
             }
             const order = {
-                orderId: nextOrderId(w), symbol: sym, side: s, type: 'market', price: mark, qty,
+                orderId: nextOrderId(w, clientOrderId), symbol: sym, side: s, type: 'market', price: mark, qty,
                 leverage, reduceOnly: !!reduceOnly, status: 'NEW', avgPrice: 0, executedQty: 0, commission: 0,
                 createdAt: Date.now(), updatedAt: Date.now(),
             };
@@ -872,7 +962,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             await saveWallet(w);
             return { ...mapOrder(order), status: 'FILLED', price: mark, type: 'MARKET' };
         },
-        async placeLimit({ symbol, side, price, quantity, reduceOnly = false }) {
+        async placeLimit({ symbol, side, price, quantity, reduceOnly = false, clientOrderId = '' }) {
             const sym = String(symbol || '').toUpperCase();
             const s = normalizeSide(side);
             const filters = await getFilters(sym);
@@ -880,6 +970,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             const px = Number(binanceApi.roundToTick(Number(price) || 0, filters.tickSize));
             if (!(qty > 0) || !(px > 0)) throw new Error('Limit order price / quantity is too small after exchange rounding.');
             const w = await loadWallet();
+            if (clientOrderId) { const prior = w.orders.find((o) => o.orderId === String(clientOrderId).slice(0, 64)); if (prior) return mapOrder(prior); }
             const leverage = orderLeverage(w);
             if (!reduceOnly) {
                 const required = (qty * px) / leverage;
@@ -895,7 +986,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
                 qty = Math.min(qty, Math.abs(posQty));
             }
             const order = {
-                orderId: nextOrderId(w), symbol: sym, side: s, type: 'limit', price: px, stopPrice: 0, qty,
+                orderId: nextOrderId(w, clientOrderId), symbol: sym, side: s, type: 'limit', price: px, stopPrice: 0, qty,
                 leverage, reduceOnly: !!reduceOnly, status: 'NEW',
                 avgPrice: 0, executedQty: 0, commission: 0, createdAt: Date.now(), updatedAt: Date.now(),
             };
@@ -903,7 +994,7 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             await saveWallet(w);
             return mapOrder(order);
         },
-        async placeStopMarket({ symbol, side, stopPrice, quantity }) {
+        async placeStopMarket({ symbol, side, stopPrice, quantity, clientOrderId = '' }) {
             const sym = String(symbol || '').toUpperCase();
             const s = normalizeSide(side);
             const filters = await getFilters(sym);
@@ -911,13 +1002,14 @@ function makeDemoLeverageBroker(userId, assetClass = 'crypto') {
             const sp = Number(binanceApi.roundToTick(Number(stopPrice) || 0, filters.tickSize));
             if (!(qty > 0) || !(sp > 0)) throw new Error('Stop order price / quantity is too small after exchange rounding.');
             const w = await loadWallet();
+            if (clientOrderId) { const prior = w.orders.find((o) => o.orderId === String(clientOrderId).slice(0, 64)); if (prior) return { ...mapOrder(prior), stopPrice: Number(prior.stopPrice) || sp, type: 'STOP_MARKET' }; }
             const posQty = Number(w.positions[sym]?.qty) || 0;
             if (!(Math.abs(posQty) > 0)) throw new Error(`No open Scanr Demo position for ${sym} to protect with a stop.`);
             const closesPosition = (s === 'sell' && posQty > 0) || (s === 'buy' && posQty < 0);
             if (!closesPosition) throw new Error(`Stop ${s} for ${sym} would increase or flip the Scanr Demo position — rejected.`);
             qty = Math.min(qty, Math.abs(posQty));
             const order = {
-                orderId: nextOrderId(w), symbol: sym, side: s, type: 'stop', price: sp, stopPrice: sp, qty,
+                orderId: nextOrderId(w, clientOrderId), symbol: sym, side: s, type: 'stop', price: sp, stopPrice: sp, qty,
                 leverage: orderLeverage(w), reduceOnly: true, status: 'NEW',
                 avgPrice: 0, executedQty: 0, commission: 0, createdAt: Date.now(), updatedAt: Date.now(),
             };

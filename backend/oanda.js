@@ -431,6 +431,8 @@ async function getOpenOrders(store) {
             stopLoss: Number(o.stopLossOnFill?.price) || 0,
             takeProfit: Number(o.takeProfitOnFill?.price) || 0,
             orderStatus: o.state || 'PENDING',
+            clientOrderId: String(o.clientExtensions?.id || ''),
+            clientExtensions: o.clientExtensions || null,
             createdTime: o.createTime ? Date.parse(o.createTime) : null,
             assetClass: 'forex',
         };
@@ -491,7 +493,7 @@ function formatPrice(value, instrument) {
     return Number(value).toFixed(Math.max(0, Math.min(10, decimals)));
 }
 
-async function placeOrder(store, { symbol, side, type = 'MARKET', units, price = null, sl = null, tp = null, instrument = null, reduceOnly = false }) {
+async function placeOrder(store, { symbol, side, type = 'MARKET', units, price = null, sl = null, tp = null, instrument = null, reduceOnly = false, clientOrderId = '' }) {
     // Fail closed on unknown side/type: never coerce a typo into a BUY or MARKET order.
     const rawSide = String(side == null ? '' : side).trim().toLowerCase();
     const dir = rawSide === 'buy' || rawSide === 'long' ? 1 : rawSide === 'sell' || rawSide === 'short' ? -1 : 0;
@@ -512,6 +514,10 @@ async function placeOrder(store, { symbol, side, type = 'MARKET', units, price =
         // never open a new position or flip an existing one.
         positionFill: reduceOnly ? 'REDUCE_ONLY' : 'DEFAULT',
     };
+    // Deterministic client extension so a retried order can be recognised by OANDA
+    // and reconciled by the engine instead of creating a second order.
+    const cid = clientOrderId ? String(clientOrderId).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 128) : '';
+    if (cid) order.clientExtensions = { id: cid };
     if (orderType === 'LIMIT' || orderType === 'STOP') {
         if (!(Number(price) > 0)) throw new Error(orderType === 'STOP' ? 'Stop price is required.' : 'Limit price is required.');
         order.price = formatPrice(price, instrument);
@@ -576,6 +582,14 @@ async function findOrderOutcome(store, orderId, { minutes = null, maxPages = 40 
 async function findOrderFill(store, orderId, opts = {}) {
     const result = await findOrderOutcome(store, orderId, opts);
     return result.outcome === 'filled' ? result.fill : null;
+}
+
+// Find an order OANDA is still holding by its client extension id.
+async function findOpenOrderByClientId(store, clientOrderId) {
+    const cid = String(clientOrderId || '').replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 128);
+    if (!cid) return null;
+    const rows = await getOpenOrders(store);
+    return (rows || []).find((o) => String(o?.clientExtensions?.id || o?.clientOrderId || '') === cid) || null;
 }
 
 async function cancelOrder(store, orderId) {
@@ -865,6 +879,7 @@ module.exports = {
     getOrder,
     findOrderOutcome,
     findOrderFill,
+    findOpenOrderByClientId,
     cancelOrder,
     amendOrder,
     closeTrade,
