@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a, 25f83b4, b196140, 981bc3a, 4e92d79.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 40 DONE, 515 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 42 DONE, 513 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -101,9 +101,9 @@ SYS-04 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 SYS-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No email verification, password reset, or MFA; password change without current password
 SYS-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Licensing vestigial while pricing page sells access
 SYS-07 | DONE | commit 981bc3a | backend/test/security-auth.test.js | utils/authGuard.js: sessionTokenProblem is fail-closed for non-admins (missing session token OR missing activeSessionToken → 401 reauth_required; mismatch → session_replaced; admin bypass explicit only for admins). Wired into requireAuth, requireActiveAuth and /api/auth/session-check (legacy tokenless sessions must re-login). /api/auth/me now returns publicUserDto allow-list only — no password/hash, activeSessionToken, licenseKey, IPs, fingerprints, loginHistory, blockedAttempts or referral internals; profile fields still merged from Settings + activeMode. | Single-session bypass; `/api/auth/me` returns full user document
-SYS-08 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | CSRF check passes with no Origin/Referer; cookie SameSite=None
+SYS-08 | DONE | commit 4e92d79 | backend/test/security-ssrf-csrf.test.js | utils/csrfGuard.js + server middleware: every state-changing /api call must carry an allow-listed/same-host Origin or Referer; missing Origin/Referer is rejected 403 unless the client sends X-Requested-With (non-simple header, CORS-preflighted). Local dev origins allowed only outside production; only token-authenticated /api/webhook/tradingview/* exempt. NOTE: session cookie SameSite policy (None in production for cross-origin Vercel) still deferred until backend is same-origin/TLS (SYS-04). | CSRF check passes with no Origin/Referer; cookie SameSite=None
 SYS-09 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Credential encryption key derived from session secret; legacy plaintext accepted
-SYS-10 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | SSRF guard gaps: redirects and DNS rebinding
+SYS-10 | DONE | commit 4e92d79 | backend/test/security-ssrf-csrf.test.js | utils/safeFetch.js: manual redirects (max 5) with resolveOutboundTarget re-validated on EVERY hop, connection PINNED to the validated DNS addresses (custom lookup — closes DNS rebinding), blocks private/loopback/metadata/CGNAT/link-local on every hop, 20s default timeout + 2MB response cap. Wired into aiProviders requestJson (chat/models/test) and Kimi settings test; validateOutboundUrl now also honours allowLocalhost for 127.0.0.1/::1 in dev. | SSRF guard gaps: redirects and DNS rebinding
 SYS-11 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Missing backend routes called by frontend; stub endpoints
 SYS-12 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Admin endpoints unpaginated full-collection dumps; revenue currency mixing; token exposure
 SYS-13 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Onboarding demo choice resets demo account; suspended users can onboard
