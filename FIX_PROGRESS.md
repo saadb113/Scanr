@@ -1,12 +1,12 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 31 DONE, 524 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 32 DONE, 523 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
-BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine fully wired (opening deal, deterministic base/safety/TP/SL IDs, timeout reconciliation — commit 7d2aa96). Strategy bot and grid engines still do not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
+BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
 BOT-04 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js + server boot | Retired Bybit Autopilot & AI day agent: boot no longer resumes them and stale running flags are cleared. | Half-removed Autopilot and Day Agent still boot-resume and can trade live Bybit
 BOT-05 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day agent cannot run; no AI parameters can reach an order. | Day Agent executes unvalidated AI trade parameters live at 10x
@@ -181,8 +181,8 @@ DCA-50 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 DCA-51 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | OANDA stop trigger condition may fire earlier/later than configured SL%
 DCA-52 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Scientific-notation step/tick mis-rounding for very small-priced symbols
 GRID-01 | DONE | commit 7cbd2a8 | backend/gridBot.js + spotGrid.js | start only from stopped with atomic stopped→starting claim; failed start resets to stopped; existing ladder/aggregates untouched on repeat start. | Starting an already-running/paused classic grid orphans its ladder
-GRID-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Create/start failure cleanup deletes records, not live orders
-GRID-03 | BLOCKED | - | partial: broker foundation done (457a374); grid engines still place orders without clientOrderId and without persisted pending intents. | No order idempotency anywhere; crash/timeout windows duplicate orders
+GRID-02 | BLOCKED | - | partial: spotGrid startBot rollback cancels every placed order and sells back the initial base; if rollback is incomplete the bot is kept in 'error' state with live order IDs and route no longer deletes it (commit 3f3a3b3). Not yet covered by an automated rollback test; classic grid initGrid still logs-and-continues per-level rejections. | Create/start failure cleanup deletes records, not live orders
+GRID-03 | DONE | commit 3f3a3b3 | backend/test/grid-idempotency.test.js | Classic & spot grid persist a deterministic clientId (bot/level/side/generation) BEFORE placing; poll adopts by client ID or retries the same ID; placement helper adopts existing order on timeout. Whole-grid market closes rely on reduceOnly. | No order idempotency anywhere; crash/timeout windows duplicate orders
 GRID-04 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Cancel failures are swallowed and state cleared anyway
 GRID-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Whole-grid TP/SL/auto-close evaluated before fills
 GRID-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Occupied exit target leaves a lot with no exit indefinitely
