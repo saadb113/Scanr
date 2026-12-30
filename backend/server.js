@@ -27,6 +27,7 @@ const uploadsAuth = require('./uploadsAuth');
 const userDeletion = require('./userDeletion');
 const secretBox = require('./utils/secretBox');
 const pricingSettings = require('./utils/pricingSettings');
+const passwordPolicy = require('./utils/passwordPolicy');
 const { createTelegramLinkToken } = require('./utils/telegramLink');
 const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
@@ -315,18 +316,30 @@ const discordTestRateLimit = createRateLimiter({ windowMs: 60 * 1000, max: 5, me
 
 // Requires logged-in session with a valid single-session token (no license check).
 // SYS-07: tokenless/legacy sessions are rejected with 401 reauth_required.
+// SYS-28: while a password change is required, only these auth endpoints stay reachable.
+function _passwordChangeAllowed(url) {
+    const path = String(url || '').split('?')[0];
+    return path === '/api/auth/change-password' || path === '/api/auth/logout'
+        || path === '/api/auth/me' || path === '/api/auth/session-check';
+}
+
 async function requireAuth(req, res, next) {
     if (!req.session || !req.session.userId) {
         if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: 'Not authenticated' });
         return res.redirect('/login');
     }
     try {
-        const user = await User.findById(req.session.userId).select('role activeSessionToken').lean();
+        const user = await User.findById(req.session.userId).select('role activeSessionToken mustChangePassword').lean();
         const problem = sessionTokenProblem(user, req.session.sessionToken);
         if (problem) {
             req.session.destroy(() => {});
             if (req.originalUrl.startsWith('/api/')) return res.status(problem.status).json({ error: problem.reason === 'session_replaced' ? 'session_ended' : 'reauth_required', reason: problem.reason });
             return res.redirect('/login');
+        }
+        // SYS-28: a bootstrap admin must rotate the seeded password before using anything else.
+        if (user.mustChangePassword && !_passwordChangeAllowed(req.originalUrl)) {
+            if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'Password change required before continuing.', mustChangePassword: true });
+            return res.redirect('/settings');
         }
         req.appUserId = req.session.userId;
         next();
@@ -360,6 +373,11 @@ async function requireActiveAuth(req, res, next) {
             req.session.destroy(() => {});
             if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: tokenProblem.reason === 'session_replaced' ? 'session_ended' : 'reauth_required', reason: tokenProblem.reason, message: tokenProblem.reason === 'session_replaced' ? 'Your session was ended because your account was accessed from another location.' : 'Please sign in again.' });
             return res.redirect('/login');
+        }
+        // SYS-28: forced rotation applies to every active-auth route as well.
+        if (user.mustChangePassword && !_passwordChangeAllowed(req.originalUrl)) {
+            if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'Password change required before continuing.', mustChangePassword: true });
+            return res.redirect('/settings');
         }
         req.appUserId = req.session.userId;
         req.appUser = user;
@@ -511,7 +529,7 @@ app.post('/api/auth/login', async (req, res) => {
         req.session.role         = user.role;
         req.session.sessionToken = sessionToken;
         _loginAttempts.delete(ip);
-        res.json({ ok: true, licenseStatus: user.licenseStatus, role: user.role });
+        res.json({ ok: true, licenseStatus: user.licenseStatus, role: user.role, mustChangePassword: user.mustChangePassword === true });
     } catch (e) {
         console.error('[login]', e.message);
         res.status(500).json({ error: 'Could not sign in. Try again.' });
@@ -531,6 +549,21 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
         const settings = await Settings.findOne({ userId: req.session.userId }).lean();
         res.json(publicUserDto(user, settings));
     } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// SYS-28: authenticated password change (also clears the forced first-login rotation).
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+    try {
+        const { currentPassword, newPassword } = req.body || {};
+        await passwordPolicy.changePasswordForUser({
+            User, bcrypt, userId: req.session.userId, currentPassword, newPassword,
+        });
+        res.json({ ok: true });
+    } catch (e) {
+        const msg = String(e.message || 'Could not change password.');
+        const status = /Not authenticated/.test(msg) ? 401 : 400;
+        res.status(status).json({ ok: false, error: msg });
+    }
 });
 
 app.get('/api/auth/session-check', async (req, res) => {
@@ -3300,15 +3333,22 @@ if (hasReactBuild) {
 async function createAdminIfNeeded() {
     const existing = await User.findOne({ role: 'admin' });
     if (existing) return;
-    const email    = process.env.ADMIN_EMAIL;
-    const password = process.env.ADMIN_PASSWORD;
-    if (!email || !password) {
-        console.log('No ADMIN_EMAIL/ADMIN_PASSWORD in .env — skipping admin creation.');
+    // SYS-28: refuse weak/missing bootstrap values with a clear error; never log the
+    // admin credentials or email. Seeded admins must rotate the password at first sign-in.
+    let seed;
+    try {
+        seed = passwordPolicy.evaluateAdminSeed(process.env);
+    } catch (e) {
+        console.error(`[admin-seed] Refusing to create admin account: ${e.message}`);
         return;
     }
-    const hash = await bcrypt.hash(password, 10);
-    await User.create({ firstName: 'Admin', lastName: '', email: email.toLowerCase(), password: hash, role: 'admin', licenseStatus: 'active' });
-    console.log(`Admin account created: ${email}`);
+    if (!seed) {
+        console.log('No ADMIN_EMAIL/ADMIN_PASSWORD set - skipping admin creation.');
+        return;
+    }
+    const hash = await bcrypt.hash(seed.password, 10);
+    await User.create({ firstName: 'Admin', lastName: '', email: seed.email, password: hash, role: 'admin', licenseStatus: 'active', mustChangePassword: true });
+    console.log('Admin account seeded from environment. Password change is required at first sign-in; remove ADMIN_EMAIL and ADMIN_PASSWORD after seeding.');
 }
 
 // Price alert checker — runs every 30 seconds

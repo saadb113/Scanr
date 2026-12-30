@@ -670,6 +670,9 @@ const UserSchema = new mongoose.Schema({
     lastName:            { type: String, default: '' },
     email:               { type: String, required: true, unique: true, lowercase: true, trim: true },
     password:            { type: String, required: true },
+    // SYS-28: env-seeded admin must rotate the bootstrap password at first sign-in.
+    mustChangePassword:  { type: Boolean, default: false },
+    passwordChangedAt:   { type: Date, default: null },
     phone:               { type: String, default: '' },
     role:                { type: String, enum: ['user', 'admin'], default: 'user' },
     licenseKey:          { type: String, default: null },
