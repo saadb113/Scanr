@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
+import { formatMoney } from '../../utils/affiliatePricing';
 import './AdminAffiliates.css';
 
 const fmtDate = (d) => {
@@ -10,7 +11,7 @@ const fmtDT = (d) => {
   if (!d) return '—';
   try { const x = new Date(d); return `${x.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })} ${x.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`; } catch { return '—'; }
 };
-const money = (n, cur = 'USD') => `$${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${cur && cur !== 'USD' ? ` ${cur}` : ''}`;
+const money = (n, cur = 'USD') => formatMoney(n, cur);
 const cap = (s) => (s ? String(s).charAt(0).toUpperCase() + String(s).slice(1) : '—');
 const pct = (n) => `${Number(n || 0)}%`;
 const PAYOUT_METHODS = ['bank', 'jazzcash', 'easypaisa', 'paypal', 'crypto'];
@@ -55,6 +56,9 @@ export default function AdminAffiliates() {
   const [reverseFor, setReverseFor] = useState(null);
   const [reverseReason, setReverseReason] = useState('');
   const [reverseBusy, setReverseBusy] = useState(false);
+  const [oneTimeToken, setOneTimeToken] = useState('');
+  const [payForm, setPayForm] = useState({ email: '', grossAmount: '', currency: 'USD', paymentId: '', plan: 'lifetime' });
+  const [refundForm, setRefundForm] = useState({ paymentId: '', reason: '' });
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -120,6 +124,7 @@ export default function AdminAffiliates() {
     try {
       const res = await api.post(`/api/admin/affiliates/${approveFor.id}/approve`, approveForm);
       const aff = res.affiliate;
+      if (res.dashboardPath) setOneTimeToken(`${origin}${res.dashboardPath}`);
       setApproveFor(null);
       setDetail(res);       // open the new affiliate right away; list refresh runs in background
       setNotice({ kind: 'ok', text: `Approved — link /r/${aff.slug} and code ${aff.couponCode} are live.` });
@@ -149,6 +154,7 @@ export default function AdminAffiliates() {
     if (editBusy || !editFor) return;
     setEditBusy(true); setEditError('');
     try {
+      if (editForm.commissionPct === '' || editForm.discountPct === '') { setEditError('Commission % and discount % are required — clearing a rate does not keep the old value.'); return; }
       const payload = { slug: editForm.slug, commissionPct: Number(editForm.commissionPct), discountPct: Number(editForm.discountPct), payoutMethod: editForm.payoutMethod, notes: editForm.notes };
       if (editForm.payoutDetails.trim()) payload.payoutDetails = editForm.payoutDetails.trim();
       const res = await api.put(`/api/admin/affiliates/${editFor.id}`, payload);
@@ -162,7 +168,7 @@ export default function AdminAffiliates() {
 
   // ---- detail: commissions & payouts ----
   const commissions = detail?.commissions || [];
-  const pendingIds = useMemo(() => commissions.filter((c) => c.status === 'pending').map((c) => c.id), [commissions]);
+  const pendingIds = useMemo(() => commissions.filter((c) => c.status === 'pending' || c.status === 'held').map((c) => c.id), [commissions]);
   const approvedIds = useMemo(() => commissions.filter((c) => c.status === 'approved').map((c) => c.id), [commissions]);
   const selectedPending = pendingIds.filter((id) => sel.has(id));
   const selectedApproved = approvedIds.filter((id) => sel.has(id));
@@ -197,7 +203,7 @@ export default function AdminAffiliates() {
     if (payoutBusy || !detail) return;
     setPayoutBusy(true); setPayoutError('');
     try {
-      const res = await api.post(`/api/admin/affiliates/${detail.affiliate.id}/payouts`, { commissionIds: selectedApproved, ...payoutForm });
+      const res = await api.post(`/api/admin/affiliates/${detail.affiliate.id}/payouts`, { commissionIds: selectedApproved, ...payoutForm, reviewConfirmed: detail.affiliate.status === 'suspended' });
       setPayoutOpen(false); setSel(new Set());
       await refreshDetail(detail.affiliate.id);
       setNotice({ kind: 'ok', text: `Payout recorded: ${money(res.totalAmount)} for ${res.paidCommissions} commission${res.paidCommissions === 1 ? '' : 's'} (ref ${res.payout.payoutReference}).` });
@@ -260,6 +266,7 @@ export default function AdminAffiliates() {
           <div className="adm-stat-card"><div className="adm-stat-label">Pending clearance</div><div className="adm-stat-value yellow">{money(m.pendingCommission)}</div></div>
           <div className="adm-stat-card"><div className="adm-stat-label">Approved (ready)</div><div className="adm-stat-value green">{money(m.approvedCommission)}</div></div>
           <div className="adm-stat-card"><div className="adm-stat-label">Paid lifetime</div><div className="adm-stat-value">{money(m.paidCommission)}</div></div>
+          <div className="adm-stat-card"><div className="adm-stat-label">Owed (approved − clawback)</div><div className="adm-stat-value">{money(m.owed)}</div></div>
         </div>
 
         <div className="ada-grid2">
@@ -269,19 +276,31 @@ export default function AdminAffiliates() {
               <span>Referral link</span><strong><a href={`${origin}${a.referralPath}`} target="_blank" rel="noopener noreferrer">{origin}{a.referralPath}</a></strong>
               <span>Coupon code</span><strong><code>{a.couponCode}</code></strong>
               <span>Commission / discount</span><strong>{pct(a.commissionPct)} of net paid / {pct(a.discountPct)} off first payment</strong>
-              <span>Payout method</span><strong>{cap(a.payoutMethod)}{a.payoutDetails ? ` — ${a.payoutDetails}` : ' (no details on file)'}</strong>
+              <span>Payout method</span><strong>{cap(a.payoutMethod)}{a.payoutDetails ? ` — ${a.payoutDetails}` : ' (no details on file)'}
+                {a.payoutDetailsMasked && a.payoutDetails ? <button type="button" className="adm-act-btn info" style={{ marginLeft: 8 }} onClick={async () => {
+                  try { const d = await api.get(`/api/admin/affiliates/${a.id}?revealPayoutDetails=1`); setDetail(d); } catch { /* ignore */ }
+                }}>Reveal</button> : null}
+              </strong>
               <span>Applied / approved</span><strong>{fmtDate(a.appliedAt)} / {fmtDate(a.approvedAt)}</strong>
               <span>Notes</span><strong>{a.notes || '—'}</strong>
               <span>Promotion plan</span><strong className="ada-pre">{a.promoPlan || '—'}</strong>
             </div>
             <div className="ada-token-row">
-              <span className="ada-token-label">Private dashboard link</span>
-              <code className="ada-token">{origin}/affiliate/{a.token}</code>
-              <button type="button" className="adm-act-btn info" onClick={() => { navigator.clipboard?.writeText(`${origin}/affiliate/${a.token}`).then(() => setNotice({ kind: 'ok', text: 'Dashboard link copied.' })).catch(() => {}); }}>Copy</button>
+              <span className="ada-token-label">Private dashboard link (masked, expires {fmtDate(a.tokenExpiresAt)})</span>
+              <code className="ada-token">{oneTimeToken || `${origin}/affiliate/${a.tokenMasked || '••••••••'}`}</code>
+              {oneTimeToken && <button type="button" className="adm-act-btn info" onClick={() => { navigator.clipboard?.writeText(oneTimeToken).then(() => setNotice({ kind: 'ok', text: 'Dashboard link copied — it is shown only once.' })).catch(() => {}); }}>Copy once</button>}
+              <button type="button" className="adm-act-btn info" onClick={async () => {
+                try { const r = await api.post(`/api/admin/affiliates/${a.id}/token/rotate`); setOneTimeToken(`${origin}${r.dashboardPath}`); setNotice({ kind: 'ok', text: 'Dashboard link rotated — old link no longer works. Copy the new link now; it is shown once.' }); refreshDetail(a.id); }
+                catch (e) { setNotice({ kind: 'err', text: e.message || 'Could not rotate link.' }); }
+              }}>Rotate</button>
+              <button type="button" className="adm-act-btn suspend" onClick={async () => {
+                try { await api.post(`/api/admin/affiliates/${a.id}/token/revoke`); setOneTimeToken(''); setNotice({ kind: 'ok', text: 'Dashboard link revoked.' }); refreshDetail(a.id); }
+                catch (e) { setNotice({ kind: 'err', text: e.message || 'Could not revoke link.' }); }
+              }}>Revoke</button>
             </div>
           </div>
           <div className="adm-card">
-            <div className="adm-card-title">Attributions ({attrs.length})</div>
+            <div className="adm-card-title">Attributions (showing {attrs.length} of {detail.pagination?.attributions?.total ?? attrs.length})</div>
             {attrs.length === 0 ? <div className="ada-empty">No signups attributed yet.</div> : (
               <div className="adm-tbl-wrap ada-scroll">
                 <table>
@@ -306,7 +325,7 @@ export default function AdminAffiliates() {
 
         <div className="adm-card">
           <div className="adm-top-bar" style={{ marginBottom: 10 }}>
-            <div className="adm-card-title" style={{ margin: 0 }}>Commission ledger ({commissions.length})</div>
+            <div className="adm-card-title" style={{ margin: 0 }}>Commission ledger (showing {commissions.length} of {detail.pagination?.commissions?.total ?? commissions.length})</div>
             <div className="adm-acts">
               <button type="button" className="adm-act-btn info" disabled={!selectedPending.length || busyId === 'approve'} onClick={approveSelected} title="Mark selected pending commissions as approved for payout">
                 <i className="fa-solid fa-check" aria-hidden="true" /> Approve selected{selectedPending.length ? ` (${selectedPending.length})` : ''}
@@ -327,7 +346,7 @@ export default function AdminAffiliates() {
                 </thead>
                 <tbody>
                   {commissions.map((c) => {
-                    const canPick = c.status === 'pending' || c.status === 'approved';
+                    const canPick = c.status === 'pending' || c.status === 'held' || c.status === 'approved';
                     return (
                       <tr key={c.id} style={sel.has(c.id) ? { background: 'rgba(43,127,255,.07)' } : undefined}>
                         <td>{canPick ? <input type="checkbox" aria-label={`Select commission ${c.subscriptionPaymentId}`} checked={sel.has(c.id)} onChange={() => toggleSel(c.id)} /> : null}</td>
@@ -339,7 +358,7 @@ export default function AdminAffiliates() {
                         <td>{pct(c.commissionPct)}</td>
                         <td><strong>{money(c.commissionAmount, c.currency)}</strong></td>
                         <td><span className={`adm-badge adm-badge-${statusBadge(c.status)}`}>{cap(c.status)}</span>{c.status === 'reversed' && c.reversalReason ? <><br /><small style={{ color: 'var(--muted)' }}>{c.reversalReason}</small></> : null}</td>
-                        <td>{(c.status === 'pending' || c.status === 'approved') ? <button type="button" className="adm-act-btn suspend" onClick={() => { setReverseFor(c); setReverseReason(''); }}>Reverse</button> : (c.status === 'paid' ? <small style={{ color: 'var(--muted)' }}>Paid {fmtDate(c.paidAt)}</small> : null)}</td>
+                        <td>{(c.status === 'pending' || c.status === 'held' || c.status === 'approved' || c.status === 'paid') ? <button type="button" className="adm-act-btn suspend" onClick={() => { setReverseFor(c); setReverseReason(''); }}>Reverse</button> : (c.status === 'paid' ? <small style={{ color: 'var(--muted)' }}>Paid {fmtDate(c.paidAt)}</small> : null)}</td>
                       </tr>
                     );
                   })}
@@ -351,7 +370,7 @@ export default function AdminAffiliates() {
         </div>
 
         <div className="adm-card">
-          <div className="adm-card-title">Payout history ({payouts.length})</div>
+          <div className="adm-card-title">Payout history (showing {payouts.length} of {detail.pagination?.payouts?.total ?? payouts.length})</div>
           {payouts.length === 0 ? <div className="ada-empty">No payouts recorded yet.</div> : (
             <div className="adm-tbl-wrap">
               <table>
@@ -366,6 +385,42 @@ export default function AdminAffiliates() {
               </table>
             </div>
           )}
+        </div>
+
+        <div className="adm-card">
+          <div className="adm-card-title">Record payment / refund / maintenance</div>
+          <p className="ada-hint">Billing webhook is the normal path; these controls use the same validated hooks. Payment ID is required and idempotent.</p>
+          <form onSubmit={async (e) => {
+            e.preventDefault();
+            try {
+              const paymentId = payForm.paymentId.trim() || (window.crypto?.randomUUID ? window.crypto.randomUUID() : `manual_${Date.now()}`);
+              const r = await api.post('/api/admin/affiliates/record-payment', { email: payForm.email.trim(), grossAmount: Number(payForm.grossAmount), currency: payForm.currency, paymentId, plan: payForm.plan });
+              setNotice({ kind: 'ok', text: r.attributed ? `Payment recorded (${paymentId})${r.held ? ' — commission held' : ''}.` : `Payment recorded; no commission (${r.reason || 'not attributed'}).` });
+              refreshDetail(a.id); load();
+            } catch (err) { setNotice({ kind: 'err', text: err.message || 'Could not record payment.' }); }
+          }} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+            <input aria-label="User email" placeholder="User email" value={payForm.email} onChange={(e) => setPayForm((f) => ({ ...f, email: e.target.value }))} required />
+            <input aria-label="Gross amount" placeholder="Gross amount" type="number" min="0" step="0.01" value={payForm.grossAmount} onChange={(e) => setPayForm((f) => ({ ...f, grossAmount: e.target.value }))} required />
+            <input aria-label="Currency" value={payForm.currency} onChange={(e) => setPayForm((f) => ({ ...f, currency: e.target.value.toUpperCase() }))} maxLength={3} style={{ width: 70 }} />
+            <input aria-label="Payment ID" placeholder="Payment ID (blank = generate)" value={payForm.paymentId} onChange={(e) => setPayForm((f) => ({ ...f, paymentId: e.target.value }))} />
+            <button type="submit" className="adm-act-btn info">Record payment</button>
+          </form>
+          <form onSubmit={async (e) => {
+            e.preventDefault();
+            try {
+              const r = await api.post('/api/admin/affiliates/payments/refund', { paymentId: refundForm.paymentId.trim(), reason: refundForm.reason.trim() });
+              setNotice({ kind: 'ok', text: `Refund recorded: ${r.reversed} commission(s) reversed.` });
+              refreshDetail(a.id); load();
+            } catch (err) { setNotice({ kind: 'err', text: err.message || 'Could not record refund.' }); }
+          }} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input aria-label="Refund payment ID" placeholder="Payment ID to refund" value={refundForm.paymentId} onChange={(e) => setRefundForm((f) => ({ ...f, paymentId: e.target.value }))} required />
+            <input aria-label="Refund reason" placeholder="Reason" value={refundForm.reason} onChange={(e) => setRefundForm((f) => ({ ...f, reason: e.target.value }))} />
+            <button type="submit" className="adm-act-btn suspend">Record refund</button>
+            <button type="button" className="adm-act-btn info" onClick={async () => {
+              try { const r = await api.post('/api/admin/affiliates/run-maintenance'); setNotice({ kind: 'ok', text: `Maintenance: ${r.approvedCommissions} approved, ${r.expiredAttributions} expired.` }); refreshDetail(a.id); }
+              catch (err) { setNotice({ kind: 'err', text: err.message || 'Maintenance failed.' }); }
+            }}>Run maintenance</button>
+          </form>
         </div>
 
         {/* payout modal */}
@@ -533,7 +588,7 @@ export default function AdminAffiliates() {
             <div className="adm-modal-row2">
               <div className="adm-modal-field"><label htmlFor="ada-app-slug">Link name (slug)</label>
                 <div className="ada-inline-prefix"><span>{origin.replace(/^https?:\/\//, '')}/r/</span><input id="ada-app-slug" type="text" value={approveForm.slug} onChange={(e) => setApproveForm((f) => ({ ...f, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') }))} maxLength={30} required /></div>
-                <small className="ada-field-hint">Link: <b>{origin}/r/{approvePreviewSlug || '…'}</b> · Code: <b>{approvePreviewCode || '…'}</b></small>
+                <small className="ada-field-hint">Link: <b>{origin}/r/{approvePreviewSlug || '…'}</b> · Code: <b>{approvePreviewCode || '…'} + random suffix</b></small>
               </div>
               <div className="adm-modal-field"><label htmlFor="ada-app-payout">Payout method</label>
                 <select id="ada-app-payout" value={approveForm.payoutMethod} onChange={(e) => setApproveForm((f) => ({ ...f, payoutMethod: e.target.value }))}>
