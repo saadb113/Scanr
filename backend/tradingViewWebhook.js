@@ -5,17 +5,11 @@ const {
     TradingViewWebhook,
     ExternalSignal,
     Settings,
-    BotTrade,
     BotLog,
     User,
 } = require('./models');
-const {
-    placeExternalOrder,
-    closeExternalPosition,
-    getLastPrice,
-    getBybitStoreForUser,
-    getBybitPositions,
-} = require('./strategyBot');
+// BOT-39: direct-execution helpers were removed with the dead trade path.
+const { getBybitStoreForUser } = require('./strategyBot');
 const { sendDiscordAlert } = require('./discordNotifier');
 const { sendTelegramMessage } = require('./telegramNotifier');
 
@@ -248,103 +242,6 @@ function formatSignal(signal) {
     return `TradingView${name} ${signal.action.toUpperCase()} ${signal.symbol}${qty}${price}`;
 }
 
-async function executeSignal(doc, signal) {
-    const userId = doc.userId;
-    const label = formatSignal(signal);
-
-    try {
-        if (signal.action === 'close') {
-            const openWebhookTrade = await BotTrade.findOne({
-                userId,
-                strategyId: 'tradingview-webhook',
-                symbol: signal.symbol,
-                status: 'open',
-            }).lean();
-            if (!openWebhookTrade) {
-                const text = `ℹ️ ${label} — no open TradingView position to close`;
-                await logSignal(userId, 'info', text);
-                await notifyUser(userId, text);
-                return;
-            }
-
-            const result = await closeExternalPosition(userId, signal.symbol);
-            await BotTrade.updateMany(
-                { userId, strategyId: 'tradingview-webhook', symbol: signal.symbol, status: 'open' },
-                { status: 'closed', closedAt: new Date(), exitPrice: result.price || null, pnl: 0 }
-            );
-            const text = result.closed ? `✅ ${label} — position closed` : `ℹ️ ${label} — no Bybit position found`;
-            await logSignal(userId, result.closed ? 'trade' : 'info', text);
-            await notifyUser(userId, text);
-            return;
-        }
-
-        const existing = await BotTrade.findOne({
-            userId,
-            strategyId: 'tradingview-webhook',
-            symbol: signal.symbol,
-            status: 'open',
-        }).lean();
-        if (existing) {
-            const text = `⚠️ ${label} ignored — a TradingView position is already open for ${signal.symbol}`;
-            await logSignal(userId, 'warn', text);
-            await notifyUser(userId, text);
-            return;
-        }
-
-        const store = await getBybitStoreForUser(userId);
-        if (!store) throw new Error('Bybit API credentials are not configured.');
-
-        let positions;
-        try {
-            positions = await getBybitPositions(store);
-        } catch (error) {
-            throw new Error(`Could not verify Bybit positions: ${error.message}`);
-        }
-        if (positions.some((position) => String(position.symbol).toUpperCase() === signal.symbol)) {
-            const text = `⚠️ ${label} ignored — Bybit already has an open ${signal.symbol} position`;
-            await logSignal(userId, 'warn', text);
-            await notifyUser(userId, text);
-            return;
-        }
-
-        const side = signal.action === 'buy' ? 'Buy' : 'Sell';
-        const order = await placeExternalOrder(userId, {
-            symbol: signal.symbol,
-            side,
-            qty: signal.qty,
-            sl: signal.sl,
-            tp: signal.tp,
-        });
-
-        const entryPrice = signal.price || order.price || await getLastPrice(signal.symbol) || 0;
-        await BotTrade.create({
-            userId,
-            strategyId: 'tradingview-webhook',
-            symbol: signal.symbol,
-            side: signal.action === 'buy' ? 'LONG' : 'SHORT',
-            entryPrice,
-            sl: signal.sl,
-            tp: signal.tp,
-            quantity: signal.qty,
-            status: 'open',
-            conditionsMet: {
-                source: 'tradingview',
-                action: signal.action,
-                message: signal.message || '',
-            },
-        });
-
-        const text = `✅ ${label} — ${side.toUpperCase()} filled${entryPrice ? ` near ${entryPrice}` : ''}`;
-        await logSignal(userId, 'trade', text);
-        await notifyUser(userId, text);
-    } catch (error) {
-        const message = String(error.message || 'TradingView execution failed').slice(0, 400);
-        await TradingViewWebhook.updateOne({ _id: doc._id }, { lastError: message }).catch(() => {});
-        await logSignal(userId, 'error', `❌ ${label} — ${message}`);
-        await notifyUser(userId, `❌ ${label} — ${message}`);
-    }
-}
-
 async function handleAlert(req, res) {
     try {
         const token = String(req.params.token || '').trim();
@@ -474,10 +371,8 @@ async function handleAlert(req, res) {
             });
         }
 
-        // TradingView expects a fast response. Queue the Bybit call so a slow
-        // exchange API never causes the alert to be retried.
-        res.json({ ok: true, mode: 'trade', queued: true, action, symbol, qty: signal.qty });
-        setImmediate(() => { executeSignal(doc, signal).catch(() => {}); });
+        // BOT-39: direct-execution mode was removed; never fall through to a trade path.
+        return res.status(400).json({ ok: false, error: 'Unsupported webhook mode. Use Alert only or Use in strategy.' });
     } catch (e) {
         res.status(500).json({ ok: false, error: 'Could not process the webhook.' });
     }

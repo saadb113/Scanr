@@ -1208,7 +1208,8 @@ function StrategyContent() {
     setExchange(isForex ? 'oanda' : 'binance');
     setExchangeAccount(isForex ? (s.exchangeAccount || '') : '');
     setMaxTrades(String(s.maxTradesPerDay || 3));
-    setDrawdownLimit(String(s.dailyDrawdownLimit || 50));
+    // BOT-33: preserve an explicit 0 (guardrail off) instead of replacing it with 50.
+    setDrawdownLimit(s.dailyDrawdownLimit != null && s.dailyDrawdownLimit !== '' ? String(s.dailyDrawdownLimit) : '50');
 
     const blk = (s.blocks && typeof s.blocks === 'object' && !Array.isArray(s.blocks)) ? s.blocks : {};
     const asList = (value) => (Array.isArray(value) ? value : []);
@@ -1310,9 +1311,14 @@ function StrategyContent() {
       assetClass: isForex ? 'forex' : 'crypto',
       exchangeAccount: isForex ? exchangeAccount : '',
       maxTradesPerDay: parseInt(maxTrades, 10) || 3,
-      dailyDrawdownLimit: parseFloat(drawdownLimit) || 50,
+      // BOT-33: 0 means off and must round-trip; an empty/invalid field falls back to 50.
+      dailyDrawdownLimit: String(drawdownLimit ?? '').trim() === '' ? 50 : Number(drawdownLimit),
     };
     try {
+      if (!Number.isFinite(body.dailyDrawdownLimit) || body.dailyDrawdownLimit < 0) {
+        notify({ title: 'Save failed', message: 'Daily drawdown limit must be 0 (off) or a positive number.' });
+        return null;
+      }
       if (currentStrategyId) {
         const d = await api.put(`/api/strategy/${currentStrategyId}`, body);
         if (!d.ok) { notify({ title: 'Save failed', message: d.error || 'Unknown error' }); return null; }

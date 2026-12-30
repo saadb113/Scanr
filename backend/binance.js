@@ -221,8 +221,9 @@ async function testBinanceCredentials({
             const path = market === 'spot' ? '/api/v3/account' : '/fapi/v2/account';
             const response = await signedRequest({ apiKey, apiSecret, testnet, market, path });
             const data = response.data || {};
+            const codeOk = data.code === undefined || Number(data.code) === 200;
             const authenticated = response.ok
-                && data.code === undefined
+                && codeOk
                 && (data.canTrade !== undefined || Array.isArray(data.balances) || Array.isArray(data.assets));
 
             if (!authenticated) {

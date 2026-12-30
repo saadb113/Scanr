@@ -1,6 +1,7 @@
 'use strict';
 
 const https    = require('https');
+const { isBinanceErrorPayload } = require('./utils/binanceResult');
 const crypto   = require('crypto');
 const { Strategy, BotTrade, BybitStore, BinanceStore, ExternalSignal, CustomIndicator } = require('./models');
 const { Settings, BotLog }               = require('./models');
@@ -2116,7 +2117,7 @@ async function binanceSigned(store, method, path, params = {}) {
         path,
         params,
     });
-    if (!result.ok || result.data?.code !== undefined) {
+    if (!result.ok || isBinanceErrorPayload(result.data)) {
         throw new Error(result.data?.msg || `Binance request failed (${result.status})`);
     }
     return result.data;

@@ -12,6 +12,7 @@
 // the exit screenshot.
 
 const crypto = require('crypto');
+const { isBinanceErrorPayload } = require('./utils/binanceResult');
 const { JournalTrade, BinanceStore, BybitStore, DemoPosition, DemoOrder, DemoTrade } = require('./models');
 const credentials = require('./utils/credentials');
 const binanceApi = require('./binance');
@@ -69,7 +70,7 @@ function bnRequest(store, method, path, params = {}, market = 'futures') {
         path,
         params,
     }).then((result) => {
-        if (!result.ok || result.data?.code !== undefined) {
+        if (!result.ok || isBinanceErrorPayload(result.data)) {
             throw new Error(binanceApi.binanceErrorMessage(result.data, result.status));
         }
         return result.data;

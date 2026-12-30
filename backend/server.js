@@ -1,4 +1,5 @@
 const path     = require('path');
+const { isBinanceErrorPayload } = require('./utils/binanceResult');
 const fs       = require('fs');
 const crypto   = require('crypto');
 const mongoose = require('mongoose');
@@ -1654,7 +1655,7 @@ async function binanceTerminalRequest(store, method, path, params = {}, market =
         path,
         params,
     });
-    if (!result.ok || result.data?.code !== undefined) {
+    if (!result.ok || isBinanceErrorPayload(result.data)) {
         throw new Error(binanceApi.binanceErrorMessage(result.data, result.status));
     }
     return result.data;

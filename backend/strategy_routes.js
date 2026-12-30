@@ -62,6 +62,14 @@ function normalizeScanInterval(value, fallback = 30) {
     return Math.min(86400, Math.max(1, Math.round(number)));
 }
 
+// BOT-33: 0 = guard off; negative/NaN are rejected instead of silently disabling or defaulting.
+function normalizeRiskDrawdown(value, fallback, label) {
+    if (value === undefined || value === null || value === '') return fallback;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be 0 (off) or a positive number; negative values are not allowed.`);
+    return n;
+}
+
 function normalizeMaxTrades(value, fallback = 3) {
     const number = Number(value);
     if (!Number.isFinite(number)) return fallback;
@@ -361,6 +369,11 @@ router.post('/', async (req, res) => {
         const primaryTimeframe = normalizeTfForAsset(timeframe, cls, '5m');
         const account = normalizeTradingAccount(exchangeAccount, cls);
         const primaryVenue = cls === 'forex' ? 'oanda' : 'binance';
+        let dailyDd; let maxDd;
+        try {
+            dailyDd = normalizeRiskDrawdown(dailyDrawdownLimit, 50, 'Daily drawdown limit');
+            maxDd = normalizeRiskDrawdown(maxDrawdownLimit, 0, 'Max drawdown limit');
+        } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         const s = await Strategy.create({
             userId: req.session.userId,
             name: String(name || '').trim().slice(0, 120) || 'My Strategy',
@@ -375,8 +388,8 @@ router.post('/', async (req, res) => {
             // PUT (which $sets the raw body) but silently dropped on create, so new strategies
             // always fell back to the schema default of 50 regardless of what the UI sent.
             // `|| 50` also turned an explicit 0 (guardrail off) into 50, so 0 is kept as 0.
-            dailyDrawdownLimit: Number.isFinite(Number(dailyDrawdownLimit)) ? Number(dailyDrawdownLimit) : 50,
-            maxDrawdownLimit: Math.max(0, Number(maxDrawdownLimit) || 0),
+            dailyDrawdownLimit: dailyDd,
+            maxDrawdownLimit: maxDd,
             maxConcurrentPositions: normalizeMaxConcurrentPositions(maxConcurrentPositions, 1),
             exchange: primaryVenue,
             venue: primaryVenue,
@@ -433,9 +446,14 @@ router.put('/:id', async (req, res) => {
                 update.exchange = update.venue;
             }
         }
-        if (update.maxDrawdownLimit !== undefined) {
-            update.maxDrawdownLimit = Math.max(0, Number(update.maxDrawdownLimit) || 0);
-        }
+        try {
+            if (update.dailyDrawdownLimit !== undefined) {
+                update.dailyDrawdownLimit = normalizeRiskDrawdown(update.dailyDrawdownLimit, 50, 'Daily drawdown limit');
+            }
+            if (update.maxDrawdownLimit !== undefined) {
+                update.maxDrawdownLimit = normalizeRiskDrawdown(update.maxDrawdownLimit, 0, 'Max drawdown limit');
+            }
+        } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         if (update.maxConcurrentPositions !== undefined) {
             update.maxConcurrentPositions = normalizeMaxConcurrentPositions(update.maxConcurrentPositions, 1);
         }

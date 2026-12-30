@@ -15,6 +15,7 @@
 // (one-way reduceOnly orders, or hedge-mode positionSide where the account uses it).
 
 const strategyBot = require('./strategyBot');
+const { isBinanceErrorPayload } = require('./utils/binanceResult');
 const binanceApi = require('./binance');
 const oanda = require('./oanda');
 const { DemoAccount, DemoOrder } = require('./models');
@@ -88,7 +89,7 @@ function makeBinanceBroker(store) {
         const result = await binanceApi.signedRequest({
             apiKey: store.apiKey, apiSecret: store.apiSecret, testnet: false, market: 'futures', method, path, params,
         });
-        if (!result.ok || result.data?.code !== undefined) {
+        if (!result.ok || isBinanceErrorPayload(result.data)) {
             const error = new Error(result.data?.msg || `Binance request failed (${result.status})`);
             error.code = result.data?.code;
             throw error;
@@ -314,7 +315,7 @@ function makeBinanceSpotBroker(store) {
         const result = await binanceApi.signedRequest({
             apiKey: store.apiKey, apiSecret: store.apiSecret, testnet: false, market: 'spot', method, path, params,
         });
-        if (!result.ok || result.data?.code !== undefined) {
+        if (!result.ok || isBinanceErrorPayload(result.data)) {
             const error = new Error(result.data?.msg || `Binance Spot request failed (${result.status})`);
             error.code = result.data?.code;
             throw error;
