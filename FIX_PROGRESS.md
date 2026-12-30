@@ -4,9 +4,9 @@ Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 32 DONE, 523 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 31 DONE, 524 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
-BOT-02 | DONE | commit 7d2aa96 | partial: broker clientOrderId support + DCA engine fully wired (opening deal, deterministic base/safety/TP/SL IDs, timeout reconciliation — commit 7d2aa96). Strategy bot and grid engines still do not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
+BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine fully wired (opening deal, deterministic base/safety/TP/SL IDs, timeout reconciliation — commit 7d2aa96). Strategy bot and grid engines still do not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
 BOT-04 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js + server boot | Retired Bybit Autopilot & AI day agent: boot no longer resumes them and stale running flags are cleared. | Half-removed Autopilot and Day Agent still boot-resume and can trade live Bybit
 BOT-05 | DONE | commit 7cbd2a8 | retired by BOT-04 | Day agent cannot run; no AI parameters can reach an order. | Day Agent executes unvalidated AI trade parameters live at 10x
