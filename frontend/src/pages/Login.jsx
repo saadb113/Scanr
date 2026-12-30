@@ -2,6 +2,7 @@
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { getDeviceFingerprint } from '../utils/fingerprint';
+import { api } from '../api/client';
 import './Auth.css';
 
 export default function Login() {
@@ -14,6 +15,10 @@ export default function Login() {
   const [showPw, setShowPw] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  // SYS-28: env-seeded admins must replace the bootstrap password before continuing.
+  const [forcedChange, setForcedChange] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
 
   const kicked = params.get('kicked') === 'true';
   const next = params.get('next');
@@ -21,8 +26,8 @@ export default function Login() {
 
   // Already-logged-in users skip straight to the dashboard.
   useEffect(() => {
-    if (!authLoading && user) navigate(redirectTarget, { replace: true });
-  }, [authLoading, user, navigate, redirectTarget]);
+    if (!authLoading && user && !forcedChange) navigate(redirectTarget, { replace: true });
+  }, [authLoading, user, navigate, redirectTarget, forcedChange]);
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -34,6 +39,10 @@ export default function Login() {
     setError('');
     try {
       const result = await login(email.trim(), password, getDeviceFingerprint());
+      if (result?.mustChangePassword) {
+        setForcedChange(true);
+        return;
+      }
       if (result?.licenseStatus === 'suspended') {
         navigate('/suspended');
         return;
@@ -41,6 +50,25 @@ export default function Login() {
       navigate(redirectTarget, { replace: true });
     } catch (err) {
       setError(err.message || 'Login failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleForcedChange(e) {
+    e.preventDefault();
+    if (newPassword !== confirmPassword) {
+      setError('The two new passwords do not match.');
+      return;
+    }
+    setSubmitting(true);
+    setError('');
+    try {
+      await api.post('/api/auth/change-password', { currentPassword: password, newPassword });
+      setForcedChange(false);
+      navigate(redirectTarget, { replace: true });
+    } catch (err) {
+      setError(err.message || 'Could not change password.');
     } finally {
       setSubmitting(false);
     }
@@ -80,9 +108,25 @@ export default function Login() {
             </div>
           )}
 
-          <h1>Welcome back</h1>
-          <p className="sub">Sign in to your account</p>
+          <h1>{forcedChange ? 'Choose a new password' : 'Welcome back'}</h1>
+          <p className="sub">{forcedChange ? 'Your seeded admin password must be changed before you can continue.' : 'Sign in to your account'}</p>
 
+          {forcedChange ? (
+            <form className="auth-form" onSubmit={handleForcedChange}>
+              <div className="field">
+                <label className="field-label" htmlFor="new-password">New password</label>
+                <input id="new-password" className="input" type="password" autoComplete="new-password" placeholder="At least 12 characters, mixed case, number and symbol" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="confirm-password">Confirm new password</label>
+                <input id="confirm-password" className="input" type="password" autoComplete="new-password" placeholder="Repeat the new password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
+              </div>
+              <button className="btn btn-primary btn-lg btn-block" type="submit" disabled={submitting}>
+                {submitting ? 'Saving.' : 'Change Password & Continue'}
+              </button>
+              {error && <div className="field-error" style={{ textAlign: 'center' }}>{error}</div>}
+            </form>
+          ) : (
           <form className="auth-form" onSubmit={handleSubmit}>
             <div className="field">
               <label className="field-label" htmlFor="email">Email</label>
@@ -120,6 +164,7 @@ export default function Login() {
             </button>
             {error && <div className="field-error" style={{ textAlign: 'center' }}>{error}</div>}
           </form>
+          )}
 
           <div className="auth-footer-link">
             Don't have an account? <Link to="/register?plan=free">Register</Link>

@@ -81,3 +81,11 @@ test('SYS-28: server seeds admins with forced rotation, blocks other routes unti
     assert.ok(src.includes("app.post('/api/auth/change-password', requireAuth"), 'change-password route exists');
     assert.ok(src.includes("path === '/api/auth/change-password'"), 'change-password route is allowed while rotation is pending');
 });
+
+test('SYS-28: login screen intercepts mustChangePassword and submits the forced password change', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', '..', 'frontend', 'src', 'pages', 'Login.jsx'), 'utf8');
+    assert.match(src, /if \(result\?\.mustChangePassword\)/);
+    assert.match(src, /api\.post\('\/api\/auth\/change-password', \{ currentPassword: password, newPassword \}\)/);
+    assert.match(src, /if \(!authLoading && user && !forcedChange\) navigate/);
+    assert.match(src, /Choose a new password/);
+});
