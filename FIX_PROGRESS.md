@@ -1,10 +1,10 @@
 # Scanr bug-audit progress ledger
 
-Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3.
+Source: Scanr-AI-agent-fix-prompt.md (555 tasks). Branch: fix/bug-audit-2026-12. Code commits: 7cbd2a8, 6a9f1f9, 457a374, 7d2aa96, 3f3a3b3, 8bf7d3a.
 Status values: DONE | ALREADY-FIXED | NOT-REPRODUCED | BLOCKED | WONTFIX-PROPOSED.
 This pass fixed Phase-1 shared live-money safety items only; every other task is BLOCKED pending the next pass (NOT claimed as tested or fixed).
 
-Counts: 555 tasks — 32 DONE, 523 BLOCKED (incl. partial fixes noted inline).
+Counts: 555 tasks — 36 DONE, 519 BLOCKED (incl. partial fixes noted inline).
 BOT-01 | BLOCKED | - | partial: enum fixed (DASH-03); pending-before-fill BotTrade still not implemented. | Forex/demo-forex strategy trades execute, then BotTrade creation fails enum validation
 BOT-02 | BLOCKED | - | partial: broker clientOrderId support + DCA engine + classic/spot grid engines wired with persisted intents and timeout reconciliation (commits 7d2aa96, 3f3a3b3). Strategy bot (strategyBot.js) still does not pass client IDs / persist intents. | No order idempotency; order + record non-atomic (all engines)
 BOT-03 | BLOCKED | - | partial: botBroker Binance stop is now sized reduce-only (no closePosition); strategyBot.js lines 1811/2291/2308 still symbol-scoped. | Whole-symbol close/protection endangers unrelated positions
@@ -124,7 +124,7 @@ SYS-27 | BLOCKED | - | not attempted yet in this pass — requires a follow-up p
 SYS-28 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Admin seeding accepts weak env password, no forced rotation
 SYS-29 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Chat media ID access across support threads
 SYS-30 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Notification/announcement link open-redirect/XSS
-SYS-31 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Blank SL/TP deletes the other protection leg (regression, unchanged)
+SYS-31 | BLOCKED | - | partial: Binance terminal backend now distinguishes blank (keep) / null-or-clear flag (remove) / invalid (400); ModifyPositionModal and OANDA/demo protection paths still to align. | Blank SL/TP deletes the other protection leg (regression, unchanged)
 SYS-32 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | OANDA instrument sync preserves contract size (XAU 100, XAG 5000, FX 100000) instead of overwriting with 100000. | OANDA contractSize overwrite breaks metals lot sizing (regression, unchanged)
 SYS-33 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Affiliate token plaintext; payout details handling unverified
 SYS-34 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Demo no-liquidation extended to new demo leverage broker (regression)
@@ -255,11 +255,11 @@ GRID-72 | BLOCKED | - | not attempted yet in this pass — requires a follow-up 
 GRID-73 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Frontend/backend maths drift
 GRID-74 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Chart scaling/labels mislead on wicks and forex precision
 GRID-75 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Backtest/live config mismatch for preset exits and behaviours
-TERM-01 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Binance limit-entry SL/TP placed before fill, against whole position
-TERM-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Protection-failure rollback can flatten entire pre-existing position
-TERM-03 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Partial protection creation leaves stray live stop orders
-TERM-04 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Close/protection-replace deletes protection before success is assured
-TERM-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Algo-order fetch failure masked as "no protection"
+TERM-01 | BLOCKED | - | partial: unfilled limit entries no longer place pre-fill protection and are not cancelled; executed qty is protected quantity-scoped reduce-only (no closePosition). Protection top-up for later partial fills of a resting limit is not implemented yet (protectionPending flag returned). | Binance limit-entry SL/TP placed before fill, against whole position
+TERM-02 | DONE | commit 8bf7d3a | backend/test/terminal-protection.test.js | rollback now closes ONLY the quantity this entry filled, reduce-only, with cleanupProtection:false so pre-existing position/protection is untouched; rollback failure returns code entryFilledProtectionFailedRollbackFailed + unprotected:true + filledQty (server.js wired to terminalOps). | Protection-failure rollback can flatten entire pre-existing position
+TERM-03 | DONE | commit 8bf7d3a | backend/test/terminal-protection.test.js | protection legs placed sequentially with created algo IDs tracked; failure cancels created legs and verifies; cleanup failure surfaces strayOrderIds on the error and in the HTTP response. | Partial protection creation leaves stray live stop orders
+TERM-04 | DONE | commit 8bf7d3a | backend/test/terminal-protection.test.js | close submits reduce-only market order BEFORE touching protection; replace places+verifies new legs before cancelling old ones; delete failures are never swallowed. | Close/protection-replace deletes protection before success is assured
+TERM-05 | DONE | commit 8bf7d3a | backend/test/terminal-protection.test.js | algo-order fetch propagates (no catch→[]); positions mark protectionUnknown:true with null SL/TP; protection replacement fails closed with zero mutations when state unreadable. | Algo-order fetch failure masked as "no protection"
 TERM-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Hedge-mode LONG+SHORT collapsed by symbol
 TERM-07 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | No order idempotency; no OANDA price bound
 TERM-08 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Entry result ignores fill status/quantity
@@ -310,12 +310,12 @@ TERM-52 | BLOCKED | - | not attempted yet in this pass — requires a follow-up 
 TERM-53 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Binance close rounds to zero / leaves dust after protection deleted
 TERM-54 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | OANDA dependent SL/TP orders listed as ordinary cancellable orders
 DASH-01 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Demo-forex TP/SL edits sent to live OANDA
-DASH-02 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Close-position has no side/qty/account identity
+DASH-02 | BLOCKED | - | partial: Binance terminal close route now takes side + quantity and closes that leg reduce-only via terminalOps; DashboardDetails /api/dashboard/close-position and OANDA/demo close helpers still symbol-only. | Close-position has no side/qty/account identity
 DASH-03 | DONE | commit 7cbd2a8 | backend/test/bug-audit-phase1.test.js | BotTrade.exchange enum now includes oanda and demo, so forex strategy trades can be recorded. | Forex bot trades cannot be recorded (BotTrade enum)
 DASH-04 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Mode switch writes previous mode snapshot into new mode cache
 DASH-05 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Demo/live switch displays previous account's money as new account
-DASH-06 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Editing only TP or only SL deletes other protection (dashboard path)
-DASH-07 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Binance close/protection cancels before proving success (dashboard path)
+DASH-06 | BLOCKED | - | partial: Binance terminal protection route now treats blank as keep, requires explicit clearTp/clearSl or null to remove a leg, and places before cancelling — verified in terminal-protection.test.js. OANDA/demo modal paths not re-verified. | Editing only TP or only SL deletes other protection (dashboard path)
+DASH-07 | BLOCKED | - | partial: Binance terminal order/protection/close routes now use terminalOps safe sequencing (commit 8bf7d3a); strategyBot.closeExternalPosition / close helpers still need the same treatment. | Binance close/protection cancels before proving success (dashboard path)
 DASH-08 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Equity curve and change % materially wrong
 DASH-09 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | PnL calendar mixes modes/accounts and three timezones
 DASH-10 | BLOCKED | - | not attempted yet in this pass — requires a follow-up pass. | Goal/Closed PnL truncated, mixed, currency-unsafe, fee-excluding
