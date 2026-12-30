@@ -26,6 +26,7 @@ const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
 const dayAgent       = require('./dayAgent');
 const strategyRoutes = require('./strategy_routes');
+const terminalOps = require('./terminalOps');
 const indicatorRoutes = require('./indicator_routes');
 const calendarRoutes = require('./calendar_routes');
 const unlockSync = require('./unlockSync');
@@ -1498,88 +1499,44 @@ async function binanceTerminalDual(store) {
     return data.dualSidePosition === true;
 }
 
+// Dependency bundle for the position-scoped terminal operations (terminalOps.js).
+// Every call signs a fresh request with the user's encrypted Binance credentials.
+function binanceTerminalOpsCtx(store) {
+    return {
+        request: (method, path, params = {}) => binanceTerminalRequest(store, method, path, params),
+        getFilters: (symbol) => binanceApi.getExchangeFilters(symbol, false, 'futures'),
+        dual: () => binanceTerminalDual(store),
+        roundToTick: binanceApi.roundToTick,
+        roundDownToStep: binanceApi.roundDownToStep,
+    };
+}
+
+// TERM-05: a failed algo-order fetch propagates; it is NEVER treated as "no protection".
 async function binanceTerminalAlgoOrders(store, symbol = null) {
-    try {
-        const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/openAlgoOrders', symbol ? { symbol } : {});
-        return Array.isArray(data) ? data : (data?.orders || []);
-    } catch (_) {
-        return [];
-    }
+    return terminalOps.getAlgoOrders(binanceTerminalOpsCtx(store), symbol);
 }
 
 async function binanceTerminalPositions(store) {
-    const [risk, algos] = await Promise.all([
-        binanceTerminalRequest(store, 'GET', '/fapi/v2/positionRisk'),
-        binanceTerminalAlgoOrders(store),
-    ]);
-    return (Array.isArray(risk) ? risk : [])
-        .filter((p) => Number(p.positionAmt) !== 0)
-        .map((p) => {
-            const amount = Number(p.positionAmt) || 0;
-            const mark = Number(p.markPrice) || 0;
-            const related = algos.filter((a) => a.symbol === p.symbol);
-            const sl = related.find((a) => String(a.type || a.orderType || '').includes('STOP'));
-            const tp = related.find((a) => String(a.type || a.orderType || '').includes('TAKE_PROFIT'));
-            return {
-                symbol: p.symbol,
-                side: amount > 0 ? 'Buy' : 'Sell',
-                size: Math.abs(amount),
-                avgPrice: Number(p.entryPrice) || 0,
-                markPrice: mark,
-                leverage: Number(p.leverage) || 1,
-                unrealisedPnl: Number(p.unRealizedProfit) || 0,
-                positionValue: Math.abs(amount) * mark,
-                positionIM: Number(p.positionInitialMargin) || 0,
-                stopLoss: Number(sl?.triggerPrice || sl?.stopPrice) || 0,
-                takeProfit: Number(tp?.triggerPrice || tp?.stopPrice) || 0,
-            };
-        });
+    const positions = await terminalOps.listPositions(binanceTerminalOpsCtx(store));
+    return positions.map((p) => ({
+        ...p,
+        // Backwards-compatible fields; when protectionUnknown is true these are null, not 0.
+        stopLoss: p.stopLoss,
+        takeProfit: p.takeProfit,
+    }));
 }
 
-async function binanceTerminalClose(store, symbol) {
-    const protection = await binanceTerminalAlgoOrders(store, symbol);
-    for (const order of protection) {
-        if (!order.algoId) continue;
-        await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/algoOrder', { symbol, algoId: order.algoId }).catch(() => {});
-    }
-    const positions = await binanceTerminalPositions(store);
-    const position = positions.find((p) => String(p.symbol).toUpperCase() === String(symbol).toUpperCase());
-    if (!position) throw new Error(`No open Binance position for ${symbol}.`);
-    const filters = await binanceApi.getExchangeFilters(symbol, false);
-    const dual = await binanceTerminalDual(store);
-    const params = {
-        symbol,
-        side: position.side === 'Buy' ? 'SELL' : 'BUY',
-        type: 'MARKET',
-        quantity: binanceApi.roundDownToStep(position.size, filters.stepSize),
-        newOrderRespType: 'RESULT',
-    };
-    if (dual) params.positionSide = position.side === 'Buy' ? 'LONG' : 'SHORT';
-    else params.reduceOnly = 'true';
-    return binanceTerminalRequest(store, 'POST', '/fapi/v1/order', params);
+// Close exactly one position leg by side/quantity; protection is cleaned only after a confirmed full close.
+async function binanceTerminalClose(store, symbol, opts = {}) {
+    const result = await terminalOps.closePositionScoped(binanceTerminalOpsCtx(store), {
+        symbol, side: opts.side || '', quantity: opts.quantity != null && opts.quantity !== '' ? Number(opts.quantity) : null,
+        cleanupProtection: opts.cleanupProtection !== false,
+    });
+    return result;
 }
 
 async function binanceTerminalPlaceProtection(store, position, sl, tp) {
-    const filters = await binanceApi.getExchangeFilters(position.symbol, false);
-    const dual = await binanceTerminalDual(store);
-    const positionSide = dual ? (position.side === 'Buy' ? 'LONG' : 'SHORT') : undefined;
-    const place = (type, trigger) => {
-        const params = {
-            algoType: 'CONDITIONAL',
-            symbol: position.symbol,
-            side: position.side === 'Buy' ? 'SELL' : 'BUY',
-            type,
-            triggerPrice: binanceApi.roundToTick(trigger, filters.tickSize),
-            closePosition: 'true',
-            workingType: 'MARK_PRICE',
-        };
-        if (positionSide) params.positionSide = positionSide;
-        return binanceTerminalRequest(store, 'POST', '/fapi/v1/algoOrder', params);
-    };
-    const created = [];
-    if (sl > 0) created.push(await place('STOP_MARKET', sl));
-    if (tp > 0) created.push(await place('TAKE_PROFIT_MARKET', tp));
-    return created;
+    return terminalOps.placeProtection(binanceTerminalOpsCtx(store), position, { sl, tp });
 }
 
 // Tiny per-user read cache for hot Binance endpoints. Multiple mounted
@@ -1993,32 +1950,60 @@ app.post('/api/binance/terminal/order', async (req, res) => {
         if (positionSide) entryParams.positionSide = positionSide;
 
         const entry = await binanceTerminalRequest(store, 'POST', '/fapi/v1/order', entryParams);
-        const entryPrice = orderType === 'LIMIT'
-            ? Number(entryParams.price)
-            : Number(entry.avgPrice) || Number(entry.price) || 0;
-
-        const protection = [];
-        try {
-            if (sl > 0 || tp > 0) {
-                protection.push(...(await binanceTerminalPlaceProtection(store, {
-                    symbol, side: side === 'BUY' ? 'Buy' : 'Sell',
-                }, sl, tp)));
+        // TERM-01/02/03/08: never invent a fill. A limit order may still be resting;
+        // protection is only attached to the quantity the venue actually filled.
+        const entryStatus = String(entry.status || '').toUpperCase();
+        const entryExecuted = Number(entry.executedQty) || 0;
+        const entryFilled = entryStatus === 'FILLED' || entryExecuted > 0;
+        const entryPrice = entryFilled
+            ? (Number(entry.avgPrice) || Number(entry.price) || (orderType === 'LIMIT' ? Number(entryParams.price) : 0))
+            : (orderType === 'LIMIT' ? Number(entryParams.price) : 0);
+        const filledQty = entryFilled ? entryExecuted : 0;
+        let protection = [];
+        let protectionPending = false;
+        if ((sl > 0 || tp > 0) && !entryFilled) {
+            // Unfilled limit: never place pre-fill protection against an existing position,
+            // and never cancel the valid limit because of it. Protection attaches after fill.
+            protectionPending = true;
+        } else if ((sl > 0 || tp > 0) && entryFilled) {
+            const posSide = positionSide || (side === 'BUY' ? 'LONG' : 'SHORT');
+            const protectionPos = {
+                symbol, side: side === 'BUY' ? 'Buy' : 'Sell', positionSide: posSide,
+                size: filledQty, markPrice: entryPrice, avgPrice: entryPrice,
+            };
+            try {
+                protection = await binanceTerminalPlaceProtection(store, protectionPos, sl, tp);
+            } catch (firstProtectionError) {
+                // Retry protection once before any rollback.
+                try {
+                    protection = await binanceTerminalPlaceProtection(store, protectionPos, sl, tp);
+                } catch (protError) {
+                    // Roll back ONLY the quantity this request filled, reduce-only. Existing
+                    // positions and their protection are not touched (cleanupProtection:false).
+                    let rollbackOk = false; let rollbackErr = '';
+                    try {
+                        const rb = await binanceTerminalClose(store, symbol, { side: protectionPos.side, quantity: filledQty, cleanupProtection: false });
+                        rollbackOk = rb.executedQty + 1e-12 >= filledQty;
+                    } catch (re) { rollbackErr = re.message; }
+                    if (rollbackOk) {
+                        throw new Error(`Binance protection order failed: ${protError.message}. The filled entry (${filledQty}) was closed again; no position was left open.${protError.strayOrderIds?.length ? ` Stray protection orders: ${protError.strayOrderIds.join(', ')}` : ''}`);
+                    }
+                    const critical = `CRITICAL: entry filled ${filledQty} ${symbol} but protection failed (${protError.message}) AND rollback failed (${rollbackErr || 'unknown error'}). An UNPROTECTED position may be open — check Binance immediately.`;
+                    console.error('[terminal]', critical);
+                    return res.status(500).json({
+                        ok: false, code: 'entryFilledProtectionFailedRollbackFailed', unprotected: true,
+                        filledQty, symbol, error: critical, strayOrderIds: protError.strayOrderIds || [],
+                    });
+                }
             }
-        } catch (error) {
-            if (orderType === 'LIMIT') {
-                await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/order', { symbol, orderId: entry.orderId }).catch(() => {});
-            } else {
-                await binanceTerminalClose(store, symbol).catch(() => {});
-            }
-            throw new Error(`Binance protection order failed: ${error.message}`);
         }
 
-        res.json({ ok: true, orderId: entry.orderId, qty: finalQty, price: entryPrice, sl, tp, protection: protection.length });
-        notifications.notifyTrade(req.appUserId, {
+        res.json({ ok: true, orderId: entry.orderId, status: entryStatus, executedQty: filledQty, qty: filledQty, price: entryPrice, sl, tp, protection: protection.length, protectionPending });
+        if (entryFilled) notifications.notifyTrade(req.appUserId, {
             title: `Order placed: ${side === 'BUY' ? 'Long' : 'Short'} ${notifications.displaySymbol(symbol)}`,
-            body: `${orderType} · qty ${finalQty}${entryPrice ? ` · price ${entryPrice}` : ''}${leverage > 1 ? ` · ${leverage}×` : ''}${sl ? ` · SL ${sl}` : ''}${tp ? ` · TP ${tp}` : ''}`,
+            body: `${orderType} · qty ${filledQty}${entryPrice ? ` · price ${entryPrice}` : ''}${leverage > 1 ? ` · ${leverage}×` : ''}${sl ? ` · SL ${sl}` : ''}${tp ? ` · TP ${tp}` : ''}${protectionPending ? ' · protection pending fill' : ''}`,
             link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
-            data: { symbol, side, orderType, qty: finalQty, price: entryPrice, sl, tp, leverage, market: 'futures' },
+            data: { symbol, side, orderType, qty: filledQty, price: entryPrice, sl, tp, leverage, market: 'futures' },
         }).catch(() => {});
         // The terminal journals this order right after it gets the response;
         // pick up the exchange's real average fill price and SL/TP shortly after.
@@ -2031,8 +2016,10 @@ app.post('/api/binance/terminal/close', async (req, res) => {
         const store = await getBinanceTerminalStore(req.appUserId);
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
-        const order = await binanceTerminalClose(store, symbol);
-        res.json({ ok: true, order });
+        const side = String(req.body?.side || req.body?.positionSide || '').trim();
+        const quantity = req.body?.quantity != null && req.body.quantity !== '' ? Number(req.body.quantity) : null;
+        const result = await binanceTerminalClose(store, symbol, { side, quantity });
+        res.json({ ok: true, order: result.order, side: result.side, closedQty: result.executedQty, avgPrice: result.averagePrice, cleanupWarnings: result.cleanupWarnings || [] });
         // Close the matching journal entry once the market order has filled.
         setTimeout(() => { journalSync.syncUserJournal(req.appUserId, { symbol }).catch(() => {}); }, 1800);
         setTimeout(() => { journalSync.syncUserJournal(req.appUserId, { symbol }).catch(() => {}); }, 6000);
@@ -2054,31 +2041,28 @@ app.post('/api/binance/terminal/protection', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
-        const sl = Number(req.body?.sl) || 0;
-        const tp = Number(req.body?.tp) || 0;
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
-        const positions = await binanceTerminalPositions(store);
-        const position = positions.find((p) => String(p.symbol).toUpperCase() === symbol);
-        if (!position) return res.status(400).json({ ok: false, error: `No open Binance position for ${symbol}.` });
-        const existing = await binanceTerminalAlgoOrders(store, symbol);
-        for (const order of existing) {
-            if (!order.algoId) continue;
-            await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/algoOrder', { symbol, algoId: order.algoId }).catch(() => {});
-        }
-        if (sl > 0 || tp > 0) await binanceTerminalPlaceProtection(store, position, sl, tp);
-        // Keep bot-managed open trade records in sync with protection edited
-        // from the Terminal, so the history shows the stop that was really live.
+        const body = req.body || {};
+        const side = String(body.side || body.positionSide || '').trim();
+        // TERM-04/05/11/12/13 + DASH-06/07: blank = keep current, explicit null/clear flag
+        // removes that leg, invalid values reject without touching anything, new legs are
+        // placed before old ones are cancelled, and an unreadable protection state aborts.
+        const result = await terminalOps.replaceProtection(binanceTerminalOpsCtx(store), { symbol, side, body });
+        // Keep bot-managed open trade records in sync with the protection that is really live.
         const protectionUpdate = {};
-        if (sl > 0) protectionUpdate.sl = sl;
-        if (tp > 0) protectionUpdate.tp = tp;
+        if (result.stopLoss > 0) protectionUpdate.sl = result.stopLoss;
+        if (result.takeProfit > 0) protectionUpdate.tp = result.takeProfit;
         if (Object.keys(protectionUpdate).length) {
             await BotTrade.updateMany(
                 { userId: req.appUserId, symbol, status: 'open' },
                 { $set: protectionUpdate },
             ).catch(() => {});
         }
-        res.json({ ok: true });
-    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+        res.json({ ok: true, stopLoss: result.stopLoss, takeProfit: result.takeProfit, placed: result.placed.map((p) => ({ leg: p.leg, algoId: p.algoId, price: p.price })), cancelled: result.cancelled });
+    } catch (e) {
+        if (e.partialSuccess) return res.status(409).json({ ok: false, error: e.message, newOrderIds: e.newOrderIds || [], failedCancelIds: e.failedCancelIds || [] });
+        res.status(400).json({ ok: false, error: e.message });
+    }
 });
 
 app.post('/api/binance/terminal/amend', async (req, res) => {
