@@ -3267,6 +3267,11 @@ connectDB()
             reconcileBotTrades();
             setInterval(reconcileBotTrades, 60000);
         }
+        // Funded challenges: SL/TP/liquidation, pending fills and equity
+        // drawdown rules are evaluated in the background, not on UI polls.
+        if (process.env.DISABLE_CHALLENGE_CHECKER !== '1') {
+            challengeRoutes.startChallengeChecker(10000);
+        }
         setInterval(checkPriceAlerts, 30000);
         // Economic Calendar Discord/Telegram alerts for watchlisted coins.
         const runCalendarAlerts = () => calendarRoutes.checkCalendarAlerts()

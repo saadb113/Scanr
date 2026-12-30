@@ -786,51 +786,78 @@ const ContactSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 // ── Funded Account Challenges ──
+// Migration note (CHAL): new fields are additive with defaults; userId is now
+// required (legacy docs always carry one — it was set from the session).
+// The idempotencyKey unique index is partial (string keys only), so legacy
+// trades without a key cannot collide; no dedupe step is needed.
 const FundedChallengeSchema = new mongoose.Schema({
-    userId:              { type: String, default: 'default' },
-    title:               { type: String, default: 'My Challenge' },
-    accountSize:         { type: Number, required: true },
-    profitTargetPct:     { type: Number, default: 10 },
-    maxDailyDrawdownPct: { type: Number, default: 5 },
-    maxTotalDrawdownPct: { type: Number, default: 10 },
-    startDate:           String,
-    durationDays:        { type: Number, default: 30 },
+    userId:              { type: String, required: true },
+    title:               { type: String, default: 'My Challenge', maxlength: 80 },
+    accountSize:         { type: Number, required: true, min: [0.01, 'Account size must be positive'] },
+    profitTargetPct:     { type: Number, default: 10, min: 0.0001, max: 10000 },
+    maxDailyDrawdownPct: { type: Number, default: 5, min: 0.0001, max: 100 },
+    maxTotalDrawdownPct: { type: Number, default: 10, min: 0.0001, max: 100 },
+    startDate:           { type: String, required: true },
+    durationDays:        { type: Number, default: 30, min: 1, max: 3650 },
     active:              { type: Boolean, default: true },
-    status:              { type: String, default: 'active' }, // 'active' | 'passed' | 'failed'
+    status:              { type: String, enum: ['active', 'passed', 'failed'], default: 'active' },
     totalPnl:            { type: Number, default: 0 },
     dailyPnl:            { type: Number, default: 0 },
     dailyDate:           String,           // UTC date string for dailyPnl/dailyDrawdown
-    dailyDrawdown:       { type: Number, default: 0 }, // today's realized loss (negative, resets daily)
-    totalDrawdown:       { type: Number, default: 0 }, // worst total drawdown from peak (negative)
+    dailyDrawdown:       { type: Number, default: 0 }, // today's worst equity drop from day-start equity (negative, UTC)
+    worstDailyDrawdown:  { type: Number, default: 0 }, // worst daily equity drop ever (negative)
+    totalDrawdown:       { type: Number, default: 0 }, // worst STATIC drawdown below starting balance (negative)
+    totalDrawdownBasis:  { type: String, default: null }, // 'static' once recomputed under CHAL-09 rules
     peakPnl:             { type: Number, default: 0 },
+    equity:              { type: Number, default: null }, // balance + unrealised, last checker evaluation
+    unrealisedPnl:       { type: Number, default: 0 },
+    dayStartEquity:      { type: Number, default: null },
+    dayStartDate:        { type: String, default: null }, // UTC
+    reservedMargin:      { type: Number, default: 0 }, // margin reserved by open/pending trades
+    hasTrades:           { type: Boolean, default: false }, // rules lock once true
+    terminalAt:          { type: Date, default: null },
+    terminalReason:      { type: String, default: null }, // profit-target|daily-drawdown|total-drawdown|expired
+    settledAt:           { type: Date, default: null },
+    lastCheckedAt:       { type: Date, default: null },
+    metricsVersion:      { type: Number, default: 0 }, // optimistic concurrency for recalc writes
     tradesCount:         { type: Number, default: 0 },
     wins:                { type: Number, default: 0 },
     losses:              { type: Number, default: 0 },
 }, { timestamps: true });
 FundedChallengeSchema.index({ userId: 1, createdAt: -1 });
+FundedChallengeSchema.index({ status: 1, settledAt: 1 });
 
 const ChallengeTradeSchema = new mongoose.Schema({
     userId:      { type: String, required: true },
     challengeId: { type: String, required: true },
-    symbol:      { type: String, required: true },
-    side:        { type: String, required: true }, // 'long' | 'short'
-    orderType:   { type: String, default: 'market' }, // 'market' | 'limit'
-    entryPrice:  { type: Number, required: true },
+    symbol:      { type: String, required: true, uppercase: true, trim: true },
+    side:        { type: String, enum: ['long', 'short'], required: true },
+    orderType:   { type: String, enum: ['market', 'limit'], default: 'market' },
+    entryPrice:  { type: Number, required: true, min: 0.00000001 },
     limitPrice:  { type: Number, default: null },
     exitPrice:   { type: Number, default: null },
-    quantity:    { type: Number, required: true },
-    leverage:    { type: Number, default: 1 },
+    quantity:    { type: Number, required: true, min: 0.00000001 }, // margin in USDT
+    leverage:    { type: Number, default: 1, min: 1, max: 125 },
     sl:          { type: Number, default: null },
     tp:          { type: Number, default: null },
+    liquidationPrice: { type: Number, default: null },
     pnl:         { type: Number, default: 0 },
+    fees:        { type: Number, default: 0 },
+    funding:     { type: Number, default: 0 },
     rrAchieved:  { type: Number, default: null },
-    status:      { type: String, default: 'open' }, // 'pending' | 'open' | 'closed'
+    status:      { type: String, enum: ['pending', 'open', 'closed', 'cancelled'], default: 'open' },
+    closeReason: { type: String, enum: [null, 'manual', 'stop-loss', 'take-profit', 'liquidation', 'deadline', 'challenge-ended', 'cancelled'], default: null },
+    idempotencyKey: { type: String, default: null },
     openedAt:    { type: Date, default: Date.now },
     filledAt:    { type: Date, default: null },
     closedAt:    { type: Date, default: null },
 }, { timestamps: true });
 ChallengeTradeSchema.index({ challengeId: 1, userId: 1, status: 1, openedAt: -1 });
 ChallengeTradeSchema.index({ userId: 1, challengeId: 1 });
+ChallengeTradeSchema.index(
+    { challengeId: 1, idempotencyKey: 1 },
+    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } },
+);
 
 // ── TradingView webhook signals ───────────────────────────────
 // External TradingView alerts can call a per-user webhook URL. This lets a

@@ -6,8 +6,14 @@ export const DAY_MS = 86400000;
 export function dateKeyToUtc(key) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || '').trim());
   if (!match) return null;
-  const ms = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  return Number.isFinite(ms) ? ms : null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const ms = Date.UTC(y, m - 1, d);
+  const date = new Date(ms);
+  // Reject overflow dates such as Feb 31, which Date.UTC silently rolls over.
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return null;
+  return ms;
 }
 
 export function todayKeyUtc(now = new Date()) {
@@ -73,23 +79,36 @@ export function fmtPrice(n) {
   return v.toPrecision(6).replace(/0+$/, '').replace(/\.$/, '');
 }
 
+// The backend is the sole authority on pass/fail (CHAL-14): it evaluates
+// equity drawdown chronologically and locks the verdict. The frontend only
+// displays that verdict, plus an at-risk hint from backend metrics. Boundary
+// semantics (shared with backend): reaching OR exceeding a drawdown limit
+// fails; reaching the profit target passes.
 export function challengeStatus(challenge, now = Date.now()) {
   if (!challenge) return 'active';
   if (challenge.status === 'passed' || challenge.status === 'failed') return challenge.status;
+  if (isChallengeExpired(challenge, now)) return 'failed';
   const accountSize = Number(challenge.accountSize) || 0;
-  const target = accountSize * (Number(challenge.profitTargetPct) || 0) / 100;
   const maxDD = accountSize * (Number(challenge.maxTotalDrawdownPct) || 0) / 100;
   const maxDayDD = accountSize * (Number(challenge.maxDailyDrawdownPct) || 0) / 100;
-  const pnl = Number(challenge.totalPnl) || 0;
-  if (target > 0 && pnl >= target) return 'passed';
-  if (maxDD > 0 && -(Number(challenge.totalDrawdown) || 0) >= maxDD) return 'failed';
-  if (maxDayDD > 0 && -(Number(challenge.dailyDrawdown) || 0) >= maxDayDD) return 'failed';
-  if (isChallengeExpired(challenge, now)) return 'failed';
   const totalUsed = maxDD > 0 ? -Math.min(0, Number(challenge.totalDrawdown) || 0) / maxDD : 0;
   const dailyUsed = maxDayDD > 0 ? -Math.min(0, Number(challenge.dailyDrawdown) || 0) / maxDayDD : 0;
   if (totalUsed > 0.7 || dailyUsed > 0.7) return 'at-risk';
   return 'on-track';
 }
+
+// Rules lock once trading starts or the challenge ends (CHAL-05); only the
+// title stays editable. Mirrors the backend PUT guard.
+export function rulesLocked(challenge) {
+  if (!challenge) return false;
+  return challenge.status === 'passed' || challenge.status === 'failed'
+    || challenge.hasTrades === true
+    || (Number(challenge.tradesCount) || 0) > 0;
+}
+
+// Precise rule labels, shared everywhere the rules are shown (CHAL-08/09).
+export const DAILY_DD_LABEL = 'Max daily drawdown (equity, from day-start UTC)';
+export const TOTAL_DD_LABEL = 'Max total drawdown (static, from starting balance)';
 
 export function validateChallengeForm(form) {
   const accountSize = Number(form.accountSize);
