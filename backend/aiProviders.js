@@ -8,6 +8,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const { validateOutboundUrl } = require('./utils/security');
+const { safeFetch } = require('./utils/safeFetch');
 const REQUEST_TIMEOUT_MS = 90000;
 const VERSION_SEGMENT = /\/v\d+[a-z0-9]*$/i;
 
@@ -63,16 +64,14 @@ function authHeaders(provider) {
 }
 
 async function requestJson(url, options) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let res;
     try {
-        res = await fetch(url, { ...options, signal: controller.signal });
+        // SYS-10: redirect-safe, IP-pinned fetch with timeout/size caps. Every hop is re-validated.
+        res = await safeFetch(url, options, { timeoutMs: REQUEST_TIMEOUT_MS, allowLocalhost: allowLocalAiHosts(), maxRedirects: 5, maxBytes: 2 * 1024 * 1024 });
     } catch (e) {
         if (e.name === 'AbortError') throw new Error('The AI provider took too long to respond. Try again.');
+        if (e.code === 'SSRF_BLOCKED') throw new Error(`Blocked AI provider URL: ${e.message}`);
         throw new Error(`Could not reach the AI provider (${e.message}).`);
-    } finally {
-        clearTimeout(timer);
     }
 
     const text = await res.text();

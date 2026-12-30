@@ -28,6 +28,7 @@ const userDeletion = require('./userDeletion');
 const secretBox = require('./utils/secretBox');
 const { createTelegramLinkToken } = require('./utils/telegramLink');
 const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
+const { checkCsrfRequest } = require('./utils/csrfGuard');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -212,25 +213,20 @@ const sessionMW = session({
 });
 app.use(sessionMW);
 
-// CSRF origin check for state-changing cookie-authenticated API calls.
-// Browsers always send Origin on cross-site POST/PUT/PATCH/DELETE; reject any
-// request whose Origin (or Referer fallback) is not our own host / frontend.
-// The TradingView webhook is server-to-server and uses a URL token instead.
+// SYS-08: fail-closed CSRF origin check for state-changing API calls. Requests with
+// no Origin/Referer are rejected unless they opt in as an API client with the
+// X-Requested-With header (preflight-controlled by CORS). Only the token-authenticated
+// TradingView webhook path is exempt server-to-server.
 app.use((req, res, next) => {
-    if (!REQUEST_MUTATING.has(req.method)) return next();
-    if (!req.path.startsWith('/api/')) return next();
-    if (req.path.startsWith('/api/webhook/tradingview/')) return next();
-    const originHeader = String(req.headers.origin || '').trim();
-    let origin = originHeader;
-    if (!origin && req.headers.referer) {
-        try { origin = new URL(req.headers.referer).origin; } catch (_) { origin = ''; }
-    }
-    if (!origin) return next(); // non-browser clients (curl, tests) don't send Origin
-    let originHost = '';
-    try { originHost = new URL(origin).host; } catch (_) { return res.status(403).json({ error: 'Cross-site request blocked' }); }
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
-    if (isAllowedCorsOrigin(origin) || originHost.toLowerCase() === host) return next();
-    return res.status(403).json({ error: 'Cross-site request blocked' });
+    const verdict = checkCsrfRequest({
+        method: req.method, path: req.path,
+        origin: req.headers.origin, referer: req.headers.referer,
+        host: req.headers.host, forwardedHost: req.headers['x-forwarded-host'],
+        allowedOrigins: ALLOWED_ORIGINS, isProduction: IS_PRODUCTION,
+        requestedWith: req.headers['x-requested-with'],
+    });
+    if (verdict.ok) return next();
+    return res.status(verdict.status || 403).json({ error: 'Cross-site request blocked', reason: verdict.reason });
 });
 
 // Share express-session with Socket.io so sockets know their userId
@@ -1366,7 +1362,8 @@ app.post('/api/kimi-settings/test', async (req, res) => {
         const base = (doc.baseUrl || 'https://api.moonshot.ai/v1').trim().replace(/\/+$/, '');
         const check = await validateOutboundUrl(base, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
         if (!check.ok) return res.json({ ok: false, error: check.error });
-        const resp = await fetch(`${base}/chat/completions`, {
+        // SYS-10: user-configured base URL → redirect-safe, IP-pinned fetch.
+        const resp = await require('./utils/safeFetch').safeFetch(`${base}/chat/completions`, {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${storedKey}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1374,7 +1371,7 @@ app.post('/api/kimi-settings/test', async (req, res) => {
                 messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
                 temperature: 0, max_tokens: 5,
             }),
-        });
+        }, { timeoutMs: 20000, allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true', maxBytes: 256 * 1024 });
         if (!resp.ok) {
             const body = await resp.text().catch(() => '');
             return res.json({ ok: false, error: `Kimi API returned ${resp.status}`, maskedKey, detail: body.slice(0, 200) });

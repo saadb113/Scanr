@@ -45,11 +45,12 @@ function isPrivateAddress(ip) {
 }
 
 /**
- * Validate a user-supplied URL before the server fetches it.
+ * Validate a user-supplied URL and return the exact resolved addresses so the HTTP
+ * client can PIN the connection to them (closing the DNS-rebinding window).
  * Rejects non-http(s), credentials in URL, and hosts resolving to private,
  * loopback, link-local or metadata addresses (unless allowLocalhost).
  */
-async function validateOutboundUrl(raw, { allowLocalhost = false } = {}) {
+async function resolveOutboundTarget(raw, { allowLocalhost = false } = {}) {
     let url;
     try {
         url = new URL(String(raw || '').trim());
@@ -68,7 +69,10 @@ async function validateOutboundUrl(raw, { allowLocalhost = false } = {}) {
     const isLocalName = hostname === 'localhost'
         || hostname.endsWith('.localhost')
         || hostname === 'localhost.localdomain';
-    if (allowLocalhost && isLocalName) return { ok: true, url: url.toString() };
+    const isLoopbackIp = hostname === '::1' || /^127\./.test(hostname);
+    if (allowLocalhost && (isLocalName || isLoopbackIp)) {
+        return { ok: true, url: url.toString(), hostname, localAllowed: true, addresses: net.isIP(hostname) ? [{ address: hostname, family: net.isIP(hostname) }] : null };
+    }
     if (isLocalName || hostname === 'metadata.google.internal' || hostname.endsWith('.internal')) {
         return { ok: false, error: 'That URL points to a private or internal address.' };
     }
@@ -77,7 +81,7 @@ async function validateOutboundUrl(raw, { allowLocalhost = false } = {}) {
         if (isPrivateAddress(hostname)) {
             return { ok: false, error: 'That URL points to a private or internal address.' };
         }
-        return { ok: true, url: url.toString() };
+        return { ok: true, url: url.toString(), hostname, addresses: [{ address: hostname, family: net.isIP(hostname) }] };
     }
 
     let addresses;
@@ -90,7 +94,12 @@ async function validateOutboundUrl(raw, { allowLocalhost = false } = {}) {
     if (addresses.some((entry) => isPrivateAddress(entry.address))) {
         return { ok: false, error: 'That URL resolves to a private or internal address.' };
     }
-    return { ok: true, url: url.toString() };
+    return { ok: true, url: url.toString(), hostname, addresses };
+}
+
+async function validateOutboundUrl(raw, opts = {}) {
+    const target = await resolveOutboundTarget(raw, opts);
+    return target.ok ? { ok: true, url: target.url } : { ok: false, error: target.error };
 }
 
 // ── Discord webhook validation ─────────────────────────────────────────
@@ -141,6 +150,7 @@ function createRateLimiter({ windowMs, max, message = 'Too many requests. Try ag
 
 module.exports = {
     isPrivateAddress,
+    resolveOutboundTarget,
     validateOutboundUrl,
     isDiscordWebhookUrl,
     createRateLimiter,
