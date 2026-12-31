@@ -129,3 +129,8 @@
   .afp-handle-row .afp-handle-del { grid-column: 2 / 3; grid-row: 1 / 2; }
   .afp-done-actions .afp-btn { width: 100%; }
 }
+
+/* Responsive audit round 2 */
+@media (pointer: coarse) {
+  .afp-add-channel { min-height: 40px; padding: 10px 0; }
+}

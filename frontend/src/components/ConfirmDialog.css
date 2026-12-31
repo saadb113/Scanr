@@ -117,3 +117,7 @@
   background: #ffffff;
   box-shadow: 0 30px 80px -24px rgba(15, 23, 42, .35), 0 0 0 1px rgba(15, 23, 42, .04);
 }
+
+/* Responsive audit round 2 */
+.cfd-card { max-height: calc(100dvh - 40px); overflow-y: auto; max-width: calc(100vw - 32px); }
+@media (pointer: coarse) { .cfd-card button { min-height: 44px; } }

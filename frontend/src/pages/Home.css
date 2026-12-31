@@ -133,3 +133,10 @@
   .form-row-2 { grid-template-columns: 1fr; }
   .contact-card { padding: 28px 20px; }
 }
+
+/* Responsive audit */
+@media (max-width: 640px) {
+  .hero-section { min-height: 0; padding: 56px 20px 48px; }
+  section { padding-left: 20px; padding-right: 20px; }
+  .pricing-card { padding: 32px 22px; }
+}

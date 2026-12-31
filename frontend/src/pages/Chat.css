@@ -609,3 +609,13 @@
   .cht-composer { padding-top: 7px; padding-bottom: 9px; }
   .cht-empty { padding: 22px 20px 16px; }
 }
+
+/* Responsive audit */
+@media (max-width: 860px) {
+  .cht-react-picker { left: auto; right: 0; max-width: calc(100vw - 32px); }
+  .cht-share-modal { max-height: calc(100dvh - 32px); overflow-y: auto; }
+  .cht-composer { padding-bottom: env(safe-area-inset-bottom); }
+}
+@media (pointer: coarse) {
+  .cht-attach-btn, .cht-send-btn { min-width: 44px; min-height: 44px; }
+}

@@ -1134,3 +1134,34 @@
 .sc-ind-settings { width: min(520px, calc(100% - 16px)); }
 .sc-ind-style-row { gap: 8px; }
 .sc-ind-vis-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+
+/* Responsive audit: touch legend actions + small-chart indicator modal. */
+.sc-legend-actions button { display: inline-grid; place-items: center; }
+.sc-ind-info { display: inline-grid; place-items: center; }
+@media (hover: none), (pointer: coarse) {
+  .sc-legend-actions { display: inline-flex; }
+  .sc-legend-actions button { min-width: 36px; min-height: 36px; }
+  .sc-ind-star, .sc-ind-add { opacity: 1; min-height: 40px; }
+  .sc-ind-search { font-size: 16px; }
+}
+@media (max-width: 640px) {
+  .sc-chart .sc-ind-modal, .sc-chart .sc-settings-modal { width: calc(100% - 12px); height: calc(100% - 12px); }
+  .sc-ind-modal-body { flex-direction: column; }
+  .sc-ind-nav {
+    flex: 0 0 auto; width: auto; flex-direction: row; overflow-x: auto; overflow-y: hidden;
+    padding: 4px; scrollbar-width: none;
+  }
+  .sc-ind-nav button { flex: 0 0 auto; min-height: 38px; }
+  .sc-ind-nav-sep { display: none; }
+  .sc-legend { max-width: calc(100% - 56px); }
+  .sc-legend-more { max-width: calc(100vw - 24px); }
+}
+
+/* Responsive audit round 2 */
+@media (hover: none) {
+  .sc-ct-star, .sc-rail-star, .sc-ind-info { opacity: .75; }
+}
+@media (pointer: coarse) {
+  .sc-rail-btn { min-width: 36px; min-height: 36px; }
+  .sc-pane-btn, .sc-scale-btn { min-width: 32px; min-height: 32px; }
+}

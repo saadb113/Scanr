@@ -1910,3 +1910,17 @@ body.bt-modal-open { overflow: hidden; }
     border-radius: 18px;
   }
 }
+
+/* Responsive audit round 2 */
+@media (max-width: 680px) {
+  .btv-bottombar { flex-wrap: wrap; height: auto; row-gap: 6px; }
+  .btv-progress { display: none; }
+  .btv-ind-menu { width: min(262px, calc(100vw - 16px)); left: auto; right: 0; }
+}
+@media (max-width: 560px) {
+  .bt-form-grid { grid-template-columns: 1fr; }
+  .bts-stat-card strong { overflow: hidden; text-overflow: ellipsis; }
+}
+@media (pointer: coarse) {
+  .bt-card-actions button, .btv-lot button { min-width: 36px; min-height: 36px; }
+}

@@ -65,6 +65,18 @@ export default function ChartIcon({ name, size = 16, strokeWidth = 1.7, classNam
       return <svg {...common}><path d="m14.5 6-6 6 6 6" /></svg>;
     case 'trash':
       return <svg {...common}><path d="M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.8 12h9.4l.8-12M10 11v5M14 11v5" /></svg>;
+    case 'eye':
+      return <svg {...common}><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" /></svg>;
+    case 'eyeOff':
+      return <svg {...common}><path d="M4 4l16 16" /><path d="M9.9 6.2A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a17.6 17.6 0 0 1-3 3.7M6.1 8A16.9 16.9 0 0 0 2.5 12S6 18 12 18c1.2 0 2.3-.3 3.3-.7" /><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" /></svg>;
+    case 'info':
+      return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="M12 11v5" /><circle cx="12" cy="8" r=".6" fill="currentColor" /></svg>;
+    case 'gear':
+      return <svg {...common}><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>;
+    case 'code':
+      return <svg {...common}><path d="m8 7-5 5 5 5M16 7l5 5-5 5" /></svg>;
+    case 'more':
+      return <svg {...common}><circle cx="5" cy="12" r="1.1" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.1" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.1" fill="currentColor" stroke="none" /></svg>;
     case 'minus':
       return <svg {...common}><path d="M5 12h14" /></svg>;
     case 'plus':

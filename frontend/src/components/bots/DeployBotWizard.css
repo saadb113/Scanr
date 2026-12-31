@@ -868,3 +868,8 @@
   .dw-trigger-mode { padding: 11px 12px; gap: 10px; }
   .dw-add-cond { width: 100%; }
 }
+
+/* Responsive audit round 2 */
+@media (max-width: 760px) {
+  .dw-cond-top, .dw-grid.cols-3 { grid-template-columns: 1fr; }
+}

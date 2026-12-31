@@ -773,3 +773,7 @@
   }
   .terminal-page.mobile-trade-open .term-order-sidebar { border-top: 0; padding-top: 10px; }
 }
+
+/* Responsive audit round 2 */
+.trd-history-table-wrap { overflow-x: auto; }
+.term-toast { max-width: calc(100vw - 24px); }

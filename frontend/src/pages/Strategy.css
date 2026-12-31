@@ -1981,3 +1981,21 @@
 @media (max-width: 640px) {
   .slp-grid { grid-template-columns: minmax(0, 1fr); max-height: none; }
 }
+
+/* Responsive audit round 2 */
+/* Inspector (markets/risk/health) must stay reachable on tablet/phone. */
+@media (max-width: 1140px) {
+  .strat-builder { flex-wrap: wrap; overflow-y: auto; }
+  .strat-inspector {
+    display: flex; order: 3; flex: 1 1 100%; width: auto;
+    border-left: 0; border-top: 1px solid var(--s-line);
+    overflow-y: visible; max-height: none;
+  }
+}
+.strat-toast { max-width: calc(100vw - 24px); }
+@media (max-width: 768px) {
+  .strat-toast { bottom: calc(124px + env(safe-area-inset-bottom, 0px)); }
+}
+@media (pointer: coarse) {
+  .strat-block-card .bc-remove, .strat-block-card .bc-op, .strat-block-card .bc-tf { min-height: 30px; min-width: 30px; }
+}

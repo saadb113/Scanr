@@ -2,11 +2,41 @@
 // Pure + DOM-free; categories/descriptions derived from indicator defs.
 export const INDICATOR_FAVORITES_KEY = 'scanr-indicator-favorites';
 export const INDICATOR_CATEGORIES = [
-  'Moving Average', 'Oscillators', 'Trend', 'Volatility', 'Volume', 'Cycle',
-  'Support & Resistance', 'Pattern Recognition', 'Trend & Momentum',
-  'Price Action', 'Volatility & Bands', 'Volume & Order Flow',
-  'Options & Derivatives', 'Seasonality', 'Liquidity', 'Sessions', 'Comparison', 'Levels',
+  'Moving Average', 'Trend', 'Momentum', 'Oscillator', 'Volume',
+  'Volatility', 'Levels', 'Comparison', 'Altrady',
 ];
+
+// Authoritative Altrady category per indicator id (live Altrady popup:
+// Moving Average / Trend / Momentum / Oscillator / Volume / Volatility /
+// Levels / Comparison / Scripts / Altrady). Every built-in belongs to
+// exactly one; there is no catch-all "Scanr" category.
+const CATEGORY_IDS = {
+  'Moving Average': 'ema20 ema50 ema200 sma20 sma50 ma sma ema wma hma dema tema smma vwma lsma alma vidya guppy emaCross maRibbon maCross maEmaCross mcginley maAdaptive maChannel maDouble maHamming maMultiple maTriple alligator',
+  Trend: 'supertrend ichimoku psar aroon choppiness chandeKrollStop volatilityStop chopZone adx dmi vortex linregSlope regressionTrendInd trendStrength rankCorrelation medianPrice typicalPrice averagePrice weightedClose volatilityIndex',
+  Momentum: 'ao bop cci chande coppock dpo eom elderForce fisher kst momentum roc tsi ultimate bullBearPower ppo trix schaff',
+  Oscillator: 'rsi stoch stochrsi willr macd mfi priceOsc relativeVigor accelerator chaikinOsc chandeForecast detrendedSyntheticPrice prettyGoodOsc connorsRsi rsiMa rsiDiv gator marketFacilitation',
+  Volume: 'obv volratio volume cmf klinger pvt volumeOsc vwap vwapSession volumeProfileVisible volumeProfileFixed accumDist relativeVolume advanceDecline netVolume pvo tradeVolumeIndex twiggsMF volumeDelta accumulativeSwing swingIndex',
+  Volatility: 'atr bb donchian envelope keltner linregChannel bbPercentB bbWidth histVol squeeze trueRange normalizedAtr stdDev chaikinVolatility massIndex rviVolatility stdError stdErrorBands volCloseClose volOHLC volZeroTrend priceChannel',
+  Levels: 'zigzag pivotsStandard pivotsHL fractal highLow52w sessionsInd',
+  Comparison: 'correlation comparisonRatio comparisonSpread comparisonBeta comparisonCorrelation',
+  Altrady: 'adrProjection autoFib autoFibChannel autoSpeedFan autoGann autoSRZones autoTrendlines displacement equilibrium imbalances judasSwing keyLevels liquidity marketStructure orderBlocks powerOfThree smartMoney supplyDemand trendlineLiquidity vwSR divergenceInd effortVsResult rangeChop rsiStochObOs previousCandleOutliers orb continuationPatterns reversalPatterns harmonicPatterns ictSessions sessionLevels sessionProfile sessionStatistics fibTimeZonesInd confluenceScorer cryptoBaseScanner liquidationsProxy mtfStructure smtDivergence wyckoff',
+};
+export const INDICATOR_CATEGORY_BY_ID = Object.fromEntries(
+  Object.entries(CATEGORY_IDS).flatMap(([cat, ids]) => ids.split(' ').map((id) => [id, cat])),
+);
+// Legacy def category names -> Altrady category (fallback for new defs).
+const LEGACY_CATEGORY = {
+  Oscillators: 'Oscillator', 'Trend & Momentum': 'Momentum',
+  'Volatility & Bands': 'Volatility', 'Volume & Order Flow': 'Volume',
+  'Support & Resistance': 'Levels', 'Pattern Recognition': 'Altrady',
+  'Price Action': 'Altrady', Cycle: 'Oscillator', Sessions: 'Altrady',
+  Liquidity: 'Altrady', 'Options & Derivatives': 'Altrady', Seasonality: 'Altrady',
+};
+export function indicatorCategoryFor(ind) {
+  return INDICATOR_CATEGORY_BY_ID[ind.id]
+    || LEGACY_CATEGORY[ind.category || ind.group]
+    || (INDICATOR_CATEGORIES.includes(ind.category) ? ind.category : 'Trend');
+}
 // Category/description travel on CHART_INDICATORS entries (from defs);
 // kept for backwards-compatible lookups in tests.
 export const INDICATOR_META = {};
@@ -27,7 +57,7 @@ export const STRATEGY_INDICATOR_COVERAGE = {
 };
 
 export function indicatorRowForBuiltin(ind) {
-  const [category, description] = INDICATOR_META[ind.id] || [ind.category || ind.group || 'Trend', ind.description || ind.label];
+  const [category, description] = INDICATOR_META[ind.id] || [indicatorCategoryFor(ind), ind.description || ind.label];
   return {
     id: ind.id, label: ind.label, description, category,
     color: ind.color || '#2962FF', kind: 'builtin',
@@ -52,19 +82,22 @@ export function buildIndicatorRows({ builtins = [], customIndicators = [], custo
   ];
 }
 
-// Left nav entries with counts. `id` is the filter key used by
-// filterIndicatorRows: 'favorites' | 'scripts' | 'scanr' | category name.
+// Left nav entries with counts, Altrady order: Favorites, the indicator
+// categories, Scripts (custom), Altrady (proprietary equivalents last).
+// `id` is the filter key: 'favorites' | 'scripts' | category name.
 export function indicatorNav(rows, favorites = []) {
   const favSet = new Set(favorites);
   const nav = [
     { id: 'favorites', label: 'Favorites', count: rows.filter((r) => favSet.has(r.id)).length },
-    { id: 'scripts', label: 'Scripts', count: rows.filter((r) => r.kind === 'custom').length },
-    { id: 'scanr', label: 'Scanr', count: rows.filter((r) => r.kind === 'builtin').length },
   ];
   for (const category of INDICATOR_CATEGORIES) {
+    if (category === 'Altrady') continue;
     const count = rows.filter((r) => r.category === category).length;
     if (count) nav.push({ id: category, label: category, count, category: true });
   }
+  nav.push({ id: 'scripts', label: 'Scripts', count: rows.filter((r) => r.kind === 'custom').length });
+  const altrady = rows.filter((r) => r.category === 'Altrady').length;
+  if (altrady) nav.push({ id: 'Altrady', label: 'Altrady', count: altrady, category: true });
   return nav;
 }
 
@@ -84,7 +117,7 @@ export function filterIndicatorRows(rows, { query = '', navId = 'Moving Average'
     return rows.filter((r) => favSet.has(r.id));
   }
   if (navId === 'scripts') return rows.filter((r) => r.kind === 'custom');
-  if (navId === 'scanr') return rows.filter((r) => r.kind === 'builtin');
+  if (navId === 'scanr') navId = 'Moving Average'; // legacy persisted nav
   return rows.filter((r) => r.category === navId);
 }
 

@@ -947,3 +947,13 @@
     padding-top: 14px;
   }
 }
+
+/* Responsive audit */
+@media (max-width: 640px) {
+  .cd-title-wrap { min-width: 0; }
+  .cd-deal-stats, .cd-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Responsive audit round 2 */
+.cd-mobile-tradebar { bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
+@media (pointer: coarse) { .cd-tbl button { min-height: 36px; } }

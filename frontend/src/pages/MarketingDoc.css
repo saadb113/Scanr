@@ -17,3 +17,7 @@
 @media (max-width: 640px) {
   .page-hero h1 { font-size: 1.75rem; }
 }
+
+/* Responsive audit round 2 */
+.doc-section p, .doc-section li { overflow-wrap: anywhere; }
+@media (pointer: coarse) { .doc-back { display: inline-flex; min-height: 44px; align-items: center; } }

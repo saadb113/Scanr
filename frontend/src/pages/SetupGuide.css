@@ -56,3 +56,6 @@
   .step-connector { margin-left: 18px; }
   .cta-box { padding: 36px 22px; }
 }
+
+/* Responsive audit round 2 */
+@media (max-width: 640px) { .guide-hero { padding-top: 40px; } }

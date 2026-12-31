@@ -283,3 +283,17 @@ table.data-table td.num, table.data-table th.num { font-family: var(--font-mono)
 /* ---------------------------------- Scroll reveal ---------------------------------- */
 .reveal { opacity: 0; transform: translateY(14px); transition: opacity 0.6s var(--ease), transform 0.6s var(--ease); }
 .reveal.in { opacity: 1; transform: translateY(0); }
+
+/* Responsive audit safety net: popups/tabs/toasts never exceed viewport;
+   inputs >=16px on touch (iOS zoom); bigger tap targets on coarse pointers. */
+.toast-stack, .toast { max-width: calc(100vw - 32px); }
+.tabs, .segmented { overflow-x: auto; max-width: 100%; scrollbar-width: none; }
+.dropdown-menu { max-width: calc(100vw - 16px); }
+.modal { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow-y: auto; }
+img, video, canvas, svg { max-width: 100%; }
+@media (pointer: coarse) {
+  input, select, textarea { font-size: 16px; }
+  .btn, .btn-sm, .btn-icon { min-height: 44px; }
+  .btn-icon { min-width: 44px; }
+  .modal-close { width: 44px; height: 44px; }
+}

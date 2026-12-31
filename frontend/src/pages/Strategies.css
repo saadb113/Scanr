@@ -412,3 +412,10 @@ body.modal-open { overflow: hidden; }
   .run-form-grid { grid-template-columns: 1fr; }
   .strategy-run-modal .modal-footer { align-items: stretch; flex-direction: column-reverse; }
 }
+
+/* Responsive audit round 2 */
+.strategy-toast { max-width: calc(100vw - 24px); }
+@media (max-width: 900px) {
+  .strategy-catalog-head { flex-direction: column; align-items: stretch; }
+  .strat-market-tabs { overflow-x: auto; flex-wrap: nowrap; }
+}

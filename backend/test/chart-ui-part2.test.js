@@ -72,22 +72,19 @@ test('every Strategy Builder INDICATORS block is covered by a chart indicator', 
   }
 });
 
-test('category nav: Favorites/Scripts/Scanr first, then populated Altrady categories', () => {
+test('category nav: Favorites, Altrady categories, Scripts, Altrady; no Scanr category', () => {
   const nav = CAT.indicatorNav(rows(), ['rsi', 'custom:a1']);
-  assert.deepEqual(nav.slice(0, 3).map((n) => n.id), ['favorites', 'scripts', 'scanr']);
+  assert.deepEqual(nav.map((n) => n.id), ['favorites', 'Moving Average', 'Trend', 'Momentum',
+    'Oscillator', 'Volume', 'Volatility', 'Levels', 'Comparison', 'scripts', 'Altrady']);
   assert.equal(nav[0].count, 2);
-  assert.equal(nav[1].count, 2);
-  assert.equal(nav[2].count, builtinCatalogue().length);
-  const cats = nav.slice(3).map((n) => n.id);
-  assert.deepEqual(cats, CAT.INDICATOR_CATEGORIES.filter((c) => cats.includes(c)));
-  assert.ok(cats.includes('Moving Average') && cats.includes('Oscillators') && cats.includes('Trend'));
-  // Default category (Moving Average) holds the five MA overlays.
+  assert.equal(nav.find((n) => n.id === 'scripts').count, 2);
+  assert.equal(nav.filter((n) => n.category).reduce((a, n) => a + n.count, 0), builtinCatalogue().length);
   const ma = CAT.filterIndicatorRows(rows(), { navId: 'Moving Average' });
   assert.ok(ma.length >= 20, ma.length);
   for (const id of ['ema20', 'sma50', 'alma', 'guppy']) assert.ok(ma.some((r) => r.id === id), id);
-  // Scripts = custom indicators; Scanr = all built-ins.
   assert.equal(CAT.filterIndicatorRows(rows(), { navId: 'scripts' }).length, 2);
-  assert.equal(CAT.filterIndicatorRows(rows(), { navId: 'scanr' }).length, builtinCatalogue().length);
+  assert.ok(CAT.filterIndicatorRows(rows(), { navId: 'Altrady' }).some((r) => r.id === 'orderBlocks'));
+  assert.ok(CAT.filterIndicatorRows(rows(), { navId: 'Oscillator' }).some((r) => r.id === 'rsi'));
   assert.deepEqual(
     CAT.filterIndicatorRows(rows(), { navId: 'favorites', favorites: ['rsi', 'custom:a1'] }).map((r) => r.id),
     ['rsi', 'custom:a1'],

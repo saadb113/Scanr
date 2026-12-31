@@ -84,3 +84,17 @@
   background: rgba(43, 127, 255, 0.15); border: 1px solid rgba(43, 127, 255, 0.4); color: #2b7fff;
   border-radius: 6px; font-size: 0.8rem; font-weight: 700; padding: 0.5rem; cursor: pointer; font-family: var(--font-ui);
 }
+
+/* Responsive audit: header wraps instead of pushing actions off-screen. */
+@media (max-width: 900px) {
+  .cdet-header { flex-wrap: wrap; height: auto; min-height: 44px; padding: 8px 12px; row-gap: 8px; }
+  .cdet-nav-links { margin-left: auto; flex-wrap: wrap; }
+  .cdet-tv-container { min-height: 320px; }
+  .cdet-ai-drawer { top: 0; width: min(360px, 100vw); }
+  .cdet-ai-close-x { min-width: 40px; min-height: 40px; }
+}
+@media (max-width: 560px) {
+  .cdet-pct-badge { display: none; }
+  .cdet-nav-btn, .cdet-back { min-height: 36px; display: inline-flex; align-items: center; }
+  .cdet-ai-grid { grid-template-columns: 1fr 1fr; }
+}

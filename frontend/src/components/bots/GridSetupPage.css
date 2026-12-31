@@ -331,3 +331,10 @@
 
 .gs-fx-note { margin-top: 12px; display: flex; gap: 6px; align-items: flex-start; }
 .gs-bt-venue { font-weight: 500; color: var(--text-tertiary); font-size: 11.5px; }
+
+/* Responsive audit round 2 */
+.gs-live-btns { flex-wrap: wrap; }
+@media (max-width: 640px) {
+  .gs-seg button { overflow: hidden; text-overflow: ellipsis; }
+  .gs-term-chart { height: min(500px, 60dvh); }
+}

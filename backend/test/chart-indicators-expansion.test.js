@@ -36,12 +36,14 @@ test('registry covers Altrady catalogue (>=90) with meta + inputs', () => {
   for (const [id, d] of Object.entries(CI.INDICATOR_DEFS)) {
     assert.ok(d.label && d.short && d.description && d.category, id);
     assert.ok(Array.isArray(d.inputs), id);
-    assert.ok(CAT.INDICATOR_CATEGORIES.includes(d.category), `${id} category ${d.category}`);
+    assert.ok(CAT.INDICATOR_CATEGORIES.includes(CAT.indicatorCategoryFor({ id, category: d.category })), `${id} category ${d.category}`);
+    assert.ok(CAT.INDICATOR_CATEGORY_BY_ID[id], `${id} missing Altrady category mapping`);
   }
   const rows = CAT.buildIndicatorRows({ builtins: CI.CHART_INDICATORS, customIndicators: [{ _id: 'x', name: 'Mine' }] });
   assert.equal(rows.length, CI.CHART_INDICATORS.length + 1);
   const nav = CAT.indicatorNav(rows, []);
-  assert.ok(nav.find((n) => n.id === 'scanr').count >= 170);
+  assert.ok(!nav.some((n) => n.id === 'scanr' || n.label === 'Scanr'), 'no Scanr category');
+  assert.equal(nav.filter((n) => n.category).reduce((a, n) => a + n.count, 0), CI.CHART_INDICATORS.length);
   assert.ok(CAT.filterIndicatorRows(rows, { query: 'guppy' }).some((r) => r.id === 'guppy'));
 });
 

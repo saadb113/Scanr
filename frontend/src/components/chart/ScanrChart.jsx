@@ -1907,7 +1907,7 @@ export default function ScanrChart({
   function toggleHiddenIndicator(id) {
     setHiddenIndicators((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id]));
   }
-  // Altrady legend hover actions: eye / alert / code-info / settings / trash / more.
+  // Legend hover actions: eye / code-info / settings / trash / more (real SVG icons, no alert button).
   function legendActions(row) {
     const id = row.id;
     const isCustom = String(id).startsWith('custom:');
@@ -1916,20 +1916,18 @@ export default function ScanrChart({
     return (
       <span className="sc-legend-actions" onPointerDown={(e) => e.stopPropagation()}>
         <button type="button" title={hidden ? 'Show' : 'Hide'} aria-label={`${hidden ? 'Show' : 'Hide'} ${row.name}`}
-          onClick={() => toggleHiddenIndicator(id)}>{hidden ? '◌' : '👁'}</button>
-        <button type="button" title="Add alert" aria-label={`Add alert on ${row.name}`}
-          onClick={() => showToast(`Alert on ${row.name}: use Add alert… (right-click chart) — indicator alerts are stored only, no trigger engine yet`)}>🔔</button>
+          onClick={() => toggleHiddenIndicator(id)}><ChartIcon name={hidden ? 'eyeOff' : 'eye'} size={15} /></button>
         <button type="button" title={isCustom ? 'Open in Script editor' : 'About'} aria-label={`About ${row.name}`}
-          onClick={() => { if (isCustom) window.location.assign('/indicators'); else showToast(`${def?.label || row.name} — ${def?.description || ''}`); }}>{isCustom ? '</>' : 'ⓘ'}</button>
+          onClick={() => { if (isCustom) window.location.assign('/indicators'); else showToast(`${def?.label || row.name} — ${def?.description || ''}`); }}><ChartIcon name={isCustom ? 'code' : 'info'} size={15} /></button>
         {!isCustom && (
           <button type="button" title="Settings" aria-label={`Settings for ${row.name}`}
-            onClick={() => openIndicatorSettings(id)}>⚙</button>
+            onClick={() => openIndicatorSettings(id)}><ChartIcon name="gear" size={15} /></button>
         )}
         <button type="button" title="Remove" aria-label={`Remove ${row.name}`}
-          onClick={() => toggleIndicator(id)}>🗑</button>
+          onClick={() => toggleIndicator(id)}><ChartIcon name="trash" size={15} /></button>
         <span className="sc-legend-more-wrap">
           <button type="button" title="More" aria-label={`More options for ${row.name}`} aria-expanded={legendMoreId === id}
-            onClick={() => setLegendMoreId((v) => (v === id ? null : id))}>•••</button>
+            onClick={() => setLegendMoreId((v) => (v === id ? null : id))}><ChartIcon name="more" size={15} /></button>
           {legendMoreId === id && (
             <span className="sc-legend-more" role="menu">
               {!isCustom && <button type="button" onClick={() => openIndicatorSettings(id)}>Settings…</button>}
@@ -4292,7 +4290,7 @@ export default function ScanrChart({
                 <nav className="sc-ind-nav" aria-label="Indicator categories">
                   {indicatorNavItems.map((item, i) => (
                     <Fragment key={item.id}>
-                      {i === 3 && <div className="sc-ind-nav-sep" role="separator" />}
+                      {(i === 1 || item.id === 'scripts') && <div className="sc-ind-nav-sep" role="separator" />}
                       <button
                         type="button"
                         data-ind-category={item.id}
@@ -4328,7 +4326,7 @@ export default function ScanrChart({
                         <span className="sc-ind-label">{row.label}</span>
                         <span className="sc-ind-desc">{row.description}</span>
                       </span>
-                      <span className="sc-ind-info" title={`${row.label} — ${row.description} (${row.category})`} aria-label={`About ${row.label}`}>i</span>
+                      <span className="sc-ind-info" title={`${row.label} — ${row.description} (${row.category})`} aria-label={`About ${row.label}`}><ChartIcon name="info" size={15} /></span>
                       <button
                         type="button"
                         className={`sc-ind-add${on ? ' added' : ''}`}

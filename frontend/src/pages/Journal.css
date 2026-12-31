@@ -1152,3 +1152,10 @@
   .j-page-btns { justify-content: space-between; }
   .j-page-num-wrap { display: none; }
 }
+
+/* Responsive audit */
+.j-shotpreview img { max-width: 100%; height: auto; }
+.j-inline input { min-width: 0; }
+@media (max-width: 900px) {
+  .j-list { grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); }
+}

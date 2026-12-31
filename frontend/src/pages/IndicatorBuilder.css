@@ -713,3 +713,7 @@
 @media (max-width: 768px) {
   .ind-page .mobile-lib-panel { border-radius: 18px 18px 0 0; overflow: hidden; }
 }
+
+/* Responsive audit round 2 */
+@media (max-width: 900px) { .ib-page, .indicator-builder { padding-bottom: 24px; } }
+@media (pointer: coarse) { .ind-drag-handle { min-width: 40px; min-height: 40px; } }

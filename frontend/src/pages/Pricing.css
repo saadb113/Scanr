@@ -109,3 +109,7 @@
 .pc-ref-banner span { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-secondary); line-height: 1.45; }
 .pc-ref-banner b { color: var(--text-primary); }
 @media (max-width: 560px) { .pc-ref-banner { margin-bottom: 14px; padding: 11px 13px; } }
+
+/* Responsive audit */
+@media (max-width: 900px) { .pricing-card { padding: 32px 24px; } }
+@media (max-width: 860px) { .pricing-grid { grid-template-columns: 1fr; } }

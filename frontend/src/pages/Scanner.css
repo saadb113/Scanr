@@ -651,3 +651,11 @@
   .coin-chart-close { width: 30px; height: 30px; flex: 0 0 30px; }
   .coin-chart-close { font-size: 12px; }
 }
+
+/* Responsive audit */
+@media (max-width: 640px) {
+  .scn-toast, .scanner-toast { max-width: calc(100vw - 24px); white-space: normal; }
+}
+@media (pointer: coarse) {
+  .scn-card-actions button, .filter-pill { min-height: 40px; min-width: 40px; }
+}

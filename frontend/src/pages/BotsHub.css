@@ -379,3 +379,9 @@
   .bh-empty-actions { flex-direction: column; align-items: stretch; width: 100%; }
   .bh-empty-actions .btn { justify-content: center; }
 }
+
+/* Responsive audit round 2 */
+@media (max-width: 900px) {
+  .bh-catalog-head, .strategy-catalog-head { flex-direction: column; align-items: stretch; }
+  .bh-catalog-head .strategy-catalog-actions { flex-wrap: wrap; }
+}

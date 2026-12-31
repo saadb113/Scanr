@@ -1897,3 +1897,14 @@
 .ai-rename-btn.save { color: #7fe6b8; }
 .ai-rename-btn.save:hover { background: rgba(61, 223, 164, 0.14); }
 .ai-rename-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Responsive audit round 2 */
+.ai-toast { max-width: calc(100vw - 32px); }
+.ai-action-modal { max-height: calc(100dvh - 40px); overflow-y: auto; }
+.ai-msg, .ai-message { overflow-wrap: anywhere; }
+@media (max-width: 900px) {
+  .ai-chat-head { flex-wrap: wrap; }
+}
+@media (pointer: coarse) {
+  .ai-send-btn, .ai-history-btn { min-width: 40px; min-height: 40px; }
+}

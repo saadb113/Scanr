@@ -788,3 +788,7 @@
   background:
     rgba(255, 255, 255, 0.89);
 }
+
+/* Responsive audit round 2 */
+.dashv2-canvas { touch-action: pan-y; }
+.stat-value { overflow: hidden; text-overflow: ellipsis; }

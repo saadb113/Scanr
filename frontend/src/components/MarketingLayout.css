@@ -47,7 +47,7 @@
 .lp-mobile-menu { display: none; background: none; border: 1.5px solid var(--border); border-radius: 8px; color: var(--text-primary); font-size: 18px; padding: 5px 11px; cursor: pointer; line-height: 1.4; }
 .lp-header.nav-open .lp-nav {
   display: flex !important; flex-direction: column; gap: 0;
-  position: absolute; top: 68px; left: 0; right: 0;
+  position: absolute; top: 100%; left: 0; right: 0;
   background: var(--bg-surface); border-bottom: 1px solid var(--border);
   padding: 0.5rem 28px 1.25rem; z-index: 201;
 }
@@ -80,4 +80,23 @@
 .lp-wa-cta:hover { opacity: 0.88; }
 @media (max-width: 640px) {
   .lp-footer-right { align-items: flex-start; }
+}
+
+/* Responsive audit: collapse before links+buttons overflow (~850px). */
+.mkt-root { min-height: 100dvh; }
+@media (max-width: 960px) {
+  .lp-nav { display: none; }
+  .lp-mobile-menu { display: block; }
+  .lp-btn-outline { display: none; }
+  .lp-inner { gap: 1rem; }
+  .lp-header-btns { margin-left: auto; }
+}
+@media (max-width: 480px) {
+  .lp-inner { padding: 0 16px; height: 64px; }
+  .lp-btn-filled { padding: 8px 12px; white-space: nowrap; }
+  .lp-footer { padding: 40px 16px 28px; }
+}
+@media (pointer: coarse) {
+  .lp-mobile-menu, .lp-btn-filled, .lp-btn-outline { min-height: 44px; }
+  .lp-footer-nav a { padding: 10px 0; }
 }

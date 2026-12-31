@@ -82,3 +82,9 @@
   .afd-link-inp, .afd-code { flex-basis: 100%; }
   .afd-copy-row .afd-btn { flex: 1; }
 }
+
+/* Responsive audit */
+@media (max-width: 640px) { .afd-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Responsive audit round 2 */
+.afd-stat strong { overflow-wrap: anywhere; }

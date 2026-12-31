@@ -128,3 +128,20 @@
      cards below don't jump down (mobile stacks the three pipeline boxes). */
   .adm-pipeline-card.is-loading { min-height: 563px; }
 }
+
+/* Responsive audit */
+.adm-month-table, .adm-hist-table { min-width: 520px; }
+.adm-toast { max-width: calc(100vw - 32px); }
+@media (max-width: 640px) {
+  .adm-search-inp { min-width: 0; width: 100%; }
+  .adm-detail-kv { grid-template-columns: 110px minmax(0, 1fr); }
+  .adm-hist-table { min-width: 440px; }
+}
+@media (pointer: coarse) { .adm-tabs button, .adm-copy-btn { min-height: 44px; } }
+
+/* Responsive audit round 2 */
+@media (max-width: 640px) {
+  .adm-modal-backdrop { padding: 12px; }
+  .adm-modal { padding: 18px; max-height: calc(100dvh - 24px); overflow-y: auto; }
+  .adm-detail-kv { grid-template-columns: 96px minmax(0, 1fr); overflow-wrap: anywhere; }
+}

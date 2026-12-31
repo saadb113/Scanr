@@ -396,3 +396,22 @@
   .page-shell { padding: 0 4px 40px; }
   .v5-palette-backdrop { padding-top: 9vh; }
 }
+
+/* Responsive audit: header must fit 360px (brand + mode + 4 icon buttons). */
+@media (max-width: 760px) {
+  .v5-nav { gap: 8px; }
+  .v5-actions { gap: 4px; min-width: 0; }
+  .v5-mode-switch { width: 88px; height: 34px; }
+  .v5-mode-opt { font-size: 9px; }
+  .v5-actions .v5-icon-btn, .v5-avatar { width: 32px; height: 32px; flex-basis: 32px; }
+  .v5-account-menu { max-width: calc(100vw - 20px); }
+  .v5-more-menu { max-width: calc(100vw - 20px); }
+}
+@media (max-width: 400px) {
+  .v5-brand .brand-lockup { font-size: 17px; }
+  .v5-mode-switch { width: 80px; }
+}
+@media (pointer: coarse) {
+  .v5-mobile-link, .v5-account-item, .v5-more-item { min-height: 44px; }
+  .v5-palette-input { font-size: 16px; }
+}
