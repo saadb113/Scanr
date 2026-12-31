@@ -46,6 +46,7 @@ const idempotency = require('./utils/idempotency');
 const leverageGuard = require('./utils/leverageGuard');
 const orderFilters = require('./utils/orderFilters');
 const { isKillSwitchRequest } = require('./utils/killSwitchPaths');
+const drawingsStore = require('./drawingsStore');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
@@ -1608,7 +1609,14 @@ app.post('/api/pos-settings', async (req, res) => {
 app.get('/api/drawings', async (req, res) => {
     try {
         const doc = await Drawings.findOne({ userId: req.appUserId }).lean();
-        res.json(doc ? doc.drawings : {});
+        const raw = doc && doc.drawings ? doc.drawings : {};
+        // Migrate legacy per-timeframe drawings to the symbol-wide key so
+        // they persist across timeframes (TV/Altrady behaviour).
+        const canonical = drawingsStore.canonicalDrawingStore(raw);
+        if (drawingsStore.storeNeedsMigration(raw)) {
+            await upsert(Drawings, { drawings: canonical }, req.appUserId);
+        }
+        res.json(canonical);
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 function isSafeObjectKey(value) {
@@ -1621,18 +1629,16 @@ app.post('/api/drawings/:sym/:tf', async (req, res) => {
     try {
         const { sym, tf } = req.params;
         if (!isSafeObjectKey(sym) || !isSafeObjectKey(tf)) return res.status(400).json({ error: 'Invalid symbol or timeframe' });
-        const objs = req.body?.objs || [];
+        const checked = drawingsStore.validateDrawingList(req.body?.objs ?? []);
+        if (!checked.ok) return res.status(400).json({ error: checked.error });
+        const objs = checked.objs;
         const doc  = await Drawings.findOne({ userId: req.appUserId });
-        const drawings = (doc && doc.drawings) ? { ...doc.drawings } : {};
-        if (objs.length > 0) {
-            if (!drawings[sym]) drawings[sym] = {};
-            drawings[sym][tf] = objs;
-        } else {
-            if (drawings[sym]) {
-                delete drawings[sym][tf];
-                if (Object.keys(drawings[sym]).length === 0) delete drawings[sym];
-            }
-        }
+        // Canonicalize first: a save from any timeframe writes the
+        // symbol-wide list and drops legacy per-timeframe keys. The :tf
+        // segment is kept for route compatibility ('_all' from new clients).
+        const drawings = drawingsStore.canonicalDrawingStore(doc && doc.drawings ? doc.drawings : {});
+        if (objs.length > 0) drawings[sym] = { [drawingsStore.ALL_KEY]: objs };
+        else delete drawings[sym];
         await upsert(Drawings, { drawings }, req.appUserId);
         res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }

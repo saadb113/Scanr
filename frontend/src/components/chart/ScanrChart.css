@@ -943,3 +943,10 @@
 }
 /* Text editor matches the text-drawing default: light gray, 14px. */
 .sc-text-editor { color: #d1d4dc; font: 500 14px var(--sc-font); }
+.sc-dialog-foot-main { justify-content: flex-start; }
+.sc-dialog-foot-spacer { flex: 1; }
+.sc-dialog-foot .sc-dialog-save { background: #2962FF; border-color: #2962FF; color: #fff; font-weight: 600; }
+.sc-dialog-template-pop { bottom: calc(100% + 6px); top: auto; left: 0; }
+.sc-dialog-inline-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.sc-dialog-inline-check input[type="checkbox"] { width: 16px; height: 16px; accent-color: #2962FF; cursor: pointer; }
+.sc-fib-row select { min-width: 76px; }

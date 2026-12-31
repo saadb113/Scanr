@@ -41,7 +41,7 @@ import useDrawingLayer from './useDrawingLayer';
 import { ALT_DRAW_GROUPS, TOOL_SPECS, EMOJI_CATEGORIES, isCursorTool } from './drawingTemplates';
 import {
   toolCapabilities, TEXT_SIZES, LINE_WIDTHS, swatchGrid, hexToHsv, hsvToHex,
-  defaultFibLevels, normalizeFibLevels, TEMPLATE_FIELDS, DRAWING_DEFAULT_COLOR,
+  defaultFibLevels, defaultLevelsFor, normalizeFibLevels, TEMPLATE_FIELDS, DRAWING_DEFAULT_COLOR,
   TEXT_DEFAULT_COLOR, VWAP_SOURCES, positionSizing, isFibType, isChannelType, isTextType,
 } from './drawingGeometry.js';
 import ChartIcon, { AdcIcon, ToolIcon, ChartTypeIcon } from './ChartIcons';
@@ -444,7 +444,7 @@ export default function ScanrChart({
     setRecentColors((prev) => [c, ...prev.filter((v) => v.toLowerCase() !== c.toLowerCase())].slice(0, 10));
   }, []);
   const [templates, setTemplates] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('scanr-drawing-templates') || '[]') || []; } catch { return []; }
+    try { const v = JSON.parse(localStorage.getItem('scanr-drawing-templates') || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
   });
   const selToolbarRef = useRef(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -507,7 +507,7 @@ export default function ScanrChart({
   const {
     drawings, selectedId, select, count: drawingCount, canUndo, canRedo, undo, redo,
     clearAll, applyStyleToSelected, updateDrawing, deleteDrawing, cloneDrawing, copyDrawing,
-    bulkUpdateDrawings, deleteManyDrawings,
+    bulkUpdateDrawings, deleteManyDrawings, replaceDrawing,
     bringToFront, deleteSelected, hitTestAt, getDrawingBounds, openTextEditor,
     syncState, dragging, textEditor, setTextEditorValue, commitTextEditor, cancelTextEditor,
   } = layer;
@@ -1247,11 +1247,9 @@ export default function ScanrChart({
     try { candlesSeriesRef.current?.setData([]); } catch { /* series not ready */ }
     try { volumeRef.current?.setData([]); } catch { /* ignore */ }
     // Old-symbol indicator series must not linger under the new label.
-    for (const entry of builtinSeriesRef.current.values()) {
-      try { entry?.series?.setData([]); } catch { /* ignore */ }
-    }
-    for (const entry of customSeriesRef.current.values()) {
-      try { (entry?.series || entry)?.setData?.([]); } catch { /* ignore */ }
+    for (const entry of [...builtinSeriesRef.current.values(), ...customSeriesRef.current.values()]) {
+      const seriesList = Array.isArray(entry?.series) ? entry.series : [entry?.series || entry];
+      for (const srs of seriesList) { try { srs?.setData?.([]); } catch { /* ignore */ } }
     }
     setHistoryStats({ count: 0, oldest: null, newest: null });
     setLoading(true);
@@ -1783,7 +1781,8 @@ export default function ScanrChart({
     const name = `${TOOL_SPECS[d.type]?.label || d.type} style ${templates.length + 1}`;
     const tpl = { name, color: d.color, width: d.width };
     for (const k of TEMPLATE_FIELDS) if (d[k] !== undefined) tpl[k] = d[k];
-    const next = [...templates, tpl].slice(0, 24);
+    if (templates.length >= 24) { showToast('Template limit reached (24)'); return; }
+    const next = [...templates, tpl];
     setTemplates(next);
     try { localStorage.setItem('scanr-drawing-templates', JSON.stringify(next)); } catch { /* ignore */ }
     setStylePop(null);
@@ -1951,6 +1950,14 @@ export default function ScanrChart({
   const curFont = Math.max(8, Math.min(48, Math.round(Number(selectedDrawing?.fontSize) || 14)));
   const selCaps = selectedDrawing ? toolCapabilities(selectedDrawing.type) : null;
   const settingsDrawing = drawings.find((d) => d.id === settingsId) || null;
+  // Settings-dialog Cancel restores this snapshot (Altrady Cancel/Save).
+  const settingsSnapshotRef = useRef(null);
+  useEffect(() => {
+    settingsSnapshotRef.current = settingsId
+      ? JSON.parse(JSON.stringify(drawings.find((d) => d.id === settingsId) || null)) : null;
+    // Capture once per dialog open, not on every edit inside it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsId]);
   const hasLegendRows = legendRows.length > 0 || customRows.length > 0;
 
   // Style picker shown at the bottom of every drawing-group flyout: shared
@@ -2704,11 +2711,6 @@ export default function ScanrChart({
                     )}
                   </span>
                 )}
-                {selCaps.bringFront && (
-                  <button type="button" className="sc-sel-btn" title="Bring to front" aria-label="Bring to front" onClick={() => bringToFront(selectedDrawing.id)}>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5z" strokeLinejoin="round" /><path d="M3 13l9 5 9-5" strokeLinejoin="round" /></svg>
-                  </button>
-                )}
                 {[
                   selCaps.line && ['color', 'Line colour', curColor, (c) => { applyStyleToSelected({ color: c }); setDrawColor(c); }, selectedDrawing.opacity ?? 1, (v) => applyStyleToSelected({ opacity: v })],
                   selCaps.fill && ['fill', 'Fill colour', selectedDrawing.fillColor || curColor, (c) => applyStyleToSelected({ fillColor: c }), selectedDrawing.fillOpacity ?? 1, (v) => applyStyleToSelected({ fillOpacity: v })],
@@ -2799,12 +2801,7 @@ export default function ScanrChart({
                 )}
                 {selCaps.settings && (
                   <button type="button" className="sc-sel-btn" title="Settings" aria-label="Drawing settings" onClick={() => { setSettingsTab('style'); setSettingsId(selectedDrawing.id); setStylePop(null); }}>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>
-                  </button>
-                )}
-                {selCaps.clone && (
-                  <button type="button" className="sc-sel-btn" title="Clone" aria-label="Clone drawing" onClick={() => cloneDrawing(selectedDrawing.id)}>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M4 16V6a2 2 0 0 1 2-2h10" strokeLinecap="round" /></svg>
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.1" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56h.01a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z" /></svg>
                   </button>
                 )}
                 {selCaps.lock && (
@@ -2814,7 +2811,7 @@ export default function ScanrChart({
                     title={selectedDrawing.locked ? 'Unlock drawing' : 'Lock drawing'}
                     aria-label={selectedDrawing.locked ? 'Unlock drawing' : 'Lock drawing'}
                     aria-pressed={!!selectedDrawing.locked}
-                    onClick={() => { updateDrawing(selectedDrawing.id, { locked: !selectedDrawing.locked }); select(null); setStylePop(null); }}
+                    onClick={() => { updateDrawing(selectedDrawing.id, { locked: !selectedDrawing.locked }); setStylePop(null); }}
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2" /><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" strokeLinecap="round" /></svg>
                   </button>
@@ -2904,7 +2901,7 @@ export default function ScanrChart({
               );
               const gearBtn = (onClick, label) => (
                 <button type="button" aria-label={`${label} settings`} title="Settings" onClick={onClick}>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.1" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56h.01a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z" /></svg>
                 </button>
               );
               const newGroup = () => {
@@ -3113,14 +3110,16 @@ export default function ScanrChart({
               const isVwap = d.type === 'anchoredVwap';
               const isVp = d.type === 'fixedRangeVolumeProfile';
               const hasInputs = isPosition || isVwap || isVp;
-              const hasText = caps.text || caps.font || TOOL_SPECS[d.type]?.editable;
-              const tabs = [
-                ['style', 'Style'],
-                ...(hasInputs ? [['inputs', 'Inputs']] : []),
-                ...(hasText ? [['text', 'Text']] : []),
-                ['coords', 'Coordinates'],
-                ['visibility', 'Visibility'],
-              ];
+              const hasText = isTextType(d.type) || !!TOOL_SPECS[d.type]?.editable;
+              const tabs = isPosition
+                ? [['inputs', 'Inputs'], ['style', 'Style'], ['coords', 'Coordinates'], ['visibility', 'Visibility']]
+                : [
+                  ['style', 'Style'],
+                  ...(hasInputs ? [['inputs', 'Inputs']] : []),
+                  ...(hasText ? [['text', 'Text']] : []),
+                  ['coords', 'Coordinates'],
+                  ['visibility', 'Visibility'],
+                ];
               const tab = tabs.some(([k]) => k === settingsTab) ? settingsTab : 'style';
               const upd = (patch) => updateDrawing(d.id, patch);
               const check = (label, value, onChange) => (
@@ -3152,7 +3151,7 @@ export default function ScanrChart({
                   </div>
                 );
               };
-              const fibLevels = normalizeFibLevels(d.fibLevels) || normalizeFibLevels(d.levels) || defaultFibLevels({ extensions: true });
+              const fibLevels = normalizeFibLevels(d.fibLevels) || normalizeFibLevels(d.levels) || defaultLevelsFor(d.type);
               const setFibLevel = (i, patch) => upd({ fibLevels: fibLevels.map((l, j) => (j === i ? { ...l, ...patch } : l)) });
               const sizing = isPosition ? positionSizing({
                 entry: d.points[0]?.price, stop: d.points[2]?.price, qty: d.qty,
@@ -3177,35 +3176,31 @@ export default function ScanrChart({
                     <div className="sc-dialog-body">
                       {tab === 'style' && (
                         <>
-                          <label className="sc-dialog-row"><span>Name</span>
-                            <input type="text" key={`${d.id}-name`} defaultValue={d.name || ''} aria-label="Drawing name"
-                              placeholder={TOOL_SPECS[d.type]?.label || d.type}
-                              onBlur={(e) => upd({ name: e.target.value })} />
-                          </label>
-                          {caps.line && colourRow('Line colour', d.color || DRAWING_DEFAULT_COLOR,
+                          {d.type !== 'fib' && caps.line && colourRow('Line colour', d.color || DRAWING_DEFAULT_COLOR,
                             (c) => { upd({ color: c }); setDrawColor(c); }, d.opacity ?? 1, (v) => upd({ opacity: v }))}
-                          {caps.fill && colourRow('Fill colour', d.fillColor || d.color || DRAWING_DEFAULT_COLOR,
+                          {d.type !== 'fib' && caps.fill && colourRow('Fill colour', d.fillColor || d.color || DRAWING_DEFAULT_COLOR,
                             (c) => upd({ fillColor: c }), d.fillOpacity ?? 1, (v) => upd({ fillOpacity: v }))}
-                          {caps.width && (
+                          {d.type !== 'fib' && caps.width && (
                             <label className="sc-dialog-row"><span>Line width</span>
                               <select value={d.width || 1} aria-label="Line width" onChange={(e) => upd({ width: Number(e.target.value) })}>
                                 {LINE_WIDTHS.map((n) => <option key={n} value={n}>{n}px</option>)}
                               </select>
                             </label>
                           )}
-                          {caps.style && (
+                          {d.type !== 'fib' && caps.style && (
                             <label className="sc-dialog-row"><span>Line style</span>
                               <select value={d.lineStyle || 'solid'} aria-label="Line style" onChange={(e) => upd({ lineStyle: e.target.value })}>
                                 <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
                               </select>
                             </label>
                           )}
-                          {(d.type === 'trend' || d.type === 'ray' || d.type === 'extendedLine') && (
+                          {['trend', 'parallelChannel', 'flatBottom', 'disjointAngle'].includes(d.type) && (
                             <>
                               {check('Extend left', d.extendLeft, (v) => upd({ extendLeft: v }))}
                               {check('Extend right', d.extendRight, (v) => upd({ extendRight: v }))}
                             </>
                           )}
+                          {d.type === 'ray' && check('Extend left', d.extendLeft, (v) => upd({ extendLeft: v }))}
                           {d.type === 'trend' && (
                             <>
                               {check('Middle point', d.middlePoint, (v) => upd({ middlePoint: v }))}
@@ -3220,7 +3215,72 @@ export default function ScanrChart({
                               {check('Show stats', d.showStats, (v) => upd({ showStats: v }))}
                             </>
                           )}
-                          {isFibType(d.type) && d.type === 'fib' && (
+                          {d.type === 'fib' && (
+                            <>
+                              <div className="sc-dialog-row">
+                                <label className="sc-dialog-inline-check">
+                                  <input type="checkbox" checked={d.showTrendLine !== false} aria-label="Trend line"
+                                    onChange={(e) => upd({ showTrendLine: e.target.checked })} />
+                                  <span>Trend line</span>
+                                </label>
+                                <span className="sc-dialog-coords">
+                                  <input type="color" value={d.trendLineColor || '#787b86'} aria-label="Trend line colour"
+                                    onChange={(e) => upd({ trendLineColor: e.target.value })} />
+                                  <select value={d.trendLineWidth || 2} aria-label="Trend line width"
+                                    onChange={(e) => upd({ trendLineWidth: Number(e.target.value) })}>
+                                    {LINE_WIDTHS.map((n) => <option key={n} value={n}>{n}px</option>)}
+                                  </select>
+                                  <select value={d.trendLineStyle || 'dashed'} aria-label="Trend line style"
+                                    onChange={(e) => upd({ trendLineStyle: e.target.value })}>
+                                    <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                                  </select>
+                                </span>
+                              </div>
+                              <div className="sc-dialog-row"><span>Levels line</span>
+                                <span className="sc-dialog-coords">
+                                  <select value={d.levelsLineWidth || 1} aria-label="Levels line width"
+                                    onChange={(e) => { const w = Number(e.target.value); upd({ levelsLineWidth: w, fibLevels: fibLevels.map((l) => ({ ...l, width: w })) }); }}>
+                                    {LINE_WIDTHS.map((n) => <option key={n} value={n}>{n}px</option>)}
+                                  </select>
+                                  <select value={d.levelsLineStyle || 'solid'} aria-label="Levels line style"
+                                    onChange={(e) => upd({ levelsLineStyle: e.target.value, fibLevels: fibLevels.map((l) => ({ ...l, style: e.target.value })) })}>
+                                    <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                                  </select>
+                                </span>
+                              </div>
+                              {check('Extend left', d.fibExtendLeft || d.fibExtend, (v) => upd({ fibExtendLeft: v, fibExtend: false }))}
+                              {check('Extend right', d.fibExtendRight || d.fibExtend, (v) => upd({ fibExtendRight: v, fibExtend: false }))}
+                              {fibLevels.map((lv, i) => (
+                                <div className="sc-fib-row" key={i}>
+                                  <input type="checkbox" checked={lv.visible !== false} aria-label={`Level ${lv.ratio} visible`}
+                                    onChange={(e) => setFibLevel(i, { visible: e.target.checked })} />
+                                  <input type="number" step="any" defaultValue={lv.ratio} key={`${d.id}-fib-${i}-${lv.ratio}`}
+                                    aria-label="Level ratio"
+                                    onBlur={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) setFibLevel(i, { ratio: v }); }} />
+                                  <input type="color" value={lv.color} aria-label={`Level ${lv.ratio} colour`}
+                                    onChange={(e) => setFibLevel(i, { color: e.target.value })} />
+                                  <select value={lv.labelMode || 'text'} aria-label="Level label mode"
+                                    onChange={(e) => setFibLevel(i, { labelMode: e.target.value })}>
+                                    <option value="text">Text</option>
+                                    <option value="price">Price</option>
+                                    <option value="ratio">Ratio</option>
+                                    <option value="none">None</option>
+                                  </select>
+                                </div>
+                              ))}
+                              {check('Reverse', d.fibReverse, (v) => upd({ fibReverse: v }))}
+                              {check('Prices', d.showPrices !== false, (v) => upd({ showPrices: v }))}
+                              {check('Levels', d.showLevels !== false, (v) => upd({ showLevels: v }))}
+                              <label className="sc-dialog-row"><span>Labels position</span>
+                                <select value={d.labelsPosition || 'left'} aria-label="Labels position"
+                                  onChange={(e) => upd({ labelsPosition: e.target.value })}>
+                                  <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+                                </select>
+                              </label>
+                              {check('Background', d.showBandBg !== false, (v) => upd({ showBandBg: v }))}
+                            </>
+                          )}
+                          {(d.type === 'fibonacciExtension' || d.type === 'fibonacciLine') && (
                             <>
                               <div className="sc-dialog-sec">Levels</div>
                               {fibLevels.map((lv, i) => (
@@ -3232,29 +3292,17 @@ export default function ScanrChart({
                                     onBlur={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) setFibLevel(i, { ratio: v }); }} />
                                   <input type="color" value={lv.color} aria-label={`Level ${lv.ratio} colour`}
                                     onChange={(e) => setFibLevel(i, { color: e.target.value })} />
-                                  <select value={lv.width} aria-label="Level width" onChange={(e) => setFibLevel(i, { width: Number(e.target.value) })}>
-                                    {LINE_WIDTHS.map((n) => <option key={n} value={n}>{n}px</option>)}
-                                  </select>
-                                  <select value={lv.style} aria-label="Level style" onChange={(e) => setFibLevel(i, { style: e.target.value })}>
-                                    <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                                  <select value={lv.labelMode || 'text'} aria-label="Level label mode"
+                                    onChange={(e) => setFibLevel(i, { labelMode: e.target.value })}>
+                                    <option value="text">Text</option><option value="price">Price</option>
+                                    <option value="ratio">Ratio</option><option value="none">None</option>
                                   </select>
                                 </div>
                               ))}
-                              {check('Extend lines', d.fibExtend, (v) => upd({ fibExtend: v }))}
-                              {check('Reverse', d.fibReverse, (v) => upd({ fibReverse: v }))}
-                              {check('Show prices', d.showPrices !== false, (v) => upd({ showPrices: v }))}
-                              {check('Show levels', d.showLevels !== false, (v) => upd({ showLevels: v }))}
-                              <label className="sc-dialog-row"><span>Labels position</span>
-                                <select value={d.labelsPosition || 'left'} aria-label="Labels position"
-                                  onChange={(e) => upd({ labelsPosition: e.target.value })}>
-                                  <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
-                                </select>
-                              </label>
-                              {check('Background bands', d.showBandBg !== false, (v) => upd({ showBandBg: v }))}
-                              {check('Trend line', d.showTrendLine !== false, (v) => upd({ showTrendLine: v }))}
+                              {check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
                             </>
                           )}
-                          {isFibType(d.type) && d.type !== 'fib' && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
+                          {isFibType(d.type) && d.type !== 'fib' && d.type !== 'fibonacciExtension' && d.type !== 'fibonacciLine' && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
                           {!isFibType(d.type) && !isChannelType(d.type) && caps.text && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
                         </>
                       )}
@@ -3281,13 +3329,13 @@ export default function ScanrChart({
                               {VWAP_SOURCES.map((src) => <option key={src} value={src}>{src}</option>)}
                             </select>
                           </label>
-                          {(d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 }))).map((band, i) => (
+                          {(d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: true }))).map((band, i) => (
                             <div className="sc-dialog-row" key={i}>
                               <span>Band {i + 1} (SD)</span>
                               <span className="sc-dialog-coords">
                                 <input type="checkbox" checked={band.visible !== false} aria-label={`Band ${i + 1} visible`}
                                   onChange={(e) => {
-                                    const bands = (d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 })))
+                                    const bands = (d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: true })))
                                       .map((b, j) => (j === i ? { ...b, visible: e.target.checked } : b));
                                     upd({ vwapBands: bands });
                                   }} />
@@ -3296,7 +3344,7 @@ export default function ScanrChart({
                                   onBlur={(e) => {
                                     const v = Number(e.target.value);
                                     if (!(v > 0)) return;
-                                    const bands = (d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 })))
+                                    const bands = (d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: true })))
                                       .map((b, j) => (j === i ? { ...b, mult: v } : b));
                                     upd({ vwapBands: bands });
                                   }} />
@@ -3380,14 +3428,42 @@ export default function ScanrChart({
                           {check('Visible', !d.hidden, (v) => upd({ hidden: !v }))}
                           {check('Locked', d.locked, (v) => upd({ locked: v }))}
                           {caps.alert && check('Alert on drawing (stored; no trigger engine yet)', d.alert, (v) => (v ? addAlertFor(d.id) : upd({ alert: false })))}
-                          {check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
+                          {(caps.text || isFibType(d.type)) && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
+                          <div className="sc-dialog-sec">Show on timeframes</div>
+                          {[['minutes', 'Minutes'], ['hours', 'Hours'], ['days', 'Days'], ['weeks', 'Weeks and above']].map(([k, label]) => (
+                            <span key={k}>{check(label, d.visRanges?.[k] !== false,
+                              (v) => upd({ visRanges: { ...(d.visRanges || {}), [k]: v } }))}</span>
+                          ))}
                         </>
                       )}
                     </div>
-                    <div className="sc-dialog-foot">
-                      <button type="button" onClick={() => upd({ reset: true })}>Reset style</button>
-                      <button type="button" className="sc-confirm-delete" onClick={() => { deleteDrawing(d.id); setSettingsId(null); }}>Delete</button>
-                      <button type="button" className="sc-dialog-done" onClick={() => setSettingsId(null)}>Done</button>
+                    <div className="sc-dialog-foot sc-dialog-foot-main">
+                      <span className="sc-sel-wrap">
+                        <button type="button" aria-haspopup="menu" aria-expanded={stylePop === 'dlg-template'}
+                          onClick={() => setStylePop((v) => (v === 'dlg-template' ? null : 'dlg-template'))}>
+                          Template <span aria-hidden="true">▾</span>
+                        </button>
+                        {stylePop === 'dlg-template' && (
+                          <div className="sc-sel-pop sc-sel-pop-list sc-dialog-template-pop" role="menu" aria-label="Drawing templates">
+                            <button type="button" className="sc-sel-pop-item"
+                              onClick={() => { saveTemplateFor(d); setStylePop(null); }}>Save as template</button>
+                            {templates.map((tpl, i) => (
+                              <button key={i} type="button" className="sc-sel-pop-item"
+                                onClick={() => { applyTemplateTo(d.id, tpl); setStylePop(null); }}>
+                                <span className="sc-tpl-dot" style={{ background: tpl.color || DRAWING_DEFAULT_COLOR }} />{tpl.name}
+                              </button>
+                            ))}
+                            {templates.length === 0 && <div className="sc-sel-pop-empty">No templates yet</div>}
+                          </div>
+                        )}
+                      </span>
+                      <span className="sc-dialog-foot-spacer" />
+                      <button type="button" onClick={() => {
+                        const snap = settingsSnapshotRef.current;
+                        if (snap && snap.id === d.id) replaceDrawing(d.id, snap);
+                        setStylePop(null); setSettingsId(null);
+                      }}>Cancel</button>
+                      <button type="button" className="sc-dialog-save" onClick={() => { setStylePop(null); setSettingsId(null); }}>Save</button>
                     </div>
                   </div>
                 </div>

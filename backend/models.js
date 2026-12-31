@@ -158,7 +158,8 @@ const PosSettingsSchema = new mongoose.Schema({
 PosSettingsSchema.index({ userId: 1 }, { unique: true });
 
 // ── Chart drawings — one doc per user, all symbols nested inside ──
-// Structure: { userId, drawings: { "BTCUSDT": { "1h": [...objs] } } }
+// Structure: { userId, drawings: { "BTCUSDT": { "_all": [...objs] } } } —
+// symbol-wide (all timeframes); legacy per-timeframe keys migrate on read.
 const DrawingsSchema = new mongoose.Schema({
     userId:   { type: String, required: true },
     drawings: mongoose.Schema.Types.Mixed,

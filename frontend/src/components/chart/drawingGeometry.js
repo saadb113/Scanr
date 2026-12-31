@@ -20,7 +20,9 @@ export const TV_DOWN = '#F23645';
 
 // Fibonacci level sets (TradingView defaults).
 export const FIB_RETRACE = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
-export const FIB_RETRACE_EXTENSIONS = [1.272, 1.618, 2, 2.618, 3.618, 4.236];
+export const FIB_RETRACE_EXTENSIONS = [1.272, 1.414, 1.618, 2, 2.272, 2.618, 3, 3.618, 4.236, 4.618];
+// Altrady/TV default-visible retracement levels incl. extensions (owner screenshot).
+export const FIB_RETRACE_DEFAULT_VISIBLE = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236];
 export const FIB_EXTENSION = [0, 0.382, 0.5, 0.618, 0.786, 1, 1.272, 1.618, 2, 2.618];
 export const FIB_CHANNEL = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618];
 export const FIB_TIME_COEFFS = [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
@@ -498,20 +500,36 @@ export const LINE_STYLES = ['solid', 'dashed', 'dotted'];
 export const FIB_LEVEL_COLORS = {
   0: '#787b86', 0.236: '#F23645', 0.382: '#ff9800', 0.5: '#089981',
   0.618: '#4caf50', 0.786: '#00bcd4', 1: '#1677FF',
-  1.272: '#e91e63', 1.618: '#9c27b0', 2: '#673ab7', 2.618: '#2962FF',
-  3.618: '#787b86', 4.236: '#F23645',
+  1.272: '#e91e63', 1.414: '#ff5722', 1.618: '#2962FF', 2: '#673ab7', 2.272: '#3f51b5', 2.618: '#F23645',
+  3: '#795548', 3.618: '#9c27b0', 4.236: '#e91e63', 4.618: '#787b86',
 };
 export const fibLevelColor = (ratio) => FIB_LEVEL_COLORS[ratio]
   || ['#F23645', '#ff9800', '#fdc700', '#089981', '#00bcd4', '#1677FF', '#9c27b0'][Math.abs(Math.round(Number(ratio) * 10)) % 7];
 
-// Default retracement levels: only the 7 TV levels. Extension levels are
-// offered in settings (unchecked) via defaultFibLevels({extensions:true}).
-export function defaultFibLevels({ extensions = false } = {}) {
+// Default retracement levels match Altrady: 0-1 plus 1.618/2.618/3.618/
+// 4.236 visible; intermediate extensions listed in settings, unchecked.
+export function defaultFibLevels({ extensions = true } = {}) {
   const ratios = extensions ? [...FIB_RETRACE, ...FIB_RETRACE_EXTENSIONS] : FIB_RETRACE;
   return ratios.map((ratio) => ({
     ratio, color: fibLevelColor(ratio), width: 1, style: 'solid',
-    visible: FIB_RETRACE.includes(ratio),
+    visible: FIB_RETRACE_DEFAULT_VISIBLE.includes(ratio), labelMode: 'text',
   }));
+}
+export const FIB_LABEL_MODES = ['text', 'price', 'ratio', 'none'];
+// Default level objects for fib-family tools with editable levels.
+export function defaultLevelsFor(type) {
+  const ratios = type === 'fibonacciExtension' ? FIB_EXTENSION
+    : type === 'fibonacciLine' ? FIB_CHANNEL : null;
+  if (!ratios) return defaultFibLevels();
+  return ratios.map((ratio) => ({
+    ratio, color: fibLevelColor(ratio), width: 1, style: 'solid', visible: true, labelMode: 'text',
+  }));
+}
+// Label anchor: Altrady places fib labels outside the drawing edge.
+export function fibLabelPlacement(labelPos, x1, x2) {
+  if (labelPos === 'right') return { x: x2 + 6, align: 'left' };
+  if (labelPos === 'center') return { x: (x1 + x2) / 2, align: 'center' };
+  return { x: x1 - 6, align: 'right' };
 }
 
 const HEX6_RE = /^#[0-9a-f]{6}$/i;
@@ -526,7 +544,7 @@ export function normalizeFibLevels(raw) {
   for (const item of raw.slice(0, 32)) {
     if (typeof item === 'number' || typeof item === 'string') {
       const ratio = Number(item);
-      if (Number.isFinite(ratio)) out.push({ ratio, color: fibLevelColor(ratio), width: 1, style: 'solid', visible: true });
+      if (Number.isFinite(ratio)) out.push({ ratio, color: fibLevelColor(ratio), width: 1, style: 'solid', visible: true, labelMode: 'text' });
     } else if (item && typeof item === 'object') {
       const ratio = Number(item.ratio);
       if (!Number.isFinite(ratio)) continue;
@@ -536,6 +554,7 @@ export function normalizeFibLevels(raw) {
         width: Math.max(1, Math.min(4, Math.round(Number(item.width) || 1))),
         style: LINE_STYLES.includes(item.style) ? item.style : 'solid',
         visible: item.visible !== false,
+        labelMode: FIB_LABEL_MODES.includes(item.labelMode) ? item.labelMode : 'text',
       });
     }
   }
@@ -558,10 +577,22 @@ export function toolDefaults(type, base = {}) {
     out.textColor = TEXT_DEFAULT_COLOR;
     out.fontSize = TEXT_DEFAULT_SIZE;
   }
-  if (type === 'fib') out.fibLevels = defaultFibLevels({ extensions: true });
+  if (type === 'fib') {
+    out.fibLevels = defaultFibLevels({ extensions: true });
+    out.trendLineColor = '#787b86'; out.trendLineWidth = 2; out.trendLineStyle = 'dashed';
+    out.levelsLineWidth = 1; out.levelsLineStyle = 'solid';
+  }
+  const FAMILY_COLORS = {
+    elliottTriangleWave: '#ff9800', elliottDoubleCombo: '#6AA84F', elliottTripleCombo: '#6AA84F',
+    trianglePattern: '#9c27b0', threeDrives: '#9c27b0', headAndShoulders: '#089981',
+    timeCycles: '#089981', sineLine: '#089981', fibonacciSpiral: '#00bcd4',
+  };
+  if (FAMILY_COLORS[type] && !base.color) out.color = FAMILY_COLORS[type];
+  if (type === 'fib' || type.startsWith('fib') || type === 'pitchfan') out.fontSize = 11;
+  if (type === 'longPosition' || type === 'shortPosition') out.accountSize = 10000;
   if (type === 'anchoredVwap') {
     out.vwapSource = 'hlc3';
-    out.vwapBands = [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 }));
+    out.vwapBands = [1, 2, 3].map((mult) => ({ mult, visible: true }));
     out.vwapOffset = 0;
   }
   if (type === 'fixedRangeVolumeProfile') {
@@ -601,9 +632,9 @@ export const isTextType = (t) => TEXT_TYPES.has(t);
 // controls + settings/clone/lock/delete/templates; VWAP/VP: minimal.
 export function toolCapabilities(type) {
   const all = {
-    templates: true, bringFront: true, line: true, fill: true, text: true,
+    templates: true, bringFront: false, line: true, fill: true, text: true,
     font: true, bold: true, width: true, style: true, addText: true,
-    alert: true, settings: true, clone: true, lock: true, remove: true,
+    alert: true, settings: true, clone: false, lock: true, remove: true,
   };
   if (TEXT_TYPES.has(type)) {
     return { ...all, bringFront: false, line: false, fill: false, width: false, style: false, addText: false, alert: false };
@@ -615,10 +646,54 @@ export function toolCapabilities(type) {
     return { ...all, bringFront: false, line: false, fill: false, text: false, font: false, bold: false, style: false, addText: false, alert: false };
   }
   if (FIB_TYPES.has(type)) {
-    return { ...all, fill: false, text: false, font: false, bold: false, addText: false, alert: false };
+    return { ...all, fill: false, bold: false, addText: false, alert: false };
+  }
+  if (['pitchfork', 'schiffPitchfork', 'modifiedSchiffPitchfork', 'insidePitchfork'].includes(type)) {
+    return { ...all, line: false, fill: false, text: false, font: false, bold: false, addText: false };
+  }
+  if (type === 'pitchfan') {
+    return { ...all, line: false, fill: false, text: false, font: false, bold: false, addText: false, style: false };
+  }
+  if (['priceChannelLine', 'parallelStraightLine', 'regressionTrend'].includes(type)) {
+    return { ...all, fill: false, text: false, font: false, bold: false, addText: false };
   }
   if (CHANNEL_TYPES.has(type)) {
     return { ...all, text: false, font: false, bold: false, addText: false };
+  }
+  const FORECAST = new Set(['longPosition', 'shortPosition', 'forecast', 'barsPattern',
+    'ghostFeed', 'projection', 'priceRange', 'dateRange', 'dateAndPriceRange']);
+  if (FORECAST.has(type)) {
+    return { ...all, fill: false, text: false, font: false, bold: false, addText: false, alert: false };
+  }
+  const SHAPES = new Set(['rect', 'rotatedRectangle', 'circle', 'ellipse', 'triangle', 'parallelogram']);
+  if (SHAPES.has(type)) return { ...all, text: false, font: false, bold: false, addText: false };
+  const ANNOT = new Set(['note', 'anchoredNote', 'callout', 'comment', 'signpost', 'flagMark', 'balloon']);
+  if (ANNOT.has(type)) return { ...all, width: false, style: false, bold: false, addText: false };
+  if (type === 'emoji') {
+    return { ...all, line: false, fill: false, text: false, bold: false, width: false, style: false, addText: false, alert: false };
+  }
+  if (type === 'image' || type === 'priceLabel' || type === 'priceNote') {
+    return { ...all, fill: false, text: false, font: false, bold: false, width: false, style: false, addText: false };
+  }
+  if (type === 'table') return { ...all, fill: false, width: false, style: false, bold: false, addText: false };
+  const LINE_ONLY = new Set(['trend', 'ray', 'infoLine', 'extendedLine', 'trendAngle', 'hline',
+    'horizontalRayLine', 'vline', 'crossLine', 'horizontalSegment', 'verticalRayLine',
+    'verticalSegment', 'priceLine', 'brush', 'highlighter', 'path', 'polyline', 'arc',
+    'curve', 'doubleCurve', 'arrow', 'arrowMarker', 'arrowMarkUp', 'arrowMarkDown',
+    'arrowMarkLeft', 'arrowMarkRight', 'measure']);
+  if (LINE_ONLY.has(type)) {
+    const textOk = ['trend', 'trendAngle', 'horizontalSegment'].includes(type);
+    return { ...all, fill: false, bold: false, addText: false,
+      text: textOk, font: textOk,
+      style: !['brush', 'highlighter'].includes(type) };
+  }
+  const NO_FILL = new Set(['gannFan', 'xabcd', 'cypherPattern', 'headAndShoulders', 'abcd',
+    'trianglePattern', 'threeDrives', 'fiveWaves', 'threeWaves', 'elliottTriangleWave',
+    'elliottDoubleCombo', 'elliottTripleCombo', 'eightWaves', 'anyWaves',
+    'cyclicLines', 'timeCycles', 'sineLine']);
+  if (NO_FILL.has(type) || type.startsWith('gann') || type === 'tvGannBox') {
+    return { ...all, fill: type === 'tvGannBox' || type === 'gannSquare' || type === 'gannSquareFixed',
+      bold: false, alert: false };
   }
   return all;
 }
@@ -636,12 +711,14 @@ export const DRAWING_FIELDS = [
   'textAlign', 'wordWrap', 'showTextBg', 'textBgColor', 'showTextBorder', 'textBorderColor',
   'vwapSource', 'vwapBands', 'vwapOffset',
   'vpRows', 'vpLayout', 'vpValueArea', 'vpExtendPoc', 'vpExtendVa', 'showPoc', 'showVa',
+  'trendLineColor', 'trendLineWidth', 'trendLineStyle', 'levelsLineWidth', 'levelsLineStyle',
+  'fibExtendLeft', 'fibExtendRight', 'visRanges',
 ];
-export const TEMPLATE_FIELDS = DRAWING_FIELDS.filter((f) => !['name', 'groupId', 'hidden', 'locked', 'alert', 'text'].includes(f));
+export const TEMPLATE_FIELDS = DRAWING_FIELDS.filter((f) => !['name', 'groupId', 'hidden', 'locked', 'alert', 'text', 'visRanges'].includes(f));
 
 const BOOL_FIELDS = ['hidden', 'locked', 'bold', 'italic', 'extendLeft', 'extendRight', 'alert',
   'fibExtend', 'fibReverse', 'middlePoint', 'middleLine', 'priceLabels', 'showStats',
-  'wordWrap', 'showTextBg', 'showTextBorder', 'vpExtendPoc', 'vpExtendVa'];
+  'wordWrap', 'showTextBg', 'showTextBorder', 'vpExtendPoc', 'vpExtendVa', 'fibExtendLeft', 'fibExtendRight'];
 // Booleans that default true: stored only when false.
 const BOOL_DEFAULT_TRUE = ['showLabels', 'showPrices', 'showLevels', 'showBandBg', 'showTrendLine', 'showPoc', 'showVa'];
 const NUM_FIELDS = {
@@ -658,6 +735,12 @@ export function sanitizeDrawingFields(raw, { partial = false } = {}) {
   if (has('groupId')) out.groupId = raw.groupId ? String(raw.groupId).slice(0, 48) : null;
   if (has('text')) out.text = String(raw.text ?? '').slice(0, 1000);
   if (LINE_STYLES.includes(raw.lineStyle)) out.lineStyle = raw.lineStyle;
+  if (LINE_STYLES.includes(raw.trendLineStyle)) out.trendLineStyle = raw.trendLineStyle;
+  if (LINE_STYLES.includes(raw.levelsLineStyle)) out.levelsLineStyle = raw.levelsLineStyle;
+  if (isHexColor(raw.trendLineColor)) out.trendLineColor = raw.trendLineColor;
+  for (const k of ['trendLineWidth', 'levelsLineWidth']) {
+    if (has(k) && Number.isFinite(Number(raw[k]))) out[k] = Math.max(1, Math.min(4, Math.round(Number(raw[k]))));
+  }
   for (const k of ['textColor', 'fillColor', 'textBgColor', 'textBorderColor']) {
     if (isHexColor(raw[k])) out[k] = raw[k];
   }
@@ -682,6 +765,13 @@ export function sanitizeDrawingFields(raw, { partial = false } = {}) {
       mult: Math.max(0.1, Math.min(10, Number(b?.mult) || (i + 1))),
       visible: b?.visible !== false,
     }));
+  }
+  if (raw.visRanges && typeof raw.visRanges === 'object') {
+    const vr = {};
+    for (const k of ['minutes', 'hours', 'days', 'weeks']) {
+      if (typeof raw.visRanges[k] === 'boolean') vr[k] = raw.visRanges[k];
+    }
+    if (Object.keys(vr).length) out.visRanges = vr;
   }
   const fibLevels = normalizeFibLevels(raw.fibLevels);
   if (fibLevels) out.fibLevels = fibLevels;
@@ -779,4 +869,59 @@ export function hsvToHex(h, s, v) {
   const rgb = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]][seg];
   const to = (n) => Math.round((n + m) * 255).toString(16).padStart(2, '0');
   return `#${to(rgb[0])}${to(rgb[1])}${to(rgb[2])}`;
+}
+
+
+// ── Cross-timeframe persistence ─────────────────────────────────────────────
+// Drawings are keyed by symbol only (TradingView/Altrady behaviour): the
+// canonical store is { SYMBOL: { _all: [...drawings] } }. Legacy stores keyed
+// drawings per timeframe { SYMBOL: { '1h': [...], '4h': [...] } }; merging
+// unions every timeframe list, de-duplicated by drawing id, with the
+// canonical _all copy winning over a legacy copy of the same drawing.
+export const DRAWINGS_ALL_KEY = '_all';
+export function mergeSymbolDrawings(symMap) {
+  if (!symMap || typeof symMap !== 'object') return [];
+  if (Array.isArray(symMap)) return symMap.slice();
+  const byId = new Map();
+  const order = [];
+  const eat = (list, canonical) => {
+    if (!Array.isArray(list)) return;
+    for (const d of list) {
+      if (!d || typeof d !== 'object') continue;
+      const id = String(d.id || '');
+      if (!id) { order.push(d); continue; }
+      if (!byId.has(id)) { byId.set(id, d); order.push(id); }
+      else if (canonical) byId.set(id, d);
+    }
+  };
+  for (const [tf, list] of Object.entries(symMap)) {
+    if (tf !== DRAWINGS_ALL_KEY) eat(list, false);
+  }
+  eat(symMap[DRAWINGS_ALL_KEY], true);
+  return order.map((k) => (typeof k === 'string' ? byId.get(k) : k)).filter(Boolean);
+}
+export function canonicalDrawingStore(store) {
+  const out = {};
+  if (!store || typeof store !== 'object' || Array.isArray(store)) return out;
+  for (const [sym, symMap] of Object.entries(store)) {
+    const list = mergeSymbolDrawings(symMap);
+    if (list.length) out[sym] = { [DRAWINGS_ALL_KEY]: list };
+  }
+  return out;
+}
+export function storeNeedsMigration(store) {
+  if (!store || typeof store !== 'object') return false;
+  return Object.values(store).some((symMap) => symMap && typeof symMap === 'object'
+    && !Array.isArray(symMap)
+    && Object.keys(symMap).some((k) => k !== DRAWINGS_ALL_KEY));
+}
+// Per-drawing timeframe visibility (TV Visibility tab ranges). Default: all.
+export function visibleOnTimeframe(d, timeframeMinutes) {
+  const vr = d?.visRanges;
+  if (!vr || typeof vr !== 'object') return true;
+  const mins = Number(timeframeMinutes) || 0;
+  if (mins < 60) return vr.minutes !== false;
+  if (mins < 1440) return vr.hours !== false;
+  if (mins < 10080) return vr.days !== false;
+  return vr.weeks !== false;
 }

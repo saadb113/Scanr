@@ -483,7 +483,7 @@ test('defaults: #1677FF stroke, violet rectangle, light-gray 14px text', () => {
   assert.match(String(rectEl.attrs.fill), /156, 39, 176|#9c27b0/);
 });
 
-test('fib colours, 7 default levels, extensions opt-in, legacy migration', () => {
+test('fib colours, Altrady default levels incl extensions, legacy migration', () => {
   assert.equal(G.fibLevelColor(0), '#787b86');
   assert.equal(G.fibLevelColor(0.236), '#F23645');
   assert.equal(G.fibLevelColor(0.382), '#ff9800');
@@ -492,11 +492,18 @@ test('fib colours, 7 default levels, extensions opt-in, legacy migration', () =>
   assert.equal(G.fibLevelColor(0.786), '#00bcd4'); // cyan
   assert.equal(G.fibLevelColor(1), '#1677FF'); // blue
   const def = G.defaultFibLevels();
-  assert.equal(def.length, 7);
-  assert.ok(def.every((l) => l.visible));
-  const withExt = G.defaultFibLevels({ extensions: true });
-  assert.ok(withExt.length > 7);
-  assert.ok(withExt.filter((l) => l.ratio > 1).every((l) => !l.visible));
+  assert.deepEqual(def.filter((l) => l.visible).map((l) => l.ratio),
+    [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236]);
+  // Intermediate extensions exist in settings but start unchecked.
+  for (const r of [1.272, 1.414, 2, 2.272, 3, 4.618]) {
+    assert.equal(def.find((l) => l.ratio === r).visible, false, `level ${r}`);
+  }
+  assert.equal(G.fibLevelColor(1.618), '#2962FF');
+  assert.equal(G.fibLevelColor(2.618), '#F23645');
+  assert.equal(G.fibLevelColor(3.618), '#9c27b0');
+  assert.equal(G.fibLevelColor(4.236), '#e91e63');
+  assert.deepEqual(G.fibLabelPlacement('left', 200, 600), { x: 194, align: 'right' });
+  assert.deepEqual(G.fibLabelPlacement('right', 200, 600), { x: 606, align: 'left' });
   // Legacy number array migrates to per-level objects.
   const legacy = G.normalizeFibLevels([0, 0.5, 1.618]);
   assert.deepEqual(legacy.map((l) => l.ratio), [0, 0.5, 1.618]);
@@ -511,7 +518,8 @@ test('fib renderer: hidden levels, reverse, extend, labels left, band toggle', (
   const pts = [{ time: 600, price: 100 }, { time: 6600, price: 200 }];
   const base = renderTool('fib', pts);
   assert.ok(base.texts.some((t) => t.startsWith('0.618 (161.80)')));
-  assert.ok(!base.texts.some((t) => t.startsWith('1.618'))); // no extensions by default
+  assert.ok(base.texts.some((t) => t.startsWith('1.618 (261.80)'))); // extensions on by default
+  assert.ok(base.texts.some((t) => t.startsWith('4.236')));
   const ctx = renderCtx(); const g = fakeEl('g');
   T.renderDrawing(g, {
     id: 'f', type: 'fib', points: pts, color: '#1677FF', width: 1,
@@ -594,20 +602,25 @@ test('floating toolbar capability map', () => {
   assert.equal(ch.text, false); assert.equal(ch.font, false); assert.equal(ch.addText, false);
   const fib = G.toolCapabilities('fib');
   assert.equal(fib.alert, false); assert.equal(fib.fill, false);
-  assert.equal(fib.text, false); assert.equal(fib.font, false);
+  assert.equal(fib.text, true); assert.equal(fib.font, true); // Altrady fib toolbar has A + 14
+  assert.ok(fib.settings && fib.lock && fib.remove && fib.templates);
+  assert.equal(fib.clone, false); assert.equal(fib.bringFront, false);
   const text = G.toolCapabilities('text');
   assert.equal(text.text, true); assert.equal(text.font, true);
   assert.equal(text.line, false); assert.equal(text.fill, false);
   assert.equal(text.width, false); assert.equal(text.style, false); assert.equal(text.alert, false);
-  assert.ok(text.settings && text.clone && text.lock && text.remove && text.templates);
+  assert.ok(text.settings && text.lock && text.remove && text.templates);
   const vwap = G.toolCapabilities('anchoredVwap');
   assert.equal(vwap.fill, false); assert.equal(vwap.text, false); assert.equal(vwap.alert, false);
   assert.equal(vwap.line, true); assert.equal(vwap.width, true);
   const vp = G.toolCapabilities('fixedRangeVolumeProfile');
   assert.equal(vp.line, false); assert.equal(vp.fill, false); assert.equal(vp.text, false);
-  assert.equal(vp.width, true); assert.ok(vp.settings && vp.clone && vp.lock && vp.remove);
+  assert.equal(vp.width, true); assert.ok(vp.settings && vp.lock && vp.remove);
   assert.deepEqual(G.TEXT_SIZES, [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48]);
   assert.deepEqual(G.LINE_WIDTHS, [1, 2, 3, 4]);
+  for (const id of Object.keys(T.TOOL_SPECS)) {
+    assert.equal(G.toolCapabilities(id).settings, true, `settings gear missing: ${id}`);
+  }
 });
 
 test('schema: all settings fields survive sanitize (no stripping on reload)', () => {
@@ -623,6 +636,8 @@ test('schema: all settings fields survive sanitize (no stripping on reload)', ()
     vwapSource: 'ohlc4', vwapBands: [{ mult: 1.5, visible: true }], vwapOffset: 3,
     vpRows: 48, vpLayout: 'left', vpValueArea: 80, vpExtendPoc: true, vpExtendVa: true,
     showPoc: false, showVa: false, alert: true, hidden: true, locked: true,
+    trendLineColor: '#787b86', trendLineWidth: 2, trendLineStyle: 'dashed',
+    levelsLineWidth: 2, levelsLineStyle: 'solid', fibExtendLeft: true, fibExtendRight: true,
   };
   const clean = G.sanitizeDrawingFields(raw);
   for (const k of Object.keys(raw)) assert.ok(k in clean, `field stripped: ${k}`);
@@ -683,4 +698,85 @@ test('text renderer: wrap, background, border, alignment, opacity', () => {
   assert.equal(Number(textEls[0].attrs['font-size']), 14);
   assert.equal(textEls[0].attrs['text-anchor'], 'middle');
   assert.ok(g.children.some((c) => c.tag === 'rect' && c.attrs.stroke === '#d1d4dc'));
+});
+
+test('cross-timeframe store merge + visibility ranges', () => {
+  const merged = G.mergeSymbolDrawings({
+    '15m': [{ id: 'a' }, { id: 'b' }],
+    '4h': [{ id: 'b', color: '#f00' }, { id: 'c' }],
+  });
+  assert.deepEqual(merged.map((x) => x.id), ['a', 'b', 'c']);
+  const canonical = G.canonicalDrawingStore({ BTCUSDT: { '1h': [{ id: 'a' }] }, ETHUSDT: {} });
+  assert.deepEqual(Object.keys(canonical), ['BTCUSDT']);
+  assert.deepEqual(Object.keys(canonical.BTCUSDT), ['_all']);
+  assert.equal(G.storeNeedsMigration({ BTCUSDT: { '1h': [] } }), true);
+  assert.equal(G.storeNeedsMigration(canonical), false);
+  // Visibility ranges: default all; restricted drawing hides per range.
+  assert.equal(G.visibleOnTimeframe({}, 15), true);
+  assert.equal(G.visibleOnTimeframe({ visRanges: { minutes: false } }, 15), false);
+  assert.equal(G.visibleOnTimeframe({ visRanges: { minutes: false } }, 240), true);
+  assert.equal(G.visibleOnTimeframe({ visRanges: { hours: false } }, 240), false);
+  assert.equal(G.visibleOnTimeframe({ visRanges: { days: false } }, 1440), false);
+  assert.equal(G.visibleOnTimeframe({ visRanges: { weeks: false } }, 10080), false);
+  assert.equal(G.visibleOnTimeframe({ visRanges: { weeks: false } }, 1440), true);
+  // visRanges survives sanitize, junk is dropped.
+  assert.deepEqual(G.sanitizeDrawingFields({ visRanges: { minutes: false, bogus: true } }).visRanges,
+    { minutes: false });
+});
+
+test('every tool exposes settings gear; dead caps trimmed', () => {
+  for (const id of Object.keys(T.TOOL_SPECS)) {
+    assert.equal(G.toolCapabilities(id).settings, true, `${id} settings`);
+    assert.equal(G.toolCapabilities(id).lock, true, `${id} lock`);
+    assert.equal(G.toolCapabilities(id).remove, true, `${id} remove`);
+  }
+  assert.equal(G.toolCapabilities('trend').fill, false);
+  assert.equal(G.toolCapabilities('fiveWaves').fill, false);
+  assert.equal(G.toolCapabilities('fiveWaves').alert, false);
+  assert.equal(G.toolCapabilities('tvGannBox').fill, true);
+  assert.equal(G.toolCapabilities('rect').fill, true);
+});
+
+test('fib extension/channel editable default levels', () => {
+  const ext = G.defaultLevelsFor('fibonacciExtension');
+  assert.ok(ext.some((l) => l.ratio === 1.618 && l.visible));
+  assert.ok(ext.every((l) => l.color && l.labelMode === 'text'));
+  const chan = G.defaultLevelsFor('fibonacciLine');
+  assert.ok(chan.some((l) => l.ratio === 3.618));
+});
+
+test('channel extend-left/right stretches edges to pane', () => {
+  const pts = [{ time: 600, price: 100 }, { time: 6600, price: 120 }, { time: 3600, price: 90 }];
+  const ctx = renderCtx(); const g = fakeEl('g');
+  T.renderDrawing(g, {
+    id: 'ch', type: 'parallelChannel', points: pts, color: '#1677FF', width: 1,
+    extendLeft: true, extendRight: true,
+  }, ctx);
+  const xs = [];
+  const walk = (el) => {
+    for (const k of ['x1', 'x2']) if (el.attrs?.[k] != null) xs.push(Number(el.attrs[k]));
+    el.children.forEach(walk);
+  };
+  walk(g);
+  assert.ok(Math.min(...xs) <= 1, `extends to left edge: ${Math.min(...xs)}`);
+  assert.ok(Math.max(...xs) >= ctx.pw - 1, `extends to right edge: ${Math.max(...xs)}`);
+});
+
+test('caps match renderer: forecast/shapes/pitchfork dead controls removed', () => {
+  for (const id of ['longPosition', 'forecast', 'barsPattern', 'priceRange']) {
+    const c = G.toolCapabilities(id);
+    assert.equal(c.fill, false, id); assert.equal(c.text, false, id);
+    assert.equal(c.font, false, id); assert.equal(c.settings, true, id);
+  }
+  assert.equal(G.toolCapabilities('rect').text, false);
+  assert.equal(G.toolCapabilities('rect').fill, true);
+  assert.equal(G.toolCapabilities('pitchfork').line, false);
+  assert.equal(G.toolCapabilities('pitchfan').style, false);
+  assert.equal(G.toolCapabilities('priceChannelLine').fill, false);
+  assert.equal(G.toolCapabilities('ray').text, false);
+  assert.equal(G.toolCapabilities('trend').text, true);
+  assert.equal(G.toolCapabilities('emoji').font, true);
+  assert.equal(G.toolCapabilities('emoji').line, false);
+  assert.equal(G.toolDefaults('longPosition').accountSize, 10000);
+  assert.ok(G.toolDefaults('anchoredVwap').vwapBands.every((b) => b.visible));
 });
