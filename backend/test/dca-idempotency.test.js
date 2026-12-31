@@ -7,6 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DcaBot, DcaDeal, BotLog } = require('../models');
 const dcaBot = require('../dcaBot');
+const { dcaClientId } = require('../utils/clientOrderId');
 
 function clone(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
 
@@ -113,7 +114,7 @@ test('DCA-06/BOT-02: a base order that fills while the response times out is rec
         assert.equal(res1.ok, false, 'first poll cannot confirm yet');
         const opening = fake.state.deal;
         assert.equal(opening.status, 'opening');
-        assert.equal(opening.baseClientId, `dca-${opening._id}-base`);
+        assert.equal(opening.baseClientId, dcaClientId(opening._id, 'base'));
         assert.equal(broker.calls.filter((c) => c.m === 'placeMarket').length, 1);
 
         // Next poll reconciles by client ID → adopts the fill, activates the deal and arms protection.
@@ -130,9 +131,9 @@ test('DCA-06/BOT-02: a base order that fills while the response times out is rec
         const sl = broker.orders.find((o) => o.type === 'STOP_MARKET');
         const safety = broker.orders.find((o) => o.type === 'LIMIT' && !o.reduceOnly);
         assert.ok(tp && sl && safety, 'TP, SL and safety must be placed after activation');
-        assert.equal(tp.clientOrderId, `dca-${fake.state.deal._id}-tp-1`);
-        assert.equal(sl.clientOrderId, `dca-${fake.state.deal._id}-sl-1`);
-        assert.equal(safety.clientOrderId, `dca-${fake.state.deal._id}-s1-1`);
+        assert.equal(tp.clientOrderId, dcaClientId(fake.state.deal._id, 'tp', 1));
+        assert.equal(sl.clientOrderId, dcaClientId(fake.state.deal._id, 'sl', 1));
+        assert.equal(safety.clientOrderId, dcaClientId(fake.state.deal._id, 's1', 1));
         assert.notEqual(fake.state.deal.status, 'opening');
     } finally { fake.restore(); }
 });
@@ -158,7 +159,7 @@ test('DCA-06: a safety order timeout-then-fill is adopted on the next poll, neve
         assert.equal(fake.state.deal.pendingSafety.orderId, '', 'no order ID confirmed yet');
         assert.ok(/could not be placed/.test(String(fake.state.bot.lastError || '')), 'error is surfaced');
         const safetyCid = fake.state.deal.pendingSafety.clientId;
-        assert.equal(safetyCid, 'dca-d1-s1-1');
+        assert.equal(safetyCid, dcaClientId('d1', 's1', 1));
         const safetyOrders = broker.orders.filter((o) => o.type === 'LIMIT' && !o.reduceOnly);
         assert.equal(safetyOrders.length, 1, 'exchange has exactly one safety order');
 
@@ -178,7 +179,7 @@ test('DCA-06: a TP placement timeout reuses the same client ID on self-heal and 
         baseOrderId: 'base1', baseOrderPrice: 100, baseOrderQty: 1, safetyOrders: [], safetyOrdersFilled: 1, pendingSafety: null, safetySkippedLevel: 0,
         averageEntryPrice: 100, totalQty: 1, closedQty: 0, realizedGross: 0, partialExits: [], fees: 0,
         takeProfitPrice: 103, stopLossPrice: 98, tpOrderId: '', tpOrderPrice: 0, slOrderId: 'sl0', slOrderPrice: 98,
-        tpClientId: '', slClientId: 'dca-d1-sl-1', tpRecordedQty: 0, tpRecordedCommission: 0, slRecordedQty: 0, slRecordedCommission: 0, openedAt: new Date(1000),
+        tpClientId: '', slClientId: dcaClientId('d1', 'sl', 1), tpRecordedQty: 0, tpRecordedCommission: 0, slRecordedQty: 0, slRecordedCommission: 0, openedAt: new Date(1000),
     };
     broker.orders.push({ orderId: 'sl0', type: 'STOP_MARKET', status: 'NEW', executedQty: 0, stopPrice: 98, origQty: 1, updateTime: 1 });
     broker.timeoutNext.limit = true; broker.lagLookups = 1;
@@ -186,18 +187,18 @@ test('DCA-06: a TP placement timeout reuses the same client ID on self-heal and 
     try {
         await dcaBot.__test.pollBotUnlocked(fake.state.bot, 10000);
         assert.equal(fake.state.deal.tpOrderId, '');
-        assert.equal(fake.state.deal.tpClientId, 'dca-d1-tp-1', 'intent client ID persisted');
+        assert.equal(fake.state.deal.tpClientId, dcaClientId('d1', 'tp', 1), 'intent client ID persisted');
         assert.equal(broker.orders.filter((o) => o.type === 'LIMIT' && o.reduceOnly).length, 1, 'exchange holds one TP');
         assert.ok(/Take-profit could not be placed/.test(String(fake.state.bot.lastError || '')));
 
-        // Self-heal on the next poll reuses dca-d1-tp-1; the broker returns the existing TP.
+        // Self-heal on the next poll reuses the same deterministic TP client ID; the broker returns the existing TP.
         await dcaBot.__test.pollBotUnlocked(fake.state.bot, 15000);
         const tpOrders = broker.orders.filter((o) => o.type === 'LIMIT' && o.reduceOnly);
         assert.equal(tpOrders.length, 1, 'never a second TP');
         assert.equal(fake.state.deal.tpOrderId, tpOrders[0].orderId, 'existing TP adopted');
-        assert.equal(fake.state.deal.tpClientId, 'dca-d1-tp-1');
+        assert.equal(fake.state.deal.tpClientId, dcaClientId('d1', 'tp', 1));
         const tpCalls = broker.calls.filter((c) => c.m === 'placeLimit' && c.reduceOnly);
         assert.equal(tpCalls.length, 2);
-        assert.deepEqual(tpCalls.map((c) => c.cid), ['dca-d1-tp-1', 'dca-d1-tp-1'], 'same deterministic ID on retry');
+        assert.deepEqual(tpCalls.map((c) => c.cid), [dcaClientId('d1', 'tp', 1), dcaClientId('d1', 'tp', 1)], 'same deterministic ID on retry');
     } finally { fake.restore(); }
 });

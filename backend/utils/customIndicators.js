@@ -805,9 +805,12 @@ function smaSeries(values, period) {
   return out;
 }
 
-// Pine Script ta.ema semantics: the first non-na source value seeds the
-// average (alpha = 2 / (length + 1)). na values are skipped, the average
-// carries on across them and the na bar itself stays null.
+// EMA recursion seeded from the first valid value (alpha = 2/(length+1)),
+// matching chart/backend EMA values — but VERIFY (indicator C7): output is
+// masked null until `period` valid inputs have been seen, exactly like the
+// chart EMA warmup, so a custom EMA cannot signal on seed artefacts the
+// chart does not show. na inputs are skipped (average carries across them,
+// the na bar itself stays null).
 function emaSeries(values, period) {
   const out = new Array(values.length).fill(null);
   const p = Math.max(1, Math.round(Number(period) || 14));
@@ -817,11 +820,41 @@ function emaSeries(values, period) {
   }
   const k = 2 / (p + 1);
   let prev = null;
+  let seen = 0;
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
     if (!isVal(v)) { out[i] = null; continue; }
+    seen += 1;
     prev = prev == null ? v : v * k + prev * (1 - k);
-    out[i] = prev;
+    out[i] = seen >= p ? prev : null;
+  }
+  return out;
+}
+
+// SMA-seeded EMA, identical to backend calcEMASeededSeries / chart MACD:
+// seed = SMA of the first `period` valid values, null until the seed
+// completes; na inputs after seeding stay null and carry the average.
+function emaSeededSeries(values, period) {
+  const out = new Array(values.length).fill(null);
+  const p = Math.max(1, Math.round(Number(period) || 14));
+  const k = 2 / (p + 1);
+  let ema = null;
+  let seedSum = 0;
+  let seedCount = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!isVal(v)) { out[i] = null; continue; }
+    if (ema == null) {
+      seedSum += v;
+      seedCount += 1;
+      if (seedCount === p) {
+        ema = seedSum / p;
+        out[i] = ema;
+      }
+    } else {
+      ema = v * k + ema * (1 - k);
+      out[i] = ema;
+    }
   }
   return out;
 }
@@ -1114,11 +1147,14 @@ function builtInSeries(indicator, candles, params) {
       const fast = Math.max(1, Math.round(Number(params.fast) || 12));
       const slow = Math.max(2, Math.round(Number(params.slow) || 26));
       const signalP = Math.max(1, Math.round(Number(params.signal) || 9));
-      const ef = emaSeries(closes, fast);
-      const es = emaSeries(closes, slow);
+      // VERIFY (indicator C7): SMA-seeded EMAs exactly like backend
+      // calcMACD / chart MACD — null until slow+signal seeds complete
+      // (bar slow+signal-2), no bar-0 histogram artefacts.
+      const ef = emaSeededSeries(closes, fast);
+      const es = emaSeededSeries(closes, slow);
       const macd = closes.map((_, i) => (ef[i] != null && es[i] != null ? ef[i] - es[i] : null));
       // histogram = macd - signal (most useful as a single input series)
-      const sig = emaSeries(macd, signalP);
+      const sig = emaSeededSeries(macd, signalP);
       if (params.macdOutput === 'line') return macd;
       if (params.macdOutput === 'signal') return sig;
       return macd.map((v, i) => (v != null && sig[i] != null ? v - sig[i] : null));
@@ -1926,8 +1962,36 @@ function attachCustomIndicators(ind, defs, options = {}) {
 
 // ── Pine Script export ─────────────────────────────────────────────────
 
-function pineSeriesVar(id, index) {
-  return `s${index + 1}_${String(id || 'x').replace(/[^a-zA-Z0-9_]/g, '')}`;
+function pineSeriesVar(id, index, prefix = '') {
+  return `${prefix}s${index + 1}_${String(id || 'x').replace(/[^a-zA-Z0-9_]/g, '')}`;
+}
+
+// VERIFY (indicator C9): JS null semantics are full-window — any null inside
+// the window makes the output null. Pine ta.*/math.* window functions use
+// partial windows and ignore na, so windowed expressions are guarded by an
+// explicit validity count over the same window.
+function pineValidWindow(x, period) {
+  return `(math.sum(na(${x}) ? 0 : 1, ${period}) == ${period})`;
+}
+function pineGuardWindow(expr, x, period) {
+  return `(${pineValidWindow(x, period)} ? ${expr} : na)`;
+}
+// SMA-seeded EMA in Pine (stateful), matching emaSeededSeries/calcMACD.
+function pineSeededEmaLines(body, tmpName, src, period, outVar) {
+  const base = tmpName('seedema');
+  const k = String(2 / (period + 1));
+  body.push(`var float ${base}_sum = 0.0`);
+  body.push(`var int ${base}_cnt = 0`);
+  body.push(`var float ${base}_ema = na`);
+  body.push(`if na(${base}_ema)`);
+  body.push(`    if not na(${src})`);
+  body.push(`        ${base}_sum += ${src}`);
+  body.push(`        ${base}_cnt += 1`);
+  body.push(`        if ${base}_cnt == ${period}`);
+  body.push(`            ${base}_ema := ${base}_sum / ${period}`);
+  body.push(`else if not na(${src})`);
+  body.push(`    ${base}_ema := ${src} * ${k} + ${base}_ema * (1 - ${k})`);
+  body.push(`${outVar} = na(${src}) ? na : ${base}_ema`);
 }
 
 function pineStr(value) {
@@ -1948,24 +2012,30 @@ function pineColor(value, fallback = '#8b7cff') {
 // "line"/"band" series holds non-price values (RSI 0–100, ATR, OBV…). Without
 // it the Output block's style decides: line/band = overlay, oscillator/histogram
 // = own pane, logic signals always in their own pane.
-function generatePine(def, opts = {}) {
+function generatePineInternal(def, opts = {}) {
+  const prefix = String(opts.varPrefix || '').replace(/[^a-zA-Z0-9_]/g, '');
   const name = String(def?.name || 'Custom Indicator').replace(/[\r\n]+/g, ' ').replace(/"/g, "'");
   const steps = Array.isArray(def?.steps) ? def.steps : [];
   const validation = validateSteps(steps);
-  if (!validation.ok) return `// Invalid indicator definition:\n// ${validation.errors.join('\n// ')}`;
+  if (!validation.ok) {
+    return {
+      text: `// Invalid indicator definition:\n// ${validation.errors.join('\n// ')}`,
+      unsupported: true, reason: 'invalid indicator definition', body: [], outputExpr: 'na',
+    };
+  }
 
   // Shift-ahead reads future bars. Pine Script cannot reference future bars on
   // the same timeframe, so this research-only block cannot be exported.
   const lookAhead = steps.find((s) => s.type === 'SHIFT_AHEAD' && reachableStepIds(steps).has(s.id));
   if (lookAhead) {
-    return [
+    return { unsupported: true, reason: 'look-ahead block is research-only and not exportable in Pine', body: [], outputExpr: 'na', text: [
       '//@version=6',
       `indicator(${pineStr(name)}, overlay=true)`,
       `// Scanr note: this pipeline uses "Value N bars ahead (Research only)" (Step ${steps.indexOf(lookAhead) + 1}).`,
       '// Pine Script cannot read future bars, so this research-only pipeline is preview-only in Scanr',
       '// and cannot be exported to TradingView. Remove the look-ahead block to export it.',
       'plot(na, "Look-ahead block is research-only and not exportable")',
-    ].join('\n');
+    ].join('\n') };
   }
 
   // Zone-based pipelines (Smart Money Concepts) need stateful scanr-side
@@ -1973,7 +2043,7 @@ function generatePine(def, opts = {}) {
   const hasSmc = steps.some((s) => typeof s?.type === 'string' && s.type.startsWith('SMC_') && reachableStepIds(steps).has(s.id));
   const zoneOut = steps.some((s) => s?.type === 'OUTPUT' && (s.params?.style || 'line') === 'zone');
   if (hasSmc || zoneOut) {
-    return [
+    return { unsupported: true, reason: 'Smart Money Concepts blocks are Scanr-only and cannot be exported to Pine', body: [], outputExpr: 'na', text: [
       '//@version=6',
       `indicator(${pineStr(name)}, overlay=true)`,
       '// Scanr note: this pipeline uses Smart Money Concepts blocks (Fair Value Gap, Order Block,',
@@ -1981,7 +2051,7 @@ function generatePine(def, opts = {}) {
       '// across bars that Scanr computes itself; TradingView export is not available for them yet.',
       '// Remove the SMC blocks and use a non-Zone output to export this pipeline.',
       'plot(na, "Smart Money Concepts blocks are Scanr-only for now")',
-    ].join('\n');
+    ].join('\n') };
   }
 
   const outputStep = steps[steps.length - 1];
@@ -1991,7 +2061,10 @@ function generatePine(def, opts = {}) {
   const refVar = (id) => varOf.get(id) || 'na';
   const body = [];
   let tmpSeq = 0;
-  const tmpName = (prefix) => `${prefix}_${(tmpSeq += 1)}`;
+  const tmpName = (name) => `${prefix}${name}_${(tmpSeq += 1)}`;
+  if (steps.some((st) => st.type === 'BUILTIN' && activeParams(st).indicator === 'Session VWAP' && reachableStepIds(steps).has(st.id))) {
+    body.push('// WARNING: Scanr Session VWAP resets at UTC midnight; ta.vwap resets at the exchange session, so values differ on non-UTC-session symbols.');
+  }
 
   // Each step becomes one numeric Pine series. Logic blocks are stored as
   // 1.0 / 0.0 so they can feed math blocks, comparisons and plots exactly the
@@ -2000,7 +2073,7 @@ function generatePine(def, opts = {}) {
   steps.forEach((step, i) => {
     if (step.type === 'OUTPUT' || !pineReachable.has(step.id)) return;
     const p = activeParams(step);
-    const v = pineSeriesVar(step.id, i);
+    const v = pineSeriesVar(step.id, i, prefix);
     varOf.set(step.id, v);
     const a = refVar(step.inputs?.a);
     const b = refVar(step.inputs?.b);
@@ -2011,7 +2084,7 @@ function generatePine(def, opts = {}) {
     switch (step.type) {
       case 'INPUT': {
         const src = ({
-          open: 'open', high: 'high', low: 'low', close: 'close', volume: 'volume',
+          open: 'open', high: 'high', low: 'low', close: 'close', volume: 'nz(volume)',
           hl2: 'hl2', hlc3: 'hlc3', ohlc4: 'ohlc4',
         })[p.source] || 'close';
         body.push(`${v} = ${src}`);
@@ -2022,7 +2095,7 @@ function generatePine(def, opts = {}) {
         const ind = p.indicator || 'RSI';
         if (ind === 'RSI') expr = `ta.rsi(close, ${period})`;
         else if (ind === 'SMA') expr = `ta.sma(close, ${period})`;
-        else if (ind === 'EMA') expr = `ta.ema(close, ${period})`;
+        else if (ind === 'EMA') expr = `(ta.cum(na(close) ? 0 : 1) >= ${period} ? ta.ema(close, ${period}) : na)`;
         else if (ind === 'ATR') expr = `ta.atr(${period})`;
         else if (ind === 'MACD') {
           const fast = Math.max(1, Math.round(Number(p.fast) || 12));
@@ -2030,14 +2103,18 @@ function generatePine(def, opts = {}) {
           const sig = Math.max(1, Math.round(Number(p.signal) || 9));
           const m = tmpName('macd');
           const sg = tmpName('macdsig');
-          body.push(`${m} = ta.ema(close, ${fast}) - ta.ema(close, ${slow})`);
-          body.push(`${sg} = ta.ema(${m}, ${sig})`);
+          const ef = tmpName('macdef');
+          const es = tmpName('macdes');
+          pineSeededEmaLines(body, tmpName, 'close', fast, ef);
+          pineSeededEmaLines(body, tmpName, 'close', slow, es);
+          body.push(`${m} = (na(${ef}) or na(${es})) ? na : ${ef} - ${es}`);
+          pineSeededEmaLines(body, tmpName, m, sig, sg);
           expr = p.macdOutput === 'line' ? m : p.macdOutput === 'signal' ? sg : `(${m} - ${sg})`;
         } else if (ind === 'BB') {
           const bbMid = tmpName('bbmid');
           const bbSd = tmpName('bbsd');
-          body.push(`${bbMid} = ta.sma(close, ${period})`);
-          body.push(`${bbSd} = ta.stdev(close, ${period})`);
+          body.push(`${bbMid} = ${pineGuardWindow(`ta.sma(close, ${period})`, 'close', period)}`);
+          body.push(`${bbSd} = ${pineGuardWindow(`ta.stdev(close, ${period})`, 'close', period)}`);
           const bbUp = `(${bbMid} + ${pineNumber(p.mult, 2)} * ${bbSd})`;
           const bbLo = `(${bbMid} - ${pineNumber(p.mult, 2)} * ${bbSd})`;
           expr = p.bbOutput === 'lower' ? bbLo
@@ -2049,8 +2126,11 @@ function generatePine(def, opts = {}) {
           const k = Math.max(1, Math.round(Number(p.k) || 14));
           const d = Math.max(1, Math.round(Number(p.d) || 3));
           const rawK = tmpName('stochk');
-          body.push(`${rawK} = ta.sma(ta.stoch(close, high, low, ${k}), ${Math.max(1, Math.round(Number(p.kSmooth) || 1))})`);
-          expr = p.stochOutput === 'k' ? rawK : `ta.sma(${rawK}, ${d})`;
+          const kSmooth = Math.max(1, Math.round(Number(p.kSmooth) || 1));
+          const rawStoch = tmpName('stochraw');
+          body.push(`${rawStoch} = (bar_index < ${k - 1} or ta.highest(high, ${k}) == ta.lowest(low, ${k})) ? na : ta.stoch(close, high, low, ${k})`);
+          body.push(`${rawK} = ${pineGuardWindow(`ta.sma(${rawStoch}, ${kSmooth})`, rawStoch, kSmooth)}`);
+          expr = p.stochOutput === 'k' ? rawK : pineGuardWindow(`ta.sma(${rawK}, ${d})`, rawK, d);
         } else if (ind === 'ADX') {
           body.push(`[_, _, ${v}] = ta.dmi(${period}, ${period})`);
           boolOf.set(step.id, false);
@@ -2063,22 +2143,22 @@ function generatePine(def, opts = {}) {
           const t = Math.max(1, Math.round(Number(p.tenkan) || 9));
           const k = Math.max(1, Math.round(Number(p.kijun) || 26));
           const sb = Math.max(1, Math.round(Number(p.senkouB) || 52));
-          const tExpr = `((ta.highest(high, ${t}) + ta.lowest(low, ${t})) / 2)`;
-          const kExpr = `((ta.highest(high, ${k}) + ta.lowest(low, ${k})) / 2)`;
+          const tExpr = `(bar_index < ${t - 1} ? na : (ta.highest(high, ${t}) + ta.lowest(low, ${t})) / 2)`;
+          const kExpr = `(bar_index < ${k - 1} ? na : (ta.highest(high, ${k}) + ta.lowest(low, ${k})) / 2)`;
           const line = p.ichimokuLine || 'tenkan';
           if (line === 'kijun') expr = kExpr;
           // IND-08: displaced kijun bars ahead, matching the JS engine.
           else if (line === 'senkouA') expr = `((${tExpr} + ${kExpr}) / 2)[${k}]`;
-          else if (line === 'senkouB') expr = `((ta.highest(high, ${sb}) + ta.lowest(low, ${sb})) / 2)[${k}]`;
+          else if (line === 'senkouB') expr = `(bar_index < ${sb - 1} ? na : (ta.highest(high, ${sb}) + ta.lowest(low, ${sb})) / 2)[${k}]`;
           else expr = tExpr;
         } else if (ind === 'VWAP') {
-          expr = `(math.sum(hlc3 * volume, ${period}) / math.sum(volume, ${period}))`;
+          expr = `(${pineValidWindow('hlc3', period)} and ${pineValidWindow('volume', period)} and math.sum(volume, ${period}) > 0 ? math.sum(hlc3 * volume, ${period}) / math.sum(volume, ${period}) : na)`;
         } else if (ind === 'CCI') {
           expr = `ta.cci(hlc3, ${period})`;
         } else if (ind === 'MFI') {
           expr = `ta.mfi(hlc3, ${period})`;
         } else if (ind === 'OBV') {
-          expr = 'ta.obv';
+          expr = '(ta.cum(nz(volume)) == 0 ? na : ta.obv)';
         } else if (ind === 'PSAR') {
           expr = `ta.sar(${pineNumber(p.step ?? 0.02, 0.02)}, ${pineNumber(p.step ?? 0.02, 0.02)}, ${pineNumber(p.max ?? 0.2, 0.2)})`;
         } else if (ind === 'Williams %R') {
@@ -2092,9 +2172,9 @@ function generatePine(def, opts = {}) {
           const rawVar = tmpName('sraw');
           const kVar = tmpName('sk');
           body.push(`${rVar} = ta.rsi(close, ${rsiP})`);
-          body.push(`${rawVar} = (ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP})) == 0 ? na : 100 * (${rVar} - ta.lowest(${rVar}, ${stochP})) / (ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP}))`);
-          body.push(`${kVar} = ta.sma(${rawVar}, ${kP})`);
-          expr = p.stochRsiOutput === 'k' ? kVar : `ta.sma(${kVar}, ${dP})`;
+          body.push(`${rawVar} = (not ${pineValidWindow(rVar, stochP)} or (ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP})) == 0) ? na : 100 * (${rVar} - ta.lowest(${rVar}, ${stochP})) / (ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP}))`);
+          body.push(`${kVar} = ${pineGuardWindow(`ta.sma(${rawVar}, ${kP})`, rawVar, kP)}`);
+          expr = p.stochRsiOutput === 'k' ? kVar : pineGuardWindow(`ta.sma(${kVar}, ${dP})`, kVar, dP);
         } else if (ind === 'Session VWAP') {
           expr = 'ta.vwap(hlc3)';
         } else if (ind === 'DMI') {
@@ -2109,10 +2189,10 @@ function generatePine(def, opts = {}) {
         body.push(`${v} = ${pineNumber(p.value, 0)}`);
         boolOf.set(step.id, false);
         return;
-      case 'SMA': case 'AVG': expr = `ta.sma(${x}, ${period})`; break;
-      case 'EMA': expr = `ta.ema(${x}, ${period})`; break;
-      case 'WMA': expr = `ta.wma(${x}, ${period})`; break;
-      case 'HMA': expr = `ta.hma(${x}, ${Math.max(2, Math.round(Number(p.period) || 9))})`; break;
+      case 'SMA': case 'AVG': expr = pineGuardWindow(`ta.sma(${x}, ${period})`, x, period); break;
+      case 'EMA': expr = `(ta.cum(na(${x}) ? 0 : 1) >= ${period} ? ta.ema(${x}, ${period}) : na)`; break;
+      case 'WMA': expr = pineGuardWindow(`ta.wma(${x}, ${period})`, x, period); break;
+      case 'HMA': { const hp = Math.max(2, Math.round(Number(p.period) || 9)); expr = pineGuardWindow(`ta.hma(${x}, ${hp})`, x, hp); break; }
       case 'SMOOTH': {
         const alpha = pineNumber(Math.min(1, Math.max(0.01, Number(p.alpha) || 0.2)), 0.2);
         const carry = tmpName('smooth');
@@ -2121,19 +2201,19 @@ function generatePine(def, opts = {}) {
         expr = `(na(${x}) ? na : ${carry})`;
         break;
       }
-      case 'HIGHEST': expr = `ta.highest(${x}, ${period})`; break;
-      case 'LOWEST': expr = `ta.lowest(${x}, ${period})`; break;
-      case 'SUM': expr = `math.sum(${x}, ${period})`; break;
-      case 'STDDEV': expr = `ta.stdev(${x}, ${period})`; break;
-      case 'VARIANCE': expr = `math.pow(ta.stdev(${x}, ${period}), 2)`; break;
+      case 'HIGHEST': expr = pineGuardWindow(`ta.highest(${x}, ${period})`, x, period); break;
+      case 'LOWEST': expr = pineGuardWindow(`ta.lowest(${x}, ${period})`, x, period); break;
+      case 'SUM': expr = pineGuardWindow(`math.sum(${x}, ${period})`, x, period); break;
+      case 'STDDEV': expr = pineGuardWindow(`ta.stdev(${x}, ${period})`, x, period); break;
+      case 'VARIANCE': expr = pineGuardWindow(`math.pow(ta.stdev(${x}, ${period}), 2)`, x, period); break;
       case 'ADD': expr = `(${a} + ${b})`; break;
       case 'SUBTRACT': expr = `(${a} - ${b})`; break;
       case 'MULTIPLY': expr = `(${a} * ${b})`; break;
-      case 'DIVIDE': expr = `(math.abs(${b}) < 1e-12 ? na : ${a} / ${b})`; break;
+      case 'DIVIDE': expr = `((na(${a}) or na(${b}) or math.abs(${b}) < 1e-12) ? na : ${a} / ${b})`; break;
       case 'ABS': expr = `math.abs(${x})`; break;
-      case 'MIN': expr = `math.min(${a}, ${b})`; break;
-      case 'MAX': expr = `math.max(${a}, ${b})`; break;
-      case 'PCT_CHANGE': expr = `(math.abs(${b}) < 1e-12 ? na : (${a} - ${b}) / ${b} * 100)`; break;
+      case 'MIN': expr = `((na(${a}) or na(${b})) ? na : math.min(${a}, ${b}))`; break;
+      case 'MAX': expr = `((na(${a}) or na(${b})) ? na : math.max(${a}, ${b}))`; break;
+      case 'PCT_CHANGE': expr = `((na(${a}) or na(${b}) or math.abs(${b}) < 1e-12) ? na : (${a} - ${b}) / ${b} * 100)`; break;
       case 'SHIFT': {
         const off = Math.max(1, Math.round(Number(p.offset) || 1));
         expr = `${x}[${off}]`;
@@ -2143,7 +2223,7 @@ function generatePine(def, opts = {}) {
       case 'NORMALIZE': {
         const w = tmpName('range');
         body.push(`${w} = ta.highest(${x}, ${period}) - ta.lowest(${x}, ${period})`);
-        expr = `(${w} == 0 ? na : (${x} - ta.lowest(${x}, ${period})) / ${w} * 100)`;
+        expr = `(not ${pineValidWindow(x, period)} or ${w} == 0 ? na : (${x} - ta.lowest(${x}, ${period})) / ${w} * 100)`;
         break;
       }
       case 'ZSCORE': {
@@ -2151,36 +2231,36 @@ function generatePine(def, opts = {}) {
         const s = tmpName('zsd');
         body.push(`${m} = ta.sma(${x}, ${period})`);
         body.push(`${s} = ta.stdev(${x}, ${period})`);
-        expr = `(${s} < 1e-12 ? na : (${x} - ${m}) / ${s})`;
+        expr = `(not ${pineValidWindow(x, period)} or ${s} < 1e-12 ? na : (${x} - ${m}) / ${s})`;
         break;
       }
-      case 'CLAMP': expr = `math.max(${pineNumber(p.min, 0)}, math.min(${pineNumber(p.max, 100)}, ${x}))`; break;
+      case 'CLAMP': expr = `(na(${x}) ? na : math.max(${pineNumber(p.min, 0)}, math.min(${pineNumber(p.max, 100)}, ${x})))`; break;
       case 'ROC': {
         const prev = `${x}[${period}]`;
-        expr = `((na(${x}) or na(${prev}) or math.abs(${prev}) < 1e-13) ? na : (${x} - ${prev}) / ${prev} * 100)`;
+        expr = `((na(${x}) or na(${prev}) or math.abs(${prev}) <= 1e-12) ? na : (${x} - ${prev}) / ${prev} * 100)`;
         break;
       }
       case 'MOMENTUM': expr = `(${x} - ${x}[${period}])`; break;
       case 'SLOPE': {
         const sp = Math.max(2, Math.round(Number(p.period) || 5));
-        expr = `(ta.linreg(${x}, ${sp}, 0) - ta.linreg(${x}, ${sp}, 1))`;
+        expr = pineGuardWindow(`(ta.linreg(${x}, ${sp}, 0) - ta.linreg(${x}, ${sp}, 1))`, x, sp);
         break;
       }
       case 'LINREG': {
         const lp = Math.max(2, Math.round(Number(p.period) || 14));
-        expr = `ta.linreg(${x}, ${lp}, 0)`;
+        expr = pineGuardWindow(`ta.linreg(${x}, ${lp}, 0)`, x, lp);
         break;
       }
       case 'CORRELATION': {
         const cp = Math.max(2, Math.round(Number(p.period) || 20));
-        expr = `ta.correlation(${a}, ${b}, ${cp})`;
+        expr = `(${pineValidWindow(a, cp)} and ${pineValidWindow(b, cp)} ? ta.correlation(${a}, ${b}, ${cp}) : na)`;
         break;
       }
       case 'CROSS_ABOVE': expr = `((na(${a}) or na(${b}) or na(${a}[1]) or na(${b}[1])) ? na : (ta.crossover(${a}, ${b}) ? 1.0 : 0.0))`; boolResult = true; break;
       case 'CROSS_BELOW': expr = `((na(${a}) or na(${b}) or na(${a}[1]) or na(${b}[1])) ? na : (ta.crossunder(${a}, ${b}) ? 1.0 : 0.0))`; boolResult = true; break;
       case 'GREATER_THAN': expr = `((na(${a}) or na(${b})) ? na : (${a} > ${b} ? 1.0 : 0.0))`; boolResult = true; break;
       case 'LESS_THAN': expr = `((na(${a}) or na(${b})) ? na : (${a} < ${b} ? 1.0 : 0.0))`; boolResult = true; break;
-      case 'EQUALS': expr = `(math.abs(${a} - ${b}) <= math.max(1e-12, math.abs(${b}) * ${pineNumber(p.tolerance, 0.0001)}) ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'EQUALS': expr = `((na(${a}) or na(${b})) ? na : (math.abs(${a} - ${b}) <= math.max(1e-12, math.abs(${b}) * ${pineNumber(p.tolerance, 0.0001)}) ? 1.0 : 0.0))`; boolResult = true; break;
       case 'AND': expr = `((na(${a}) or na(${b})) ? na : ((${a} != 0 and ${b} != 0) ? 1.0 : 0.0))`; boolResult = true; break;
       case 'OR': expr = `((na(${a}) or na(${b})) ? na : ((${a} != 0 or ${b} != 0) ? 1.0 : 0.0))`; boolResult = true; break;
       case 'NOT': expr = `(na(${x}) ? na : ((${x} == 0) ? 1.0 : 0.0))`; boolResult = true; break;
@@ -2194,7 +2274,15 @@ function generatePine(def, opts = {}) {
   const band = style === 'band';
   const outBool = !band && Boolean(boolOf.get(outputStep.inputs?.input));
   const overlayByStyle = !outBool && (style === 'line' || style === 'band');
-  const overlay = overlayByStyle && (opts.overlay === undefined ? true : Boolean(opts.overlay));
+  // Semantic pane routing even without a caller hint: an RSI-as-line export
+  // belongs in its own pane, not on the price scale.
+  const nonPriceOf = new Map();
+  for (const step of steps) {
+    if (!pineReachable.has(step.id) && step.type !== 'OUTPUT') continue;
+    nonPriceOf.set(step.id, { nonPrice: isNonPriceBlock(step, activeParams(step), nonPriceOf) });
+  }
+  const semanticNonPrice = Boolean(nonPriceOf.get(outputStep.id)?.nonPrice);
+  const overlay = overlayByStyle && (opts.overlay === undefined ? !semanticNonPrice : Boolean(opts.overlay));
   const color = pineColor(outParams.color);
   const lw = Math.min(4, Math.max(1, Math.round(Number(outParams.thickness) || 2)));
   const lineStyle = ['solid', 'dashed', 'dotted'].includes(outParams.lineStyle) ? outParams.lineStyle : 'solid';
@@ -2207,9 +2295,9 @@ function generatePine(def, opts = {}) {
     const lower = refVar(outputStep.inputs?.lower);
     const fill = Math.min(1, Math.max(0, Number(outParams.fillOpacity ?? 0.15)));
     const transp = Math.round((1 - fill) * 100);
-    plotLines.push(`p_up = plot(${upper}, title=${pineStr(`${label} Upper`)}, color=${color}, linewidth=${lw}, style=plot.style_line, linestyle=${pineLineStyle})`);
-    plotLines.push(`p_dn = plot(${lower}, title=${pineStr(`${label} Lower`)}, color=${color}, linewidth=${lw}, style=plot.style_line, linestyle=${pineLineStyle})`);
-    plotLines.push(`fill(p_up, p_dn, color=color.new(${color}, ${transp}))`);
+    plotLines.push(`${prefix}p_up = plot(${upper}, title=${pineStr(`${label} Upper`)}, color=${color}, linewidth=${lw}, style=plot.style_line, linestyle=${pineLineStyle})`);
+    plotLines.push(`${prefix}p_dn = plot(${lower}, title=${pineStr(`${label} Lower`)}, color=${color}, linewidth=${lw}, style=plot.style_line, linestyle=${pineLineStyle})`);
+    plotLines.push(`fill(${prefix}p_up, ${prefix}p_dn, color=color.new(${color}, ${transp}))`);
   } else {
     const src = refVar(outputStep.inputs?.input);
     const plotStyle = style === 'histogram' ? 'plot.style_histogram' : 'plot.style_line';
@@ -2223,23 +2311,85 @@ function generatePine(def, opts = {}) {
     }
   }
 
-  return [
-    '//@version=6',
-    `indicator(${pineStr(name)}, overlay=${overlay ? 'true' : 'false'})`,
-    ...body,
-    ...plotLines,
-  ].join('\n');
+  // The value a strategy condition reads: bandRead projection for bands,
+  // otherwise the output step's input series.
+  let outputExpr;
+  if (band) {
+    const upper = refVar(outputStep.inputs?.upper);
+    const lower = refVar(outputStep.inputs?.lower);
+    const bandRead = outParams.bandRead || 'upper';
+    if (bandRead === 'lower') outputExpr = lower;
+    else if (bandRead === 'midpoint') outputExpr = `((na(${upper}) or na(${lower})) ? na : (${upper} + ${lower}) / 2)`;
+    else if (bandRead === 'percentB') outputExpr = `((na(${upper}) or na(${lower}) or ${upper} == ${lower}) ? na : (close - ${lower}) / (${upper} - ${lower}) * 100)`;
+    else outputExpr = upper;
+  } else {
+    outputExpr = refVar(outputStep.inputs?.input);
+  }
+
+  return {
+    text: [
+      '//@version=6',
+      `indicator(${pineStr(name)}, overlay=${overlay ? 'true' : 'false'})`,
+      ...body,
+      ...plotLines,
+    ].join('\n'),
+    unsupported: false,
+    reason: '',
+    body,
+    outputExpr,
+  };
 }
 
-function pineOutputVariable(def) {
+function generatePine(def, opts = {}) {
+  return generatePineInternal(def, opts).text;
+}
+
+// Embeddable Pine for the strategy export: namespaced body lines plus a
+// single output variable holding exactly what a strategy condition reads
+// (bandRead honoured). Unsupported pipelines (SMC/zone/look-ahead/invalid)
+// return an honest na stub + reason instead of an undeclared variable.
+function pineEmbed(def, varPrefix = '') {
+  const prefix = String(varPrefix || '').replace(/[^a-zA-Z0-9_]/g, '');
+  const outVar = `${prefix}out`;
+  const built = generatePineInternal(def, { varPrefix: prefix });
+  if (built.unsupported) {
+    return {
+      unsupported: true,
+      reason: built.reason,
+      outputVar: outVar,
+      lines: [`${outVar} = na // WARNING: ${built.reason} — exported as false in strategy Pine`],
+    };
+  }
+  return {
+    unsupported: false,
+    reason: '',
+    outputVar: outVar,
+    lines: [...built.body, `${outVar} = ${built.outputExpr}`],
+  };
+}
+
+function pineOutputVariable(def, varPrefix = '') {
   const steps = Array.isArray(def?.steps) ? def.steps : [];
   const out = steps[steps.length - 1];
   if (!out || out.type !== 'OUTPUT') return null;
   const idx = new Map(steps.map((s, i) => [s.id, i]));
   const style = out.params?.style || 'line';
-  const ref = style === 'band' ? out.inputs?.upper : out.inputs?.input;
+  const prefix = String(varPrefix || '').replace(/[^a-zA-Z0-9_]/g, '');
+  if (style === 'band') {
+    const upperRef = out.inputs?.upper;
+    const lowerRef = out.inputs?.lower;
+    if (!upperRef || !idx.has(upperRef) || !lowerRef || !idx.has(lowerRef)) return null;
+    const upper = pineSeriesVar(upperRef, idx.get(upperRef), prefix);
+    const lower = pineSeriesVar(lowerRef, idx.get(lowerRef), prefix);
+    const bandRead = out.params?.bandRead || 'upper';
+    if (bandRead === 'lower') return lower;
+    if (bandRead === 'midpoint') return `((na(${upper}) or na(${lower})) ? na : (${upper} + ${lower}) / 2)`;
+    if (bandRead === 'percentB') return `((na(${upper}) or na(${lower}) or ${upper} == ${lower}) ? na : (close - ${lower}) / (${upper} - ${lower}) * 100)`;
+    return upper;
+  }
+  const ref = out.inputs?.input;
   if (!ref || !idx.has(ref)) return null;
-  return pineSeriesVar(ref, idx.get(ref));
+  return pineSeriesVar(ref, idx.get(ref), prefix);
 }
 
 module.exports = {
@@ -2256,6 +2406,7 @@ module.exports = {
   computeForCondition,
   attachCustomIndicators,
   generatePine,
+  pineEmbed,
   pineOutputVariable,
   isCustomBlockType,
   customIdFromBlock,

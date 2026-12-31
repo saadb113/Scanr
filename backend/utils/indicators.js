@@ -242,9 +242,12 @@ function calcADX(candles, period = 14) {
     let pdi = plusDM.slice(0, period).reduce((a, b) => a + b, 0) / period;
     let mdi = minusDM.slice(0, period).reduce((a, b) => a + b, 0) / period;
 
+    // VERIFY (indicator C10): flat market (no true range / no directional
+    // movement) is null ADX, matching the custom engine — never 0, which
+    // would satisfy "ADX < 25" on a dead market.
     const dx = () => {
         const sum = pdi + mdi;
-        return sum === 0 ? 0 : (Math.abs(pdi - mdi) / sum) * 100;
+        return atr > 0 ? (sum === 0 ? 0 : (Math.abs(pdi - mdi) / sum) * 100) : null;
     };
 
     const dxs = [dx()];
@@ -255,13 +258,16 @@ function calcADX(candles, period = 14) {
         dxs.push(dx());
     }
 
-    // STRAT-10: ADX needs a full period of DX values; averaging fewer
-    // fabricates trend strength during warmup.
+    // STRAT-10: ADX needs a full period of valid DX values; averaging fewer
+    // fabricates trend strength during warmup. Null DX bars are skipped,
+    // mirroring the custom engine's RMA over valid DX only. If the latest
+    // DX is null (market went flat), ADX is null too.
     let adx = null;
-    if (dxs.length >= period) {
-        adx = dxs.slice(0, period).reduce((a, b) => a + b, 0) / period;
-        for (let i = period; i < dxs.length; i++) {
-            adx = (adx * (period - 1) + dxs[i]) / period;
+    const validDxs = dxs.filter((v) => v != null);
+    if (dxs[dxs.length - 1] != null && validDxs.length >= period) {
+        adx = validDxs.slice(0, period).reduce((a, b) => a + b, 0) / period;
+        for (let i = period; i < validDxs.length; i++) {
+            adx = (adx * (period - 1) + validDxs[i]) / period;
         }
     }
 

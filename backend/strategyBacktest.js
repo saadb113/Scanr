@@ -50,10 +50,13 @@ const {
     getEntryBlock,
     getEntryDirection,
     getEntryLeverage,
-    isWithinTradingHours,
+    isWithinTradingMinutes,
     getNeededPeriods,
     getStrategyTimeframes,
     resolveEntryAtr,
+    mtfTrendFromCloses,
+    assertProtectionPlan,
+    assertForexProtectionPlan,
 } = bot.__test;
 
 const BINANCE_FAPI = 'https://fapi.binance.com/fapi/v1/klines';
@@ -70,8 +73,43 @@ const TF_MS = {
     '1w': 7 * 24 * 60 * 60 * 1000,
 };
 const DEFAULT_PRIMARY_BARS = 20000;
-const WARMUP_BARS = 450;       // covers EMA200 + Ichimoku52 with room to spare
-const SNAPSHOT_WINDOW = 400;   // same window the live bot uses per instrument
+const WARMUP_BARS = 450;       // minimum warmup; raised per-strategy below
+// VERIFY-C5: the live bot evaluates on 1199 closed bars (fetch 1200, drop the
+// forming bar). The backtest snapshot window aligns to that whenever the
+// strategy can observe the difference (long periods, SMC zones); otherwise a
+// 400-bar window is kept for speed, which is indistinguishable for the
+// short-period indicators (EMA/SMA/RSI are full-history regardless).
+const LIVE_SNAPSHOT_BARS = 1199;
+const SNAPSHOT_WINDOW = 400;
+
+// Largest lookback any block in the strategy can observe, from period-like
+// params (period/fastPeriod/slowPeriod/tenkan/kijun/senkouB/atrPeriod…).
+function maxBlockPeriod(blocks) {
+    let max = 0;
+    for (const block of blocks || []) {
+        for (const [key, value] of Object.entries(block?.params || {})) {
+            if (!/(period|tenkan|kijun|senkou)/i.test(key)) continue;
+            const n = Number(value);
+            if (Number.isFinite(n) && n > max) max = n;
+        }
+    }
+    return Math.round(max);
+}
+
+function warmupBarsFor(blocks) {
+    // EMA500/RSI500/VWAP500 must already be valid on the first bar of the
+    // requested range, so warmup covers the largest period used (+margin for
+    // signal-line seeding), never less than the historical 450.
+    return Math.max(WARMUP_BARS, maxBlockPeriod(blocks) + 60);
+}
+
+function snapshotWindowFor(blocks) {
+    const usesSmc = (blocks || []).some((b) => String(b?.type || '').startsWith('SMC_'));
+    if (usesSmc) return LIVE_SNAPSHOT_BARS;
+    // 3× the largest period covers recursive seeding (MACD/ADX/Supertrend)
+    // and full-window indicators (VWAP500 needs ≥500 bars in-window).
+    return Math.min(LIVE_SNAPSHOT_BARS, Math.max(SNAPSHOT_WINDOW, maxBlockPeriod(blocks) * 3));
+}
 const MAX_TRADES = 5000;
 const MAX_CURVE_POINTS = 800;
 const RUN_TIMEOUT_MS = 120000;
@@ -245,6 +283,13 @@ function buildIndicatorSnapshot(candles, opts = {}) {
         smas[period] = series[series.length - 1] ?? null;
         smasPrev[period] = series[series.length - 2] ?? null;
     }
+    // BOT-30 parity: per-period ATR map like the live snapshot, so an entry's
+    // own atrPeriod (and each ATR block's) resolves in backtests too.
+    const atrByPeriod = {};
+    for (const raw of (opts.atrPeriods || ip.atrPeriods || [])) {
+        const period = Math.max(1, Math.round(Number(raw) || 14));
+        if (atrByPeriod[period] === undefined) atrByPeriod[period] = calcATR(candles, period);
+    }
 
     return {
         symbol: opts.symbol || null,
@@ -254,6 +299,7 @@ function buildIndicatorSnapshot(candles, opts = {}) {
         prevRsi: calcRSI(closes.slice(0, -1), ip.rsiPeriod),
         macd: calcMACD(closes, ip.macdFast ?? 12, ip.macdSlow ?? 26, ip.macdSignal ?? 9),
         atr: calcATR(candles, ip.atrPeriod),
+        atrByPeriod,
         volumeRatio: calcVolumeRatio(candles),
         emas,
         emasPrev,
@@ -282,15 +328,28 @@ function buildIndicatorSnapshot(candles, opts = {}) {
     };
 }
 
+// VERIFY-C2: TREND_MTF/TREND_ALIGN use the live definition verbatim
+// (mtfTrendFromCloses: price vs EMA50, ±0.2% band, 100-close warmup, EMA
+// seeded over at most the last 200 closed bars — the live fetch window).
+// TREND_1H/TREND_4H keep the separate live EMA12/26 definition (getTrend),
+// so both series are built per timeframe and never conflated.
 function buildTrendSeries(candles) {
     if (!candles.length) return [];
     const closes = candles.map((c) => c.close);
-    const ema12 = calcEMASeries(closes, 12);
-    const ema26 = calcEMASeries(closes, 26);
+    return candles.map((_, i) => mtfTrendFromCloses(closes.slice(Math.max(0, i - 199), i + 1)));
+}
+
+function buildLegacyTrendSeries(candles) {
+    if (!candles.length) return [];
+    const closes = candles.map((c) => c.close);
     return candles.map((_, i) => {
-        if (i < 77) return 'neutral'; // STRAT-12 EMA26 warmup
-        const a = ema12[i];
-        const b = ema26[i];
+        // Live getTrend sees at most the last 200 closed bars.
+        const window = closes.slice(Math.max(0, i - 199), i + 1);
+        if (window.length < 78) return 'neutral'; // STRAT-12 EMA26 warmup
+        const ema12 = calcEMASeries(window, 12);
+        const ema26 = calcEMASeries(window, 26);
+        const a = ema12[ema12.length - 1];
+        const b = ema26[ema26.length - 1];
         if (a == null || b == null || b === 0) return 'neutral';
         const diff = (a - b) / b;
         return diff > 0.002 ? 'bullish' : diff < -0.002 ? 'bearish' : 'neutral';
@@ -313,10 +372,10 @@ function latestClosedIndex(candles, ms, time) {
     return answer;
 }
 
-function trendAt(series, time) {
+function trendAt(series, time, kind = 'trend') {
     if (!series || !series.candles?.length) return 'neutral';
     const idx = latestClosedIndex(series.candles, series.ms, time);
-    return idx >= 0 ? series.trend[idx] : 'neutral';
+    return idx >= 0 ? (series[kind]?.[idx] || 'neutral') : 'neutral';
 }
 
 // EMA, SMA and RSI are recursive: their value depends on where the series
@@ -341,7 +400,7 @@ function getSnapshot(data, time, ctx) {
     if (idx < 0) return null;
     if (data.snapshots.has(idx)) return data.snapshots.get(idx);
 
-    const start = Math.max(0, idx - SNAPSHOT_WINDOW + 1);
+    const start = Math.max(0, idx - (ctx.snapshotWindow || SNAPSHOT_WINDOW) + 1);
     const window = data.candles.slice(start, idx + 1);
     const trendMtf = {};
     for (const [tf, series] of Object.entries(ctx.trendSeries || {})) {
@@ -351,10 +410,11 @@ function getSnapshot(data, time, ctx) {
         symbol: ctx.symbol,
         emaPeriods: ctx.emaPeriods,
         smaPeriods: ctx.smaPeriods,
+        atrPeriods: ctx.atrPeriods,
         indicatorParams: ctx.indicatorParams,
         now: time,
-        trend1h: trendAt(ctx.trendSeries?.['1h'], time),
-        trend4h: trendAt(ctx.trendSeries?.['4h'], time),
+        trend1h: trendAt(ctx.trendSeries?.['1h'], time, 'legacyTrend'),
+        trend4h: trendAt(ctx.trendSeries?.['4h'], time, 'legacyTrend'),
         trendMtf,
     });
 
@@ -413,13 +473,18 @@ function pktDayKey(ms) {
     return new Date(ms + 5 * 3600000).toISOString().slice(0, 10);
 }
 
-function pktHour(ms) {
-    return new Date(ms + 5 * 3600000).getUTCHours();
+function pktMinutes(ms) {
+    const d = new Date(ms + 5 * 3600000);
+    return d.getUTCHours() * 60 + d.getUTCMinutes();
 }
 
-function parseHour(value, fallback) {
-    const n = parseInt(String(value || '').split(':')[0], 10);
-    return Number.isFinite(n) ? n : fallback;
+// Legacy trading-hours fields are "8", "08" or "08:30" (PKT, end-exclusive —
+// same semantics as the TRADING_HOURS block and the live bot, VERIFY-C7).
+function parseMinutes(value) {
+    const m = String(value ?? '').trim().match(/^(\d{1,2})(?::(\d{2}))?$/);
+    if (!m) return null;
+    const mins = Number(m[1]) * 60 + Number(m[2] || 0);
+    return mins >= 0 && mins < 1440 ? mins : null;
 }
 
 async function prepareData(strategy, config) {
@@ -450,7 +515,6 @@ async function prepareData(strategy, config) {
         throw new Error('Date range is too short for this timeframe.');
     }
     const truncated = effectiveTo < requestedTo;
-    const fetchLimit = DEFAULT_PRIMARY_BARS + WARMUP_BARS + 200;
 
     const { filters, ifBlocks, exitConditions } = normalizeBlocks(strategy);
     const conditionBlocks = [...filters, ...exitConditions];
@@ -465,9 +529,17 @@ async function prepareData(strategy, config) {
     collectEntryActions(ifBlocks);
     const needed = getNeededPeriods([...conditionBlocks, ...entryActionBlocks]);
     const indicatorParams = makeIndicatorParams(needed.indicatorParams);
+    // VERIFY-C5: warmup/snapshot sized from the strategy's largest period.
+    const allBlocks = [...conditionBlocks, ...entryActionBlocks];
+    const warmupBars = warmupBarsFor(allBlocks);
+    const snapshotWindow = snapshotWindowFor(allBlocks);
+    const fetchLimit = DEFAULT_PRIMARY_BARS + warmupBars + 200;
 
+    // VERIFY-C1: getStrategyTimeframes includes branch + per-block
+    // (filter/exit/condition) timeframes; all of them are fetched here.
     const rawSignalTfs = getStrategyTimeframes(strategy).map((tf) => normalizeTf(tf, primaryTf));
-    const signalTimeframes = [...new Set([primaryTf, ...rawSignalTfs])].slice(0, 4);
+    const allSignalTfs = [...new Set([primaryTf, ...rawSignalTfs])];
+    const signalTimeframes = allSignalTfs.slice(0, 8);
     const mtfTfs = (needed.mtfTimeframes || []).map((tf) => normalizeTf(tf, '4h'));
     const timeframes = [...new Set([
         primaryTf,
@@ -478,6 +550,9 @@ async function prepareData(strategy, config) {
     ])].filter((tf) => TF_MS[tf]);
 
     const warnings = [];
+    if (allSignalTfs.length > signalTimeframes.length) {
+        warnings.push(`This strategy uses ${allSignalTfs.length} distinct timeframes; only the first ${signalTimeframes.length} (${signalTimeframes.join(', ')}) were fetched, so blocks on the others cannot fire in this backtest. Reduce the number of branch/block timeframes to 8 or fewer.`);
+    }
     if (truncated) {
         warnings.push(`Range capped at ${DEFAULT_PRIMARY_BARS.toLocaleString('en-US')} ${primaryTf} candles for performance.`);
     }
@@ -519,13 +594,13 @@ async function prepareData(strategy, config) {
     // primary timeframe's error — that is the one the user actually asked for.
     const fetchResults = await Promise.allSettled(timeframes.map(async (tf) => {
         const ms = tfMs(tf);
-        const warmupStart = requestedFrom - WARMUP_BARS * ms;
+        const warmupStart = requestedFrom - warmupBars * ms;
         let candles;
         if (isForex) {
             const lookback = forexData.lookbackDays(tf);
             if (lookback) {
                 const earliest = Date.now() - lookback * 86400000;
-                const wantedStart = requestedFrom - WARMUP_BARS * ms;
+                const wantedStart = requestedFrom - warmupBars * ms;
                 if (wantedStart < earliest) {
                     warnings.push(`Free forex ${tf} data only goes back about ${lookback} days; this run starts at the earliest available candle.`);
                 }
@@ -610,6 +685,7 @@ async function prepareData(strategy, config) {
                 candles: series.candles,
                 ms: series.ms,
                 trend: buildTrendSeries(series.candles),
+                legacyTrend: buildLegacyTrendSeries(series.candles),
             };
         }
     }
@@ -620,6 +696,8 @@ async function prepareData(strategy, config) {
     startIndex = Math.max(startIndex, Math.min(30, primary.candles.length - 5));
     if (warmupAvailable < 100) {
         warnings.push('Only a short warmup was available, so early indicator values may be less reliable.');
+    } else if (warmupAvailable < warmupBars) {
+        warnings.push(`Only ${warmupAvailable} warmup candles were available before the start date (this strategy's longest period wants ${warmupBars}), so long-period indicators may start later than they would live.`);
     }
     if (startIndex >= primary.candles.length - 2) {
         throw new Error(`Not enough ${primaryTf} candles for ${symbol} after warmup. Try a later start date or a higher timeframe.`);
@@ -644,6 +722,9 @@ async function prepareData(strategy, config) {
         startIndex,
         emaPeriods: needed.emaPeriods || [],
         smaPeriods: needed.smaPeriods || [],
+        atrPeriods: needed.atrPeriods || [],
+        warmupBars,
+        snapshotWindow,
         indicatorParams,
         warnings,
         candleCount: Math.max(0, primary.candles.length - startIndex),
@@ -665,8 +746,12 @@ function buildIndicatorsAt(prepared, index, ctx) {
     const byTimeframe = {};
     for (const tf of prepared.signalTimeframes) {
         const series = prepared.data.get(tf);
-        byTimeframe[tf] = series ? (getSnapshot(series, closeTime, ctx) || primary) : primary;
+        // VERIFY-C1: no silent primary fallback — a timeframe with no closed
+        // bar yet is absent, so blocks on it fail closed for that bar.
+        const snap = series ? getSnapshot(series, closeTime, ctx) : null;
+        if (snap) byTimeframe[tf] = snap;
     }
+    byTimeframe[prepared.primaryTf] = primary;
     primary.byTimeframe = byTimeframe;
     primary.now = closeTime;
     return primary;
@@ -715,19 +800,33 @@ function checkProtection(position, bar, options = {}) {
     const long = position.side === 'LONG';
     const sl = position.sl;
     const tp = position.tp;
+    // VERIFY-C6: estimated liquidation level (margin-based, see openPosition).
+    // It acts as a hard stop the venue enforces before any wider SL; a gap
+    // through it fills AT the liquidation price so loss caps at margin.
+    const liq = Number.isFinite(Number(position.liquidationPrice)) && Number(position.liquidationPrice) > 0
+        ? Number(position.liquidationPrice) : null;
 
     // Gaps are decisive: whatever the bar opens through was filled first.
     // Without this, a bar that opens above a long target and later dips
     // through the stop would incorrectly be booked as a stop-out.
     if (long) {
         if (tp != null && bar.open >= tp) return { price: bar.open, reason: 'tp', gap: true };
+        if (liq != null && bar.open <= liq) return { price: liq, reason: 'liquidation', gap: true };
         if (sl != null && bar.open <= sl) return { price: bar.open, reason: 'sl', gap: true };
     } else {
         if (tp != null && bar.open <= tp) return { price: bar.open, reason: 'tp', gap: true };
+        if (liq != null && bar.open >= liq) return { price: liq, reason: 'liquidation', gap: true };
         if (sl != null && bar.open >= sl) return { price: bar.open, reason: 'sl', gap: true };
     }
 
-    const slHit = sl != null && (long ? bar.low <= sl : bar.high >= sl);
+    // Effective stop = whichever of SL / liquidation is encountered first.
+    let stop = sl;
+    let stopReason = 'sl';
+    if (liq != null && (stop == null || (long ? liq > stop : liq < stop))) {
+        stop = liq;
+        stopReason = 'liquidation';
+    }
+    const slHit = stop != null && (long ? bar.low <= stop : bar.high >= stop);
     const tpHit = tp != null && (long ? bar.high >= tp : bar.low <= tp);
 
     if (slHit && tpHit) {
@@ -737,16 +836,16 @@ function checkProtection(position, bar, options = {}) {
         const policy = options.bothPolicy || 'worst';
         if (policy === 'best') return { price: tp, reason: 'tp', ambiguous: true };
         if (policy === 'nearest') {
-            const dSl = Math.abs(bar.open - sl);
+            const dSl = Math.abs(bar.open - stop);
             const dTp = Math.abs(bar.open - tp);
             return dTp < dSl
                 ? { price: tp, reason: 'tp', ambiguous: true }
-                : { price: sl, reason: 'sl', ambiguous: true };
+                : { price: stop, reason: stopReason, ambiguous: true };
         }
-        return { price: sl, reason: 'sl', ambiguous: true };
+        return { price: stop, reason: stopReason, ambiguous: true };
     }
 
-    if (slHit) return { price: sl, reason: 'sl' };
+    if (slHit) return { price: stop, reason: stopReason };
     if (tpHit) return { price: tp, reason: 'tp' };
     return null;
 }
@@ -777,13 +876,20 @@ async function simulate(prepared, strategy, config, hooks = {}) {
     const drawdownLimit = Number.isFinite(Number(config.dailyDrawdownLimit))
         ? Number(config.dailyDrawdownLimit)
         : (Number(strategy.dailyDrawdownLimit) || 0);
-    const hoursFrom = parseHour(strategy.tradingHoursFrom, null);
-    const hoursTo = parseHour(strategy.tradingHoursTo, null);
+    // VERIFY-C7: max drawdown guard (live stops the bot) enforced in backtest.
+    const maxDrawdownLimit = Number.isFinite(Number(config.maxDrawdownLimit))
+        ? Number(config.maxDrawdownLimit)
+        : (Number(strategy.maxDrawdownLimit) || 0);
+    const hoursFrom = parseMinutes(strategy.tradingHoursFrom);
+    const hoursTo = parseMinutes(strategy.tradingHoursTo);
     const hasTradingHours = hoursFrom != null && hoursTo != null;
 
     const candles = primary.candles;
     const lastIndex = candles.length - 1;
-    const ctx = { trendSeries, emaPeriods, smaPeriods, indicatorParams, symbol: prepared.symbol };
+    const ctx = {
+        trendSeries, emaPeriods, smaPeriods, indicatorParams, symbol: prepared.symbol,
+        atrPeriods: prepared.atrPeriods || [], snapshotWindow: prepared.snapshotWindow,
+    };
     const warnings = new Set(prepared.warnings || []);
     if (isForex && spreadPips > 0) warnings.add(`Forex fills use a ${spreadPips.toFixed(2)} pip spread (${instrument?.symbol || 'pair'}): buys fill at ask, sells at bid.`);
     const trades = [];
@@ -796,7 +902,11 @@ async function simulate(prepared, strategy, config, hooks = {}) {
     let lastDD = 0;
     let position = null;
     let closedThisBar = false;
-    const stoppedReason = '';
+    let stoppedReason = '';
+    // VERIFY-C7 guard state, mirroring live semantics.
+    let peakRealisedEquity = startBalance;
+    const realisedByDay = new Map();
+    let alertSignals = 0;
     const startedAt = Date.now();
     const sampleEvery = Math.max(1, Math.ceil((lastIndex - prepared.startIndex + 1) / MAX_CURVE_POINTS));
 
@@ -807,7 +917,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
     }
     function withinHours(ms) {
         if (!hasTradingHours) return true;
-        return isWithinTradingHours(pktHour(ms), hoursFrom, hoursTo);
+        return isWithinTradingMinutes(pktMinutes(ms), hoursFrom, hoursTo);
     }
 
     function pushPoint(time, value, dd) {
@@ -822,6 +932,21 @@ async function simulate(prepared, strategy, config, hooks = {}) {
         const margin = isForex
             ? forexMath.estimateForexMargin({ units: qty, price: entryPrice, instrument, accountCurrency, quoteToAccountRate: fxRate })
             : (leverage > 0 ? notional / leverage : notional);
+        // VERIFY-C6: estimated isolated-margin liquidation price. Loss budget
+        // = margin − maintenance margin (0.5% of notional, typical first-tier
+        // rate) − entry fee; the venue liquidates when unrealised loss eats
+        // that budget. Unleveraged (margin ≥ notional) positions have no
+        // liquidation level. This is an estimate — venue tiers/funding differ.
+        let liquidationPrice = null;
+        const notionalAccount = notional * (isForex ? fxRate : 1);
+        if (margin > 0 && margin < notionalAccount && qty > 0) {
+            const lossBudget = margin - 0.005 * notionalAccount - entryFee;
+            if (lossBudget > 0) {
+                const dist = lossBudget / (qty * (isForex ? fxRate : 1));
+                const level = side === 'LONG' ? entryPrice - dist : entryPrice + dist;
+                if (level > 0) liquidationPrice = level;
+            }
+        }
         return {
             side,
             entryPrice,
@@ -833,6 +958,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
             leverage,
             sl,
             tp,
+            liquidationPrice,
             entryFee,
             initialRisk,
             timeExitBars: Math.max(0, Math.round(Number(timeExitBars) || 0)),
@@ -846,13 +972,16 @@ async function simulate(prepared, strategy, config, hooks = {}) {
         const exitNotional = exitPrice * pos.size;
         const fees = pos.entryFee + exitNotional * feeRate;
         const gross = (exitPrice - pos.entryPrice) * pos.size * (pos.side === 'LONG' ? 1 : -1) * (isForex ? fxRate : 1);
-        const pnl = gross - fees;
+        let pnl = gross - fees;
+        // VERIFY-C6: a liquidation can never lose more than the margin posted.
+        if (reason === 'liquidation' && pos.margin > 0) pnl = Math.max(pnl, -pos.margin);
         equity += pnl;
-        ensureDay(exitTime);
-        daily.pnl += pnl;
-        if (drawdownLimit > 0 && daily.pnl <= -drawdownLimit && !daily.blocked) {
-            daily.blocked = true;
-            warnings.add(`Daily drawdown limit hit on ${daily.key}; no new entries that day.`);
+        // VERIFY-C7: realised PnL attributed to the PKT day of the exit
+        // (live: closedAt day), tracked per day for the daily guard.
+        const exitDay = pktDayKey(exitTime);
+        realisedByDay.set(exitDay, (realisedByDay.get(exitDay) || 0) + pnl);
+        if (reason === 'liquidation') {
+            warnings.add('A position was liquidated in this backtest (estimated isolated-margin liquidation price, 0.5% maintenance margin); its loss was capped at the margin posted. Venue liquidation tiers and funding are not modelled.');
         }
         return {
             direction: pos.side,
@@ -868,6 +997,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
             leverage: pos.leverage,
             sl: pos.sl == null ? null : round(pos.sl, 10),
             tp: pos.tp == null ? null : round(pos.tp, 10),
+            liquidationPrice: pos.liquidationPrice == null ? null : round(pos.liquidationPrice, 10),
             pnl: round(pnl, 2),
             pnlPct: pos.notional > 0 ? round((pnl / pos.notional) * 100, 2) : 0,
             rMultiple: pos.initialRisk > 0 ? round(pnl / pos.initialRisk, 2) : null,
@@ -946,7 +1076,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
         } else if (i < lastIndex) {
             const next = candles[i + 1];
             ensureDay(next.time);
-            const canEnter = !daily.blocked
+            const canEnter = equity > 0
                 && daily.trades < maxTradesPerDay
                 && withinHours(next.time);
 
@@ -965,6 +1095,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
                         const actions = matched.ifBlock.actions || [];
                         const entryBlock = getEntryBlock(actions);
                         const alertOnly = actions.some((b) => b.type === 'ALERT_ONLY');
+                        if (alertOnly) alertSignals += 1;
                         if (entryBlock && !alertOnly && getEntryDirection(entryBlock)) {
                             const entryDir = getEntryDirection(entryBlock);
                             const side = entryDir === 'bearish' ? 'Sell' : 'Buy';
@@ -993,17 +1124,29 @@ async function simulate(prepared, strategy, config, hooks = {}) {
                                 qty = sizePosition({ equity, entryPrice, sl, actions, riskPct });
                             }
 
-                            const longEntry = direction === 'LONG';
-                            if (sl != null && (!Number.isFinite(sl) || sl <= 0 || (longEntry ? sl >= entryPrice : sl <= entryPrice))) {
-                                warnings.add('A stop-loss resolved to an invalid level and was ignored for one trade. Check the stop PnL vs. position size.');
-                                sl = null;
-                            }
-                            if (tp != null && (!Number.isFinite(tp) || tp <= 0 || (longEntry ? tp <= entryPrice : tp >= entryPrice))) {
-                                warnings.add('A take-profit resolved to an invalid level and was ignored for one trade. Check the target PnL vs. position size.');
-                                tp = null;
+                            // VERIFY-C8: mirror the live protection assertion —
+                            // an ATR stop/target that cannot resolve (flat
+                            // market), a leveraged entry with no stop, or a
+                            // wrong-side level rejects the entry with a
+                            // warning instead of opening unprotected.
+                            let protectionOk = qty > 0;
+                            if (protectionOk) {
+                                try {
+                                    if (isForex) {
+                                        assertForexProtectionPlan({ entryBlock, atr, protection: { sl, tp }, side, entryPrice });
+                                    } else {
+                                        ({ sl, tp } = assertProtectionPlan({
+                                            side, price: entryPrice, atr, actions, signal: null, qty,
+                                            leverage, venue: 'crypto',
+                                        }));
+                                    }
+                                } catch (err) {
+                                    protectionOk = false;
+                                    warnings.add(`An entry was skipped in this backtest: ${err.message}`);
+                                }
                             }
 
-                            if (qty > 0) {
+                            if (protectionOk) {
                                 position = openPosition({
                                     side: direction,
                                     entryPrice,
@@ -1025,17 +1168,64 @@ async function simulate(prepared, strategy, config, hooks = {}) {
         }
 
         const activePosition = position && i >= position.entryBar;
-        const mark = equity + (activePosition
+        const unrealised = activePosition
             ? (bar.close - position.entryPrice) * position.size * (position.side === 'LONG' ? 1 : -1) * (isForex ? fxRate : 1) - position.entryFee
-            : 0);
+            : 0;
+        let mark = equity + unrealised;
+
+        // VERIFY-C7: drawdown guards with live semantics, evaluated on bar
+        // closes (live evaluates every scan). Max drawdown: peak realised
+        // equity vs realised + open LOSS only (open profit never offsets).
+        // Daily: today's realised (PKT close day) + full unrealised. Either
+        // breach stops the run like live stops the bot — the open position is
+        // closed at this bar's close for accounting and no further entries
+        // are taken (previously daily only blocked the rest of that day and
+        // max drawdown was ignored entirely).
+        peakRealisedEquity = Math.max(peakRealisedEquity, equity);
+        let guardStop = null;
+        if (maxDrawdownLimit > 0) {
+            const drawdownNow = peakRealisedEquity - (equity + Math.min(0, unrealised));
+            if (drawdownNow >= maxDrawdownLimit) {
+                guardStop = {
+                    reason: 'max-drawdown',
+                    warning: `Max drawdown limit hit ($${drawdownNow.toFixed(2)} / $${maxDrawdownLimit}); the run stopped here, matching the live bot stopping. Later bars were not traded.`,
+                };
+            }
+        }
+        if (!guardStop && drawdownLimit > 0) {
+            const todayPnl = (realisedByDay.get(pktDayKey(closeTime)) || 0) + unrealised;
+            if (todayPnl < 0 && Math.abs(todayPnl) >= drawdownLimit) {
+                guardStop = {
+                    reason: 'daily-drawdown',
+                    warning: `Daily drawdown limit hit on ${pktDayKey(closeTime)} (-$${Math.abs(todayPnl).toFixed(2)} / $${drawdownLimit}, realised + open PnL); the run stopped here, matching the live bot stopping. Later bars were not traded.`,
+                };
+            }
+        }
+        if (guardStop) {
+            stoppedReason = guardStop.reason;
+            warnings.add(guardStop.warning);
+            if (position && i >= position.entryBar) {
+                if (trades.length < MAX_TRADES) {
+                    trades.push(closePosition(position, bar.close, bar.time, i, guardStop.reason));
+                } else {
+                    closePosition(position, bar.close, bar.time, i, guardStop.reason);
+                }
+                closedThisBar = true;
+            }
+            // A position decided on this bar but filling next bar never fills.
+            position = null;
+            mark = equity;
+        }
+
         peak = Math.max(peak, mark);
         const dd = peak > 0 ? ((peak - mark) / peak) * 100 : 0;
         maxDD = Math.max(maxDD, dd);
         lastDD = dd;
-        if (i % sampleEvery === 0 || closedThisBar || i === lastIndex) {
+        if (i % sampleEvery === 0 || closedThisBar || i === lastIndex || guardStop) {
             pushPoint(closeTime, mark, dd);
         }
         closedThisBar = false;
+        if (guardStop) break;
 
         if (hooks.onProgress && (i - prepared.startIndex) % 200 === 0) {
             hooks.onProgress((i - prepared.startIndex) / Math.max(1, lastIndex - prepared.startIndex));
@@ -1058,7 +1248,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
         drawdownCurve.push({ t: candles[prepared.startIndex].time, d: 0 });
     }
     const lastPoint = equityCurve[equityCurve.length - 1];
-    if (lastPoint.t !== candles[lastIndex].time + primaryMs) {
+    if (!stoppedReason && lastPoint.t !== candles[lastIndex].time + primaryMs) {
         equityCurve.push({ t: candles[lastIndex].time + primaryMs, e: round(equity, 2) });
         drawdownCurve.push({ t: candles[lastIndex].time + primaryMs, d: round(lastDD, 2) });
     }
@@ -1101,6 +1291,9 @@ async function simulate(prepared, strategy, config, hooks = {}) {
     if (skipEntryCandleStops) {
         warnings.add('SL/TP checks are skipped on the entry candle (optimistic). Turn off "Skip entry-candle stops" for realistic intrabar protection.');
     }
+    if (alertSignals > 0) {
+        warnings.add(`${alertSignals} alert-only signal(s) fired in this range; alert-only branches never open positions, so they produce no trades here (live they record alerts).`);
+    }
 
     return {
         stats: {
@@ -1132,6 +1325,8 @@ async function simulate(prepared, strategy, config, hooks = {}) {
             entryBarTargets,
             ambiguousExits,
             gapExits,
+            liquidations: trades.filter((t) => t.closeReason === 'liquidation').length,
+            alertSignals,
         },
         trades,
         equityCurve,
@@ -1262,6 +1457,10 @@ module.exports = {
     cancelRun,
     fetchKlinesRange,
     buildIndicatorSnapshot,
+    buildTrendSeries,
+    buildLegacyTrendSeries,
+    warmupBarsFor,
+    snapshotWindowFor,
     normalizeTf,
     TF_MS,
     DEFAULT_PRIMARY_BARS,

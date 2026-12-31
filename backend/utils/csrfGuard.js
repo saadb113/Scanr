@@ -8,6 +8,11 @@
 // which our allow-list controls. Server-to-server webhooks are exempt by exact path.
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const EXEMPT_PREFIXES = ['/api/webhook/tradingview/'];
+// C3: exact server-to-server webhook paths with no Origin/Referer. Both are
+// independently authenticated (hashed header token / timing-safe shared
+// secret), so exempting the exact path opens no broader hole: subpaths and
+// lookalike prefixes stay CSRF-checked.
+const EXEMPT_EXACT = new Set(['/api/webhook/tradingview', '/api/public/affiliate-webhook']);
 const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(:\d+)?$/i;
 
 function originOf(value) {
@@ -16,7 +21,10 @@ function originOf(value) {
 
 function isExemptPath(path) {
     const p = String(path || '');
-    return EXEMPT_PREFIXES.some((prefix) => p.startsWith(prefix));
+    if (EXEMPT_PREFIXES.some((prefix) => p.startsWith(prefix))) return true;
+    // Express also routes a single trailing slash to the same handler.
+    const exact = p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p;
+    return EXEMPT_EXACT.has(exact);
 }
 
 function checkCsrfRequest({ method, path, origin, referer, host, forwardedHost, allowedOrigins = [], isProduction = true, requestedWith = '' } = {}) {
@@ -49,4 +57,4 @@ function checkCsrfRequest({ method, path, origin, referer, host, forwardedHost, 
     return { ok: false, status: 403, reason: 'origin_not_allowed' };
 }
 
-module.exports = { checkCsrfRequest, isExemptPath, originOf, MUTATING, EXEMPT_PREFIXES, LOCAL_ORIGIN_RE };
+module.exports = { checkCsrfRequest, isExemptPath, originOf, MUTATING, EXEMPT_PREFIXES, EXEMPT_EXACT, LOCAL_ORIGIN_RE };

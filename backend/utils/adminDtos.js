@@ -63,6 +63,47 @@ function publicAdminUser(u) {
     };
 }
 
+// C5: admin user-detail DTO — same allow-list discipline as the list DTO,
+// plus the detail-only fields the admin UI needs, sanitized. NEVER includes
+// password/session tokens, license key/digest, TOTP secrets or recovery
+// hashes, reset/verify token hashes, raw IPs, raw device fingerprints or the
+// raw login/blocked history (bounded, masked summaries only).
+function publicAdminUserDetail(u) {
+    if (!u) return null;
+    const base = publicAdminUser(u);
+    const history = Array.isArray(u.loginHistory) ? u.loginHistory.slice(-20) : [];
+    const blocked = Array.isArray(u.blockedAttempts) ? u.blockedAttempts.slice(-20) : [];
+    return {
+        ...base,
+        onboarding: u.onboarding ? {
+            ...base.onboarding,
+            source: u.onboarding.source || '',
+            sourceOther: u.onboarding.sourceOther || '',
+        } : null,
+        emailVerified: Boolean(u.emailVerifiedAt),
+        emailVerificationRequired: Boolean(u.emailVerificationRequired) && !u.emailVerifiedAt,
+        mfaEnabled: Boolean(u.totpEnabledAt),
+        mustChangePassword: Boolean(u.mustChangePassword),
+        passwordChangedAt: u.passwordChangedAt || null,
+        activeSessionAt: u.activeSessionAt || null,
+        hasDeviceFingerprint: Boolean(u.deviceFingerprint),
+        deviceFingerprintMasked: u.deviceFingerprint ? maskTail(u.deviceFingerprint, 4) : '',
+        loginHistory: history.map((h) => ({
+            timestamp: h?.timestamp || null,
+            ipMasked: maskIp(h?.ip),
+            userAgent: String(h?.userAgent || '').slice(0, 120),
+            fingerprintMatch: Boolean(h?.fingerprintMatch),
+        })),
+        blockedAttempts: blocked.map((b) => ({
+            timestamp: b?.timestamp || null,
+            ipMasked: maskIp(b?.ip),
+            fingerprintMasked: b?.fingerprint ? maskTail(b.fingerprint, 4) : '',
+        })),
+        blockedCount: Array.isArray(u.blockedAttempts) ? u.blockedAttempts.length : 0,
+        updatedAt: u.updatedAt || null,
+    };
+}
+
 function publicAdminContact(c) {
     if (!c) return null;
     return { _id: c._id, name: c.name || '', email: c.email || '', phone: c.phone || '', message: c.message || '', read: Boolean(c.read), createdAt: c.createdAt || null };
@@ -121,4 +162,4 @@ function revenueSummary(licenses) {
     };
 }
 
-module.exports = { parsePaging, escapeRegex, maskTail, maskIp, publicAdminUser, publicAdminContact, publicAdminLicense, revenueSummary };
+module.exports = { parsePaging, escapeRegex, maskTail, maskIp, publicAdminUser, publicAdminUserDetail, publicAdminContact, publicAdminLicense, revenueSummary };

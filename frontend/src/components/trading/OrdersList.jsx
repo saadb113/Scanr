@@ -8,7 +8,7 @@ import { bybitRequest } from '../../utils/bybit';
 // Coin-Detail's version never offered a "modify order" action in its markup
 // (only Cancel) — `allowModify` lets Terminal show Edit while Coin-Detail
 // doesn't, so each page faithfully matches its own prior behavior.
-export default function OrdersList({ creds, exchange = 'bybit', demo = false, demoClass = '', clockOffset, category, allowModify = false, onModify, onCountChange, onCancelled }) {
+export default function OrdersList({ creds, exchange = 'bybit', demo = false, demoClass = '', accountId = '', clockOffset, category, allowModify = false, onModify, onCountChange, onCancelled }) {
   const { confirm } = useConfirm();
   const [state, setState] = useState({ loading: true, error: null, orders: [] });
 
@@ -64,6 +64,7 @@ export default function OrdersList({ creds, exchange = 'bybit', demo = false, de
         // TERM-16: cancel via the route matching the order's market/kind.
         const res = await api.post(demo ? '/api/demo/terminal/cancel' : '/api/binance/terminal/cancel', {
           symbol: sym, orderId, market: order.market || 'futures', kind: order.kind || 'regular',
+          accountId, assetClass: demoClass || 'crypto',
         });
         if (res?.ok) { onCancelled?.('Order cancelled'); setTimeout(load, 800); }
         else onCancelled?.(res?.error || 'Cancel failed', true);

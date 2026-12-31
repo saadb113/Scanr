@@ -171,12 +171,15 @@ export function adxSeries(candles, period = 14) {
     let pdi = plusDM.slice(0, period).reduce((a, b) => a + b, 0) / period;
     let mdi = minusDM.slice(0, period).reduce((a, b) => a + b, 0) / period;
 
+    // Flat market = null ADX (backend/custom parity), never 0.
     const dx = () => {
         const sum = pdi + mdi;
-        return sum === 0 ? 0 : (Math.abs(pdi - mdi) / sum) * 100;
+        return atr > 0 ? (sum === 0 ? 0 : (Math.abs(pdi - mdi) / sum) * 100) : null;
     };
 
-    const dxs = [dx()];
+    const validDxs = [];
+    const firstDx = dx();
+    if (firstDx != null) validDxs.push(firstDx);
     let adxValue = null;
     plusDI[period] = atr > 0 ? (pdi / atr) * 100 : null;
     minusDI[period] = atr > 0 ? (mdi / atr) * 100 : null;
@@ -186,14 +189,16 @@ export function adxSeries(candles, period = 14) {
         pdi = (pdi * (period - 1) + plusDM[i]) / period;
         mdi = (mdi * (period - 1) + minusDM[i]) / period;
         const dxValue = dx();
-        dxs.push(dxValue);
-        if (dxs.length === period) {
-            adxValue = dxs.reduce((a, b) => a + b, 0) / period;
-        } else if (dxs.length > period) {
-            adxValue = (adxValue * (period - 1) + dxValue) / period;
+        if (dxValue != null) {
+            validDxs.push(dxValue);
+            if (validDxs.length === period) {
+                adxValue = validDxs.reduce((a, b) => a + b, 0) / period;
+            } else if (validDxs.length > period) {
+                adxValue = (adxValue * (period - 1) + dxValue) / period;
+            }
         }
         const index = i + 1;
-        adx[index] = adxValue;
+        adx[index] = dxValue == null ? null : adxValue;
         plusDI[index] = atr > 0 ? (pdi / atr) * 100 : null;
         minusDI[index] = atr > 0 ? (mdi / atr) * 100 : null;
     }
@@ -218,7 +223,11 @@ export function supertrendSeries(candles, period = 10, multiplier = 3) {
     let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
     let finalUpper = null;
     let finalLower = null;
-    let trendUp = true;
+    // VERIFY (indicator C8): port of backend calcSupertrendSeries — the first
+    // ATR-valid bar starts bearish (upper band, TradingView ta.supertrend),
+    // and flips are judged against the band that was active last bar.
+    let prevLine = null;
+    let started = false;
 
     for (let i = period; i < n; i += 1) {
         if (i > period) atr = (atr * (period - 1) + trs[i - 1]) / period;
@@ -226,19 +235,21 @@ export function supertrendSeries(candles, period = 10, multiplier = 3) {
         const basicUpper = hl2 + multiplier * atr;
         const basicLower = hl2 - multiplier * atr;
         const prevClose = candles[i - 1].close;
+        const prevUpper = finalUpper == null ? basicUpper : finalUpper;
+        const prevLower = finalLower == null ? basicLower : finalLower;
 
-        finalUpper = finalUpper == null
-            ? basicUpper
-            : (basicUpper < finalUpper || prevClose > finalUpper ? basicUpper : finalUpper);
-        finalLower = finalLower == null
-            ? basicLower
-            : (basicLower > finalLower || prevClose < finalLower ? basicLower : finalLower);
+        finalLower = basicLower > prevLower || prevClose < prevLower ? basicLower : prevLower;
+        finalUpper = basicUpper < prevUpper || prevClose > prevUpper ? basicUpper : prevUpper;
 
-        if (candles[i].close > finalUpper) trendUp = true;
-        else if (candles[i].close < finalLower) trendUp = false;
+        let trendUp;
+        if (!started) trendUp = false;
+        else if (prevLine === prevUpper) trendUp = candles[i].close > finalUpper;
+        else trendUp = !(candles[i].close < finalLower);
 
         line[i] = trendUp ? finalLower : finalUpper;
         direction[i] = trendUp ? 'bullish' : 'bearish';
+        prevLine = line[i];
+        started = true;
     }
 
     return { line, direction };
@@ -365,7 +376,8 @@ export function obvSeries(candles, emaPeriod = 20) {
         else if (candles[i].close < candles[i - 1].close) obv[i] = obv[i - 1] - candles[i].volume;
         else obv[i] = obv[i - 1];
     }
-    return { obv, ema: emaSeries(obv, emaPeriod) };
+    // Backend calcOBV EMA is SMA-seeded; match it exactly.
+    return { obv, ema: emaSeededSeries(obv, emaPeriod) };
 }
 
 export function psarSeries(candles, step = 0.02, max = 0.2) {

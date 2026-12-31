@@ -323,6 +323,24 @@ function normalizeTimeframe(tf) {
     return t.toLowerCase();
 }
 
+// VERIFY-C2: the ONE TREND_MTF / TREND_ALIGN definition, shared by the live
+// bot, the backtester (buildTrendSeries) and Pine export: last closed price
+// vs EMA50 (first-value seeded over at most the last 200 closed bars, exactly
+// what getMtfTrend fetches), ±0.2% neutral band, neutral until 100 closes.
+// TREND_1H/TREND_4H keep their separate EMA12/26 definition (getTrend).
+function mtfTrendFromCloses(closes) {
+    const list = Array.isArray(closes) ? closes.slice(-200) : [];
+    if (list.length < 100) return 'neutral';
+    const ema50 = calcEMASeries(list, 50);
+    const last = list[list.length - 1];
+    const e50 = ema50[ema50.length - 1];
+    if (e50 == null || e50 === 0 || !Number.isFinite(last)) return 'neutral';
+    const diff = (last - e50) / e50;
+    if (diff > 0.002) return 'bullish';
+    if (diff < -0.002) return 'bearish';
+    return 'neutral';
+}
+
 async function getMtfTrend(symbol, tf, candlesFetcher = fetchCandles, cachePrefix = '') {
     const interval = normalizeTimeframe(tf);
     const key    = `${cachePrefix}:${symbol}:${interval}`;
@@ -336,18 +354,7 @@ async function getMtfTrend(symbol, tf, candlesFetcher = fetchCandles, cachePrefi
     try {
         // Always slice the last open candle. 200 bars: EMA50 warmup [STRAT-12].
         const candles = (await candlesFetcher(symbol, interval, 201)).slice(0, -1);
-        const closes  = candles.map(c => c.close);
-        let trend = 'neutral';
-        if (closes.length >= 100) {
-            const ema50 = calcEMASeries(closes, 50);
-            const last  = closes[closes.length - 1];
-            const e50   = ema50[ema50.length - 1];
-            if (e50 != null && e50 !== 0) {
-                const diff = (last - e50) / e50;
-                if (diff > 0.002) trend = 'bullish';
-                else if (diff < -0.002) trend = 'bearish';
-            }
-        }
+        const trend = mtfTrendFromCloses(candles.map(c => c.close));
         _mtfCache.set(key, { trend, cachedAt: now, candleTime: candles.length ? candles[candles.length - 1].time : null });
         return trend;
     } catch (e) {
@@ -495,6 +502,24 @@ function isWithinTradingMinutes(minutes, startMinutes, endMinutes) {
     const end = ((endMinutes % 1440) + 1440) % 1440;
     if (start === end) return true;
     return start < end ? (t >= start && t < end) : (t >= start || t < end);
+}
+
+// VERIFY-C7: legacy strategy-level tradingHoursFrom/To ("8", "08:30", PKT,
+// end-exclusive — identical to backtest and the TRADING_HOURS block). The
+// live bot previously ignored these fields while backtests enforced them.
+function parseTradingMinutes(value) {
+    const m = String(value ?? '').trim().match(/^(\d{1,2})(?::(\d{2}))?$/);
+    if (!m) return null;
+    const mins = Number(m[1]) * 60 + Number(m[2] || 0);
+    return mins >= 0 && mins < 1440 ? mins : null;
+}
+
+function legacyTradingHoursAllows(strategy, nowMs = Date.now()) {
+    const from = parseTradingMinutes(strategy?.tradingHoursFrom);
+    const to = parseTradingMinutes(strategy?.tradingHoursTo);
+    if (from == null || to == null) return true;
+    const pkt = new Date(nowMs + 5 * 3600000);
+    return isWithinTradingMinutes(pkt.getUTCHours() * 60 + pkt.getUTCMinutes(), from, to);
 }
 
 function zonedWeekday(ms, timezone) {
@@ -1311,9 +1336,11 @@ function evaluateBlockInternal(block, ind) {
             const raw   = block.params.days;
             let days;
             if (Array.isArray(raw)) {
-                days = raw.map((value) => Number.isFinite(Number(value)) ? Number(value) : names[String(value).slice(0, 3).toLowerCase()]).filter((value) => value != null);
+                days = raw.filter((value) => String(value).trim() !== '').map((value) => Number.isFinite(Number(value)) ? Number(value) : names[String(value).trim().slice(0, 3).toLowerCase()]).filter((value) => value != null);
             } else if (typeof raw === 'string' && raw.trim()) {
-                days = raw.split(',').map((part) => part.trim().toLowerCase()).map((part) => {
+                // Empty tokens (trailing/double commas) must not become
+                // Number('') === 0 = Sunday.
+                days = raw.split(',').map((part) => part.trim().toLowerCase()).filter(Boolean).map((part) => {
                     const asNumber = Number(part);
                     return Number.isFinite(asNumber) ? asNumber : names[part.slice(0, 3)];
                 }).filter((value) => value != null);
@@ -1348,10 +1375,22 @@ function evaluateBlockInternal(block, ind) {
 }
 
 // Resolve a block's optional timeframe against the precomputed per-timeframe
-// indicator sets. Empty/unknown timeframes use the strategy's primary set.
+// indicator sets. VERIFY-C1: a block that explicitly requests a timeframe the
+// caller did not fetch must fail closed (visible in the log), never silently
+// evaluate on the primary snapshot. Callers that pass no byTimeframe map at
+// all (legacy direct evaluation) keep the primary-snapshot behaviour.
+function frameForTimeframe(ind, timeframe) {
+    if (!timeframe) return null;
+    return ind.byTimeframe?.[timeframe] || ind.byTimeframe?.[normalizeTimeframe(timeframe)] || null;
+}
+
 function evaluateBlock(block, ind) {
     const timeframe = block?.timeframe;
-    const frame = timeframe && ind.byTimeframe?.[timeframe];
+    const frame = frameForTimeframe(ind, timeframe);
+    if (timeframe && !frame && ind.byTimeframe && Object.keys(ind.byTimeframe).length) {
+        ind._logMsgs?.push(`${block.type} timeframe ${timeframe} was not fetched — not evaluated ✗`);
+        return false;
+    }
     if (!frame) return evaluateBlockInternal(block, ind);
 
     const view = {
@@ -1394,10 +1433,13 @@ function evaluateConditionBlocks(blocks, ind) {
 // The branch chain stops at the first matching IF, exactly like the entry
 // chain, so an ELSE cannot fire after an earlier branch already matched.
 function timeframeView(ind, timeframe, tradeDir) {
-    const frame = timeframe && ind.byTimeframe?.[timeframe];
+    const frame = frameForTimeframe(ind, timeframe);
     if (!frame) {
         ind.tradeDir = tradeDir;
-        return { view: ind, frame: ind };
+        // VERIFY-C1: branch timeframe requested but not fetched → missing:true
+        // so the caller skips the branch instead of evaluating it on primary.
+        const missing = Boolean(timeframe && ind.byTimeframe && Object.keys(ind.byTimeframe).length);
+        return { view: ind, frame: ind, missing };
     }
     const view = {
         ...frame,
@@ -1483,7 +1525,11 @@ function findMatchingIfBranch(ifBlocks, ind, options = {}) {
         const tradeDir = entryBlock
             ? getEntryDirection(entryBlock)
             : parentTradeDir;
-        const { view, frame } = timeframeView(ind, ifBlock.timeframe, tradeDir);
+        const { view, frame, missing } = timeframeView(ind, ifBlock.timeframe, tradeDir);
+        if (missing) {
+            ind._logMsgs = [`Branch timeframe ${ifBlock.timeframe} was not fetched — branch not evaluated ✗`];
+            continue;
+        }
 
         // Filters gate entries only. Exits pass skipFilters so an old entry
         // filter can never prevent a position from closing.
@@ -1937,9 +1983,14 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     };
 }
 
-// Precompute one indicator set per signal timeframe (max 3).
+// VERIFY-C1: branch + per-block (filter/exit/condition) timeframes plus the
+// primary can legitimately exceed the old cap of 3; 8 is the validated max
+// (blockRegistry rejects strategies needing more distinct timeframes).
+const MAX_SIGNAL_TIMEFRAMES = 8;
+
+// Precompute one indicator set per signal timeframe.
 async function calcIndicatorsForTimeframes(symbol, timeframes, emaPeriods, smaPeriods, mtfTimeframes = [], indicatorParams = {}, candlesFetcher = fetchCandles, cachePrefix = '') {
-    const list = [...new Set((timeframes || []).filter(Boolean))].slice(0, 3);
+    const list = [...new Set((timeframes || []).filter(Boolean).map((tf) => normalizeTimeframe(tf)))].slice(0, MAX_SIGNAL_TIMEFRAMES);
     if (!list.length) list.push('5m');
     const entries = await Promise.all(list.map(async (timeframe) => [
         timeframe,
@@ -4029,18 +4080,44 @@ function collectIfActions(chain, list) {
     }
 }
 
-function getStrategyTimeframes(strategy) {
-    // IF-level timeframes are the source of truth once they exist. The
-    // strategy-level timeframe remains only as a fallback for legacy rules
-    // and filters/exit conditions.
-    const ifTimeframes = new Set();
-    collectIfTimeframes(strategy.blocks?.ifBlocks || [], ifTimeframes);
-    if (ifTimeframes.size > 0) return [...ifTimeframes].slice(0, 3);
+// VERIFY-C1: every timeframe a block can be evaluated on must be fetched:
+// IF-branch timeframes, per-block timeframes on filters / exit conditions /
+// branch conditions (nested included), and the strategy primary timeframe
+// (filters/exits without their own timeframe evaluate there). Previously
+// only branch timeframes were collected, so a filter/exit block timeframe
+// that did not coincide with a branch timeframe was silently ignored.
+function collectBlockTimeframes(strategy, set) {
+    const blocks = strategy.blocks || {};
+    const visitList = (list) => {
+        for (const block of list || []) {
+            if (block?.timeframe) set.add(normalizeTimeframe(block.timeframe));
+        }
+    };
+    visitList(blocks.filters);
+    visitList(blocks.exitConditions);
+    visitList(blocks.conditions);
+    const visitChain = (chain) => {
+        for (const branch of chain || []) {
+            visitList(branch.conditions);
+            visitChain(branch.children);
+        }
+    };
+    visitChain(blocks.ifBlocks);
+}
 
-    return [...new Set([
-        String(strategy.timeframe || '5m').toLowerCase(),
-        ...(strategy.extraTimeframes || []).map((value) => String(value || '').toLowerCase()),
-    ].filter(Boolean))].slice(0, 3);
+function getStrategyTimeframes(strategy) {
+    const ordered = new Set();
+    collectIfTimeframes(strategy.blocks?.ifBlocks || [], ordered);
+    collectBlockTimeframes(strategy, ordered);
+    // Primary last (branch order preserved for existing strategies); it must
+    // be present so no-timeframe filters/exits read the strategy timeframe.
+    ordered.add(normalizeTimeframe(strategy.timeframe || '5m'));
+    if (!strategy.blocks?.ifBlocks?.length) {
+        for (const value of strategy.extraTimeframes || []) {
+            if (value) ordered.add(normalizeTimeframe(value));
+        }
+    }
+    return [...ordered].filter(Boolean).slice(0, MAX_SIGNAL_TIMEFRAMES);
 }
 
 // ── Scan cycle ───────────────────────────────────────────────
@@ -4280,7 +4357,7 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                     candlesFetcher, candleCacheKey,
                 );
                 if (customDefsById.size) attachCustomToByTimeframe(byTimeframe, customDefsById);
-                const ind = byTimeframe[tf] || Object.values(byTimeframe)[0];
+                const ind = byTimeframe[normalizeTimeframe(tf)] || Object.values(byTimeframe)[0];
                 if (!ind) throw new Error('No indicator data returned for the selected timeframes.');
                 ind.byTimeframe = byTimeframe;
 
@@ -4377,6 +4454,17 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                     addLog(userId, 'warn', `Daily drawdown limit reached before ${sym} entry: -$${Math.abs(dailyRealisedToday + unrealisedPnl).toFixed(2)} / $${dailyDrawdownLimit} — entry skipped`);
                     continue;
                 }
+
+                // VERIFY-C7: legacy trading hours gate entries live exactly as
+                // in backtests (exits above are never gated).
+                if (!legacyTradingHoursAllows(strategy)) {
+                    if (!bot.warnedTradingHours) {
+                        addLog(userId, 'info', `Outside legacy trading hours (${strategy.tradingHoursFrom}–${strategy.tradingHoursTo} PKT) — new entries paused; managing open positions`);
+                        bot.warnedTradingHours = true;
+                    }
+                    continue;
+                }
+                bot.warnedTradingHours = false;
 
                 // ── Nested IF / ELSE IF / ELSE evaluation ──
                 ind._pendingSignal = null;
@@ -5112,12 +5200,14 @@ async function evaluateIndicatorConditions({
     const defsById = Array.isArray(customDefsOverride)
         ? new Map((customDefsOverride || []).filter((d) => d && d._id).map((d) => [String(d._id), d]))
         : await loadCustomIndicatorDefs(userId, customIndicatorIdsFromBlocks(blocks));
+    // VERIFY-C1: per-block timeframes on DCA trigger conditions are fetched too.
+    const blockTfs = blocks.map((b) => b.timeframe).filter(Boolean);
     const byTimeframe = await calcIndicatorsForTimeframes(
-        symbol, [timeframe], needed.emaPeriods, needed.smaPeriods, needed.mtfTimeframes,
+        symbol, [timeframe, ...blockTfs], needed.emaPeriods, needed.smaPeriods, needed.mtfTimeframes,
         needed.indicatorParams, candlesFetcher, `dca-trigger:${userId}`,
     );
     if (defsById.size) attachCustomToByTimeframe(byTimeframe, defsById);
-    const ind = byTimeframe[timeframe] || Object.values(byTimeframe)[0];
+    const ind = byTimeframe[normalizeTimeframe(timeframe)] || Object.values(byTimeframe)[0];
     if (!ind) throw new Error('No indicator data returned for the entry timeframes.');
     ind.byTimeframe = byTimeframe;
     // DCA-11/BOT-50: direction-sensitive blocks (TREND_ALIGN, trend/bias filters) must
@@ -5149,9 +5239,9 @@ module.exports = {
     __test: {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
         blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal, signalActionMatchesBranch,
-        normalizeTimeframe, isWithinTradingMinutes, zonedWeekday, getMtfTrend, getTrend, detectCandlePattern,
+        normalizeTimeframe, isWithinTradingMinutes, zonedWeekday, getMtfTrend, mtfTrendFromCloses, getTrend, detectCandlePattern,
         findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, calculateEntryQuantity,
-        getEntryBlock, getEntryDirection, getEntryLeverage, isWithinTradingHours, zonedHourMinute,
+        getEntryBlock, getEntryDirection, getEntryLeverage, isWithinTradingHours, legacyTradingHoursAllows, zonedHourMinute,
         getTrend, getStrategyTimeframes, runScanCycle, pollCandle, bots,
         getBinanceStoreForUser, getExecutionStore, getExchangePositions,
         getBinancePositions, closeBinancePosition, placeBinanceOrder,

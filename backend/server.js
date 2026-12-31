@@ -30,7 +30,7 @@ const secretBox = require('./utils/secretBox');
 const pricingSettings = require('./utils/pricingSettings');
 const passwordPolicy = require('./utils/passwordPolicy');
 const { createTelegramLinkToken } = require('./utils/telegramLink');
-const { sessionTokenProblem, sessionVersionProblem, publicUserDto } = require('./utils/authGuard');
+const { sessionTokenProblem, sessionVersionProblem, passwordChangeAllowed, adminSessionProblem, publicUserDto } = require('./utils/authGuard');
 const authTokens = require('./utils/authTokens');
 const mailer = require('./utils/mailer');
 const loginRateLimit = require('./utils/loginRateLimit');
@@ -347,11 +347,7 @@ const discordTestRateLimit = createRateLimiter({ windowMs: 60 * 1000, max: 5, me
 // Requires logged-in session with a valid single-session token (no license check).
 // SYS-07: tokenless/legacy sessions are rejected with 401 reauth_required.
 // SYS-28: while a password change is required, only these auth endpoints stay reachable.
-function _passwordChangeAllowed(url) {
-    const path = String(url || '').split('?')[0];
-    return path === '/api/auth/change-password' || path === '/api/auth/logout'
-        || path === '/api/auth/me' || path === '/api/auth/session-check';
-}
+const _passwordChangeAllowed = passwordChangeAllowed;
 
 async function requireAuth(req, res, next) {
     if (!req.session || !req.session.userId) {
@@ -434,20 +430,37 @@ async function requireActiveAuth(req, res, next) {
 
 // Requires admin role — verified against the database on every request so a
 // demoted admin loses access immediately (session role alone can be stale).
-function requireAdmin(req, res, next) {
-    if (!req.session.userId) {
+// C4: these routes are defined BEFORE app.use('/api/', requireActiveAuth), so
+// requireAdmin must itself run the same session checks normal auth runs
+// (single-session token, sessionVersion revocation, mustChangePassword) —
+// otherwise a revoked or bootstrap admin session keeps full admin API access.
+async function requireAdmin(req, res, next) {
+    if (!req.session?.userId) {
         if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'Admin only' });
         return res.redirect('/');
     }
-    User.findById(req.session.userId).select('role').lean()
-        .then((user) => {
-            if (user && user.role === 'admin') {
-                req.session.role = 'admin';
-                return next();
-            }
-            return res.status(403).json({ error: 'Admin only' });
-        })
-        .catch(() => res.status(500).json({ error: 'Authorization check failed' }));
+    let user;
+    try {
+        user = await User.findById(req.session.userId)
+            .select('role activeSessionToken mustChangePassword sessionVersion').lean();
+    } catch (_) {
+        return res.status(500).json({ error: 'Authorization check failed' });
+    }
+    if (!user || user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+    const problem = adminSessionProblem(user, req.session, req.originalUrl);
+    if (problem) {
+        if (problem.reason === 'must_change_password') {
+            return res.status(403).json({ error: 'Password change required before continuing.', mustChangePassword: true });
+        }
+        req.session.destroy(() => {});
+        return res.status(problem.status || 401).json({
+            error: problem.reason === 'session_replaced' ? 'session_ended' : 'reauth_required',
+            reason: problem.reason,
+        });
+    }
+    req.session.role = 'admin';
+    req.appUserId = req.session.userId;
+    return next();
 }
 
 // Session regeneration helper (prevents session fixation on login/register).
@@ -668,7 +681,7 @@ app.post('/api/auth/forgot-password', forgotRateLimit, async (req, res) => {
                 const sent = await mailer.sendMail({
                     to: email,
                     subject: 'Reset your Scanr password',
-                    text: `Reset your Scanr password:\\n${mailer.frontendBase()}/reset-password?token=${token}\\nThis link expires in 1 hour and can be used once. If you did not request this, ignore this email.`,
+                    text: `Reset your Scanr password:\n${mailer.frontendBase()}/reset-password?token=${token}\nThis link expires in 1 hour and can be used once. If you did not request this, ignore this email.`,
                 });
                 if (!sent.sent) console.error('[forgot-password] mail not sent:', sent.reason);
             }
@@ -722,7 +735,7 @@ app.post('/api/auth/resend-verification', requireAuth, forgotRateLimit, async (r
         const sent = await mailer.sendMail({
             to: user.email,
             subject: 'Verify your Scanr email',
-            text: `Verify your Scanr email address:\\n${mailer.frontendBase()}/verify-email?token=${token}\\nThis link expires in 24 hours.`,
+            text: `Verify your Scanr email address:\n${mailer.frontendBase()}/verify-email?token=${token}\nThis link expires in 24 hours.`,
         });
         if (!sent.sent) return res.status(503).json({ error: 'Verification email could not be sent right now. Try again later.' });
         res.json({ ok: true, message: 'Verification email sent.' });
@@ -1177,7 +1190,11 @@ app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
 
 app.get('/api/admin/users/:id/detail', requireAdmin, async (req, res) => {
     try {
-        const user = await User.findById(req.params.id).select('-password -activeSessionToken').lean();
+        // C5: never even load the secret fields for this response; the DTO
+        // below is an allow-list regardless (defense in depth).
+        const user = await User.findById(req.params.id)
+            .select('-password -activeSessionToken -totpSecretEnc -totpPendingSecretEnc -totpRecoveryHashes -passwordResetTokenHash -emailVerifyTokenHash')
+            .lean();
         if (!user) return res.status(404).json({ error: 'Not found' });
         const storedLicenseKey = user.licenseKey || '';
         delete user.licenseKey; // SYS-12/SYS-01: masked only — never the digest or a raw key
@@ -1192,7 +1209,9 @@ app.get('/api/admin/users/:id/detail', requireAdmin, async (req, res) => {
             key: `admin_audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
             value: JSON.stringify({ action: 'admin_view_user_detail', actorId: String(req.session.userId || ''), targetUserId: String(req.params.id), at: new Date().toISOString() }),
         }).catch(() => {});
-        res.json({ user, license: adminDtos.publicAdminLicense(license), uniqueIPs, uniqueFingerprints: uniqueFps });
+        // C5: allow-list DTO — raw user document (TOTP/reset secrets, token
+        // hashes, raw login history) must never leave this endpoint.
+        res.json({ user: adminDtos.publicAdminUserDetail(user), license: adminDtos.publicAdminLicense(license), uniqueIPs, uniqueFingerprints: uniqueFps });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2679,6 +2698,10 @@ app.post('/api/binance/terminal/order', async (req, res) => {
 
 app.post('/api/binance/terminal/close', async (req, res) => {
     try {
+        // Stale-tab guard: close only while live Binance is still the active
+        // crypto account the client saw (same binding as order/protection).
+        const acct = await verifyProtectionAccount(req, res, { mode: 'crypto', allowed: ['binance:mainnet'] });
+        if (!acct) return undefined;
         const store = await getBinanceTerminalStore(req.appUserId);
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
@@ -2701,6 +2724,8 @@ app.post('/api/binance/terminal/close', async (req, res) => {
 
 app.post('/api/binance/terminal/cancel', async (req, res) => {
     try {
+        const acct = await verifyProtectionAccount(req, res, { mode: 'crypto', allowed: ['binance:mainnet'] });
+        if (!acct) return undefined;
         const store = await getBinanceTerminalStore(req.appUserId);
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
         const orderId = String(req.body?.orderId || '').trim();

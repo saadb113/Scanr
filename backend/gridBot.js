@@ -15,6 +15,7 @@ const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
 const gridSlot = require('./utils/gridSlot');
 const { recordGridFill } = require('./utils/gridFillRecord');
+const { gridClientId } = require('./utils/clientOrderId');
 
 let _io = null;
 let brokerOverride = null;
@@ -149,47 +150,147 @@ const roundQty = (qty, filters) => Number(binanceApi.roundDownToStep(qty, filter
 const isShortMode = (bot) => bot.direction === 'short';
 const entrySideForBot = (bot) => (isShortMode(bot) ? 'sell' : 'buy');
 const exitSideForBot = (bot) => (isShortMode(bot) ? 'buy' : 'sell');
+// Float dust: lot arithmetic (0.4 - 0.1 - 0.3) can leave ~1e-17 behind.
+// Anything at/below this is not inventory — treating it as a lot permanently
+// blocked buyback re-arm (pendingExit on a zero-rounded replacement exit).
+const LOT_EPS = 1e-9;
+const lotQtyOf = (level) => { const q = num(level && level.lotQty, 0); return q > LOT_EPS ? q : 0; };
 
-// GRID-04: cancel one resting level order AND clear its state only when the cancel
-// succeeded (or the order is already gone). A failure keeps the order id on the
-// level so the engine keeps tracking the order and retries on the next pass.
-async function cancelLevel(broker, bot, level) {
-    if (level.orderId) {
-        try {
-            const res = await broker.cancelOrder(bot.symbol, level.orderId);
-            if (res && res.ok === false && !res.gone) throw new Error(`cancel rejected for order ${level.orderId}`);
-        } catch (error) {
-            await addLog(bot, 'warn', `Could not cancel order ${level.orderId} on ${bot.symbol}: ${error.message || error} — order state kept, will retry.`).catch(() => {});
-            return { ok: false, orderId: level.orderId, error: String(error.message || error) };
-        }
-    }
-    clearResting(level);
-    await saveLevel(level);
-    return { ok: true };
+// GRID-04 + verify-C2/C5: cancel one resting level order without ever losing
+// a fill. Before cancelling, read the order and settle any executed quantity
+// the engine has not recorded yet (partial fills included) through the normal
+// fill handler; after cancelling, read it again to catch a fill that landed
+// between the first read and the cancel. Level state is cleared only when
+// the cancel succeeded (or the order is proven gone/terminal-settled). A
+// failure keeps the order id on the level so the order remains managed.
+// ctx: { levels, filters, price, nowMs } — levels/filters let the settle
+// place the paired exit / replacement; without them the fill is still
+// recorded as a lot with pending-exit state for healing/rebuild.
+const settlingOrderIds = new Set();
+async function settleOrderBeforeCancel(broker, bot, level, ctx, order) {
+    const executed = num(order.executedQty, 0);
+    const recorded = num(level.recordedExecQty, 0);
+    const terminal = brokerLib.isTerminalStatus(order.status) || order.status === 'FILLED';
+    if (!(executed > recorded + LOT_EPS) && !terminal) return false;
+    if (!(executed > LOT_EPS) && recorded <= LOT_EPS) return false; // vanished unfilled: plain cancel/clear
+    const levels = ctx.levels && ctx.levels.length ? ctx.levels : null;
+    if (!levels) return false;
+    const orderId = String(level.orderId);
+    if (settlingOrderIds.has(orderId)) return false;
+    settlingOrderIds.add(orderId);
+    try {
+        await handleLevelFill(bot, level.levelIndex, { ...order, origQty: num(order.origQty, 0) || level.qty },
+            levels, broker, ctx.filters || { tickSize: 0.0001, stepSize: 0.000001 }, ctx.nowMs || Date.now(), executed, ctx.price || 0, { terminal });
+    } finally { settlingOrderIds.delete(orderId); }
+    return true;
 }
 
-// Cancel every level order; throw (without touching bot state) when any cancel fails.
-async function cancelLevelsOrThrow(broker, bot, levels, what) {
-    const failed = [];
-    for (const l of levels) {
-        const r = await cancelLevel(broker, bot, l);
-        if (r && r.ok === false) failed.push(String(l.orderId));
+async function cancelLevel(broker, bot, level, ctx = {}) {
+    if (!level.orderId) {
+        clearResting(level);
+        await saveLevel(level);
+        return { ok: true };
     }
-    if (failed.length) {
-        throw new Error(`${what}: ${failed.length} resting order(s) could not be cancelled (${failed.join(', ')}). Grid state kept so those orders remain managed; will retry.`);
+    const orderId = String(level.orderId);
+    const canRead = typeof broker.getOrder === 'function';
+    let readVerified = !canRead; // legacy fakes without getOrder: nothing to verify with
+    if (canRead) {
+        try {
+            const order = await broker.getOrder(bot.symbol, orderId);
+            readVerified = true;
+            await settleOrderBeforeCancel(broker, bot, level, ctx, order);
+            if (String(level.orderId || '') !== orderId) {
+                // Settled terminal: resting state already cleared (or a
+                // replacement order now rests here — callers that cancel-all
+                // loop until no orders remain).
+                return { ok: true, settled: true, replaced: level.orderId || null };
+            }
+        } catch (error) {
+            if (/not found|does not exist|unknown order/i.test(String(error.message || error))) {
+                clearResting(level);
+                await saveLevel(level);
+                return { ok: true, gone: true };
+            }
+            await addLog(bot, 'warn', `Could not read order ${orderId} before cancelling it: ${error.message || error} — cancelling, then re-reading to settle any fill.`).catch(() => {});
+        }
+    }
+    try {
+        const res = await broker.cancelOrder(bot.symbol, orderId);
+        if (res && res.ok === false && !res.gone) throw new Error(`cancel rejected for order ${orderId}`);
+    } catch (error) {
+        await addLog(bot, 'warn', `Could not cancel order ${orderId} on ${bot.symbol}: ${error.message || error} — order state kept, will retry.`).catch(() => {});
+        return { ok: false, orderId, error: String(error.message || error) };
+    }
+    if (canRead && String(level.orderId || '') === orderId) {
+        // Final read: a fill may have landed between the settle-read and the
+        // cancel. If we cannot verify, keep the state for a retry rather
+        // than clearing a possibly-filled order into oblivion.
+        try {
+            const order = await broker.getOrder(bot.symbol, orderId);
+            await settleOrderBeforeCancel(broker, bot, level, ctx, { ...order, status: brokerLib.isTerminalStatus(order.status) ? order.status : 'CANCELED' });
+        } catch (error) {
+            if (!/not found|does not exist|unknown order/i.test(String(error.message || error))) {
+                await addLog(bot, 'warn', `Order ${orderId} was cancelled but its final executed quantity could not be verified (${error.message || error}) — order state kept, will retry.`).catch(() => {});
+                return { ok: false, orderId, error: String(error.message || error) };
+            }
+        }
+    }
+    if (String(level.orderId || '') === orderId) {
+        // Cancelling an exit whose lot remains: surface pending-exit so
+        // resume/heal replaces it instead of leaving the lot naked silently.
+        if (level.sourceLevel != null && ctx.levels) {
+            const source = ctx.levels[Number(level.sourceLevel)];
+            if (source && lotQtyOf(source) > 0 && !source.pendingExit) { source.pendingExit = true; await saveLevel(source); }
+        }
+        clearResting(level);
+        await saveLevel(level);
+    }
+    return { ok: true, replaced: level.orderId || null };
+}
+
+// Cancel every level order; throw (without touching bot state) when any
+// cancel fails. Loops until no orders rest: settling a fill during a cancel
+// can place a paired exit / replacement / re-arm on another level, and that
+// order must be cancelled too (pause/stop/close-all must end order-free).
+async function cancelLevelsOrThrow(broker, bot, levels, what, ctx = {}) {
+    const fullCtx = { ...ctx, levels };
+    let failed = [];
+    for (let pass = 0; pass < levels.length * 4 + 8; pass += 1) {
+        const resting = levels.filter((l) => l.orderId);
+        if (!resting.length) { failed = []; break; }
+        failed = [];
+        let progressed = false;
+        for (const l of resting) {
+            const before = String(l.orderId);
+            const r = await cancelLevel(broker, bot, l, fullCtx);
+            if (r && r.ok === false) failed.push(String(l.orderId || before));
+            else progressed = true;
+        }
+        if (failed.length && !progressed) break;
+        if (!levels.some((l) => l.orderId)) { failed = []; break; }
+        if (failed.length && pass > 0 && levels.filter((l) => l.orderId).every((l) => failed.includes(String(l.orderId)))) break;
+    }
+    const remaining = levels.filter((l) => l.orderId).map((l) => String(l.orderId));
+    const bad = [...new Set([...failed, ...remaining])];
+    if (bad.length) {
+        throw new Error(`${what}: ${bad.length} resting order(s) could not be cancelled (${bad.join(', ')}). Grid state kept so those orders remain managed; will retry.`);
     }
 }
 
 function clearResting(level) {
     level.side = ''; level.orderId = null; level.qty = 0; level.sourceLevel = null;
-    level.status = level.lotQty > 0 ? 'filled' : 'empty';
-    if (!(level.lotQty > 0)) { level.pendingExit = false; level.pendingExitPolls = 0; }
+    level.recordedExecQty = 0; level.recordedExecCommission = 0;
+    if (!(lotQtyOf(level) > 0)) {
+        level.lotQty = 0; level.lotPrice = 0; level.lotAt = null;
+        level.pendingExit = false; level.pendingExitPolls = 0;
+    }
+    level.status = lotQtyOf(level) > 0 ? 'filled' : 'empty';
 }
 
 // Deterministic client order ID per bot/level/side/generation [GRID-03].
 function nextGridClientId(bot, level, side) {
     level.orderSeq = (Number(level.orderSeq) || 0) + 1;
-    return `grid-${String(bot._id)}-L${level.levelIndex}-${side === 'buy' ? 'b' : 's'}-${level.orderSeq}`.slice(0, 36);
+    return gridClientId('grid', bot._id, level.levelIndex, side, level.orderSeq);
 }
 // Placement that adopts the existing order when a timeout/duplicate-ID response is
 // returned for the same client ID, instead of placing a second order.
@@ -203,13 +304,14 @@ async function placeLimitIdempotent(broker, symbol, clientId, params) {
 }
 
 async function placeEntryOnLevel(bot, level, broker, filters, qtyOverride = null) {
+    if (level.orderId) throw new Error(`Grid level ${level.levelIndex} already has a resting order ${level.orderId}; refusing to overwrite it.`);
     const qty = qtyOverride != null ? qtyOverride : roundQty(qtyForLevel(bot.investmentAmount, bot.gridCount, level.price), filters);
     if (!(qty > 0)) throw new Error(`Grid order at ${level.price} is below the exchange minimum quantity.`);
     const side = entrySideForBot(bot);
     const clientId = nextGridClientId(bot, level, side);
     // Persist the placement intent BEFORE sending it to the exchange.
     level.side = side; level.orderId = null; level.clientId = clientId; level.qty = qty;
-    level.sourceLevel = null; level.status = 'pending';
+    level.sourceLevel = null; level.status = 'pending'; level.recordedExecQty = 0; level.recordedExecCommission = 0;
     await saveLevel(level);
     let res;
     try {
@@ -225,9 +327,11 @@ async function placeEntryOnLevel(bot, level, broker, filters, qtyOverride = null
 }
 
 async function placeExitOnLevel(bot, target, levels, sourceIdx, broker, filters) {
+    if (target.orderId) throw new Error(`Grid level ${target.levelIndex} already has a resting order ${target.orderId}; refusing to overwrite it.`);
     const lot = levels[sourceIdx];
-    const qty = roundQty(lot.lotQty, filters);
+    const qty = roundQty(lotQtyOf(lot), filters);
     if (!(qty > 0)) {
+        if (!(lotQtyOf(lot) > 0)) { lot.lotQty = 0; lot.lotPrice = 0; lot.lotAt = null; lot.pendingExit = false; await saveLevel(lot); return null; }
         // GRID-07 dust: lot below step size can never exit via the ladder.
         // Keep it explicitly pending (visible, close-all/manual-close path)
         // instead of silently stranding it.
@@ -239,7 +343,7 @@ async function placeExitOnLevel(bot, target, levels, sourceIdx, broker, filters)
     const side = exitSideForBot(bot);
     const clientId = nextGridClientId(bot, target, side);
     target.side = side; target.orderId = null; target.clientId = clientId; target.qty = qty;
-    target.sourceLevel = sourceIdx; target.status = 'pending';
+    target.sourceLevel = sourceIdx; target.status = 'pending'; target.recordedExecQty = 0; target.recordedExecCommission = 0;
     await saveLevel(target);
     let res;
     try {
@@ -256,7 +360,7 @@ async function placeExitOnLevel(bot, target, levels, sourceIdx, broker, filters)
 
 function refreshInventory(bot, levels) {
     let qty = 0; let cost = 0;
-    for (const l of levels) { if (num(l.lotQty, 0) > 0) { qty += Number(l.lotQty); cost += Number(l.lotQty) * Number(l.lotPrice); } }
+    for (const l of levels) { const q = lotQtyOf(l); if (q > 0) { qty += q; cost += q * Number(l.lotPrice); } }
     const sign = isShortMode(bot) ? -1 : 1;
     bot.inventoryQty = round8(sign * qty);
     bot.avgInventoryCost = qty > 0 ? cost / qty : 0;
@@ -267,7 +371,7 @@ function refreshInventory(bot, levels) {
 // EXECUTED quantity only. Residual/dust stays recorded and reported —
 // callers must not claim flat while residualQty > 0.
 async function closeAllLots(bot, levels, broker, filters, price, { reason = 'trailing', log = true } = {}) {
-    const lots = levels.filter((l) => num(l.lotQty, 0) > 0);
+    const lots = levels.filter((l) => lotQtyOf(l) > 0);
     if (!lots.length) return { closedQty: 0, residualQty: 0, pnl: 0 };
     const totalQty = lots.reduce((sum, l) => sum + Number(l.lotQty), 0);
     const qty = roundQty(totalQty, filters);
@@ -308,7 +412,7 @@ async function closeAllLots(bot, levels, broker, filters, price, { reason = 'tra
     pnl = round8(pnl - commission);
     bot.realizedProfit = round8(num(bot.realizedProfit, 0) + pnl);
     bot.totalFees = round8(num(bot.totalFees, 0) + commission);
-    const residualQty = round8(lots.reduce((sum, l) => sum + num(l.lotQty, 0), 0));
+    const residualQty = round8(lots.reduce((sum, l) => sum + lotQtyOf(l), 0));
     if (log) await addLog(bot, residualQty > 0 ? 'warn' : 'trade',
         `Closed ${round8(executed)} of ${round8(totalQty)} ${bot.symbol} inventory at ${fill} (${reason}) → P&L ${pnl}.${residualQty > 0 ? ` Residual ${residualQty} remains recorded and managed.` : ''}`);
     return { closedQty: round8(executed), residualQty, pnl };
@@ -323,7 +427,7 @@ function closeBehaviorFor(bot, reason) {
 }
 
 async function closeGridLegacy(bot, broker, filters, levels, price, reason, behavior, nowMs) {
-    await cancelLevelsOrThrow(broker, bot, levels, 'Could not close the grid');
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not close the grid', { filters, price, nowMs });
     let closedQty = 0; let residualQty = 0;
     if (behavior === 'convert_quote') {
         const closed = await closeAllLots(bot, levels, broker, filters, price, { reason });
@@ -397,10 +501,10 @@ async function checkPriceExits(bot, broker, filters, levels, price, nowMs) {
 // Place exit orders for every held lot first, then fresh entries on free levels.
 async function rebuildLadder(bot, broker, filters, price, nowMs = Date.now()) {
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    await cancelLevelsOrThrow(broker, bot, levels, 'Could not rebuild the grid ladder');
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not rebuild the grid ladder', { filters, price, nowMs });
     const N = levels.length;
     for (const l of levels) {
-        if (!(num(l.lotQty, 0) > 0)) continue;
+        if (!(lotQtyOf(l) > 0)) continue;
         const targetIdx = isShortMode(bot) ? Math.max(0, l.levelIndex - 1) : Math.min(N - 1, l.levelIndex + 1);
         const target = levels[targetIdx];
         if (target.orderId || target === l) { l.pendingExit = true; await saveLevel(l); continue; }
@@ -408,7 +512,7 @@ async function rebuildLadder(bot, broker, filters, price, nowMs = Date.now()) {
         catch (e) { l.pendingExit = true; await saveLevel(l); await addLog(bot, 'warn', `Rebuild could not place exit for lot ${l.levelIndex}: ${e.message}; pending-exit state recorded.`); }
     }
     for (const l of levels) {
-        if (l.orderId || num(l.lotQty, 0) > 0) continue;
+        if (l.orderId || lotQtyOf(l) > 0) continue;
         const shouldEnter = isShortMode(bot) ? l.price > price : l.price < price;
         if (!shouldEnter) continue;
         try { await placeEntryOnLevel(bot, l, broker, filters); } catch (e) { await addLog(bot, 'warn', `Could not place grid order at ${l.price}: ${e.message}`); }
@@ -444,125 +548,205 @@ async function initGrid(bot, broker, filters, price, nowMs = Date.now()) {
     return levels;
 }
 
-// Handle one filled order on a level (entry or exit).
-async function handleLevelFill(bot, levelIdx, order, levels, broker, filters, nowMs, executedQty, currentPrice = 0) {
+// Ensure the lot on `sourceIdx` has a resting paired exit sized to the lot.
+// Resizes (settle + cancel + replace) an existing exit when the lot grew
+// past it via a later partial entry fill. Returns true when protected.
+async function ensureExitForLot(bot, sourceIdx, levels, broker, filters, nowMs, price = 0) {
     const N = levels.length;
-    const level = levels[levelIdx];
-    if (!level) return;
-    const snapshotSide = level.side; const sourceIdx = level.sourceLevel;
-    const qty = num(executedQty, 0) || num(order.origQty, 0) || num(level.qty, 0);
-    const fillPrice = num(order.avgPrice, 0) || num(order.price, 0) || Number(level.price);
-    const commission = num(order.commission, 0);
+    const source = levels[sourceIdx];
+    if (!source || !(lotQtyOf(source) > 0)) return false;
     const short = isShortMode(bot);
+    const targetIdx = short ? Math.max(0, sourceIdx - 1) : Math.min(N - 1, sourceIdx + 1);
+    const target = levels[targetIdx];
+    if (!target || target === source) {
+        source.pendingExit = true; await saveLevel(source);
+        await addLog(bot, 'warn', `Grid lot at edge level ${sourceIdx} (${source.lotQty}) has no exit level beyond the range; pending-exit state recorded for close-all/manual close.`);
+        return false;
+    }
+    if (target.orderId && target.sourceLevel != null && Number(target.sourceLevel) === sourceIdx) {
+        if (roundQty(lotQtyOf(source), filters) <= num(target.qty, 0) + LOT_EPS) {
+            if (source.pendingExit) { source.pendingExit = false; source.pendingExitPolls = 0; await saveLevel(source); }
+            return true;
+        }
+        // Lot outgrew its exit (later partial entry): settle + cancel the
+        // undersized exit, then place a merged one. The cancel's own settle
+        // may already place a correctly-sized replacement.
+        const r = await cancelLevel(broker, bot, target, { levels, filters, price, nowMs });
+        if (!r.ok) { source.pendingExit = true; await saveLevel(source); return false; }
+        if (!(lotQtyOf(source) > 0)) return true;
+        if (target.orderId && target.sourceLevel != null && Number(target.sourceLevel) === sourceIdx
+            && roundQty(lotQtyOf(source), filters) <= num(target.qty, 0) + LOT_EPS) {
+            if (source.pendingExit) { source.pendingExit = false; source.pendingExitPolls = 0; await saveLevel(source); }
+            return true;
+        }
+        if (target.orderId) { source.pendingExit = true; await saveLevel(source); return false; }
+    } else if (target.orderId) {
+        // GRID-06: explicit pending-exit state; poll healing retries placement.
+        source.pendingExit = true; source.pendingExitPolls = 0;
+        await saveLevel(source);
+        await addLog(bot, 'warn', `Grid exit pending: target level ${targetIdx} is occupied; lot ${sourceIdx} has NO resting exit yet and will be retried every poll.`);
+        return false;
+    }
+    try {
+        const placed = await placeExitOnLevel(bot, target, levels, sourceIdx, broker, filters);
+        if (placed) return true;
+    } catch (e) {
+        await addLog(bot, 'warn', `Could not place grid exit for lot ${sourceIdx}: ${e.message}; pending-exit state recorded.`);
+    }
+    source.pendingExit = true; await saveLevel(source);
+    return false;
+}
 
-    // ---- Entry fill: opens a lot and rests its paired exit one level away ----
+// Handle executed quantity on a level order (entry or exit), incrementally:
+// non-terminal partial fills settle the newly executed slice and pair it
+// with an exit / record the cycle slice, while the remainder keeps resting.
+// recordedExecQty/Commission on the level make reprocessing idempotent.
+// opts.terminal=false for a still-resting partial; default true preserves
+// the historical whole-order handling for terminal orders.
+async function handleLevelFill(bot, levelIdx, order, levels, broker, filters, nowMs, executedQty, currentPrice = 0, opts = {}) {
+    const level = levels[levelIdx];
+    if (!level) return { changed: false };
+    const terminal = opts.terminal !== false;
+    const snapshotSide = level.side; const sourceIdx = level.sourceLevel;
+    const origQty = num(order.origQty, 0) || num(level.qty, 0);
+    let executedTotal = num(executedQty, 0);
+    if (!(executedTotal > 0) && order.status === 'FILLED') executedTotal = origQty;
+    const recordedBefore = num(level.recordedExecQty, 0);
+    const recordedCommBefore = num(level.recordedExecCommission, 0);
+    const inc = Math.max(0, executedTotal - recordedBefore);
+    const incCommission = Math.max(0, num(order.commission, 0) - recordedCommBefore);
+    const fillPrice = num(order.avgPrice, 0) || num(order.price, 0) || Number(level.price);
+    const short = isShortMode(bot);
     const isEntry = short ? (snapshotSide === 'sell' && (sourceIdx === null || sourceIdx === undefined)) : (snapshotSide === 'buy' && (sourceIdx === null || sourceIdx === undefined));
-    if (isEntry) {
-        const orderedQty = num(order.origQty, 0) || qty;
-        level.orderId = null; level.side = ''; level.sourceLevel = null; level.qty = 0;
-        level.status = 'filled';
-        // Merge into any lot already held here (never erase inventory), weighted cost.
-        // Fold the entry commission into the lot cost so realised profit is net of both sides.
-        const priorQty = num(level.lotQty, 0);
-        const entryCost = qty > 0 ? (short ? fillPrice - commission / qty : fillPrice + commission / qty) : fillPrice;
-        level.lotQty = round8(priorQty + qty);
-        level.lotPrice = level.lotQty > 0 ? (priorQty * num(level.lotPrice, entryCost) + qty * entryCost) / level.lotQty : entryCost;
-        if (orderedQty > qty + 1e-12) {
-            // GRID-07 policy: terminal partial entry = reduced deployment for this
-            // cycle. The executed qty is fully lot+exit protected; the missing qty
-            // is NOT silently re-risked at a moved price. It is logged explicitly.
-            await addLog(bot, 'warn', `Grid entry at level ${levelIdx} partially filled ${qty} of ${orderedQty}; lot/exit sized to executed qty, missing ${round8(orderedQty - qty)} not re-armed (reduced deployment this cycle).`);
-        }
-        level.lotAt = new Date(nowMs);
-        level.filledQty = qty; level.fillPrice = fillPrice; level.filledAt = new Date(nowMs);
-        await saveLevel(level);
-        bot.totalFees = round8(num(bot.totalFees, 0) + commission);
-        const targetIdx = short ? Math.max(0, levelIdx - 1) : Math.min(N - 1, levelIdx + 1);
-        const target = levels[targetIdx];
-        const tSide = short ? 'buy' : 'sell';
-        let exitPlaced = false;
-        if (target.orderId || target === level) {
-            // GRID-06: explicit pending-exit state; poll healing retries placement.
-            level.pendingExit = true; level.pendingExitPolls = 0;
-            await saveLevel(level);
-            await addLog(bot, 'warn', `Grid exit pending: target level ${targetIdx} is occupied; lot ${levelIdx} has NO resting exit yet and will be retried every poll.`);
+
+    if (!(inc > LOT_EPS)) {
+        if (!terminal) return { changed: false };
+        // Terminal with no new executed qty (cancelled after recorded
+        // partials): finalize resting state without losing the lot/owed qty.
+        if (isEntry) {
+            clearResting(level); await saveLevel(level);
+            if (lotQtyOf(level) > 0) await ensureExitForLot(bot, levelIdx, levels, broker, filters, nowMs, currentPrice);
         } else {
-            const placed = await placeExitOnLevel(bot, target, levels, levelIdx, broker, filters);
-            exitPlaced = !!placed;
-            if (!exitPlaced) { level.pendingExit = true; await saveLevel(level); }
+            const source = levels[Number(sourceIdx)];
+            clearResting(level); await saveLevel(level);
+            if (source && lotQtyOf(source) > 0) {
+                source.pendingExit = true; await saveLevel(source);
+                try { await placeExitOnLevel(bot, level, levels, Number(sourceIdx), broker, filters); }
+                catch (e) { await addLog(bot, 'warn', `Could not place replacement exit for residual lot at level ${sourceIdx}: ${e.message}; pending-exit state recorded.`); }
+            } else if (source && num(source.pendingBuybackQty, 0) > LOT_EPS && !source.orderId) {
+                const owed = roundQty(num(source.pendingBuybackQty, 0), filters);
+                source.pendingBuybackQty = 0;
+                try { await placeEntryOnLevel(bot, source, broker, filters, owed || null); }
+                catch (e) { source.pendingBuybackQty = owed; await saveLevel(source); await addLog(bot, 'warn', `Could not re-arm owed grid entry at ${source.price}: ${e.message}; recorded as pending buy-back.`); }
+            }
         }
-        await addLog(bot, 'trade', `Grid ${snapshotSide.toUpperCase()} filled at level ${levelIdx} @ ${fillPrice} (qty ${qty})${exitPlaced ? ` — ${tSide.toUpperCase()} placed at ${target.price}` : ' — exit pending (see warning)'}.`);
         refreshInventory(bot, levels);
-        return;
+        return { changed: true };
     }
 
-    // ---- Exit fill: closes the lot recorded on `sourceLevel`, log GridFill, re-arm entry at the lot level ----
+    // ---- Entry increment: opens/grows a lot, paired exit sized to the lot ----
+    if (isEntry) {
+        level.recordedExecQty = executedTotal;
+        level.recordedExecCommission = recordedCommBefore + incCommission;
+        const priorQty = lotQtyOf(level);
+        const entryCost = inc > 0 ? (short ? fillPrice - incCommission / inc : fillPrice + incCommission / inc) : fillPrice;
+        level.lotQty = round8(priorQty + inc);
+        level.lotPrice = level.lotQty > 0 ? (priorQty * num(level.lotPrice, entryCost) + inc * entryCost) / level.lotQty : entryCost;
+        level.lotAt = new Date(nowMs);
+        level.filledQty = executedTotal; level.fillPrice = fillPrice; level.filledAt = new Date(nowMs);
+        bot.totalFees = round8(num(bot.totalFees, 0) + incCommission);
+        if (terminal) {
+            if (origQty > executedTotal + LOT_EPS) {
+                // GRID-07 policy: terminal partial entry = reduced deployment
+                // for this cycle; executed qty is lot+exit protected and the
+                // missing qty is logged, not silently re-risked.
+                await addLog(bot, 'warn', `Grid entry at level ${levelIdx} partially filled ${executedTotal} of ${origQty}; lot/exit sized to executed qty, missing ${round8(origQty - executedTotal)} not re-armed (reduced deployment this cycle).`);
+            }
+            const keepLotQty = level.lotQty; const keepLotPrice = level.lotPrice; const keepLotAt = level.lotAt;
+            clearResting(level);
+            level.lotQty = keepLotQty; level.lotPrice = keepLotPrice; level.lotAt = keepLotAt; level.status = 'filled';
+            level.filledQty = executedTotal; level.fillPrice = fillPrice; level.filledAt = new Date(nowMs);
+        }
+        await saveLevel(level);
+        const exitPlaced = await ensureExitForLot(bot, levelIdx, levels, broker, filters, nowMs, currentPrice);
+        const targetIdx = short ? Math.max(0, levelIdx - 1) : Math.min(levels.length - 1, levelIdx + 1);
+        await addLog(bot, 'trade', `Grid ${snapshotSide.toUpperCase()} ${terminal ? 'filled' : 'partially filled'} at level ${levelIdx} @ ${fillPrice} (qty ${inc}, total ${executedTotal})${exitPlaced ? ` — paired exit resting at ${levels[targetIdx] ? levels[targetIdx].price : '?'}` : ' — exit pending (see warning)'}.`);
+        refreshInventory(bot, levels);
+        return { changed: true };
+    }
+
+    // ---- Exit increment: closes a slice of the lot on `sourceLevel` ----
     const sIdx = Number(sourceIdx);
     const source = levels[sIdx];
-    if (!source || !(num(source.lotQty, 0) > 0)) {
-        // unknown origin (e.g. manually placed): clear the resting level and rebuild it as an entry
-        clearResting(level);
+    if (!source || !(lotQtyOf(source) > 0)) {
+        level.recordedExecQty = executedTotal;
+        level.recordedExecCommission = recordedCommBefore + incCommission;
+        if (terminal) clearResting(level);
         await saveLevel(level);
-        await addLog(bot, 'warn', `Grid exit fill at level ${levelIdx} had no matching lot; level reset.`);
-        return;
+        await addLog(bot, 'warn', `Grid exit fill at level ${levelIdx} had no matching lot; ${terminal ? 'level reset' : 'increment recorded, order kept tracked'}.`);
+        return { changed: true };
     }
-    const lotQty = Number(source.lotQty); const lotPrice = Number(source.lotPrice);
-    const matched = Math.min(qty, lotQty);
+    const lotQty = lotQtyOf(source); const lotPrice = Number(source.lotPrice);
+    const matched = Math.min(inc, lotQty);
     const buyPrice = short ? fillPrice : lotPrice;
     const sellPrice = short ? lotPrice : fillPrice;
-    const profit = round8((sellPrice - buyPrice) * matched - commission);
-    // GRID-08: insert-first, keyed by exchange order id; aggregates advance
-    // only when this fill was actually inserted (reprocessing is a no-op).
+    const profit = round8((sellPrice - buyPrice) * matched - incCommission);
+    // GRID-08: insert-first, keyed by exchange order id (+ executed-total
+    // suffix per increment so partial slices of one order each record once;
+    // replaying the same slice dedupes on the same key).
+    const fillKey = order.orderId ? (recordedBefore > LOT_EPS || !terminal ? `${order.orderId}#${round8(executedTotal)}` : String(order.orderId)) : null;
     const recorded = await recordGridFill(GridFill, {
         gridBotId: String(bot._id), userId: bot.userId, symbol: bot.symbol,
-        buyPrice, sellPrice, qty: matched, profit, fees: commission,
+        buyPrice, sellPrice, qty: matched, profit, fees: incCommission,
         buyLevelIndex: short ? levelIdx : sIdx, sellLevelIndex: short ? sIdx : levelIdx,
         side: short ? 'short' : 'long', filledAt: new Date(nowMs),
-        orderId: order.orderId ? String(order.orderId) : null,
+        orderId: fillKey,
         clientId: level.clientId || '',
     });
     if (recorded.created) {
         bot.realizedProfit = round8(num(bot.realizedProfit, 0) + profit);
-        bot.totalFees = round8(num(bot.totalFees, 0) + commission);
+        bot.totalFees = round8(num(bot.totalFees, 0) + incCommission);
         bot.completedCycles = num(bot.completedCycles, 0) + 1;
     } else {
         await addLog(bot, 'warn', `Grid fill for order ${order.orderId} was already recorded; aggregates not double-counted.`);
     }
 
-    source.lotQty = Math.max(0, lotQty - matched); if (!(source.lotQty > 0)) { source.lotQty = 0; source.lotPrice = 0; source.lotAt = null; }
-    source.status = source.orderId ? 'pending' : (source.lotQty > 0 ? 'filled' : 'empty');
+    source.lotQty = round8(lotQty - matched);
+    if (!(lotQtyOf(source) > 0)) { source.lotQty = 0; source.lotPrice = 0; source.lotAt = null; source.pendingExit = false; source.pendingExitPolls = 0; }
+    source.status = source.orderId ? 'pending' : (lotQtyOf(source) > 0 ? 'filled' : 'empty');
+    const owedBefore = num(source.pendingBuybackQty, 0);
+    level.recordedExecQty = executedTotal;
+    level.recordedExecCommission = recordedCommBefore + incCommission;
+    if (terminal) clearResting(level);
     await saveLevel(source);
-
-    level.orderId = null; level.side = ''; level.qty = 0; level.sourceLevel = null;
-    level.status = num(level.lotQty, 0) > 0 ? 'filled' : 'empty';
     await saveLevel(level);
 
-    if (source.lotQty > 0) {
-        // GRID-07: partial exit — residual lot immediately gets a replacement
-        // exit on the just-freed level; entry re-arms only for matched qty
-        // once the residual is protected (next cycle), never leaving it naked.
-        source.pendingExit = true;
-        source.pendingBuybackQty = round8(num(source.pendingBuybackQty, 0) + matched);
+    if (!terminal || lotQtyOf(source) > 0) {
+        // Residual lot stays protected by the resting/replacement exit;
+        // the matched slice is owed as buy-back once the lot fully closes.
+        source.pendingBuybackQty = round8(owedBefore + matched);
+        if (lotQtyOf(source) > 0) source.pendingExit = true;
         await saveLevel(source);
-        try {
-            const placed = await placeExitOnLevel(bot, level, levels, sIdx, broker, filters);
-            if (!placed) await addLog(bot, 'warn', `Residual grid lot at level ${sIdx} (${source.lotQty}) could not rest a replacement exit yet; pending-exit state recorded.`);
-        } catch (e) { await addLog(bot, 'warn', `Could not place replacement exit for residual lot at level ${sIdx}: ${e.message}; pending-exit state recorded.`); }
+        if (terminal && lotQtyOf(source) > 0) {
+            try {
+                const placed = await placeExitOnLevel(bot, level, levels, sIdx, broker, filters);
+                if (!placed) await addLog(bot, 'warn', `Residual grid lot at level ${sIdx} (${source.lotQty}) could not rest a replacement exit yet; pending-exit state recorded.`);
+            } catch (e) { await addLog(bot, 'warn', `Could not place replacement exit for residual lot at level ${sIdx}: ${e.message}; pending-exit state recorded.`); }
+        }
     } else {
-        // Re-arm entry sized to matched qty plus any buy-back owed from an
-        // earlier partial exit, restoring full deployment.
-        const rearmQty = roundQty(matched + num(source.pendingBuybackQty, 0), filters);
-        // GRID-16: never re-arm an entry on the wrong side of the market — a
-        // long buy at/above current price (short sell at/below) is marketable
-        // and would fill immediately at market, cascading unintended fills.
-        // Defer as pendingBuybackQty; healLadder places it when price returns.
+        // Lot fully closed: re-arm entry sized to matched + owed buy-back.
+        const rearmQty = roundQty(matched + owedBefore, filters);
+        // GRID-16: never re-arm a marketable entry (long buy at/above the
+        // market, short sell at/below it) — it would fill immediately at
+        // market and cascade. A resting entry on the correct side of the
+        // market (long buy below price) re-arms immediately.
         const tick = num(filters.tickSize, 0);
         const px = num(currentPrice, 0);
-        const wrongSide = px > 0 && (short ? px <= source.price + tick : px >= source.price - tick);
-        if (wrongSide) {
+        const wrongSide = px > 0 && (short ? px >= source.price - tick : px <= source.price + tick);
+        if (wrongSide || source.orderId) {
             source.pendingBuybackQty = rearmQty;
             await saveLevel(source);
-            await addLog(bot, 'warn', `Grid re-arm deferred: entry at ${source.price} is on the wrong side of current price ${px}; ${rearmQty} recorded as pending buy-back until price returns.`);
+            await addLog(bot, 'warn', `Grid re-arm deferred: entry at ${source.price} is marketable at current price ${px || 'unknown'}${source.orderId ? ' or the level already rests an order' : ''}; ${rearmQty} recorded as pending buy-back until price returns.`);
         } else {
             source.pendingBuybackQty = 0;
             try { await placeEntryOnLevel(bot, source, broker, filters, rearmQty || null); }
@@ -570,7 +754,8 @@ async function handleLevelFill(bot, levelIdx, order, levels, broker, filters, no
         }
     }
     refreshInventory(bot, levels);
-    await addLog(bot, 'trade', `Grid cycle complete: ${short ? 'sell' : 'buy'} @ ${buyPrice} → ${short ? 'buy' : 'sell'} @ ${sellPrice} (${matched}) profit ${profit}. Total realized ${bot.realizedProfit}.`);
+    await addLog(bot, 'trade', `Grid cycle ${terminal && !(lotQtyOf(source) > 0) ? 'complete' : 'partial'}: ${short ? 'sell' : 'buy'} @ ${buyPrice} → ${short ? 'buy' : 'sell'} @ ${sellPrice} (${matched}) profit ${profit}. Total realized ${bot.realizedProfit}.`);
+    return { changed: true };
 }
 
 // ── trailing ─────────────────────────────────────────────────────────────────
@@ -599,11 +784,11 @@ async function maybeTrail(bot, broker, filters, price, nowMs = Date.now()) {
     if (!shift) return false;
     shift = Math.max(-500, Math.min(500, shift));
 
-    await cancelLevelsOrThrow(broker, bot, levels, 'Could not trail the grid');
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not trail the grid', { filters, price, nowMs });
     // Closing lots is the safe move when the breakout direction is against inventory
     // (long grid breaking up / short grid breaking down): the lots are in profit.
     const closeLots = (shift > 0 && !short) || (shift < 0 && short);
-    if (closeLots && levels.some((l) => num(l.lotQty, 0) > 0)) {
+    if (closeLots && levels.some((l) => lotQtyOf(l) > 0)) {
         try {
             const closed = await closeAllLots(bot, levels, broker, filters, price, { reason: `trailing ${shift > 0 ? 'up' : 'down'}` });
             if (closed.residualQty > 0) throw new Error(`trailing close left residual inventory ${closed.residualQty}`);
@@ -615,7 +800,7 @@ async function maybeTrail(bot, broker, filters, price, nowMs = Date.now()) {
             return false;
         }
     }
-    if (!closeLots && levels.some((l) => num(l.lotQty, 0) > 0)) {
+    if (!closeLots && levels.some((l) => lotQtyOf(l) > 0)) {
         await addLog(bot, 'warn', 'Trailing against open lots (adverse breakout): lots retained, exits re-anchored by rebuild/healing with pending-exit visibility; no exposure beyond the shifted ladder.');
     }
     const factor = geometric ? Math.pow(ratio, shift) : null;
@@ -651,9 +836,15 @@ async function healLadder(bot, broker, filters, levels, price, nowMs) {
     const N = levels.length;
     let holes = 0;
     for (const lot of levels) {
-        if (!(num(lot.lotQty, 0) > 0)) continue;
-        const hasExit = levels.some((l) => l.orderId && l.sourceLevel != null && Number(l.sourceLevel) === lot.levelIndex);
-        if (hasExit) { if (lot.pendingExit) { lot.pendingExit = false; lot.pendingExitPolls = 0; await saveLevel(lot); } continue; }
+        if (!(lotQtyOf(lot) > 0)) continue;
+        const exitLevel = levels.find((l) => l.orderId && l.sourceLevel != null && Number(l.sourceLevel) === lot.levelIndex);
+        if (exitLevel && roundQty(lotQtyOf(lot), filters) <= num(exitLevel.qty, 0) + LOT_EPS) { if (lot.pendingExit) { lot.pendingExit = false; lot.pendingExitPolls = 0; await saveLevel(lot); } continue; }
+        if (exitLevel) {
+            // Lot outgrew its exit: resize via settle+cancel+replace.
+            const ok = await ensureExitForLot(bot, lot.levelIndex, levels, broker, filters, nowMs, price);
+            if (!ok) holes += 1;
+            continue;
+        }
         const targetIdx = short ? Math.max(0, lot.levelIndex - 1) : Math.min(N - 1, lot.levelIndex + 1);
         const target = levels[targetIdx];
         lot.pendingExit = true;
@@ -675,13 +866,14 @@ async function healLadder(bot, broker, filters, levels, price, nowMs) {
             let filled = false;
             try {
                 const o = await broker.getOrder(bot.symbol, target.orderId);
-                if (o.status === 'FILLED' || (brokerLib.isTerminalStatus(o.status) && num(o.executedQty, 0) > 0)) {
-                    await handleLevelFill(bot, targetIdx, { ...o, origQty: o.origQty || target.qty }, levels, broker, filters, nowMs, num(o.executedQty, 0));
+                const oTerminal = o.status === 'FILLED' || brokerLib.isTerminalStatus(o.status);
+                if (o.status === 'FILLED' || num(o.executedQty, 0) > num(target.recordedExecQty, 0) + LOT_EPS || (oTerminal && num(target.recordedExecQty, 0) > LOT_EPS)) {
+                    await handleLevelFill(bot, targetIdx, { ...o, origQty: o.origQty || target.qty }, levels, broker, filters, nowMs, num(o.executedQty, 0), price, { terminal: oTerminal });
                     filled = true;
                 }
             } catch (_) { /* cancel attempt below surfaces real errors */ }
             if (!filled && target.orderId) {
-                const r = await cancelLevel(broker, bot, target);
+                const r = await cancelLevel(broker, bot, target, { levels, filters, price, nowMs });
                 if (!r.ok) { await saveLevel(lot); holes += 1; continue; }
             }
             if (target.orderId) { await saveLevel(lot); holes += 1; continue; }
@@ -697,7 +889,7 @@ async function healLadder(bot, broker, filters, levels, price, nowMs) {
         }
     }
     for (const l of levels) {
-        if (l.orderId || num(l.lotQty, 0) > 0 || l.status === 'pending') continue;
+        if (l.orderId || lotQtyOf(l) > 0 || l.status === 'pending') continue;
         const tick = num(filters.tickSize, 0);
         const shouldEnter = short ? l.price > price + tick : l.price < price - tick;
         if (!shouldEnter) continue;
@@ -812,7 +1004,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
         // GRID-05: resting-order fills settle FIRST (below); whole-grid
         // TP/SL/auto-close is evaluated only on post-fill inventory.
         // snapshot resting orders so fills placed during this pass aren't polled twice
-        let openSnapshots = levels.filter((l) => l.orderId && l.status === 'pending').map((l) => ({
+        let openSnapshots = levels.filter((l) => l.orderId).map((l) => ({
             levelIndex: l.levelIndex, orderId: l.orderId, side: l.side, qty: l.qty, isEntry: l.sourceLevel === null || l.sourceLevel === undefined,
         }));
         // Order fills so an adjacent fill frees its level before a neighbour needs
@@ -838,10 +1030,14 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
             }
             const terminal = order.status === 'MISSING' || brokerLib.isTerminalStatus(order.status);
             const executedQty = num(order.executedQty, 0);
-            if (order.status === 'FILLED' || (terminal && executedQty > 0)) {
+            const recordedQty = num(cur.recordedExecQty, 0);
+            if (order.status === 'FILLED' || executedQty > recordedQty + LOT_EPS || (terminal && recordedQty > LOT_EPS)) {
+                // FILLED / terminal partial / non-terminal partial increment /
+                // terminal-after-partials finalization — all settle through
+                // the incremental handler so filled qty is never ignored.
                 const filled = order.status === 'FILLED' ? await broker.getOrder(bot.symbol, snap.orderId) : order;
                 filled.commission = num(filled.commission, 0);
-                await handleLevelFill(bot, snap.levelIndex, { ...filled, origQty: filled.origQty || cur.qty }, levels, broker, filters, nowMs, executedQty, price);
+                await handleLevelFill(bot, snap.levelIndex, { ...filled, origQty: filled.origQty || cur.qty }, levels, broker, filters, nowMs, num(filled.executedQty, executedQty), price, { terminal: terminal || order.status === 'FILLED' });
                 changed = true;
             } else if (terminal) {
                 // vanished without filling (canceled / expired / missing): re-arm the same order if still running
@@ -853,7 +1049,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
                 if (bot.status === 'running') {
                     try {
                         if (snapSide === exitSideForBot(bot) && sourceIdx != null) await placeExitOnLevel(bot, cur, levels, sourceIdx, broker, filters);
-                        else if (isShortMode(bot) ? price <= cur.price + num(filters.tickSize, 0) : price >= cur.price - num(filters.tickSize, 0)) {
+                        else if (isShortMode(bot) ? price >= cur.price - num(filters.tickSize, 0) : price <= cur.price + num(filters.tickSize, 0)) {
                             // GRID-16: vanished entry is now marketable — defer, don't cascade.
                             cur.pendingBuybackQty = round8(num(cur.pendingBuybackQty, 0) + num(snap.qty, 0));
                             await saveLevel(cur);
@@ -1101,10 +1297,15 @@ async function pauseBotUnlocked(userId, botId) {
     if (bot.status === 'stopped') throw new Error('Bot is stopped.');
     if (bot.status === 'paused') return { ok: true, bot };
     const broker = await resolveBroker(bot);
-    const levels = await GridLevel.find({ gridBotId: String(bot._id) });
-    // GRID-04: pause only when every resting order is confirmed cancelled.
-    await cancelLevelsOrThrow(broker, bot, levels, 'Could not pause');
-    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'paused', pausedAt: new Date() } });
+    const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
+    let filters = null; let price = 0;
+    try { filters = await broker.getFilters(bot.symbol); } catch (_) { filters = null; }
+    try { price = num(await broker.getPrice(bot.symbol), 0); } catch (_) { price = 0; }
+    // GRID-04: pause only when every resting order is confirmed cancelled
+    // (settling any partial fills first so inventory is never lost).
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not pause', { filters, price, nowMs: Date.now() });
+    refreshInventory(bot, levels);
+    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'paused', pausedAt: new Date(), inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles } });
     await addLog(bot, 'info', 'Grid bot paused — all resting orders cancelled; any held inventory stays open. Resume re-places the ladder. Auto-close clock is paused too.');
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }
@@ -1122,19 +1323,10 @@ async function resumeBotUnlocked(userId, botId) {
     // Nothing flips to running until preflight passes.
     validateGridSetup(bot, filters, price);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    for (const l of levels) {
-        if (!l.orderId) continue;
-        let order = null;
-        try { order = await broker.getOrder(bot.symbol, l.orderId); } catch (_) { order = null; }
-        const executed = num(order && order.executedQty, 0);
-        if (order && (order.status === 'FILLED' || (brokerLib.isTerminalStatus(order.status) && executed > 0))) {
-            await handleLevelFill(bot, l.levelIndex, { ...order, origQty: order.origQty || l.qty }, levels, broker, filters, Date.now(), executed, price);
-            await addLog(bot, 'warn', `Settled a fill that landed while paused at level ${l.levelIndex} before resuming.`);
-        } else if (order && !brokerLib.isTerminalStatus(order.status)) {
-            const r = await cancelLevel(broker, bot, l);
-            if (!r.ok) throw new Error(`Could not resume: resting order ${l.orderId} could not be cancelled/settled. Bot stays paused.`);
-        } else { clearResting(l); await saveLevel(l); }
-    }
+    // Settle any fill that landed while paused (partial included), then
+    // cancel every remainder; rebuild below re-places the ladder.
+    try { await cancelLevelsOrThrow(broker, bot, levels, 'Could not resume', { filters, price, nowMs: Date.now() }); }
+    catch (e) { throw new Error(`${e.message} Bot stays paused.`); }
     // GRID-15: auto-close deadline shifts by the paused duration.
     const pausedMs = bot.pausedAt ? Math.max(0, Date.now() - new Date(bot.pausedAt).getTime()) : 0;
     const autoCloseAt = bot.autoCloseEnabled && bot.autoCloseAt ? new Date(new Date(bot.autoCloseAt).getTime() + pausedMs) : bot.autoCloseAt;
@@ -1144,7 +1336,7 @@ async function resumeBotUnlocked(userId, botId) {
     await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'running', lastError: '', pausedAt: null, autoCloseAt } });
     bot.autoCloseAt = autoCloseAt;
     refreshInventory(bot, levels);
-    await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost });
+    await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles });
     await addLog(bot, 'info', 'Grid bot resumed — ladder re-placed.');
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }
@@ -1157,9 +1349,9 @@ async function stopBotUnlocked(userId, botId, { closePosition = false } = {}) {
     const filters = await broker.getFilters(bot.symbol);
     const price = await broker.getPrice(bot.symbol);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    await cancelLevelsOrThrow(broker, bot, levels, 'Could not stop the grid');
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not stop the grid', { filters, price, nowMs: Date.now() });
     let residualQty = 0;
-    if (closePosition && levels.some((l) => num(l.lotQty, 0) > 0)) {
+    if (closePosition && levels.some((l) => lotQtyOf(l) > 0)) {
         const closed = await closeAllLots(bot, levels, broker, filters, price, { reason: 'bot stop' });
         residualQty = closed.residualQty;
         if (residualQty > 0) {
@@ -1185,7 +1377,7 @@ async function closeAllNowUnlocked(userId, botId) {
     const filters = await broker.getFilters(bot.symbol);
     const price = await broker.getPrice(bot.symbol);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
-    await cancelLevelsOrThrow(broker, bot, levels, 'Could not close all grid orders');
+    await cancelLevelsOrThrow(broker, bot, levels, 'Could not close all grid orders', { filters, price, nowMs: Date.now() });
     const closed = await closeAllLots(bot, levels, broker, filters, price, { reason: 'close all' });
     refreshInventory(bot, levels);
     if (closed.residualQty > 0) {
@@ -1207,8 +1399,8 @@ async function deleteBotUnlocked(userId, botId) {
     // GRID-14: deleting a stopped bot that still holds kept inventory would
     // orphan a live leveraged position with no record. Block until closed.
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).lean();
-    const held = levels.reduce((s, l) => s + num(l.lotQty, 0), 0);
-    if (held > 0 || Math.abs(num(bot.inventoryQty, 0)) > 0) throw new Error(`This bot still holds kept inventory (${held || Math.abs(num(bot.inventoryQty, 0))} ${bot.symbol}). Close the position first (start/stop with close, or close it on the venue and reconcile) — deleting now would orphan it.`);
+    const held = levels.reduce((s, l) => s + lotQtyOf(l), 0);
+    if (held > 0 || Math.abs(num(bot.inventoryQty, 0)) > LOT_EPS) throw new Error(`This bot still holds kept inventory (${held || Math.abs(num(bot.inventoryQty, 0))} ${bot.symbol}). Close the position first (start/stop with close, or close it on the venue and reconcile) — deleting now would orphan it.`);
     await GridLevel.deleteMany({ gridBotId: String(bot._id) });
     await GridBot.deleteOne({ _id: bot._id, userId });
     return { ok: true };

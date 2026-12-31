@@ -45,6 +45,7 @@ function outputSummary(steps) {
     min: p.min ?? 0,
     max: p.max ?? 100,
     fillOpacity: p.fillOpacity ?? 0.15,
+    bandRead: p.bandRead || 'upper',
   };
 }
 
@@ -56,9 +57,15 @@ function publicIndicator(doc, { includePine = true } = {}) {
     output: outputSummary(obj.steps || []),
     stepSummaries: (obj.steps || []).map((st) => engine.stepSummaryText(st)),
     validation,
-    // IND-31: list responses omit Pine (fetch via /:id/pine on demand).
+    // IND-31: list responses omit the standalone Pine script (fetch via
+    // /:id/pine on demand), but always carry the namespaced embed the
+    // strategy Pine export needs (unique vars per indicator, bandRead
+    // honoured, SMC/zone honestly unsupported instead of undeclared vars).
     pineScript: includePine && validation.ok ? engine.generatePine(obj) : '',
     pineOutputVar: validation.ok ? engine.pineOutputVariable(obj) : null,
+    pineEmbed: validation.ok
+      ? engine.pineEmbed(obj, `c${String(obj._id || '').replace(/[^a-zA-Z0-9]/g, '')}_`)
+      : null,
   };
 }
 
@@ -287,6 +294,13 @@ router.post('/:id/duplicate', async (req, res) => {
     if (!src) return res.status(404).json({ ok: false, error: 'Indicator not found.' });
     const requested = String(req.body?.name || '').trim();
     const name = await uniqueName(userId, requested || `${src.name} (Copy)`);
+    // Same gates as create: a legacy look-ahead indicator must not be
+    // duplicated into a dead copy, and the per-user cap applies.
+    if (engine.hasReachableLookAhead(cleanSteps(src.steps))) {
+      return res.status(400).json({ ok: false, error: 'This indicator depends on a look-ahead (SHIFT_AHEAD) block, which is research/preview only and cannot be saved for live use.' });
+    }
+    const count = await CustomIndicator.countDocuments({ userId });
+    if (count >= MAX_INDICATORS_PER_USER) return res.status(400).json({ ok: false, error: `Indicator limit reached (${MAX_INDICATORS_PER_USER} per user). Delete one first.` });
     const doc = await CustomIndicator.create({
       userId,
       name,

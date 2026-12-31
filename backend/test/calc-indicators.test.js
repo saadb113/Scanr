@@ -99,7 +99,7 @@ test('calcIndicators applies custom strategy periods', async () => {
     const multi = await __test.calcIndicatorsForTimeframes(
         'BTCUSDT', ['1m', '5m', '15m', '1h', '4h'], [12], [50], [], { rsiPeriod: 14 }
     );
-    assert.deepEqual(Object.keys(multi), ['1m', '5m', '15m'], 'only three timeframes are computed');
+    assert.deepEqual(Object.keys(multi), ['1m', '5m', '15m', '1h', '4h'], 'all requested timeframes are computed (per-block TFs included)');
     assert.ok(multi['1m'].price > multi['5m'].price, '1m frame uses its own candles');
     assert.ok(multi['15m'].price > multi['1m'].price, '15m frame uses its own candles');
 

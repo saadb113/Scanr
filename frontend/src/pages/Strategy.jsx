@@ -27,19 +27,40 @@ function registerCustomIndicatorBlocks(indicators) {
     if (!id) return;
     const label = ind.name || 'Custom Indicator';
     const icon = String(ind.icon || '').trim() || '📈';
-    const pineLines = String(ind.pineScript || '').split('\n').filter((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return false;
-      if (trimmed.startsWith('//@version')) return false;
-      if (/^indicator\(/.test(trimmed)) return false;
-      if (/^(plot|hline|fill)\(/.test(trimmed)) return false;
-      return true;
-    });
-    customIndicatorMeta[id] = {
-      name: label,
-      outputVar: ind.pineOutputVar || `custom_${id.replace(/[^a-z0-9]/gi, '')}`,
-      bodyLines: pineLines,
-    };
+    // Prefer the backend namespaced embed (unique vars per indicator,
+    // bandRead honoured, honest stub for SMC/unsupported). Fall back to
+    // stripping the standalone Pine only for older payloads.
+    const embed = ind.pineEmbed;
+    let meta;
+    if (embed && Array.isArray(embed.lines)) {
+      meta = {
+        name: label,
+        outputVar: embed.outputVar,
+        bodyLines: embed.unsupported ? [] : embed.lines,
+        unsupported: Boolean(embed.unsupported),
+        unsupportedReason: embed.reason || null,
+      };
+    } else {
+      const pineLines = String(ind.pineScript || '').split('\n').filter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return false;
+        if (trimmed.startsWith('//@version')) return false;
+        if (/^indicator\(/.test(trimmed)) return false;
+        if (/^(plot|hline|fill)\(/.test(trimmed)) return false;
+        if (/^\w+\s*=\s*plot\(/.test(trimmed)) return false;
+        return true;
+      });
+      const stubbed = pineLines.some((line) => /WARNING:|RESEARCH|not exportable|look-ahead/i.test(line))
+        || pineLines.length === 0;
+      meta = {
+        name: label,
+        outputVar: ind.pineOutputVar || `custom_${id.replace(/[^a-z0-9]/gi, '')}`,
+        bodyLines: stubbed ? [] : pineLines,
+        unsupported: stubbed,
+        unsupportedReason: stubbed ? 'no exportable Pine body (SMC/unsupported indicator)' : null,
+      };
+    }
+    customIndicatorMeta[id] = meta;
     BLOCK_DEFS[`${CUSTOM_BLOCK_PREFIX}${id}`] = {
       label,
       icon,
@@ -63,7 +84,7 @@ function registerCustomIndicatorBlocks(indicators) {
         },
         { key: 'value', label: 'Compare Value', type: 'number', min: -1000000000, max: 1000000000, step: 'any' },
       ],
-      summary: (p) => `${label}${ind.output?.style === 'band' ? ' (band upper)' : ''} ${p?.condition || '>'} ${p?.value ?? 0}`,
+      summary: (p) => `${label}${ind.output?.style === 'band' ? ` (band ${ind.output?.bandRead || 'upper'})` : ''} ${p?.condition || '>'} ${p?.value ?? 0}`,
     };
   });
 }
@@ -92,8 +113,6 @@ const CATEGORY_TONES = {
   LOGIC: 'indigo',
 };
 const STRAT_TIMEFRAMES = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d'];
-
-const TF_TO_PINE = { '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1D': 'D', '1W': 'W' };
 
 function newId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -408,351 +427,696 @@ function findEntryBlock(actions) {
 
 function pineOp(op) { return op === '=' ? '==' : op; }
 
-// ── Pine Script generator — ported from public/js/strategy.js (reads the
-// passed-in name/canvas instead of the DOM). ──
-function blockToPine(block) {
+// ── Pine Script generator ────────────────────────────────────────────────
+// Faithful-or-honest rule: every mode either exports the same logic Scanr
+// evaluates, or exports `false`/`na` with a WARNING header. Stale builder
+// defaults (e.g. slPnl/tpPnl left over after switching stop mode) are never
+// read unless that mode is actually selected.
+function pineNum(value, fallback = 0) {
+  const n = Number(value);
+  return String(Number.isFinite(n) ? n : fallback);
+}
+function pineInt(value, fallback) {
+  return Math.max(1, Math.round(Number(value) || fallback));
+}
+function pineStr(value) {
+  return `"${String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\\/g, '/').replace(/"/g, "'")}"`;
+}
+// Engine compareValue '=' is tolerant equality (0.5% relative, 1e-6 floor);
+// custom-indicator '=' uses a 1e-9 floor.
+function pineCompare(expr, op, thr, eqFloor = '0.000001') {
+  if (op === '=') return `(math.abs(${expr} - ${thr}) < math.max(${eqFloor}, math.abs(${thr}) * 0.005))`;
+  if (['<', '>', '<=', '>='].includes(op)) return `${expr} ${op} ${thr}`;
+  return 'false';
+}
+const pineKey = (value) => String(value).replace(/[^a-zA-Z0-9]/g, '_');
+const TF_TO_PINE_PERIOD = {
+  '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30',
+  '1h': '60', '2h': '120', '4h': '240', '1d': '1D', '1w': '1W', '1D': '1D', '1W': '1W',
+};
+const TF_TO_PINE_SECURITY = {
+  '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30',
+  '1h': '60', '2h': '120', '4h': '240', '1d': 'D', '1w': 'W', '1D': 'D', '1W': 'W',
+};
+
+// Deterministic series variable names keyed by (type, params) so duplicate
+// blocks with different parameters never collapse onto the first block's
+// series (RSI 7 + RSI 21, ATR 30, CCI 10 + CCI 30, …).
+const pineVars = {
+  rsi: (p) => `rsi_${pineInt(p.period, 14)}`,
+  macdHist: (p) => `macdHist_${pineInt(p.fastPeriod, 12)}_${pineInt(p.slowPeriod, 26)}_${pineInt(p.signalPeriod, 9)}`,
+  ma: (type, period) => `${type === 'SMA' ? 'sma' : 'ema'}_${pineInt(period, 20)}`,
+  bbUpper: (p) => `bbU_${pineInt(p.period, 20)}_${pineKey(pineNum(p.mult, 2))}`,
+  bbLower: (p) => `bbL_${pineInt(p.period, 20)}_${pineKey(pineNum(p.mult, 2))}`,
+  atr: (period) => `atr_${pineInt(period, 14)}`,
+  stochK: (p) => `stochK_${pineInt(p.kPeriod, 14)}_${pineInt(p.dPeriod, 3)}`,
+  stochD: (p) => `stochD_${pineInt(p.kPeriod, 14)}_${pineInt(p.dPeriod, 3)}`,
+  adx: (p) => `adx_${pineInt(p.period, 14)}`,
+  diPlus: (p) => `diPlus_${pineInt(p.period, 14)}`,
+  diMinus: (p) => `diMinus_${pineInt(p.period, 14)}`,
+  stDir: (p) => `stDir_${pineInt(p.period, 10)}_${pineKey(pineNum(p.multiplier, 3))}`,
+  ichi: (p, part) => `ichi${part}_${pineInt(p.tenkan, 9)}_${pineInt(p.kijun, 26)}_${pineInt(p.senkouB, 52)}`,
+  vwap: (p) => (p.vwapType === 'session' ? 'vwapSession' : `vwap_${pineInt(p.period, 20)}`),
+  stochRsiK: (p) => `srsiK_${pineInt(p.rsiPeriod, 14)}_${pineInt(p.stochPeriod, 14)}_${pineInt(p.kPeriod, 3)}_${pineInt(p.dPeriod, 3)}`,
+  stochRsiD: (p) => `srsiD_${pineInt(p.rsiPeriod, 14)}_${pineInt(p.stochPeriod, 14)}_${pineInt(p.kPeriod, 3)}_${pineInt(p.dPeriod, 3)}`,
+  cci: (p) => `cci_${pineInt(p.period, 20)}`,
+  wpr: (p) => `wpr_${pineInt(p.period, 14)}`,
+  mfi: (p) => `mfi_${pineInt(p.period, 14)}`,
+  obvEma: (p) => `obvEma_${pineInt(p.emaPeriod, 20)}`,
+  psar: (p) => `psar_${pineKey(pineNum(p.step, 0.02))}_${pineKey(pineNum(p.max, 0.2))}`,
+  psarUp: (p) => `psarUp_${pineKey(pineNum(p.step, 0.02))}_${pineKey(pineNum(p.max, 0.2))}`,
+  mtf: (tf) => `mtf${String(tf || '4h').replace(/[^a-zA-Z0-9]/g, '')}`,
+};
+
+function mtfTrendPine(tf, direction) {
+  const v = pineVars.mtf(tf);
+  const bull = `(${v}Bars >= 100 and ${v}Close > ${v}Ema50 * 1.002)`;
+  const bear = `(${v}Bars >= 100 and ${v}Close < ${v}Ema50 * 0.998)`;
+  if (direction === 'bullish') return bull;
+  if (direction === 'bearish') return bear;
+  return `(${bull} or ${bear})`;
+}
+
+function blockToPine(block, ctx = {}) {
   const p = block.params || {};
+  let expr;
   if (String(block.type || '').startsWith(CUSTOM_BLOCK_PREFIX)) {
     const id = block.type.slice(CUSTOM_BLOCK_PREFIX.length);
     const meta = customIndicatorMeta[id];
-    const varName = meta?.outputVar || `custom_${id.replace(/[^a-z0-9]/gi, '')}`;
-    const op = p.condition || '>';
-    const value = Number(p.value ?? 0) || 0;
-    if (op === 'cross_above') return `ta.crossover(${varName}, ${value})`;
-    if (op === 'cross_below') return `ta.crossunder(${varName}, ${value})`;
-    if (op === 'rising') return `${varName} > ${varName}[1]`;
-    if (op === 'falling') return `${varName} < ${varName}[1]`;
-    return `${varName} ${pineOp(op)} ${value}`;
-  }
-  if (PINE_UNSUPPORTED_BLOCKS.includes(block.type)) {
-    return `false // UNSUPPORTED in Pine export: ${BLOCK_DEFS[block.type]?.label || block.type} (Scanr-only; remove or replace before relying on this export)`;
-  }
-  const mt = p.maType || 'EMA';
-  const pfx = mt === 'SMA' ? 'sma' : 'ema';
-  switch (block.type) {
-    case 'RSI': return `rsiVal ${pineOp(p.condition)} ${p.value}`;
-    case 'RSI_CROSS': return p.direction === 'cross_above'
-      ? `ta.crossover(rsiVal, ${p.level})`
-      : `ta.crossunder(rsiVal, ${p.level})`;
-    case 'MACD_CROSS': return p.direction === 'bullish' ? '(histLine > 0 and histPrev <= 0)' : '(histLine < 0 and histPrev >= 0)';
-    case 'MACD_HIST': return p.condition === 'above' ? 'histLine > 0' : 'histLine < 0';
-    case 'EMA_CROSS':
-    case 'MA_CROSS': return p.mode === 'cross'
-      ? (p.direction === 'above' ? `ta.crossover(${pfx}${p.fastPeriod}, ${pfx}${p.slowPeriod})` : `ta.crossunder(${pfx}${p.fastPeriod}, ${pfx}${p.slowPeriod})`)
-      : (p.direction === 'above' ? `${pfx}${p.fastPeriod} > ${pfx}${p.slowPeriod}` : `${pfx}${p.fastPeriod} < ${pfx}${p.slowPeriod}`);
-    case 'PRICE_EMA':
-    case 'PRICE_MA': return p.mode === 'cross'
-      ? (p.direction === 'above' ? `ta.crossover(close, ${pfx}${p.period})` : `ta.crossunder(close, ${pfx}${p.period})`)
-      : (p.direction === 'above' ? `close > ${pfx}${p.period}` : `close < ${pfx}${p.period}`);
-    case 'BB': return p.condition === 'above_upper' ? 'close > bbUpper' : 'close < bbLower';
-    case 'DONCHIAN': {
-      const period = Math.max(2, Math.round(+(p.period ?? 55)));
-      if (p.confirm === 'close') {
-        return p.condition === 'breakout_low'
-          ? `close < ta.lowest(low, ${period})[1]`
-          : `close > ta.highest(high, ${period})[1]`;
+    if (!meta || meta.unsupported || !meta.bodyLines?.length) {
+      const why = meta?.unsupportedReason || 'custom indicator Pine body unavailable';
+      expr = `false // WARNING: custom indicator "${meta?.name || id}" not exportable to Pine (${why}); Scanr-only`;
+    } else {
+      const varName = meta.outputVar;
+      const op = p.condition || '>';
+      const value = pineNum(p.value, 0);
+      if (op === 'cross_above') expr = `ta.crossover(${varName}, ${value})`;
+      else if (op === 'cross_below') expr = `ta.crossunder(${varName}, ${value})`;
+      else if (op === 'rising') expr = `(not na(${varName}) and not na(${varName}[1]) and ${varName} > ${varName}[1])`;
+      else if (op === 'falling') expr = `(not na(${varName}) and not na(${varName}[1]) and ${varName} < ${varName}[1])`;
+      else expr = pineCompare(varName, op, value, '0.000000001');
+    }
+  } else if (PINE_UNSUPPORTED_BLOCKS.includes(block.type)) {
+    expr = `false // WARNING: UNSUPPORTED in Pine export: ${BLOCK_DEFS[block.type]?.label || block.type} (Scanr-only; remove or replace before relying on this export)`;
+  } else {
+    const mt = p.maType === 'SMA' ? 'SMA' : 'EMA';
+    switch (block.type) {
+      case 'RSI': expr = pineCompare(pineVars.rsi(p), p.condition || '<', pineNum(p.value, 30)); break;
+      case 'RSI_CROSS': {
+        // Engine: prev < level and now >= level (strict prev, inclusive now).
+        const v = pineVars.rsi(p);
+        const lvl = pineNum(p.level, 50);
+        expr = p.direction === 'cross_below'
+          ? `(${v}[1] > ${lvl} and ${v} <= ${lvl})`
+          : `(${v}[1] < ${lvl} and ${v} >= ${lvl})`;
+        break;
       }
-      return p.condition === 'breakout_low'
-        ? `low < ta.lowest(low, ${period})[1]`
-        : `high > ta.highest(high, ${period})[1]`;
+      case 'MACD_CROSS': {
+        const h = pineVars.macdHist(p);
+        expr = p.direction === 'bearish' ? `(${h} < 0 and ${h}[1] >= 0)` : `(${h} > 0 and ${h}[1] <= 0)`;
+        break;
+      }
+      case 'MACD_HIST': expr = p.condition === 'below' ? `${pineVars.macdHist(p)} < 0` : `${pineVars.macdHist(p)} > 0`; break;
+      case 'EMA_CROSS':
+      case 'MA_CROSS': {
+        const f = pineVars.ma(mt, p.fastPeriod ?? 12);
+        const s = pineVars.ma(mt, p.slowPeriod ?? 26);
+        expr = p.mode === 'cross'
+          ? (p.direction === 'below' ? `ta.crossunder(${f}, ${s})` : `ta.crossover(${f}, ${s})`)
+          : (p.direction === 'below' ? `${f} < ${s}` : `${f} > ${s}`);
+        break;
+      }
+      case 'PRICE_EMA':
+      case 'PRICE_MA': {
+        const m = pineVars.ma(mt, p.period ?? 200);
+        expr = p.mode === 'cross'
+          ? (p.direction === 'below' ? `ta.crossunder(close, ${m})` : `ta.crossover(close, ${m})`)
+          : (p.direction === 'below' ? `close < ${m}` : `close > ${m}`);
+        break;
+      }
+      case 'BB':
+        expr = p.condition === 'above_upper' ? `close > ${pineVars.bbUpper(p)}` : `close < ${pineVars.bbLower(p)}`;
+        break;
+      case 'DONCHIAN': {
+        const period = Math.max(2, pineInt(p.period, 55));
+        const level = p.condition === 'breakout_low'
+          ? `ta.lowest(low, ${period})[1]` : `ta.highest(high, ${period})[1]`;
+        const test = p.condition === 'breakout_low'
+          ? (p.confirm === 'close' ? `close < ${level}` : `low < ${level}`)
+          : (p.confirm === 'close' ? `close > ${level}` : `high > ${level}`);
+        expr = `(bar_index >= ${period} and ${test})`;
+        break;
+      }
+      case 'VOLUME_SPIKE': expr = `volRatio >= ${pineNum(p.multiplier, 2)}`; break;
+      case 'VOLUME': expr = `volRatio >= ${pineNum(p.multiplier, 2)}`; break;
+      case 'ATR':
+      case 'ATR_FILTER': {
+        const v = pineVars.atr(p.period ?? 14);
+        const compared = p.mode === 'pct' ? `(${v} / close * 100)` : v;
+        expr = pineCompare(compared, p.condition || '>', pineNum(p.value, 0));
+        break;
+      }
+      case 'STOCHASTIC': {
+        const k = pineVars.stochK(p);
+        const d = pineVars.stochD(p);
+        const val = pineNum(p.value, 20);
+        // Engine k-cross: prevK < prevD and k >= d (strict prev, inclusive now).
+        if (p.condition === 'k_cross_above_d') expr = `(${k}[1] < ${d}[1] and ${k} >= ${d})`;
+        else if (p.condition === 'k_cross_below_d') expr = `(${k}[1] > ${d}[1] and ${k} <= ${d})`;
+        else if (p.condition === 'k_above') expr = `${k} > ${val}`;
+        else if (p.condition === 'kd_both_below') expr = `(${k} < ${val} and ${d} < ${val})`;
+        else if (p.condition === 'kd_both_above') expr = `(${k} > ${val} and ${d} > ${val})`;
+        else if (!p.condition || p.condition === 'k_below') expr = `${k} < ${val}`;
+        else expr = 'false';
+        break;
+      }
+      case 'ADX': expr = pineCompare(pineVars.adx(p), p.condition || '>', pineNum(p.value, 25)); break;
+      case 'DMI':
+        expr = p.direction === 'bearish'
+          ? `${pineVars.diMinus(p)} > ${pineVars.diPlus(p)}`
+          : `${pineVars.diPlus(p)} > ${pineVars.diMinus(p)}`;
+        break;
+      case 'SUPERTREND': {
+        const d = pineVars.stDir(p);
+        if (p.condition === 'bearish') expr = `${d} > 0`;
+        else if (p.condition === 'flip_bullish') expr = `(${d} < 0 and ${d}[1] > 0)`;
+        else if (p.condition === 'flip_bearish') expr = `(${d} > 0 and ${d}[1] < 0)`;
+        else if (!p.condition || p.condition === 'bullish') expr = `${d} < 0`;
+        else expr = 'false';
+        break;
+      }
+      case 'ICHIMOKU': {
+        const tenkan = pineVars.ichi(p, 'Tenkan');
+        const kijun = pineVars.ichi(p, 'Kijun');
+        const cloudA = pineVars.ichi(p, 'CloudA');
+        const cloudB = pineVars.ichi(p, 'CloudB');
+        if (p.condition === 'below_cloud') expr = `close < math.min(${cloudA}, ${cloudB})`;
+        else if (p.condition === 'in_cloud') expr = `(close >= math.min(${cloudA}, ${cloudB}) and close <= math.max(${cloudA}, ${cloudB}))`;
+        else if (p.condition === 'tk_cross_above') expr = `ta.crossover(${tenkan}, ${kijun})`;
+        else if (p.condition === 'tk_cross_below') expr = `ta.crossunder(${tenkan}, ${kijun})`;
+        else if (!p.condition || p.condition === 'above_cloud') expr = `close > math.max(${cloudA}, ${cloudB})`;
+        else expr = 'false';
+        break;
+      }
+      case 'VWAP': {
+        const v = pineVars.vwap(p);
+        if (p.condition === 'below') expr = `close < ${v}`;
+        else if (p.condition === 'cross_above') expr = `ta.crossover(close, ${v})`;
+        else if (p.condition === 'cross_below') expr = `ta.crossunder(close, ${v})`;
+        else if (!p.condition || p.condition === 'above') expr = `close > ${v}`;
+        else expr = 'false';
+        break;
+      }
+      case 'STOCH_RSI': {
+        const k = pineVars.stochRsiK(p);
+        const d = pineVars.stochRsiD(p);
+        const val = pineNum(p.value, 20);
+        if (p.condition === 'k_cross_above_d') expr = `(${k}[1] < ${d}[1] and ${k} >= ${d})`;
+        else if (p.condition === 'k_cross_below_d') expr = `(${k}[1] > ${d}[1] and ${k} <= ${d})`;
+        else if (p.condition === 'k_above') expr = `${k} > ${val}`;
+        else if (p.condition === 'kd_both_below') expr = `(${k} < ${val} and ${d} < ${val})`;
+        else if (p.condition === 'kd_both_above') expr = `(${k} > ${val} and ${d} > ${val})`;
+        else if (!p.condition || p.condition === 'k_below') expr = `${k} < ${val}`;
+        else expr = 'false';
+        break;
+      }
+      case 'CCI': {
+        const v = pineVars.cci(p);
+        const val = pineNum(p.value, 100);
+        if (p.condition === 'below') expr = `${v} < ${val}`;
+        else if (p.condition === 'cross_above') expr = `ta.crossover(${v}, ${val})`;
+        else if (p.condition === 'cross_below') expr = `ta.crossunder(${v}, ${val})`;
+        else if (!p.condition || p.condition === 'above') expr = `${v} > ${val}`;
+        else expr = 'false';
+        break;
+      }
+      case 'WILLIAMS_R':
+        expr = p.condition === 'above'
+          ? `${pineVars.wpr(p)} > ${pineNum(p.value, -20)}`
+          : `${pineVars.wpr(p)} < ${pineNum(p.value, -80)}`;
+        break;
+      case 'MFI':
+        expr = p.condition === 'below'
+          ? `${pineVars.mfi(p)} < ${pineNum(p.value, 20)}`
+          : `${pineVars.mfi(p)} > ${pineNum(p.value, 80)}`;
+        break;
+      case 'OBV': {
+        if (p.condition === 'below_ema') expr = `obvVal < ${pineVars.obvEma(p)}`;
+        else if (p.condition === 'rising') expr = `(not na(obvVal) and not na(obvVal[1]) and obvVal > obvVal[1])`;
+        else if (p.condition === 'falling') expr = `(not na(obvVal) and not na(obvVal[1]) and obvVal < obvVal[1])`;
+        else expr = `obvVal > ${pineVars.obvEma(p)}`;
+        break;
+      }
+      case 'PSAR': {
+        // Engine reads the PSAR trend state (reversal judged on low/high vs
+        // SAR), not close-vs-SAR: psarUp = low above SAR.
+        const up = pineVars.psarUp(p);
+        if (p.condition === 'bearish') expr = `(bar_index >= 2 and not ${up})`;
+        else if (p.condition === 'flip_bullish') expr = `(bar_index >= 2 and ${up} and not ${up}[1])`;
+        else if (p.condition === 'flip_bearish') expr = `(bar_index >= 2 and not ${up} and ${up}[1])`;
+        else if (!p.condition || p.condition === 'bullish') expr = `(bar_index >= 2 and ${up})`;
+        else expr = 'false';
+        break;
+      }
+      case 'CANDLE_PATTERN': {
+        const pat = p.pattern || 'hammer';
+        const body = 'math.abs(close - open)';
+        if (pat === 'doji') expr = `(${body} <= math.max(high - low, 0.0001) * 0.1)`;
+        else if (pat === 'hammer') expr = `(${body} > 0 and math.min(open, close) - low >= ${body} * 2 and high - math.max(open, close) <= ${body} * 0.5)`;
+        else if (pat === 'shooting_star') expr = `(${body} > 0 and high - math.max(open, close) >= ${body} * 2 and math.min(open, close) - low <= ${body} * 0.5)`;
+        else if (pat === 'bullish_engulfing') expr = `(close >= open and close[1] < open[1] and close > open[1] and open < close[1])`;
+        else if (pat === 'bearish_engulfing') expr = `(close < open and close[1] >= open[1] and open > close[1] and close < open[1])`;
+        else if (pat === 'pinbar' && p.direction === 'bullish') expr = `(${body} > 0 and math.min(open, close) - low >= ${body} * 2.5 and math.min(open, close) - low > high - math.max(open, close))`;
+        else if (pat === 'pinbar' && p.direction === 'bearish') expr = `(${body} > 0 and high - math.max(open, close) >= ${body} * 2.5 and high - math.max(open, close) > math.min(open, close) - low)`;
+        else if (pat === 'pinbar') expr = `(${body} > 0 and math.max(high - math.max(open, close), math.min(open, close) - low) >= ${body} * 2.5)`;
+        else if (pat === 'morning_star') expr = `(close[2] < open[2] and math.abs(close[1] - open[1]) <= (high[1] - low[1]) * 0.4 and close >= open and close > (open[2] + close[2]) / 2)`;
+        else if (pat === 'evening_star') expr = `(close[2] >= open[2] and math.abs(close[1] - open[1]) <= (high[1] - low[1]) * 0.4 and close < open and close < (open[2] + close[2]) / 2)`;
+        else if (pat === 'engulfing') expr = `((close >= open and close[1] < open[1] and close > open[1] and open < close[1]) or (close < open and close[1] >= open[1] and open > close[1] and close < open[1]))`;
+        else expr = `false // WARNING: candle pattern "${pat}" not exportable to Pine`;
+        break;
+      }
+      case 'NEAR_SUPPORT': {
+        const pct = pineNum(p.pct ?? p.tolerance, 1.5);
+        expr = `(close >= ta.lowest(low, 50)[1] and close <= ta.lowest(low, 50)[1] * (1 + ${pct} / 100))`;
+        break;
+      }
+      case 'NEAR_RESISTANCE': {
+        const pct = pineNum(p.pct ?? p.tolerance, 1.5);
+        expr = `(close <= ta.highest(high, 50)[1] and close >= ta.highest(high, 50)[1] * (1 - ${pct} / 100))`;
+        break;
+      }
+      case 'HIGHER_HIGH': expr = 'hhFormed'; break;
+      case 'LOWER_LOW': expr = 'llFormed'; break;
+      case 'TREND_MTF': expr = mtfTrendPine(p.timeframe || '4h', p.direction || 'bullish'); break;
+      case 'TREND_ALIGN': {
+        // Direction-aware like the engine: alignment is judged against the
+        // branch trade direction (position direction in exit contexts).
+        const tfA = p.tfA || '1h';
+        const tfB = p.tfB || '4h';
+        const partial = (p.alignment || 'full') === 'partial';
+        const alignFor = (dir) => (partial
+          ? `(${mtfTrendPine(tfA, dir)} or ${mtfTrendPine(tfB, dir)})`
+          : `(${mtfTrendPine(tfA, dir)} and ${mtfTrendPine(tfB, dir)})`);
+        if (ctx.direction === 'position') {
+          expr = `(strategy.position_size > 0 ? ${alignFor('bullish')} : strategy.position_size < 0 ? ${alignFor('bearish')} : false)`;
+        } else {
+          expr = alignFor(ctx.direction === 'bearish' ? 'bearish' : 'bullish');
+        }
+        break;
+      }
+      default: expr = `false // WARNING: UNSUPPORTED in Pine export: ${block.type}`;
     }
-    case 'VOLUME_SPIKE': return `volRatio >= ${p.multiplier}`;
-    case 'ATR': return p.mode === 'pct' ? `(atrVal / close * 100) ${pineOp(p.condition)} ${p.value}` : `atrVal ${pineOp(p.condition)} ${p.value}`;
-    case 'STOCHASTIC': {
-      const cond = p.condition || 'k_below';
-      const val = p.value ?? 20;
-      if (cond === 'k_cross_above_d') return 'ta.crossover(stochK, stochD)';
-      if (cond === 'k_cross_below_d') return 'ta.crossunder(stochK, stochD)';
-      if (cond === 'k_below') return `stochK < ${val}`;
-      if (cond === 'k_above') return `stochK > ${val}`;
-      if (cond === 'kd_both_below') return `stochK < ${val} and stochD < ${val}`;
-      if (cond === 'kd_both_above') return `stochK > ${val} and stochD > ${val}`;
-      return 'true';
-    }
-    case 'ADX': return `adxVal ${pineOp(p.condition)} ${p.value}`;
-    case 'DMI': return p.direction === 'bearish' ? 'diMinus > diPlus' : 'diPlus > diMinus';
-    case 'SUPERTREND': {
-      const cond = p.condition || 'bullish';
-      if (cond === 'bullish') return 'stDir < 0';
-      if (cond === 'bearish') return 'stDir > 0';
-      if (cond === 'flip_bullish') return 'stDir < 0 and stDirPrev > 0';
-      if (cond === 'flip_bearish') return 'stDir > 0 and stDirPrev < 0';
-      return 'true';
-    }
-    case 'ICHIMOKU': {
-      const cond = p.condition || 'above_cloud';
-      if (cond === 'above_cloud') return 'close > math.max(ichiCloudA, ichiCloudB)';
-      if (cond === 'below_cloud') return 'close < math.min(ichiCloudA, ichiCloudB)';
-      if (cond === 'in_cloud') return 'close >= math.min(ichiCloudA, ichiCloudB) and close <= math.max(ichiCloudA, ichiCloudB)';
-      if (cond === 'tk_cross_above') return 'ta.crossover(ichiTenkan, ichiKijun)';
-      if (cond === 'tk_cross_below') return 'ta.crossunder(ichiTenkan, ichiKijun)';
-      return 'true';
-    }
-    case 'VWAP': {
-      if (p.condition === 'below') return 'close < vwapVal';
-      if (p.condition === 'cross_above') return 'ta.crossover(close, vwapVal)';
-      if (p.condition === 'cross_below') return 'ta.crossunder(close, vwapVal)';
-      return 'close > vwapVal';
-    }
-    case 'STOCH_RSI': {
-      const cond = p.condition || 'k_below';
-      const val = p.value ?? 20;
-      if (cond === 'k_cross_above_d') return 'ta.crossover(stochRsiK, stochRsiD)';
-      if (cond === 'k_cross_below_d') return 'ta.crossunder(stochRsiK, stochRsiD)';
-      if (cond === 'k_below') return `stochRsiK < ${val}`;
-      if (cond === 'k_above') return `stochRsiK > ${val}`;
-      if (cond === 'kd_both_below') return `stochRsiK < ${val} and stochRsiD < ${val}`;
-      if (cond === 'kd_both_above') return `stochRsiK > ${val} and stochRsiD > ${val}`;
-      return 'true';
-    }
-    case 'CCI': {
-      const val = p.value ?? 100;
-      if (p.condition === 'below') return `cciVal < ${val}`;
-      if (p.condition === 'cross_above') return `ta.crossover(cciVal, ${val})`;
-      if (p.condition === 'cross_below') return `ta.crossunder(cciVal, ${val})`;
-      return `cciVal > ${val}`;
-    }
-    case 'WILLIAMS_R': return p.condition === 'above' ? `wprVal > ${p.value}` : `wprVal < ${p.value}`;
-    case 'MFI': return p.condition === 'below' ? `mfiVal < ${p.value}` : `mfiVal > ${p.value}`;
-    case 'OBV': {
-      if (p.condition === 'below_ema') return 'obvVal < obvEma';
-      if (p.condition === 'rising') return 'obvVal > obvVal[1]';
-      if (p.condition === 'falling') return 'obvVal < obvVal[1]';
-      return 'obvVal > obvEma';
-    }
-    case 'PSAR': {
-      if (p.condition === 'bearish') return 'close < psarVal';
-      if (p.condition === 'flip_bullish') return 'close > psarVal and close[1] <= psarPrev';
-      if (p.condition === 'flip_bearish') return 'close < psarVal and close[1] >= psarPrev';
-      return 'close > psarVal';
-    }
-    case 'CANDLE_PATTERN': {
-      const pat = p.pattern || 'hammer';
-      if (pat === 'doji') return 'math.abs(close - open) <= (high - low) * 0.1';
-      if (pat === 'hammer') return '(math.min(open,close) - low >= math.abs(close-open)*2) and (high - math.max(open,close) <= math.abs(close-open)*0.5)';
-      if (pat === 'shooting_star') return '(high - math.max(open,close) >= math.abs(close-open)*2) and (math.min(open,close) - low <= math.abs(close-open)*0.5)';
-      if (pat === 'bullish_engulfing') return '(close > open) and (close[1] < open[1]) and (close > open[1]) and (open < close[1])';
-      if (pat === 'bearish_engulfing') return '(close < open) and (close[1] > open[1]) and (open > close[1]) and (close < open[1])';
-      if (pat === 'pinbar' && p.direction === 'bullish') return '(math.min(open,close)-low >= math.abs(close-open)*2.5) and (math.min(open,close)-low > high-math.max(open,close))';
-      if (pat === 'pinbar' && p.direction === 'bearish') return '(high-math.max(open,close) >= math.abs(close-open)*2.5) and (high-math.max(open,close) > math.min(open,close)-low)';
-      if (pat === 'pinbar') return 'math.max(high-math.max(open,close), math.min(open,close)-low) >= math.abs(close-open)*2.5';
-      if (pat === 'morning_star') return '(close[2] < open[2]) and (math.abs(close[1]-open[1]) <= (high[1]-low[1])*0.4) and (close > open) and (close > (open[2] + close[2]) / 2)';
-      if (pat === 'evening_star') return '(close[2] > open[2]) and (math.abs(close[1]-open[1]) <= (high[1]-low[1])*0.4) and (close < open) and (close < (open[2] + close[2]) / 2)';
-      return `true // candle pattern: ${pat}`;
-    }
-    case 'NEAR_SUPPORT': return `(close >= ta.lowest(low, 50)[1] and close <= ta.lowest(low, 50)[1] * (1 + ${+(p.pct ?? p.tolerance ?? 1.5)} / 100))`;
-    case 'NEAR_RESISTANCE': return `(close <= ta.highest(high, 50)[1] and close >= ta.highest(high, 50)[1] * (1 - ${+(p.pct ?? p.tolerance ?? 1.5)} / 100))`;
-    case 'HIGHER_HIGH': return '(not na(ta.pivothigh(high, 2, 2)) and not na(ta.pivothigh(high[1], 2, 2)) and ta.pivothigh(high, 2, 2) > ta.pivothigh(high[1], 2, 2))';
-    case 'LOWER_LOW': return '(not na(ta.pivotlow(low, 2, 2)) and not na(ta.pivotlow(low[1], 2, 2)) and ta.pivotlow(low, 2, 2) < ta.pivotlow(low[1], 2, 2))';
-    case 'TREND_MTF': {
-      const v = `mtf${(p.timeframe || '4h').replace(/[^a-zA-Z0-9]/g, '')}`;
-      if ((p.direction || 'bullish') === 'any') return `(math.abs(${v}Close - ${v}Ema50) / ${v}Ema50 > 0.002)`;
-      return (p.direction === 'bearish') ? `${v}Close < ${v}Ema50` : `${v}Close > ${v}Ema50`;
-    }
-    case 'TREND_ALIGN': {
-      const vA = `mtf${(p.tfA || '1h').replace(/[^a-zA-Z0-9]/g, '')}`;
-      const vB = `mtf${(p.tfB || '4h').replace(/[^a-zA-Z0-9]/g, '')}`;
-      if ((p.alignment || 'full') === 'partial') return `(${vA}Close > ${vA}Ema50 or ${vB}Close > ${vB}Ema50)`;
-      return `((${vA}Close > ${vA}Ema50 and ${vB}Close > ${vB}Ema50) or (${vA}Close < ${vA}Ema50 and ${vB}Close < ${vB}Ema50))`;
-    }
-    default: return `false // UNSUPPORTED in Pine export: ${block.type}`;
   }
+  // Per-block timeframe: Pine conditions run on the chart timeframe, so a
+  // block pinned to another timeframe only fires when the chart is set to
+  // that timeframe (header WARNING explains); otherwise honest false.
+  if (block.timeframe) {
+    const period = TF_TO_PINE_PERIOD[block.timeframe] || TF_TO_PINE_PERIOD[String(block.timeframe).toLowerCase()];
+    if (period) expr = `(timeframe.period == "${period}" ? (${expr}) : false)`;
+    else expr = `false // WARNING: block timeframe "${block.timeframe}" not exportable to Pine`;
+  }
+  return expr;
 }
 
-function condsToPine(blocks) {
-  return blocks.map((b, i) => {
-    const op = i === 0 ? '' : (b.operator === 'OR' ? ' or ' : ' and ');
-    return op + blockToPine(b);
-  }).join('');
+// Scanr evaluates condition chains strictly left-to-right
+// (A OR B AND C == (A or B) and C); parenthesise to match Pine precedence.
+function condsToPine(blocks, direction) {
+  if (!blocks.length) return 'false';
+  let result = `(${blockToPine(blocks[0], { direction })})`;
+  for (let i = 1; i < blocks.length; i += 1) {
+    const op = blocks[i].operator === 'OR' ? 'or' : 'and';
+    result = `(${result} ${op} (${blockToPine(blocks[i], { direction })}))`;
+  }
+  return result;
+}
+
+function collectAllCondBlocks(canvas) {
+  const out = [...(canvas.filters || []), ...(canvas.exitConditions || [])];
+  const walk = (chain) => {
+    for (const b of chain || []) {
+      out.push(...(b.conditions || []));
+      walk(b.children || []);
+    }
+  };
+  walk(canvas.ifBlocks || []);
+  return out;
 }
 
 function generatePineScript(name, canvas) {
-  const allCondBlocks = [
-    ...canvas.filters,
-    ...canvas.ifBlocks.flatMap((b) => b.conditions),
-    ...canvas.exitConditions,
-  ];
-  const usesRSI = allCondBlocks.some((b) => b.type === 'RSI');
-  const usesRSICross = allCondBlocks.some((b) => b.type === 'RSI_CROSS');
-  const usesMACD = allCondBlocks.some((b) => ['MACD_CROSS', 'MACD_HIST'].includes(b.type));
-  const usesATR = [...allCondBlocks, ...canvas.ifBlocks.flatMap((b) => b.actions)].some((b) => b.type === 'ATR');
-  const usesBB = allCondBlocks.some((b) => b.type === 'BB');
-  const usesVol = allCondBlocks.some((b) => b.type === 'VOLUME_SPIKE');
-  const usesStoch = allCondBlocks.some((b) => b.type === 'STOCHASTIC');
-  const usesADX = allCondBlocks.some((b) => ['ADX', 'DMI'].includes(b.type));
-  const adxBlock = allCondBlocks.find((b) => ['ADX', 'DMI'].includes(b.type));
-  const adxPeriod = adxBlock?.params.period || 14;
-  const supertrendBlock = allCondBlocks.find((b) => b.type === 'SUPERTREND');
-  const usesSupertrend = Boolean(supertrendBlock);
-  const supertrendPeriod = supertrendBlock?.params.period || 10;
-  const supertrendMultiplier = supertrendBlock?.params.multiplier || 3;
-  const ichimokuBlock = allCondBlocks.find((b) => b.type === 'ICHIMOKU');
-  const usesIchimoku = Boolean(ichimokuBlock);
-  const ichimokuTenkan = ichimokuBlock?.params.tenkan || 9;
-  const ichimokuKijun = ichimokuBlock?.params.kijun || 26;
-  const ichimokuSenkouB = ichimokuBlock?.params.senkouB || 52;
-  const vwapBlock = allCondBlocks.find((b) => b.type === 'VWAP');
-  const usesVWAP = Boolean(vwapBlock);
-  const vwapPeriod = vwapBlock?.params.period || 20;
-  const stochRsiBlock = allCondBlocks.find((b) => b.type === 'STOCH_RSI');
-  const usesStochRsi = Boolean(stochRsiBlock);
-  const stochRsiRsiPeriod = stochRsiBlock?.params.rsiPeriod || 14;
-  const stochRsiStochPeriod = stochRsiBlock?.params.stochPeriod || 14;
-  const stochRsiKPeriod = stochRsiBlock?.params.kPeriod || 3;
-  const stochRsiDPeriod = stochRsiBlock?.params.dPeriod || 3;
-  const cciBlock = allCondBlocks.find((b) => b.type === 'CCI');
-  const usesCCI = Boolean(cciBlock);
-  const cciPeriod = cciBlock?.params.period || 20;
-  const williamsBlock = allCondBlocks.find((b) => b.type === 'WILLIAMS_R');
-  const usesWilliams = Boolean(williamsBlock);
-  const williamsPeriod = williamsBlock?.params.period || 14;
-  const mfiBlock = allCondBlocks.find((b) => b.type === 'MFI');
-  const usesMFI = Boolean(mfiBlock);
-  const mfiPeriod = mfiBlock?.params.period || 14;
-  const obvBlock = allCondBlocks.find((b) => b.type === 'OBV');
-  const usesOBV = Boolean(obvBlock);
-  const obvEmaPeriod = obvBlock?.params.emaPeriod || 20;
-  const psarBlock = allCondBlocks.find((b) => b.type === 'PSAR');
-  const usesPSAR = Boolean(psarBlock);
-  const psarStep = psarBlock?.params.step || 0.02;
-  const psarMax = psarBlock?.params.max || 0.2;
-  const emaPeriods = new Set();
-  const smaPeriods = new Set();
-  allCondBlocks.forEach((b) => {
-    if (b.type === 'EMA_CROSS' || b.type === 'MA_CROSS') {
-      const mt = b.params.maType || 'EMA';
-      if (mt === 'SMA') { smaPeriods.add(b.params.fastPeriod); smaPeriods.add(b.params.slowPeriod); }
-      else { emaPeriods.add(b.params.fastPeriod); emaPeriods.add(b.params.slowPeriod); }
-    }
-    if (b.type === 'PRICE_EMA' || b.type === 'PRICE_MA') {
-      const mt = b.params.maType || 'EMA';
-      if (mt === 'SMA') smaPeriods.add(b.params.period);
-      else emaPeriods.add(b.params.period);
-    }
-  });
+  const allCondBlocks = collectAllCondBlocks(canvas);
+  const warnings = [];
 
-  const mtfTfSet = new Set();
-  allCondBlocks.forEach((b) => {
-    if (b.type === 'TREND_MTF' && b.params.timeframe) mtfTfSet.add(b.params.timeframe);
-    if (b.type === 'TREND_ALIGN') {
-      if (b.params.tfA) mtfTfSet.add(b.params.tfA);
-      if (b.params.tfB) mtfTfSet.add(b.params.tfB);
-    }
-  });
-
-  const L = [];
   const unsupportedUsed = [...new Set(allCondBlocks.map((b) => b.type).filter((t) => PINE_UNSUPPORTED_BLOCKS.includes(t)))];
-  L.push('//@version=5');
   if (unsupportedUsed.length) {
-    L.push(`// WARNING: unsupported in Pine export (exported as false): ${unsupportedUsed.join(', ')}. This script will NOT match Scanr until those blocks are removed/replaced.`);
+    warnings.push(`unsupported in Pine export (exported as false): ${unsupportedUsed.join(', ')}. This script will NOT match Scanr until those blocks are removed/replaced.`);
   }
-  L.push(`strategy("${name}", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=1)`);
-  L.push('');
-  L.push('// ── Indicators ──');
-  const customBlockIds = [...new Set(allCondBlocks
+  const customIds = [...new Set(allCondBlocks
     .filter((b) => String(b.type || '').startsWith(CUSTOM_BLOCK_PREFIX))
     .map((b) => b.type.slice(CUSTOM_BLOCK_PREFIX.length)))];
-  for (const id of customBlockIds) {
+  for (const id of customIds) {
     const meta = customIndicatorMeta[id];
-    if (!meta) continue;
-    L.push(`// Custom indicator: ${meta.name}`);
+    if (!meta || meta.unsupported || !meta.bodyLines?.length) {
+      warnings.push(`custom indicator "${meta?.name || id}" is not exportable to Pine (${meta?.unsupportedReason || 'Pine body unavailable'}); its conditions export as false.`);
+    }
+  }
+  const branchTfs = new Set();
+  const walkBranches = (chain) => {
+    for (const b of chain || []) {
+      if (b.timeframe) branchTfs.add(b.timeframe);
+      walkBranches(b.children || []);
+    }
+  };
+  walkBranches(canvas.ifBlocks || []);
+  const blockTfs = new Set(allCondBlocks.map((b) => b.timeframe).filter(Boolean));
+  if (branchTfs.size || blockTfs.size) {
+    warnings.push(`branch/block timeframes (${[...new Set([...branchTfs, ...blockTfs])].join(', ')}) run on the chart timeframe in Pine: a branch/block only fires when the chart timeframe matches its timeframe, otherwise it exports false. Scanr fetches each timeframe separately, so multi-timeframe strategies cannot be reproduced exactly on one Pine chart.`);
+  }
+  if (allCondBlocks.some((b) => b.type === 'VWAP' && b.params?.vwapType === 'session')) {
+    warnings.push('Session VWAP resets at UTC midnight in Scanr; ta.vwap resets at the exchange session, so values differ on non-UTC-session symbols.');
+  }
+  const mtfTfs = new Set();
+  allCondBlocks.forEach((b) => {
+    if (b.type === 'TREND_MTF') mtfTfs.add(b.params?.timeframe || '4h');
+    if (b.type === 'TREND_ALIGN') {
+      mtfTfs.add(b.params?.tfA || '1h');
+      mtfTfs.add(b.params?.tfB || '4h');
+    }
+  });
+  if (mtfTfs.size) {
+    warnings.push('TREND_MTF/TREND_ALIGN use closed higher-timeframe candles (price vs EMA50, ±0.2% band, 100-bar warmup) like Scanr; the Pine EMA50 is seeded over full chart history while Scanr seeds over the last 200 HTF bars, so values can differ by a negligible amount far from the band edge.');
+  }
+
+  // Assign a stable sequence number to every branch (preorder) so entry,
+  // protection and time-exit variables can be declared before use.
+  const branchSeq = new Map();
+  let seqCounter = 0;
+  const assignSeq = (chain) => {
+    for (const b of chain || []) {
+      seqCounter += 1;
+      branchSeq.set(b, seqCounter);
+      assignSeq(b.children || []);
+    }
+  };
+  assignSeq(canvas.ifBlocks || []);
+
+  const L = [];
+  L.push('//@version=5');
+  for (const w of warnings) L.push(`// WARNING: ${w}`);
+  L.push('// Entries fill at the next bar open (Pine default), matching Scanr closed-candle evaluation + next-open backtest fills.');
+  L.push(`strategy(${pineStr(name)}, overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=1)`);
+  L.push('');
+  L.push('// ── Indicators (one series per distinct parameter set) ──');
+
+  for (const id of customIds) {
+    const meta = customIndicatorMeta[id];
+    if (!meta || meta.unsupported || !meta.bodyLines?.length) continue;
+    L.push(`// Custom indicator: ${String(meta.name).replace(/[\r\n]+/g, ' ')}`);
     for (const line of meta.bodyLines) L.push(line);
   }
-  if (usesRSI || usesRSICross) {
-    const p = allCondBlocks.find((b) => b.type === 'RSI' || b.type === 'RSI_CROSS')?.params.period || 14;
-    L.push(`rsiVal = ta.rsi(close, ${p})`);
-    if (usesRSICross) L.push('rsiPrev = rsiVal[1]');
-  }
-  if (usesMACD) {
-    const macdBlock = allCondBlocks.find((b) => ['MACD_CROSS', 'MACD_HIST'].includes(b.type));
-    const mf = Math.max(1, Math.round(+(macdBlock?.params.fastPeriod ?? 12)) || 12);
-    const ms = Math.max(2, Math.round(+(macdBlock?.params.slowPeriod ?? 26)) || 26);
-    const mg = Math.max(1, Math.round(+(macdBlock?.params.signalPeriod ?? 9)) || 9);
-    L.push(`[macdLine, signalLine, histLine] = ta.macd(close, ${mf}, ${ms}, ${mg})`);
-    L.push('histPrev = histLine[1]');
-  }
-  if (usesATR) L.push('atrVal = ta.atr(14)');
-  [...emaPeriods].forEach((p) => L.push(`ema${p} = ta.ema(close, ${p})`));
-  [...smaPeriods].forEach((p) => L.push(`sma${p} = ta.sma(close, ${p})`));
-  if (usesBB) {
-    const bbBlock = allCondBlocks.find((b) => b.type === 'BB');
-    const p = bbBlock?.params.period || 20;
-    const mult = Number(bbBlock?.params.mult) > 0 ? Number(bbBlock.params.mult) : 2;
-    L.push(`[bbMid, bbUpper, bbLower] = ta.bb(close, ${p}, ${mult})`);
-  }
-  if (usesVol) {
-    L.push('volAvg = ta.sma(volume, 20)');
-    L.push('volRatio = volume / volAvg');
-  }
-  if (usesStoch) {
-    const stochBlock = allCondBlocks.find((b) => b.type === 'STOCHASTIC');
-    const kp = stochBlock?.params.kPeriod || 14;
-    const dp = stochBlock?.params.dPeriod || 3;
-    L.push(`stochK = ta.stoch(close, high, low, ${kp})`);
-    L.push(`stochD = ta.sma(stochK, ${dp})`);
-    L.push('stochKPrev = stochK[1]');
-    L.push('stochDPrev = stochD[1]');
-  }
-  if (usesADX) {
-    L.push(`[diPlus, diMinus, adxVal] = ta.dmi(${adxPeriod}, ${adxPeriod})`);
-  }
-  if (usesSupertrend) {
-    L.push(`[stValue, stDir] = ta.supertrend(${supertrendMultiplier}, ${supertrendPeriod})`);
-    L.push('stDirPrev = stDir[1]');
-  }
-  if (usesIchimoku) {
-    L.push(`ichiTenkan = (ta.highest(high, ${ichimokuTenkan}) + ta.lowest(low, ${ichimokuTenkan})) / 2`);
-    L.push(`ichiKijun = (ta.highest(high, ${ichimokuKijun}) + ta.lowest(low, ${ichimokuKijun})) / 2`);
-    L.push(`ichiSenkouB = (ta.highest(high, ${ichimokuSenkouB}) + ta.lowest(low, ${ichimokuSenkouB})) / 2`);
-    L.push('ichiSenkouA = (ichiTenkan + ichiKijun) / 2');
-    L.push(`ichiCloudA = ichiSenkouA[${ichimokuKijun}]`);
-    L.push(`ichiCloudB = ichiSenkouB[${ichimokuKijun}]`);
-  }
-  if (usesVWAP) {
-    if (vwapBlock?.params.vwapType === 'session') L.push('vwapVal = ta.vwap(hlc3)');
-    else L.push(`vwapVal = math.sum(hlc3 * volume, ${vwapPeriod}) / math.sum(volume, ${vwapPeriod})`);
-  }
-  if (usesStochRsi) {
-    L.push(`stochRsiBase = ta.rsi(close, ${stochRsiRsiPeriod})`);
-    L.push(`stochRsiRaw = ta.stoch(stochRsiBase, stochRsiBase, stochRsiBase, ${stochRsiStochPeriod})`);
-    L.push(`stochRsiK = ta.sma(stochRsiRaw, ${stochRsiKPeriod})`);
-    L.push(`stochRsiD = ta.sma(stochRsiK, ${stochRsiDPeriod})`);
-  }
-  if (usesCCI) L.push(`cciVal = ta.cci(close, ${cciPeriod})`);
-  if (usesWilliams) L.push(`wprVal = ta.wpr(${williamsPeriod})`);
-  if (usesMFI) L.push(`mfiVal = ta.mfi(hlc3, ${mfiPeriod})`);
-  if (usesOBV) {
-    L.push('obvVal = ta.obv');
-    L.push(`obvEma = ta.ema(obvVal, ${obvEmaPeriod})`);
-  }
-  if (usesPSAR) {
-    L.push(`psarVal = ta.sar(${psarStep}, ${psarStep}, ${psarMax})`);
-    L.push('psarPrev = psarVal[1]');
-  }
-  if (mtfTfSet.size > 0) {
-    L.push('// ── Multi-Timeframe Trends ──');
-    mtfTfSet.forEach((tf) => {
-      const ptf = TF_TO_PINE[tf] || '60';
-      const v = `mtf${tf.replace(/[^a-zA-Z0-9]/g, '')}`;
-      L.push(`${v}Close = request.security(syminfo.tickerid, "${ptf}", close)`);
-      L.push(`${v}Ema50 = request.security(syminfo.tickerid, "${ptf}", ta.ema(close, 50))`);
-    });
+
+  const emitted = new Set();
+  const emit = (key, lines) => {
+    if (emitted.has(key)) return;
+    emitted.add(key);
+    for (const line of [].concat(lines)) L.push(line);
+  };
+  const seededEma = (src, period, outVar) => {
+    const base = `${outVar}_seed`;
+    const k = String(2 / (period + 1));
+    return [
+      `var float ${base}Sum = 0.0`,
+      `var int ${base}Cnt = 0`,
+      `var float ${base}Ema = na`,
+      `if na(${base}Ema)`,
+      `    if not na(${src})`,
+      `        ${base}Sum += ${src}`,
+      `        ${base}Cnt += 1`,
+      `        if ${base}Cnt == ${period}`,
+      `            ${base}Ema := ${base}Sum / ${period}`,
+      `else if not na(${src})`,
+      `    ${base}Ema := ${src} * ${k} + ${base}Ema * (1 - ${k})`,
+      `${outVar} = na(${src}) ? na : ${base}Ema`,
+    ];
+  };
+
+  for (const b of allCondBlocks) {
+    const p = b.params || {};
+    switch (b.type) {
+      case 'RSI':
+      case 'RSI_CROSS': {
+        const period = pineInt(p.period, 14);
+        emit(`rsi_${period}`, `${pineVars.rsi(p)} = ta.rsi(close, ${period})`);
+        break;
+      }
+      case 'MACD_CROSS':
+      case 'MACD_HIST': {
+        const fast = pineInt(p.fastPeriod, 12);
+        const slow = Math.max(2, pineInt(p.slowPeriod, 26));
+        const signal = pineInt(p.signalPeriod, 9);
+        const hist = pineVars.macdHist(p);
+        const line = `${hist}_line`;
+        const sig = `${hist}_sig`;
+        const ef = `${hist}_ef`;
+        const es = `${hist}_es`;
+        emit(hist, [
+          ...seededEma('close', fast, ef),
+          ...seededEma('close', slow, es),
+          `${line} = (na(${ef}) or na(${es})) ? na : ${ef} - ${es}`,
+          ...seededEma(line, signal, sig),
+          `${hist} = (na(${line}) or na(${sig})) ? na : ${line} - ${sig}`,
+        ]);
+        break;
+      }
+      case 'EMA_CROSS':
+      case 'MA_CROSS': {
+        const mt = p.maType === 'SMA' ? 'SMA' : 'EMA';
+        for (const period of [p.fastPeriod ?? 12, p.slowPeriod ?? 26]) {
+          const v = pineVars.ma(mt, period);
+          const per = pineInt(period, 20);
+          emit(v, mt === 'SMA'
+            ? `${v} = bar_index >= ${per - 1} ? ta.sma(close, ${per}) : na`
+            : `${v} = bar_index >= ${per - 1} ? ta.ema(close, ${per}) : na`);
+        }
+        break;
+      }
+      case 'PRICE_EMA':
+      case 'PRICE_MA': {
+        const mt = p.maType === 'SMA' ? 'SMA' : 'EMA';
+        const v = pineVars.ma(mt, p.period ?? 200);
+        const per = pineInt(p.period, 200);
+        emit(v, mt === 'SMA'
+          ? `${v} = bar_index >= ${per - 1} ? ta.sma(close, ${per}) : na`
+          : `${v} = bar_index >= ${per - 1} ? ta.ema(close, ${per}) : na`);
+        break;
+      }
+      case 'BB': {
+        const period = pineInt(p.period, 20);
+        const mult = pineNum(p.mult, 2);
+        const up = pineVars.bbUpper(p);
+        emit(up, [
+          `${up}_mid = bar_index >= ${period - 1} ? ta.sma(close, ${period}) : na`,
+          `${up}_sd = bar_index >= ${period - 1} ? ta.stdev(close, ${period}) : na`,
+          `${up} = ${up}_mid + ${mult} * ${up}_sd`,
+          `${pineVars.bbLower(p)} = ${up}_mid - ${mult} * ${up}_sd`,
+        ]);
+        break;
+      }
+      case 'VOLUME_SPIKE':
+      case 'VOLUME':
+        // Engine ratio = current volume / average of the previous 20 bars.
+        emit('volRatio', 'volRatio = (bar_index >= 20 and ta.sma(volume, 20)[1] > 0) ? volume / ta.sma(volume, 20)[1] : na');
+        break;
+      case 'ATR':
+      case 'ATR_FILTER': {
+        const period = pineInt(p.period, 14);
+        emit(`atr_${period}`, `${pineVars.atr(period)} = ta.atr(${period})`);
+        break;
+      }
+      case 'STOCHASTIC': {
+        const kPeriod = pineInt(p.kPeriod, 14);
+        const dPeriod = pineInt(p.dPeriod, 3);
+        const k = pineVars.stochK(p);
+        emit(k, [
+          `${k} = (bar_index < ${kPeriod - 1} or ta.highest(high, ${kPeriod}) == ta.lowest(low, ${kPeriod})) ? na : ta.stoch(close, high, low, ${kPeriod})`,
+          `${pineVars.stochD(p)} = (math.sum(na(${k}) ? 0 : 1, ${dPeriod}) == ${dPeriod}) ? ta.sma(${k}, ${dPeriod}) : na`,
+        ]);
+        break;
+      }
+      case 'ADX':
+      case 'DMI': {
+        const period = pineInt(p.period, 14);
+        const adx = pineVars.adx(p);
+        emit(adx, [
+          `[${adx}_pdi, ${adx}_mdi, ${adx}_raw] = ta.dmi(${period}, ${period})`,
+          `${pineVars.diPlus(p)} = ta.atr(${period}) == 0 ? na : ${adx}_pdi`,
+          `${pineVars.diMinus(p)} = ta.atr(${period}) == 0 ? na : ${adx}_mdi`,
+          `${adx} = ta.atr(${period}) == 0 ? na : ${adx}_raw`,
+        ]);
+        break;
+      }
+      case 'SUPERTREND': {
+        const period = pineInt(p.period, 10);
+        const mult = pineNum(p.multiplier, 3);
+        const d = pineVars.stDir(p);
+        emit(d, `[${d}_val, ${d}] = ta.supertrend(${mult}, ${period})`);
+        break;
+      }
+      case 'ICHIMOKU': {
+        const tenkan = pineInt(p.tenkan, 9);
+        const kijun = pineInt(p.kijun, 26);
+        const senkouB = pineInt(p.senkouB, 52);
+        const t = pineVars.ichi(p, 'Tenkan');
+        emit(t, [
+          `${t} = bar_index < ${tenkan - 1} ? na : (ta.highest(high, ${tenkan}) + ta.lowest(low, ${tenkan})) / 2`,
+          `${pineVars.ichi(p, 'Kijun')} = bar_index < ${kijun - 1} ? na : (ta.highest(high, ${kijun}) + ta.lowest(low, ${kijun})) / 2`,
+          `${pineVars.ichi(p, 'SenkouB')} = bar_index < ${senkouB - 1} ? na : (ta.highest(high, ${senkouB}) + ta.lowest(low, ${senkouB})) / 2`,
+          `${pineVars.ichi(p, 'CloudA')} = ((${t} + ${pineVars.ichi(p, 'Kijun')}) / 2)[${kijun}]`,
+          `${pineVars.ichi(p, 'CloudB')} = ${pineVars.ichi(p, 'SenkouB')}[${kijun}]`,
+        ]);
+        break;
+      }
+      case 'VWAP': {
+        const v = pineVars.vwap(p);
+        if (p.vwapType === 'session') {
+          emit(v, `${v} = ta.vwap(hlc3)`);
+        } else {
+          const period = pineInt(p.period, 20);
+          emit(v, `${v} = (bar_index >= ${period - 1} and math.sum(volume, ${period}) > 0) ? math.sum(hlc3 * volume, ${period}) / math.sum(volume, ${period}) : na`);
+        }
+        break;
+      }
+      case 'STOCH_RSI': {
+        const rsiP = pineInt(p.rsiPeriod, 14);
+        const stochP = pineInt(p.stochPeriod, 14);
+        const kP = pineInt(p.kPeriod, 3);
+        const dP = pineInt(p.dPeriod, 3);
+        const k = pineVars.stochRsiK(p);
+        emit(k, [
+          `${k}_rsi = ta.rsi(close, ${rsiP})`,
+          `${k}_raw = (math.sum(na(${k}_rsi) ? 0 : 1, ${stochP}) != ${stochP} or ta.highest(${k}_rsi, ${stochP}) == ta.lowest(${k}_rsi, ${stochP})) ? na : 100 * (${k}_rsi - ta.lowest(${k}_rsi, ${stochP})) / (ta.highest(${k}_rsi, ${stochP}) - ta.lowest(${k}_rsi, ${stochP}))`,
+          `${k} = (math.sum(na(${k}_raw) ? 0 : 1, ${kP}) == ${kP}) ? ta.sma(${k}_raw, ${kP}) : na`,
+          `${pineVars.stochRsiD(p)} = (math.sum(na(${k}) ? 0 : 1, ${dP}) == ${dP}) ? ta.sma(${k}, ${dP}) : na`,
+        ]);
+        break;
+      }
+      case 'CCI': {
+        const period = pineInt(p.period, 20);
+        emit(pineVars.cci(p), `${pineVars.cci(p)} = ta.dev(hlc3, ${period}) == 0 ? na : ta.cci(hlc3, ${period})`);
+        break;
+      }
+      case 'WILLIAMS_R': {
+        const period = pineInt(p.period, 14);
+        emit(pineVars.wpr(p), `${pineVars.wpr(p)} = ta.wpr(${period})`);
+        break;
+      }
+      case 'MFI': {
+        const period = pineInt(p.period, 14);
+        emit(pineVars.mfi(p), `${pineVars.mfi(p)} = ta.mfi(hlc3, ${period})`);
+        break;
+      }
+      case 'OBV': {
+        emit('obvVal', 'obvVal = ta.cum(nz(volume)) == 0 ? na : ta.obv');
+        const period = pineInt(p.emaPeriod, 20);
+        emit(pineVars.obvEma(p), seededEma('obvVal', period, pineVars.obvEma(p)));
+        break;
+      }
+      case 'PSAR': {
+        const step = pineNum(p.step, 0.02);
+        const max = pineNum(p.max, 0.2);
+        const v = pineVars.psar(p);
+        emit(v, [
+          `${v} = ta.sar(${step}, ${step}, ${max})`,
+          `${pineVars.psarUp(p)} = low > ${v}`,
+        ]);
+        break;
+      }
+      case 'HIGHER_HIGH':
+        emit('hhFormed', [
+          'var float hhLastPivot = na',
+          'var bool hhFormed = false',
+          'hhFormed := false',
+          'hhPivot = ta.pivothigh(high, 2, 2)',
+          'if not na(hhPivot)',
+          '    hhFormed := not na(hhLastPivot) and hhPivot > hhLastPivot',
+          '    hhLastPivot := hhPivot',
+        ]);
+        break;
+      case 'LOWER_LOW':
+        emit('llFormed', [
+          'var float llLastPivot = na',
+          'var bool llFormed = false',
+          'llFormed := false',
+          'llPivot = ta.pivotlow(low, 2, 2)',
+          'if not na(llPivot)',
+          '    llFormed := not na(llLastPivot) and llPivot < llLastPivot',
+          '    llLastPivot := llPivot',
+        ]);
+        break;
+      default:
+        break;
+    }
   }
 
-  if (canvas.filters.length > 0) {
+  if (mtfTfs.size > 0) {
+    L.push('// ── Multi-timeframe trend (closed HTF candles) ──');
+    for (const tf of mtfTfs) {
+      const ptf = TF_TO_PINE_SECURITY[tf] || TF_TO_PINE_SECURITY[String(tf).toLowerCase()] || '60';
+      const v = pineVars.mtf(tf);
+      L.push(`[${v}Close, ${v}Ema50, ${v}Bars] = request.security(syminfo.tickerid, "${ptf}", [close[1], ta.ema(close, 50)[1], bar_index], lookahead=barmerge.lookahead_on)`);
+    }
+  }
+
+  // Entry-state variables (ATR captured on the signal bar, entry bar for
+  // time exits) must be declared before the entry logic assigns them.
+  const ENTRY_TYPES = ['ENTER_POSITION', 'ENTER_LONG', 'ENTER_SHORT'];
+  const branchEntry = (b) => (b.actions || []).find((a) => ENTRY_TYPES.includes(a.type)) || null;
+  const walkAll = (chain, fn) => {
+    for (const b of chain || []) {
+      fn(b);
+      walkAll(b.children || [], fn);
+    }
+  };
+  walkAll(canvas.ifBlocks || [], (b) => {
+    const entry = branchEntry(b);
+    if (!entry) return;
+    const seq = branchSeq.get(b);
+    const p = entry.params || {};
+    const needsAtr = entry.type === 'ENTER_POSITION'
+      ? (p.stopMode === 'atr' || p.tpMode === 'atr' || (p.sizeType === 'risk_pct' && p.stopMode === 'atr'))
+      : ((b.actions || []).some((a) => (a.type === 'STOP_LOSS' || a.type === 'TAKE_PROFIT') && a.params?.type === 'rr')
+        && (b.actions || []).every((a) => !(a.type === 'STOP_LOSS' || a.type === 'TAKE_PROFIT') || a.params?.type === 'rr'));
+    if (needsAtr) L.push(`var float atrEntry${seq} = na`);
+    if (entry.type === 'ENTER_POSITION' && Number(p.timeExitBars) > 0) {
+      L.push(`var int entryBar${seq} = na`);
+    }
+  });
+
+  // Filters: TREND_ALIGN inside filters is direction-sensitive, so emit a
+  // long and a short variant and gate each branch by its own direction.
+  const filters = canvas.filters || [];
+  const filtersHaveAlign = filters.some((b) => b.type === 'TREND_ALIGN');
+  if (filters.length > 0) {
     L.push('');
     L.push('// ── Filters ──');
-    const fConds = canvas.filters.map((b) => blockToPine(b)).filter(Boolean);
-    L.push(`filterPass = ${fConds.join(' and ')}`);
-  } else {
-    L.push('filterPass = true');
+    if (filtersHaveAlign) {
+      L.push(`filterPassLong = ${filters.map((b) => `(${blockToPine(b, { direction: 'bullish' })})`).join(' and ')}`);
+      L.push(`filterPassShort = ${filters.map((b) => `(${blockToPine(b, { direction: 'bearish' })})`).join(' and ')}`);
+    } else {
+      L.push(`filterPass = ${filters.map((b) => `(${blockToPine(b, { direction: 'bullish' })})`).join(' and ')}`);
+    }
   }
+  const filterExprFor = (direction) => {
+    if (!filters.length) return null;
+    if (!filtersHaveAlign) return 'filterPass';
+    if (direction === 'bearish') return 'filterPassShort';
+    if (direction === 'position') return '(strategy.position_size < 0 ? filterPassShort : filterPassLong)';
+    return 'filterPassLong';
+  };
 
   L.push('');
-  L.push('// ── Entry Logic ──');
+  L.push('// ── Entry / exit logic ──');
   const protection = [];
-  let branchSeq = 0;
-  const ENTRY_TYPES = ['ENTER_POSITION', 'ENTER_LONG', 'ENTER_SHORT'];
+  const timeExits = [];
 
   const branchHasAction = (b) => (b.actions || []).some((a) => (
     ENTRY_TYPES.includes(a.type) || a.type === 'EXIT_POSITION' || a.type === 'ALERT_ONLY'
@@ -761,12 +1125,16 @@ function generatePineScript(name, canvas) {
   const branchHasExit = (b) => (b.actions || []).some((a) => a.type === 'EXIT_POSITION');
   const chainHasExit = (chain) => (chain || []).some((b) => branchHasExit(b) || chainHasExit(b.children || []));
 
+  const entryDirection = (entry, parentDir) => {
+    if (!entry) return parentDir;
+    if (entry.type === 'ENTER_POSITION') return entry.params?.direction === 'short' ? 'bearish' : 'bullish';
+    return entry.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
+  };
+
   // Translate one IF branch's actions. Returns raw (unindented) Pine lines.
-  // mode 'entry' emits the position-opening side; mode 'exit' emits close_all
-  // for branches that carry an EXIT_POSITION action.
   const actionLines = (ifBlock, seq, mode = 'entry') => {
     const actions = ifBlock.actions || [];
-    const entry = actions.find((b) => ENTRY_TYPES.includes(b.type));
+    const entry = branchEntry(ifBlock);
     const alertOnly = actions.some((b) => b.type === 'ALERT_ONLY');
     const exit = actions.some((b) => b.type === 'EXIT_POSITION');
     const lines = [];
@@ -775,33 +1143,88 @@ function generatePineScript(name, canvas) {
       return lines;
     }
     if (entry) {
-      const isShort = entry.type === 'ENTER_POSITION'
-        ? entry.params?.direction === 'short'
-        : entry.type === 'ENTER_SHORT';
-      const leverage = entry.type === 'ENTER_POSITION'
-        ? Math.max(1, Math.min(125, Number(entry.params?.leverage) || 1))
-        : 1;
-      const sizeType = entry.type === 'ENTER_POSITION' ? entry.params?.sizeType : 'pct_capital';
-      const sizeValue = entry.type === 'ENTER_POSITION'
-        ? Math.max(0.01, Number(entry.params?.sizeValue) || 2)
-        : 2;
-      const slPnl = entry.type === 'ENTER_POSITION' ? Math.max(0, Number(entry.params?.slPnl) || 0) : 0;
-      const tpPnl = entry.type === 'ENTER_POSITION' ? Math.max(0, Number(entry.params?.tpPnl) || 0) : 0;
-      const stopMode = entry.type === 'ENTER_POSITION' ? (entry.params?.stopMode || 'pnl') : 'pnl';
-      const atrMult = Math.max(0.1, Number(entry.params?.atrMult) || 2);
-      const atrStopPeriod = Math.max(1, Math.round(Number(entry.params?.atrPeriod) || 20));
+      const p = entry.params || {};
+      const isShort = entry.type === 'ENTER_POSITION' ? p.direction === 'short' : entry.type === 'ENTER_SHORT';
       const entryName = isShort ? `"Short${seq}"` : `"Long${seq}"`;
       const stratDir = isShort ? 'strategy.short' : 'strategy.long';
       const qtyVar = `qty${seq}`;
-      const qtyExpr = sizeType === 'fixed_usdt'
-        ? `(${sizeValue} * ${leverage}) / close`
-        : `(strategy.equity * ${sizeValue / 100} * ${leverage}) / close`;
-      lines.push(`${qtyVar} = ${qtyExpr}`);
-      lines.push(`strategy.entry(${entryName}, ${stratDir}, qty=${qtyVar})`);
 
-      // Stops are set in their own block below, from the real fill price.
-      if (stopMode === 'atr' || slPnl > 0 || tpPnl > 0) {
-        protection.push({ index: seq, entryName, isShort, slPnl, tpPnl, stopMode, atrMult, atrStopPeriod });
+      if (entry.type === 'ENTER_POSITION') {
+        const leverage = Math.max(1, Math.min(125, Number(p.leverage) || 1));
+        const sizeType = p.sizeType || 'pct_capital';
+        const sizeValue = Math.max(0.01, Number(p.sizeValue) || 2);
+        const stopMode = p.stopMode || 'pnl';
+        const tpMode = p.tpMode || 'pnl';
+        const slPct = Math.min(50, Math.max(0.01, Number(p.slPct) > 0 ? Number(p.slPct) : 1));
+        const atrPeriod = pineInt(p.atrPeriod, 20);
+        const atrMult = Math.max(0.1, Number(p.atrMult) || 2);
+        const needsAtr = stopMode === 'atr' || tpMode === 'atr';
+        if (needsAtr) lines.push(`atrEntry${seq} := ta.atr(${atrPeriod})`);
+
+        let qtyExpr;
+        if (sizeType === 'fixed_usdt') {
+          qtyExpr = `(${pineNum(sizeValue)} * ${leverage}) / close`;
+        } else if (sizeType === 'risk_pct') {
+          const stopDist = stopMode === 'atr'
+            ? `(ta.atr(${atrPeriod}) * ${pineNum(atrMult)})`
+            : `(close * ${pineNum(slPct)} / 100)`;
+          qtyExpr = `(${stopDist} > 0 ? math.min((strategy.equity * ${pineNum(sizeValue / 100)}) / ${stopDist}, (strategy.equity * ${leverage}) / close) : 0)`;
+        } else {
+          qtyExpr = `(strategy.equity * ${pineNum(Math.min(100, sizeValue) / 100)} * ${leverage}) / close`;
+        }
+        lines.push(`${qtyVar} = ${qtyExpr}`);
+        lines.push(`strategy.entry(${entryName}, ${stratDir}, qty=${qtyVar})`);
+        if (Number(p.timeExitBars) > 0) {
+          lines.push(`entryBar${seq} := bar_index`);
+          timeExits.push({ seq, bars: Math.round(Number(p.timeExitBars)), isShort });
+        }
+        const hasStop = stopMode === 'atr' || stopMode === 'percent' || sizeType === 'risk_pct' || Number(p.slPnl) > 0;
+        const hasTp = tpMode === 'rr' || tpMode === 'atr' || Number(p.tpPnl) > 0;
+        if (hasStop || hasTp) {
+          protection.push({
+            seq, entryName, isShort, kind: 'enter_position',
+            stopMode, tpMode, sizeType, slPct, atrMult,
+            tpAtrMult: Math.max(0.1, Number(p.tpAtrMult) || 2),
+            tpRr: Math.max(0.1, Number(p.tpRr) || 2),
+            slPnl: stopMode === 'pnl' && sizeType !== 'risk_pct' ? Math.max(0, Number(p.slPnl) || 0) : 0,
+            tpPnl: tpMode === 'pnl' ? Math.max(0, Number(p.tpPnl) || 0) : 0,
+            needsAtr,
+          });
+        }
+      } else {
+        // Legacy ENTER_LONG/SHORT + POSITION_SIZE / STOP_LOSS / TAKE_PROFIT.
+        const sizeBlock = actions.find((b) => b.type === 'POSITION_SIZE');
+        const slBlock = actions.find((b) => b.type === 'STOP_LOSS');
+        const tpBlock = actions.find((b) => b.type === 'TAKE_PROFIT');
+        let qtyExpr;
+        if (sizeBlock && Number(sizeBlock.params?.value) > 0) {
+          const value = Number(sizeBlock.params.value);
+          qtyExpr = (sizeBlock.params.type === 'fixed_usdt' || sizeBlock.params.type === 'USDT')
+            ? `math.min(${pineNum(value)} / close, strategy.equity / close)`
+            : `(strategy.equity * ${pineNum(Math.min(100, value) / 100)}) / close`;
+        } else {
+          // Backtest legacy default: 10% of equity notional.
+          qtyExpr = '(strategy.equity * 0.1) / close';
+        }
+        const bothRr = slBlock?.params?.type === 'rr' && tpBlock?.params?.type === 'rr';
+        const anyRrNoAnchor = (slBlock?.params?.type === 'rr' && !tpBlock)
+          || (tpBlock?.params?.type === 'rr' && !slBlock);
+        if (bothRr || anyRrNoAnchor) lines.push(`atrEntry${seq} := ta.atr(14)`);
+        lines.push(`${qtyVar} = ${qtyExpr}`);
+        lines.push(`strategy.entry(${entryName}, ${stratDir}, qty=${qtyVar})`);
+        if (slBlock || tpBlock) {
+          protection.push({
+            seq, entryName, isShort, kind: 'legacy',
+            slType: slBlock?.params?.type || null,
+            slValue: Number(slBlock?.params?.value) || 0,
+            tpType: tpBlock?.params?.type || null,
+            tpValue: Number(tpBlock?.params?.value) || 0,
+            needsAtr: bothRr || anyRrNoAnchor,
+          });
+          if (slBlock?.params?.type === 'signal' || tpBlock?.params?.type === 'signal') {
+            lines.push('// WARNING: signal-based legacy SL/TP needs a TradingView alert level; that level is omitted in Pine export.');
+          }
+        }
       }
     } else if (alertOnly) {
       lines.push('alert("Strategy signal triggered", alert.freq_once_per_bar)');
@@ -809,18 +1232,7 @@ function generatePineScript(name, canvas) {
     return lines;
   };
 
-  // Emit an IF / ELSE IF / ELSE chain (nested chains included). A branch with
-  // no action still has to exist in the chain: the Scanr engine stops at the
-  // first matching branch even when that branch does nothing, so dropping it
-  // would let a later branch fire when it must not. Pine needs a statement in
-  // every block, so empty branches get a harmless local assignment.
-  //
-  // mode 'entry' emits the chain that opens positions (gated by filterPass by
-  // the caller). mode 'exit' emits the same branch structure with only the
-  // close_all calls, and it is emitted OUTSIDE the filter gate: the engine's
-  // findExitAction skips filters, so an old entry filter must never leave a
-  // TradeView position open that the app would have closed.
-  const emitChain = (chain, indent, fallback = [], mode = 'entry') => {
+  const emitChain = (chain, indent, fallback = [], mode = 'entry', parentDir = 'bullish') => {
     const lines = [];
     const branches = chain || [];
     const hasOwn = mode === 'exit' ? branchHasExit : branchHasAction;
@@ -832,14 +1244,14 @@ function generatePineScript(name, canvas) {
     let emitted = 0;
     let hasElse = false;
     for (const b of branches) {
-      branchSeq += 1;
-      const seq = branchSeq;
+      const seq = branchSeq.get(b);
+      const dir = mode === 'exit' ? 'position' : entryDirection(branchEntry(b), parentDir);
       const own = actionLines(b, seq, mode);
       const kids = (b.children || []).length > 0 && hasKids(b.children);
       let body;
       if (kids) {
         const childFallback = own.length ? own : fallback;
-        body = emitChain(b.children, `${indent}    `, childFallback, mode);
+        body = emitChain(b.children, `${indent}    `, childFallback, mode, dir);
         if (!body.length) {
           const raw = childFallback.length ? childFallback : [`noop${seq} = false`];
           body = raw.map((line) => `${indent}    ${line}`);
@@ -849,14 +1261,25 @@ function generatePineScript(name, canvas) {
         body = raw.map((line) => `${indent}    ${line}`);
       }
 
+      const condExpr = b.type === 'else'
+        ? 'true'
+        : (b.conditions?.length > 0 ? condsToPine(b.conditions, dir) : 'false');
+      const branchGate = b.timeframe
+        ? `(timeframe.period == "${TF_TO_PINE_PERIOD[b.timeframe] || TF_TO_PINE_PERIOD[String(b.timeframe).toLowerCase()] || ''}" ? (${condExpr}) : false)`
+        : condExpr;
+      const filterExpr = mode === 'entry' ? filterExprFor(dir) : null;
+      const fullCond = filterExpr ? `(${filterExpr} and (${branchGate}))` : branchGate;
+
       let keyword;
       let condition = '';
-      if (b.type === 'else') {
-        // An ELSE with no earlier branch is "always": give it a real IF header.
-        if (emitted === 0) { keyword = 'if'; condition = ' true'; } else { keyword = 'else'; }
+      if (b.type === 'else' && emitted > 0 && !filterExpr && !b.timeframe) {
+        keyword = 'else';
+      } else if (emitted === 0) {
+        keyword = 'if';
+        condition = ` ${fullCond}`;
       } else {
-        keyword = emitted === 0 ? 'if' : 'else if';
-        condition = ` ${b.conditions.length > 0 ? condsToPine(b.conditions) : 'false'}`;
+        keyword = 'else if';
+        condition = ` ${fullCond}`;
       }
       lines.push(`${indent}${keyword}${condition}`);
       lines.push(...body);
@@ -879,52 +1302,73 @@ function generatePineScript(name, canvas) {
     L.push(...exitLines.map((line) => `    ${line}`));
   }
 
-  const entryLines = emitChain(canvas.ifBlocks, '    ');
-  if (entryLines.length) {
-    L.push('if filterPass');
-    L.push(...entryLines);
-  }
+  const entryLines = emitChain(canvas.ifBlocks, '');
+  L.push(...entryLines);
 
-  // SL/TP must be measured from the price the entry actually filled at, and
-  // only once per trade. Issuing strategy.exit inside the entry block anchored
-  // it to the signal bar's close and re-issued it on every qualifying bar, so
-  // the stop drifted with price instead of staying where it was placed.
+  // SL/TP measured from the real fill price, issued once per trade. ATR
+  // distances use the ATR captured on the signal bar, like Scanr.
   if (protection.length) {
     L.push('');
     L.push('// ── Stops and targets (from the real fill price, set once per trade) ──');
-    for (const p of protection) {
-      const i = p.index;
-      const side = p.isShort ? 'strategy.position_size < 0' : 'strategy.position_size > 0';
+    for (const pr of protection) {
+      const i = pr.seq;
+      const side = pr.isShort ? 'strategy.position_size < 0' : 'strategy.position_size > 0';
       const qty = `posQty${i}`;
       const entryVar = `posEntry${i}`;
       L.push(`if ${side} and strategy.position_size[1] == 0`);
       L.push(`    ${entryVar} = strategy.position_avg_price`);
       L.push(`    ${qty} = math.abs(strategy.position_size)`);
-      const exitArgs = [];
-      if (p.stopMode === 'atr') {
-        const dist = `(ta.atr(${p.atrStopPeriod}) * ${p.atrMult})`;
-        exitArgs.push(p.isShort ? `stop=${entryVar} + ${dist}` : `stop=${entryVar} - ${dist}`);
-      } else if (p.slPnl > 0) {
-        exitArgs.push(p.isShort ? `stop=${entryVar} + ${p.slPnl} / ${qty}` : `stop=${entryVar} - ${p.slPnl} / ${qty}`);
+      let slDist = null;
+      let tpDist = null;
+      if (pr.kind === 'enter_position') {
+        if (pr.stopMode === 'atr') slDist = `(atrEntry${i} * ${pineNum(pr.atrMult)})`;
+        else if (pr.stopMode === 'percent' || pr.sizeType === 'risk_pct') slDist = `(${entryVar} * ${pineNum(pr.slPct)} / 100)`;
+        else if (pr.slPnl > 0) slDist = `(${pineNum(pr.slPnl)} / ${qty})`;
+        if (pr.tpMode === 'rr') tpDist = slDist ? `(${slDist} * ${pineNum(pr.tpRr)})` : null;
+        else if (pr.tpMode === 'atr') tpDist = `(atrEntry${i} * ${pineNum(pr.tpAtrMult)})`;
+        else if (pr.tpPnl > 0) tpDist = `(${pineNum(pr.tpPnl)} / ${qty})`;
+      } else {
+        if (pr.slType === 'points') slDist = pineNum(pr.slValue || 0.5);
+        if (pr.tpType === 'points') tpDist = pineNum(pr.tpValue || 1);
+        if (pr.slType === 'rr' && tpDist) slDist = `(${tpDist} / ${pineNum(pr.slValue || 2)})`;
+        if (pr.tpType === 'rr' && slDist) tpDist = `(${slDist} * ${pineNum(pr.tpValue || 2)})`;
+        if (!slDist && pr.slType) slDist = pr.needsAtr ? `atrEntry${i}` : null;
+        if (!tpDist && pr.tpType && slDist) tpDist = `(${slDist} * ${pineNum(pr.tpValue || 2)})`;
+        if (pr.slType === 'signal') slDist = null;
+        if (pr.tpType === 'signal') tpDist = null;
       }
-      if (p.tpPnl > 0) exitArgs.push(p.isShort ? `limit=${entryVar} - ${p.tpPnl} / ${qty}` : `limit=${entryVar} + ${p.tpPnl} / ${qty}`);
-      L.push(`    strategy.exit("Exit${i}", from_entry=${p.entryName}, ${exitArgs.join(', ')})`);
+      const exitArgs = [];
+      if (slDist) exitArgs.push(pr.isShort ? `stop=${entryVar} + ${slDist}` : `stop=${entryVar} - ${slDist}`);
+      if (tpDist) exitArgs.push(pr.isShort ? `limit=${entryVar} - ${tpDist}` : `limit=${entryVar} + ${tpDist}`);
+      if (exitArgs.length) {
+        L.push(`    strategy.exit("Exit${i}", from_entry=${pr.entryName}, ${exitArgs.join(', ')})`);
+      } else {
+        L.push(`    // WARNING: no exportable SL/TP level for entry ${i} (signal-based or missing); position relies on exit rules.`);
+        L.push(`    noopExit${i} = false`);
+      }
     }
   }
 
-  if (canvas.exitConditions.length > 0) {
+  if (timeExits.length) {
+    L.push('');
+    L.push('// ── Time exits (close after N bars; fills next bar open like Scanr) ──');
+    for (const te of timeExits) {
+      const side = te.isShort ? 'strategy.position_size < 0' : 'strategy.position_size > 0';
+      L.push(`if ${side} and not na(entryBar${te.seq}) and bar_index - entryBar${te.seq} >= ${te.bars}`);
+      L.push(`    strategy.close_all(comment="Time exit ${te.bars} bars")`);
+    }
+  }
+
+  if (canvas.exitConditions?.length > 0) {
     L.push('');
     L.push('// ── Exit Conditions ──');
     L.push('if strategy.position_size != 0');
-    L.push(`    if ${condsToPine(canvas.exitConditions)}`);
-    // immediately=true fills at this bar's close, like the Scanr engine; a plain
-    // strategy.close_all() would fill at the next bar's open.
+    L.push(`    if ${condsToPine(canvas.exitConditions, 'position')}`);
     L.push('        strategy.close_all(comment="Exit condition", immediately=true)');
   }
 
   return L.join('\n');
 }
-
 export default function Strategy() {
   return <StrategyContent />;
 }

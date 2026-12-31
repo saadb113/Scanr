@@ -17,6 +17,7 @@ const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
 const strategyBot = require('./strategyBot');
 const triggerCfg = require('./utils/dcaTrigger');
+const { dcaClientId } = require('./utils/clientOrderId');
 
 let _io = null;
 let brokerOverride = null;
@@ -471,7 +472,7 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
         }
     }
     deal.safetyAttempt = num(deal.safetyAttempt, 0) + 1;
-    const clientId = `dca-${String(deal._id)}-s${level}-${deal.safetyAttempt}`.slice(0, 36);
+    const clientId = dcaClientId(deal._id, `s${level}`, deal.safetyAttempt);
     // Persist the placement intent BEFORE sending it to the exchange.
     const intent = { orderId: '', clientId, price, qty, level, recordedQty: 0, recordedCommission: 0 };
     deal.pendingSafety = intent;
@@ -512,7 +513,7 @@ async function placeTpOrder(bot, deal, broker, filters) {
     // replacement of a resting order gets a fresh attempt/client ID.
     if (oldOrderId || !deal.tpClientId) {
         deal.tpAttempt = num(deal.tpAttempt, 0) + 1;
-        deal.tpClientId = `dca-${String(deal._id)}-tp-${deal.tpAttempt}`.slice(0, 36);
+        deal.tpClientId = dcaClientId(deal._id, 'tp', deal.tpAttempt);
     }
     await saveDeal(deal); // persist intent before sending
     let res;
@@ -558,7 +559,7 @@ async function placeSlOrder(bot, deal, broker, filters) {
     const oldOrderId = deal.slOrderId || '';
     if (oldOrderId || !deal.slClientId) {
         deal.slAttempt = num(deal.slAttempt, 0) + 1;
-        deal.slClientId = `dca-${String(deal._id)}-sl-${deal.slAttempt}`.slice(0, 36);
+        deal.slClientId = dcaClientId(deal._id, 'sl', deal.slAttempt);
     }
     await saveDeal(deal);
     let res;
@@ -585,6 +586,112 @@ async function placeSlOrder(bot, deal, broker, filters) {
         }
     }
     return deal.slOrderId || null;
+}
+
+// Verify-C2: record any unrecorded executed slice of the pending safety
+// order into the deal ledger. Returns the newly recorded quantity.
+async function recordSafetyIncrement(bot, deal, order, nowMs = Date.now()) {
+    const p = deal.pendingSafety;
+    if (!p) return 0;
+    const origQty = num(order.origQty, 0) || num(p.qty, 0);
+    let executed = num(order.executedQty, 0);
+    if (!(executed > 0) && order.status === 'FILLED') executed = origQty;
+    const recordedQty = num(p.recordedQty, 0);
+    const recordedComm = num(p.recordedCommission, 0);
+    const inc = Math.max(0, executed - recordedQty);
+    if (!(inc > QTY_EPS)) return 0;
+    const incCommission = Math.max(0, num(order.commission, 0) - recordedComm);
+    const price = num(order.avgPrice, 0) || num(order.price, 0) || num(p.price, 0);
+    deal.safetyOrders = [...(deal.safetyOrders || []), { orderId: String(p.orderId || order.orderId || ''), price, qty: inc, filledAt: new Date(num(order.updateTime, nowMs) || nowMs), level: p.level, commission: incCommission }];
+    deal.fees = num(deal.fees, 0) + incCommission;
+    deal.pendingSafety = { ...p, recordedQty: executed, recordedCommission: recordedComm + incCommission };
+    if (brokerLib.isTerminalStatus(order.status) || executed >= origQty - QTY_EPS) {
+        deal.safetyOrdersFilled = Math.max(num(deal.safetyOrdersFilled, 0), num(p.level, 0));
+    }
+    recalcDeal(deal, bot);
+    await addLog(bot, 'trade', `Safety order ${p.level}/${bot.maxSafetyOrders} filled ${round8(inc)} @ ${price} (settled before cancel). New average entry ${deal.averageEntryPrice} · TP ${deal.takeProfitPrice}.`);
+    await notifyDca(bot, `DCA safety order ${p.level} filled: ${bot.symbol}`, `Filled ${round8(inc)} @ ${price}. New average ${deal.averageEntryPrice} · TP ${deal.takeProfitPrice}.`, { event: 'safety_fill', level: p.level, dealId: String(deal._id) });
+    return inc;
+}
+
+async function rearmProtectionAfterSafetySettle(bot, deal, broker) {
+    if (!(remainingQty(deal) > QTY_EPS) || deal.protectionDisabledByUser) return true;
+    try {
+        const filters = await broker.getFilters(bot.symbol);
+        await placeTpOrder(bot, deal, broker, filters);
+        await placeSlOrder(bot, deal, broker, filters);
+        deal.protectionStale = false;
+        await saveDeal(deal);
+        return true;
+    } catch (e) {
+        // Existing TP/SL may now be undersized for the enlarged remainder.
+        // Flag it so the poll re-arms protection (and blocks new safety
+        // entries) instead of silently leaving the excess uncovered.
+        deal.protectionStale = true;
+        await saveDeal(deal).catch(() => {});
+        await addLog(bot, 'error', `Protection could not be re-sized after settling a safety fill (${e.message}); the excess quantity may be uncovered until the next poll re-arms TP/SL.`);
+        return false;
+    }
+}
+
+// Settle + verified-cancel the pending safety order. Throws (leaving bot
+// and deal state untouched apart from recorded fills) when cancellation or
+// final executed quantity cannot be proven — pause/stop/close must never
+// clear pendingSafety while the order may still rest or its fill is lost.
+async function settleAndCancelPendingSafety(bot, deal, broker, actionLabel) {
+    if (!deal || !deal.pendingSafety) return { settledQty: 0 };
+    let p = deal.pendingSafety;
+    if (!p.orderId) {
+        if (p.clientId && typeof broker.getOrderByClientId === 'function') {
+            let found = null;
+            try { found = await broker.getOrderByClientId(bot.symbol, p.clientId); }
+            catch (e) { if (!isMissingOrderError(e)) throw new Error(`${actionLabel} blocked: could not verify the pending safety order (${e.message}). State kept; try again.`); }
+            if (found && found.orderId) {
+                deal.pendingSafety = { ...p, orderId: String(found.orderId) };
+                await saveDeal(deal);
+                p = deal.pendingSafety;
+            }
+        }
+        if (!deal.pendingSafety.orderId) {
+            // Placement intent only: the order may still land. Keep the
+            // intent so poll/resume adopts it by client ID instead of
+            // arming a duplicate safety order.
+            await addLog(bot, 'warn', `${actionLabel}: safety order placement is unconfirmed (client ID ${p.clientId || 'unknown'}); keeping the intent for reconciliation instead of clearing it.`);
+            return { settledQty: 0, intentKept: true };
+        }
+    }
+    const orderId = String(deal.pendingSafety.orderId);
+    let order; let missing;
+    try { ({ order, missing } = await readOrder(broker, bot.symbol, orderId)); }
+    catch (e) { throw new Error(`${actionLabel} blocked: could not read safety order ${orderId} (${e.message}). State kept; try again.`); }
+    if (missing || !order) {
+        deal.pendingSafety = null;
+        await saveDeal(deal);
+        await addLog(bot, 'warn', `${actionLabel}: safety order ${orderId} was no longer on the exchange; cleared.`);
+        return { settledQty: 0 };
+    }
+    let settledQty = await recordSafetyIncrement(bot, deal, order);
+    if (!brokerLib.isTerminalStatus(order.status)) {
+        const gone = await cancelVerified(broker, bot.symbol, orderId);
+        if (!gone) {
+            await saveDeal(deal).catch(() => {});
+            throw new Error(`${actionLabel} blocked: safety order ${orderId} could not be verified cancelled. It remains tracked; try again.`);
+        }
+        // Final read: catch a fill that landed between read and cancel.
+        try {
+            const fin = await readOrder(broker, bot.symbol, orderId);
+            if (fin.order) settledQty += await recordSafetyIncrement(bot, deal, fin.order);
+        } catch (e) {
+            if (!isMissingOrderError(e)) {
+                await saveDeal(deal).catch(() => {});
+                throw new Error(`${actionLabel} blocked: safety order ${orderId} was cancelled but its final executed quantity could not be verified (${e.message}). State kept; try again.`);
+            }
+        }
+    }
+    deal.pendingSafety = null;
+    await saveDeal(deal);
+    if (settledQty > QTY_EPS) await rearmProtectionAfterSafetySettle(bot, deal, broker);
+    return { settledQty };
 }
 
 // DCA-38/39 price basis (documented): sizing/minimum/affordability use the
@@ -617,7 +724,7 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
     // BOT-19: leverage failures (open position at another leverage, bracket cap) block the deal — never swallow them.
     if (bot.venue === 'binance') await broker.setLeverage(bot.symbol, num(bot.leverage, 1), num(bot.baseOrderSize, 0));
     const dealId = new mongoose.Types.ObjectId();
-    const baseClientId = `dca-${String(dealId)}-base`;
+    const baseClientId = dcaClientId(dealId, 'base');
     // Persist the deal in `opening` state BEFORE the market order is sent. A crash or
     // timeout after the exchange fills it leaves a recoverable record instead of an
     // orphaned position that the next poll would duplicate [DCA-06, BOT-02].
@@ -749,6 +856,16 @@ function recordExitFill(deal, { reason, exitPrice, exitQty, commission = 0, orde
 async function finalizeDeal(bot, deal, broker, { reason, exitPrice, nowMs = Date.now() }) {
     // DCA-36: replayed finalize is a no-op (stats applied exactly once).
     if (deal.status === 'completed' && deal.statsApplied) return deal;
+    // A safety fill that landed after the last poll must not be cancelled
+    // into oblivion here: settle it first. If it reopens quantity, the deal
+    // is not flat — abort finalization and re-protect the remainder.
+    if (deal.pendingSafety && deal.status === 'active') {
+        await settleAndCancelPendingSafety(bot, deal, broker, 'Deal close');
+        if (remainingQty(deal) > QTY_EPS) {
+            await addLog(bot, 'warn', `Deal close deferred: a safety fill settled during close left ${round8(remainingQty(deal))} ${bot.symbol} open; the deal stays active and protected.`);
+            return deal;
+        }
+    }
     // DCA-50: sibling cancels are VERIFIED; unverified ones are recorded as
     // orphans for the sweep instead of being silently forgotten.
     const orphans = [];
@@ -1243,7 +1360,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                         await addLog(bot, 'warn', `Safety order ${level} skipped during gap catch-up: size ${target.size} is below the exchange minimum at ${mark}.`);
                         level += 1; caughtUp = true; continue;
                     }
-                    const clientId = `dca-${String(deal._id)}-s${level}-catchup`.slice(0, 36);
+                    const clientId = dcaClientId(deal._id, `s${level}c`);
                     let res;
                     try {
                         res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeMarket({
@@ -1289,6 +1406,20 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                 patch.lastError = blockedPlacement.message;
                 await logOnce('error', blockedPlacement.message);
             } else if (deal.placementError) { deal.placementError = null; await saveDeal(deal); }
+            if (deal.protectionStale && !blockedPlacement && !deal.protectionDisabledByUser) {
+                // TP/SL exist but are undersized after a safety settle during
+                // pause/stop/close: replace them at the exact remainder.
+                try {
+                    await placeTpOrder(bot, deal, broker, filters);
+                    await placeSlOrder(bot, deal, broker, filters);
+                    deal.protectionStale = false;
+                    healed = true;
+                    await addLog(bot, 'info', `Protection re-sized to the remaining ${roundQty(remaining, filters)} ${bot.symbol} after safety settle.`);
+                } catch (e) {
+                    patch.lastError = `Protection re-size could not be placed: ${String(e.message || e).slice(0, 300)}`;
+                    await logOnce('error', `Engine error: ${patch.lastError}`);
+                }
+            }
             if (!deal.tpOrderId && !blockedPlacement && !deal.protectionDisabledByUser) {
                 try {
                     if (await placeTpOrder(bot, deal, broker, filters)) {
@@ -1318,8 +1449,8 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             // minimum does not block the remaining ladder — later levels (bigger size /
             // lower trigger price) are tried in the same pass.
             let nextLevel = Math.max(Number(deal.safetyOrdersFilled) || 0, Number(deal.safetySkippedLevel) || 0) + 1;
-            if (running && protectionMissing(bot, deal)) {
-                const message = 'UNPROTECTED deal: take-profit/stop-loss protection is missing, so new safety entries are blocked until it is armed or the deal is closed.';
+            if (running && (protectionMissing(bot, deal) || deal.protectionStale)) {
+                const message = 'UNPROTECTED deal: take-profit/stop-loss protection is missing or undersized, so new safety entries are blocked until it is armed or the deal is closed.';
                 await logOnce('error', message);
                 if (!patch.lastError) patch.lastError = message;
             } else if (running && !deal.pendingSafety && nextLevel <= maxSafety && !blockedPlacement) {
@@ -1348,7 +1479,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             if (healed) await saveDeal(deal);
         }
         // DCA-28: persistent health — unprotected/degraded until resolved.
-        if (deal.status === 'active' && remaining > QTY_EPS && protectionMissing(bot, deal)) {
+        if (deal.status === 'active' && remaining > QTY_EPS && (protectionMissing(bot, deal) || deal.protectionStale)) {
             await applyHealth(bot, patch, 'unprotected', patch.lastError || 'Take-profit/stop-loss protection is missing for the open deal.');
         } else if (patch.lastError) {
             await applyHealth(bot, patch, 'degraded', patch.lastError);
@@ -1467,12 +1598,12 @@ async function pauseBotUnlocked(userId, botId) {
     if (bot.status === 'stopped') throw new Error('Bot is stopped.');
     if (bot.status === 'paused') return { ok: true, bot };
     const deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' });
-    if (deal?.pendingSafety?.orderId) {
-        try { const broker = await resolveBroker(bot); await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId); } catch (_) {}
+    if (deal?.pendingSafety) {
+        // Settle any fill + verified-cancel before pausing; on failure the
+        // bot stays running with the safety order still tracked.
+        const broker = await resolveBroker(bot);
+        await settleAndCancelPendingSafety(bot, deal, broker, 'Pause');
     }
-    // The resting safety order was cancelled above (or never placed): clear it so a
-    // later resume / self-heal re-arms the ladder from safetyOrdersFilled + 1.
-    if (deal?.pendingSafety) { deal.pendingSafety = null; await saveDeal(deal); }
     await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'paused', triggerState: null } });
     await addLog(bot, 'info', 'DCA bot paused — pending safety order cancelled; take-profit / stop-loss stay resting.');
     return { ok: true, bot: await DcaBot.findById(bot._id).lean() };
@@ -1504,10 +1635,10 @@ async function stopBotUnlocked(userId, botId) {
     const bot = await DcaBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('DCA bot not found.');
     const deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' });
-    if (deal?.pendingSafety?.orderId) {
-        try { const broker = await resolveBroker(bot); await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId); } catch (_) {}
+    if (deal?.pendingSafety) {
+        const broker = await resolveBroker(bot);
+        await settleAndCancelPendingSafety(bot, deal, broker, 'Stop');
     }
-    if (deal?.pendingSafety) { deal.pendingSafety = null; await saveDeal(deal); }
     await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), activeSlot: null } });
     await addLog(bot, 'info', 'DCA bot stopped — pending safety order cancelled. Any open deal keeps its take-profit / stop-loss resting and monitored; use Close deal now to flatten it.');
     return { ok: true, bot: await DcaBot.findById(bot._id).lean() };
@@ -1519,9 +1650,14 @@ async function closeDealNowUnlocked(userId, botId) {
     const deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' });
     if (!deal) throw new Error('No active deal to close.');
     const broker = await resolveBroker(bot);
+    // Settle + cancel the pending safety first so its filled quantity is in
+    // the ledger (and it cannot fill after the close and reopen a naked
+    // position). Throws with state kept when cancellation is unproven.
+    if (deal.pendingSafety) await settleAndCancelPendingSafety(bot, deal, broker, 'Manual close');
     let remaining = remainingQty(deal);
     if (!(remaining > QTY_EPS)) {
-        await finalizeDeal(bot, deal, broker, { reason: 'manual', exitPrice: deal.exitPrice, nowMs: Date.now() });
+        const fin = await finalizeDeal(bot, deal, broker, { reason: 'manual', exitPrice: deal.exitPrice, nowMs: Date.now() });
+        if (fin.status === 'active') return { ok: true, partial: true, deal: await DcaDeal.findById(deal._id).lean(), warning: `A safety fill settled during close left ${round8(remainingQty(fin))} ${bot.symbol} open and protected.` };
         return { ok: true, deal: await DcaDeal.findById(deal._id).lean() };
     }
     let pos;
@@ -1541,7 +1677,7 @@ async function closeDealNowUnlocked(userId, botId) {
         const exitQty = Math.min(posQty, remaining);
         let res;
         try {
-            const manualClientId = `dca-${String(deal._id)}-manual-${Math.round(num(deal.closedQty, 0) * 1e8)}`.slice(0, 36);
+            const manualClientId = dcaClientId(deal._id, 'm', Math.round(num(deal.closedQty, 0) * 1e8));
             res = await placeIdempotent(broker, bot.symbol, manualClientId, () => broker.placeMarket({ symbol: bot.symbol, side: exitSide(bot.direction), quantity: exitQty, reduceOnly: true, clientOrderId: manualClientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}` }));
         } catch (e) {
             await addLog(bot, 'error', `Market close failed (${e.message}); the deal stays open with its protection intact.`);

@@ -101,7 +101,7 @@ function UserDetailModal({ userId, onClose, onSuspended }) {
             <div className="adm-detail-section">
               <h4>Device Info</h4>
               <div className="adm-detail-kv">
-                <span>Registered Device</span><span style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' }}>{u.deviceFingerprint || '(none)'}</span>
+                <span>Registered Device</span><span style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' }}>{u.deviceFingerprintMasked || '(none)'}</span>
                 <span>Suspicious Flag</span><span>{u.suspiciousActivity ? <span className="adm-badge adm-badge-warn">⚠️ Flagged</span> : <span style={{ color: 'var(--success)' }}>✓ Clean</span>}</span>
                 <span>Unique IPs</span><span>{detail.uniqueIPs}</span>
                 <span>Unique Devices</span><span>{detail.uniqueFingerprints}</span>
@@ -113,7 +113,7 @@ function UserDetailModal({ userId, onClose, onSuspended }) {
               <div style={{ fontSize: '0.85rem', color: 'var(--muted)', marginBottom: '0.75rem' }}>
                 {last ? (
                   <>
-                    <span style={{ color: 'var(--text)' }}>{last.ip || '—'}</span>{' '}
+                    <span style={{ color: 'var(--text)' }}>{last.ipMasked || '—'}</span>{' '}
                     <span style={{ color: 'var(--muted)' }}>|</span>{' '}
                     <span style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>{(last.userAgent || '—').slice(0, 40)}</span>{' '}
                     <span style={{ color: 'var(--muted)' }}>|</span>{' '}
@@ -135,7 +135,7 @@ function UserDetailModal({ userId, onClose, onSuspended }) {
                       [...history].reverse().map((h, i) => (
                         <tr key={i}>
                           <td>{h.timestamp ? fmtDt(h.timestamp) : '—'}</td>
-                          <td style={{ fontSize: 11 }}>{h.ip || '—'}</td>
+                          <td style={{ fontSize: 11 }}>{h.ipMasked || '—'}</td>
                           <td style={{ fontSize: 11, color: 'var(--muted)', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={h.userAgent || ''}>{(h.userAgent || '—').slice(0, 40)}</td>
                           <td>{h.fingerprintMatch ? <span style={{ color: 'var(--success)' }}>✅</span> : <span style={{ color: 'var(--danger)' }}>❌</span>}</td>
                         </tr>
@@ -155,8 +155,8 @@ function UserDetailModal({ userId, onClose, onSuspended }) {
                       {[...blocked].reverse().map((b, i) => (
                         <tr key={i}>
                           <td>{b.timestamp ? fmtDt(b.timestamp) : '—'}</td>
-                          <td style={{ fontSize: 11 }}>{b.ip || '—'}</td>
-                          <td style={{ fontFamily: 'monospace', fontSize: 11 }}>{b.fingerprint || '—'}</td>
+                          <td style={{ fontSize: 11 }}>{b.ipMasked || '—'}</td>
+                          <td style={{ fontFamily: 'monospace', fontSize: 11 }}>{b.fingerprintMasked || '—'}</td>
                         </tr>
                       ))}
                     </tbody>

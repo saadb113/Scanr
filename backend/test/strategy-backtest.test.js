@@ -255,7 +255,7 @@ test('same-candle protection can be skipped without changing other exits', async
     assert.ok(skipped.warnings.some((warning) => /skipped on the entry candle/i.test(warning)));
 });
 
-test('invalid PnL protection is disabled with a warning', async () => {
+test('invalid PnL protection rejects the entry with a warning (live parity)', async () => {
     const always = [{ id: 'always', type: 'RSI', params: { period: 14, condition: '>', value: -1 }, operator: 'AND' }];
     const invalid = [{
         id: 'entry',
@@ -263,8 +263,8 @@ test('invalid PnL protection is disabled with a warning', async () => {
         params: { direction: 'long', sizeType: 'fixed_usdt', sizeValue: 1000, leverage: 1, slPnl: 1e9, tpPnl: 0 },
     }];
     const result = await simulate(makePrepared({ entryConditions: always, actions: invalid }), strategy, config);
-    assert.ok(result.warnings.some((warning) => /invalid level/i.test(warning)));
-    assert.equal(result.trades[0].sl, null, 'invalid stop should be removed');
+    assert.ok(result.warnings.some((warning) => /entry was skipped/i.test(warning)));
+    assert.equal(result.trades.length, 0, 'invalid stop rejects the entry like live, never opens unprotected');
 });
 
 test('backtest diagnostics report stop distance and entry-candle exits', async () => {

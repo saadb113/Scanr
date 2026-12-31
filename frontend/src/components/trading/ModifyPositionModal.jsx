@@ -54,6 +54,11 @@ export default function ModifyPositionModal({ open, position, exchange = 'bybit'
       // DASH-01: send the account this position belongs to. The backend verifies it is
       // still the active account for the market and rejects a stale/mismatched id (409).
       const payloadBody = { symbol: position.symbol, side: position.side, accountId, sl, tp };
+      // C2: name the market explicitly so the demo route checks the active
+      // account for THIS mode (DASH-29 per-mode accounts), not crypto's.
+      payloadBody.assetClass = position.assetClass === 'forex' || position.assetClass === 'crypto'
+        ? position.assetClass
+        : (exchange === 'oanda' || String(position.symbol || '').includes('_') ? 'forex' : 'crypto');
       if (endpoint === '/api/dashboard/protection') {
         // Retired legacy path (Bybit) — kept only for old routes.
         const res = await api.post(endpoint, { symbol: position.symbol, sl, tp });

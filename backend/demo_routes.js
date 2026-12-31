@@ -9,6 +9,19 @@ const { resolveActiveAccount } = require('./utils/activeAccount');
 
 const DEMO_ACCOUNT_ID = 'demo:paper';
 
+// C2 (DASH-29): which market mode a demo order/protection payload belongs to.
+// Must mirror demo_broker.assetClassFor exactly, or the account guard checks
+// the wrong mode's active account: explicit assetClass wins, market:'forex'
+// is explicit, otherwise an underscore symbol (EUR_USD) is forex and anything
+// else is crypto. (market:'spot'/'futures' is NOT explicit in the broker, so
+// it must not force crypto here either.)
+function inferDemoMode(body = {}) {
+    const explicit = String(body?.assetClass || '').toLowerCase();
+    if (explicit === 'forex' || explicit === 'crypto') return explicit;
+    if (String(body?.market || '').toLowerCase() === 'forex') return 'forex';
+    return String(body?.symbol || '').includes('_') ? 'forex' : 'crypto';
+}
+
 // Resolve which accounts exist for this user in one market mode and which one
 // is active. `preferred` comes from Settings.activeAccount; an explicit choice
 // wins when it exists, otherwise a connected live exchange wins over demo.
@@ -141,9 +154,12 @@ router.get('/demo/terminal/history', async (req, res) => {
 router.post('/demo/terminal/order', async (req, res) => {
     try {
         // TERM-18: payload names its account; stale/mismatched id is rejected.
-        const mode = String(req.body?.assetClass || req.body?.market || '').toLowerCase().includes('forex') ? 'forex' : 'crypto';
+        // C2: mode from assetClass/market/symbol — a demo-forex order must be
+        // checked against the forex-mode active account, not crypto's.
+        const mode = inferDemoMode(req.body || {});
         const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode, allowed: ['demo:paper'] });
         if (!acct) return undefined;
+        if (req.body) req.body.assetClass = mode; // canonical: broker executes the mode the guard verified
         const result = await demo.placeOrder(req.appUserId || req.session.userId, req.body || {});
         if (result?.duplicate) return res.json(result); // TERM-07: no re-notify/re-journal
         try {
@@ -177,6 +193,12 @@ router.post('/demo/terminal/order', async (req, res) => {
 
 router.post('/demo/terminal/close', async (req, res) => {
     try {
+        // Stale-tab guard, mode-aware (C2): demo must still be the active
+        // account for this payload's market mode.
+        const mode = inferDemoMode(req.body || {});
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode, allowed: ['demo:paper'] });
+        if (!acct) return undefined;
+        if (req.body) req.body.assetClass = mode;
         const result = await demo.closePosition(req.appUserId || req.session.userId, req.body || {});
         res.json(result);
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
@@ -184,6 +206,10 @@ router.post('/demo/terminal/close', async (req, res) => {
 
 router.post('/demo/terminal/cancel', async (req, res) => {
     try {
+        const mode = inferDemoMode(req.body || {});
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode, allowed: ['demo:paper'] });
+        if (!acct) return undefined;
+        if (req.body) req.body.assetClass = mode;
         const result = await demo.cancelOrder(req.appUserId || req.session.userId, req.body || {});
         res.json(result);
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
@@ -193,10 +219,10 @@ router.post('/demo/terminal/protection', async (req, res) => {
     try {
         // DASH-01: demo protection only applies while Scanr Demo is the active account,
         // and the submitted accountId must match it (stale tab → 409, nothing mutated).
-        const mode = String(req.body?.assetClass || req.body?.market || '').toLowerCase().includes('forex') ? 'forex' : 'crypto';
+        const mode = inferDemoMode(req.body || {});
         const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode, allowed: ['demo:paper'] });
         if (!acct) return undefined;
-        if (!req.body?.assetClass) req.body.assetClass = mode;
+        if (req.body) req.body.assetClass = mode; // canonical: broker executes the mode the guard verified
         const result = await demo.setProtection(req.appUserId || req.session.userId, req.body || {});
         res.json(result);
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
@@ -205,3 +231,4 @@ router.post('/demo/terminal/protection', async (req, res) => {
 module.exports = router;
 module.exports.resolveTradingAccounts = resolveTradingAccounts;
 module.exports.DEMO_ACCOUNT_ID = DEMO_ACCOUNT_ID;
+module.exports.inferDemoMode = inferDemoMode;

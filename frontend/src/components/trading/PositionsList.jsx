@@ -18,6 +18,7 @@ export default function PositionsList({
   exchange = 'bybit',
   demo = false,
   demoClass = '',
+  accountId = '',
   clockOffset,
   category,
   showAutopilotButton = false,
@@ -115,7 +116,7 @@ export default function PositionsList({
       try {
         // DASH-02: identify the exact leg and quantity so only the clicked position is closed.
         const closeQty = label === 'half' ? Math.max(0, Number(qty) / 2) : Number(qty);
-        const res = await api.post(demo ? '/api/demo/terminal/close' : '/api/binance/terminal/close', { symbol: sym, side, units: closeQty, quantity: closeQty });
+        const res = await api.post(demo ? '/api/demo/terminal/close' : '/api/binance/terminal/close', { symbol: sym, side, units: closeQty, quantity: closeQty, accountId, assetClass: demoClass || 'crypto' });
         if (res?.ok) { onClosed?.('Close order placed'); setTimeout(load, 1200); }
         else onClosed?.(res?.error || 'Close failed', true);
       } catch (e) { onClosed?.(e.message, true); }

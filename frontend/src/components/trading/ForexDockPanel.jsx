@@ -22,7 +22,7 @@ const isFxAlert = (a) => String(a?.symbol || '').includes('_');
 // OANDA-backed content for the shared Terminal bottom dock (Positions, Open
 // Orders, Assets, History, Price Alerts). The dock, tabs and styles are the
 // same component tree used in crypto mode.
-export default function ForexDockPanel({ tab, store, demo = false, symbol, price = 0, instruments = [], refreshKey = 0, onToast, onCounts, onAccount, onShareTrade }) {
+export default function ForexDockPanel({ tab, store, demo = false, accountId = '', symbol, price = 0, instruments = [], refreshKey = 0, onToast, onCounts, onAccount, onShareTrade }) {
   const { confirm } = useConfirm();
   const [account, setAccount] = useState(null);
   const [positions, setPositions] = useState([]);
@@ -112,7 +112,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
     setBusy(`close:${pos.symbol}:${pos.side}:${partial ? '50' : 'all'}`);
     try {
       const units = partial ? halfCloseQty(pos.size, 1) : 'ALL';
-      const res = await api.post(`${base}/close`, { symbol: pos.symbol, side: pos.side, units });
+      const res = await api.post(`${base}/close`, { symbol: pos.symbol, side: pos.side, units, accountId, assetClass: 'forex' });
       if (!res?.ok) throw new Error(res?.error || 'Close failed.');
       toast(`Closed ${label}${res.result?.price ? ` at ${fmtPrice(res.result.price, instFor(pos.symbol))}` : ''}${Number.isFinite(Number(res.result?.pnl)) ? ` · P&L ${fmtMoney(res.result.pnl, account?.currency || 'USD')}` : ''}`);
       await loadAccountData();
@@ -135,7 +135,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
     }
     setBusy(`cancel:${o.orderId}`);
     try {
-      const res = await api.post(`${base}/cancel`, { orderId: o.orderId, confirmProtection });
+      const res = await api.post(`${base}/cancel`, { orderId: o.orderId, confirmProtection, accountId, assetClass: 'forex' });
       if (!res?.ok) throw new Error(res?.error || 'Cancel failed.');
       toast(`Cancelled order ${o.orderId}.`);
       await loadAccountData();
@@ -144,9 +144,12 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
 
   async function saveProtection() {
     if (!editProtection || busy) return;
+    // C1: both protection routes require the accountId the position belongs
+    // to (backend 400s without it / 409s on a stale id) — never send without.
+    if (!accountId) { toast('No active trading account selected. Choose an account first.', false); return; }
     setBusy('protection');
     try {
-      const body = { symbol: editProtection.symbol, side: editProtection.side };
+      const body = { symbol: editProtection.symbol, side: editProtection.side, accountId, assetClass: 'forex' };
       if (editProtection.sl !== '') body.sl = Number(editProtection.sl);
       if (editProtection.tp !== '') body.tp = Number(editProtection.tp);
       const res = await api.post(`${base}/protection`, body);

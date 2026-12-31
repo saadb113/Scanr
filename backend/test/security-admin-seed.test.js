@@ -79,7 +79,10 @@ test('SYS-28: server seeds admins with forced rotation, blocks other routes unti
     assert.match(src.slice(authStart, activeStart), /user\.mustChangePassword && !_passwordChangeAllowed\(req\.originalUrl\)/);
     assert.match(src.slice(activeStart, activeStart + 2600), /user\.mustChangePassword && !_passwordChangeAllowed\(req\.originalUrl\)/);
     assert.ok(src.includes("app.post('/api/auth/change-password', requireAuth"), 'change-password route exists');
-    assert.ok(src.includes("path === '/api/auth/change-password'"), 'change-password route is allowed while rotation is pending');
+    // C4: the allow-list lives in utils/authGuard (shared with requireAdmin).
+    const authGuard = fs.readFileSync(path.join(__dirname, '..', 'utils', 'authGuard.js'), 'utf8');
+    assert.ok(authGuard.includes("path === '/api/auth/change-password'"), 'change-password route is allowed while rotation is pending');
+    assert.match(src, /const _passwordChangeAllowed = passwordChangeAllowed;/);
 });
 
 test('SYS-28: login screen intercepts mustChangePassword and submits the forced password change', () => {

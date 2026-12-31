@@ -385,6 +385,10 @@ router.post('/oanda/terminal/order', async (req, res) => {
 
 router.post('/oanda/terminal/close', async (req, res) => {
     try {
+        // Stale-tab guard: close only while OANDA Live is still the active
+        // forex account the client saw (same binding as order/protection).
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode: 'forex', allowed: ['oanda:live'] });
+        if (!acct) return undefined;
         const store = await connectedStore(req, res);
         if (!store) return undefined;
         assertTradingAllowed(store);
@@ -402,6 +406,8 @@ router.post('/oanda/terminal/close', async (req, res) => {
 
 router.post('/oanda/terminal/cancel', async (req, res) => {
     try {
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode: 'forex', allowed: ['oanda:live'] });
+        if (!acct) return undefined;
         const store = await connectedStore(req, res);
         if (!store) return undefined;
         assertTradingAllowed(store);

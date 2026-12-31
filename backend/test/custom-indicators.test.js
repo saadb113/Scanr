@@ -185,10 +185,10 @@ test('SMA / AVG match the rolling simple average', () => {
   close(ours.at(-1), tiSma.at(-1), 1e-9, 'SMA(14) vs technicalindicators');
 });
 
-test('EMA matches Pine ta.ema (seeded with the first value, alpha = 2/(p+1))', () => {
+test('EMA matches chart EMA (first-value seed, warmup masked until period)', () => {
   for (const p of [1, 2, 9, 12, 26]) {
     const ours = evalOutput(pipeline([{ id: 'i', type: 'INPUT', params: { source: 'close' } }, { id: 'm', type: 'EMA', params: { period: p }, inputs: { input: 'i' } }]));
-    assertSeries(ours, refEma(CLOSES, p), 1e-9, `EMA(${p})`);
+    assertSeries(ours, refEma(CLOSES, p).map((v, i) => (i < p - 1 ? null : v)), 1e-9, `EMA(${p})`);
   }
   // EMA(1) is the source itself.
   const ema1 = evalOutput(pipeline([{ id: 'i', type: 'INPUT', params: { source: 'close' } }, { id: 'm', type: 'EMA', params: { period: 1 }, inputs: { input: 'i' } }]));
@@ -460,20 +460,32 @@ test('Built-in RSI / SMA / EMA / ATR match technicalindicators and Pine conventi
   close(builtin('RSI', { period: 21 }).at(-1), ti.RSI.calculate({ period: 21, values: CLOSES }).at(-1), 0.01, 'RSI(21)');
   assert.equal(builtin('RSI', { period: 14 }).findIndex((v) => v != null), 14);
   close(builtin('SMA', { period: 20 }).at(-1), ti.SMA.calculate({ period: 20, values: CLOSES }).at(-1), 1e-9, 'SMA(20)');
-  assertSeries(builtin('EMA', { period: 21 }), refEma(CLOSES, 21), 1e-9, 'EMA(21)');
+  assertSeries(builtin('EMA', { period: 21 }), refEma(CLOSES, 21).map((v, i) => (i < 20 ? null : v)), 1e-9, 'EMA(21)');
   assertSeries(builtin('ATR', { period: 14 }), refRma(refTrueRange(CANDLES), 14), 1e-9, 'ATR(14)');
   close(builtin('ATR', { period: 14 }).at(-1), ti.ATR.calculate({ high: HIGHS, low: LOWS, close: CLOSES, period: 14 }).at(-1), 1e-9, 'ATR(14) vs TI');
   close(builtin('ATR', { period: 7 }).at(-1), ti.ATR.calculate({ high: HIGHS, low: LOWS, close: CLOSES, period: 7 }).at(-1), 1e-9, 'ATR(7) vs TI');
 });
 
-test('Built-in MACD histogram matches Pine ta.macd', () => {
+test('Built-in MACD histogram matches backend/chart SMA-seeded MACD', () => {
   const fast = 12; const slow = 26; const sigP = 9;
-  const ef = refEma(CLOSES, fast); const es = refEma(CLOSES, slow);
-  const macd = CLOSES.map((_, i) => ef[i] - es[i]);
-  const sig = refEma(macd, sigP);
-  const hist = macd.map((v, i) => v - sig[i]);
+  const seeded = (src, p) => {
+    const out = new Array(src.length).fill(null);
+    const valid = src.map((v, i) => [v, i]).filter(([v]) => v != null);
+    if (valid.length < p) return out;
+    let ema = valid.slice(0, p).reduce((a, [v]) => a + v, 0) / p;
+    out[valid[p - 1][1]] = ema;
+    for (let j = p; j < valid.length; j += 1) {
+      ema = valid[j][0] * (2 / (p + 1)) + ema * (1 - 2 / (p + 1));
+      out[valid[j][1]] = ema;
+    }
+    return out;
+  };
+  const ef = seeded(CLOSES, fast); const es = seeded(CLOSES, slow);
+  const macd = CLOSES.map((_, i) => (ef[i] == null || es[i] == null ? null : ef[i] - es[i]));
+  const sig = seeded(macd, sigP);
+  const hist = macd.map((v, i) => (v == null || sig[i] == null ? null : v - sig[i]));
   assertSeries(builtin('MACD', { fast, slow, signal: sigP }), hist, 1e-9, 'MACD histogram');
-  assert.equal(builtin('MACD').findIndex((v) => v != null), 0, 'Pine EMA starts at the first bar');
+  assert.equal(builtin('MACD').findIndex((v) => v != null), slow + sigP - 2, 'MACD null until slow+signal seeds complete');
 });
 
 test('Built-in BB / Stochastic / CCI / MFI / OBV match technicalindicators', () => {
@@ -771,7 +783,7 @@ test('Pine export: header, line styles and colours', () => {
   assert.match(pine, /indicator\("My 'Line' Indicator", overlay=true\)/);
   assert.doesNotMatch(pine, /line\.style_/);
   assert.match(pine, /s1_i = close/);
-  assert.match(pine, /s2_e = ta\.ema\(s1_i, 21\)/);
+  assert.match(pine, /s2_e = \(ta\.cum\(na\(s1_i\) \? 0 : 1\) >= 21 \? ta\.ema\(s1_i, 21\) : na\)/);
   assert.match(pine, /plot\(s2_e, title="Weird 'label'", color=#aabbcc, linewidth=4, style=plot\.style_line, linestyle=plot\.linestyle_dashed\)/);
   // dotted / solid variants
   assert.match(engine.generatePine({ ...def, steps: def.steps.map((s, i) => (s.type === 'OUTPUT' ? { ...s, params: { ...s.params, lineStyle: 'dotted' } } : s)) }), /linestyle=plot\.linestyle_dotted\)/);
@@ -792,7 +804,7 @@ test('Pine export: oscillator, histogram and band regular output', () => {
 
   const hist = engine.generatePine({ ...pipeline([{ id: 'b', type: 'BUILTIN', params: { indicator: 'MACD' }, inputs: {} }], { style: 'histogram' }), name: 'MACD Hist' });
   assert.match(hist, /indicator\("MACD Hist", overlay=false\)/);
-  assert.match(hist, /macd_1 = ta\.ema\(close, 12\) - ta\.ema\(close, 26\)/);
+  assert.match(hist, /macd_1 = \(na\(macdef_3\) or na\(macdes_4\)\) \? na : macdef_3 - macdes_4/);
   assert.match(hist, /s1_b = \(macd_1 - macdsig_2\)/);
   assert.match(hist, /plot\(s1_b, title="Test", color=#8b7cff, linewidth=2, style=plot\.style_histogram\)/);
   assert.doesNotMatch(hist, /linestyle=plot\.linestyle_solid\)[\s\S]*style=plot\.style_histogram/);
@@ -815,11 +827,11 @@ test('Pine export: oscillator, histogram and band regular output', () => {
 });
 
 test('Pine export: a non-price line/band can be routed to its own pane (overlay=false)', () => {
-  // RSI stored with the default "line" style: without candles the export keeps overlay=true,
-  // but the preview route passes overlay:false once it sees the values are outside the price scale.
+  // RSI stored with the default "line" style: semantic routing keeps it in
+  // its own pane even without candles; the preview hint agrees.
   const base = [{ id: 'i', type: 'INPUT', params: { source: 'close' } }, { id: 'r', type: 'BUILTIN', params: { indicator: 'RSI', period: 14 }, inputs: {} }];
   const def = { ...pipeline(base, { style: 'line' }), name: 'RSI as line' };
-  assert.match(engine.generatePine(def), /indicator\("RSI as line", overlay=true\)/);
+  assert.match(engine.generatePine(def), /indicator\("RSI as line", overlay=false\)/);
   const panned = engine.generatePine(def, { overlay: false });
   assert.match(panned, /indicator\("RSI as line", overlay=false\)/);
   assert.match(panned, /plot\(s2_r, title="Test", color=#8b7cff/);
@@ -850,11 +862,11 @@ test('Pine export: every block type generates the expected expression', () => {
     [{ type: 'ADD', params: {}, inputs: { a: 'i', b: 'i' }, expect: '(s1_i + s1_i)' }],
     [{ type: 'SUBTRACT', params: {}, inputs: { a: 'i', b: 'i' }, expect: '(s1_i - s1_i)' }],
     [{ type: 'MULTIPLY', params: {}, inputs: { a: 'i', b: 'i' }, expect: '(s1_i * s1_i)' }],
-    [{ type: 'DIVIDE', params: {}, inputs: { a: 'i', b: 'i' }, expect: '(math.abs(s1_i) < 1e-12 ? na : s1_i / s1_i)' }],
+    [{ type: 'DIVIDE', params: {}, inputs: { a: 'i', b: 'i' }, expect: '((na(s1_i) or na(s1_i) or math.abs(s1_i) < 1e-12) ? na : s1_i / s1_i)' }],
     [{ type: 'ABS', params: {}, inputs: { input: 'i' }, expect: 'math.abs(s1_i)' }],
     [{ type: 'MIN', params: {}, inputs: { a: 'i', b: 'i' }, expect: 'math.min(s1_i, s1_i)' }],
     [{ type: 'MAX', params: {}, inputs: { a: 'i', b: 'i' }, expect: 'math.max(s1_i, s1_i)' }],
-    [{ type: 'PCT_CHANGE', params: {}, inputs: { a: 'i', b: 'i' }, expect: '(math.abs(s1_i) < 1e-12 ? na : (s1_i - s1_i) / s1_i * 100)' }],
+    [{ type: 'PCT_CHANGE', params: {}, inputs: { a: 'i', b: 'i' }, expect: '((na(s1_i) or na(s1_i) or math.abs(s1_i) < 1e-12) ? na : (s1_i - s1_i) / s1_i * 100)' }],
     [{ type: 'SHIFT', params: { offset: 3 }, inputs: { input: 'i' }, expect: 's1_i[3]' }],
     [{ type: 'NORMALIZE', params: { period: 7 }, inputs: { input: 'i' }, expect: 'range_1 = ta.highest(s1_i, 7) - ta.lowest(s1_i, 7)' }],
     [{ type: 'ZSCORE', params: { period: 7 }, inputs: { input: 'i' }, expect: 'zsd_2 = ta.stdev(s1_i, 7)' }],
@@ -896,7 +908,7 @@ test('Pine export: every built-in indicator emits the matching TradingView call'
     assert.ok(pine.includes(expected), `${params.indicator}: expected "${expected}"\n${pine}`);
   }
   const macd = one({ indicator: 'MACD', fast: 12, slow: 26, signal: 9 });
-  assert.ok(macd.includes('ta.ema(close, 12) - ta.ema(close, 26)') && macd.includes('ta.ema(macd_1, 9)'), macd);
+  assert.ok(macd.includes('seedema') && macd.includes('macd_1 = (na(macdef_3) or na(macdes_4)) ? na : macdef_3 - macdes_4'), macd);
   assert.ok(!/ta\.vwap/.test(one({ indicator: 'VWAP', period: 20 })), 'rolling VWAP must not export ta.vwap');
   assert.ok(!/ta\.cci\(close/.test(one({ indicator: 'CCI', period: 20 })), 'CCI must use hlc3 like the engine');
 });
@@ -1080,8 +1092,8 @@ test('Pine export covers the new built-ins and logic / regression blocks', () =>
     { id: 'lt', type: 'LESS_THAN', params: {}, inputs: { a: 'i', b: 's' } },
   ];
   const withBlock = (type, inputs, params = { period: 14 }) => engine.generatePine({ ...pipeline([...steps, { id: 'x', type, params, inputs }], { style: 'oscillator' }), name: 'Pine' });
-  assert.match(withBlock('LINREG', { input: 's' }), /s5_x = ta\.linreg\(s2_s, 14, 0\)/);
-  assert.match(withBlock('CORRELATION', { a: 'i', b: 's' }, { period: 20 }), /s5_x = ta\.correlation\(s1_i, s2_s, 20\)/);
+  assert.match(withBlock('LINREG', { input: 's' }), /s5_x = \(\(math\.sum\(na\(s2_s\) \? 0 : 1, 14\) == 14\) \? ta\.linreg\(s2_s, 14, 0\) : na\)/);
+  assert.match(withBlock('CORRELATION', { a: 'i', b: 's' }, { period: 20 }), /ta\.correlation\(s1_i, s2_s, 20\) : na\)/);
   const andPine = withBlock('AND', { a: 'gt', b: 'lt' }, {});
   assert.match(andPine, /na\(s3_gt\) or na\(s4_lt\)/); assert.match(andPine, /s3_gt != 0 and s4_lt != 0/);
   assert.match(andPine, /hline\(1, "Max"/);

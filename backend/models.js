@@ -407,6 +407,7 @@ const DcaDealSchema = new mongoose.Schema({
     closedQty:           { type: Number, default: 0, min: 0 },
     realizedGross:       { type: Number, default: 0 },
     partialExits:        { type: [mongoose.Schema.Types.Mixed], default: [], validate: cappedArray(1000, 'partialExits') },
+    protectionStale:     { type: Boolean, default: false }, // TP/SL undersized after a safety settle; poll re-arms + blocks new safety
     tpRecordedQty:       { type: Number, default: 0, min: 0 },
     tpRecordedCommission:{ type: Number, default: 0, min: 0 },
     slRecordedQty:       { type: Number, default: 0, min: 0 },
@@ -549,6 +550,11 @@ const GridLevelSchema = new mongoose.Schema({
     pendingExit:    { type: Boolean, default: false },
     pendingExitPolls: { type: Number, default: 0, min: 0 },
     pendingBuybackQty: { type: Number, default: 0, min: 0 },
+    // Executed quantity/commission of the CURRENT resting order already
+    // settled into lots/cycles, so non-terminal partial fills settle
+    // incrementally and reprocessing is idempotent. Reset per placement.
+    recordedExecQty:        { type: Number, default: 0, min: 0 },
+    recordedExecCommission: { type: Number, default: 0, min: 0 },
 }, { timestamps: true });
 GridLevelSchema.index({ gridBotId: 1, levelIndex: 1 }, { unique: true });
 GridLevelSchema.index({ gridBotId: 1, orderId: 1 });

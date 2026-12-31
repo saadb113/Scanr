@@ -26,6 +26,30 @@ function sessionVersionProblem(user, sessionVersion) {
     return null;
 }
 
+// SYS-28: while a password change is required, only these auth endpoints
+// stay reachable (shared by requireAuth/requireActiveAuth/requireAdmin).
+function passwordChangeAllowed(url) {
+    const path = String(url || '').split('?')[0];
+    return path === '/api/auth/change-password' || path === '/api/auth/logout'
+        || path === '/api/auth/me' || path === '/api/auth/session-check';
+}
+
+// C4: pre-mount admin routes must not bypass session revocation. This runs
+// exactly the checks normal auth runs — single-session token (with its
+// documented admin bypass), sessionVersion revocation (which DOES apply to
+// admins, SYS-05) and mustChangePassword forced rotation (SYS-28) — so a
+// revoked/bootstrap admin session is rejected on the admin API too.
+function adminSessionProblem(user, session = {}, url = '') {
+    if (!user) return { status: 401, reason: 'user_not_found' };
+    const problem = sessionTokenProblem(user, session?.sessionToken)
+        || sessionVersionProblem(user, session?.sessionVersion);
+    if (problem) return problem;
+    if (user.mustChangePassword && !passwordChangeAllowed(url)) {
+        return { status: 403, reason: 'must_change_password' };
+    }
+    return null;
+}
+
 // Explicit allow-list DTO for /api/auth/me. Never includes password/hash, session
 // tokens, license key, IPs, device fingerprints, login history or referral internals.
 function publicUserDto(user, settings = null) {
@@ -54,4 +78,4 @@ function publicUserDto(user, settings = null) {
     return out;
 }
 
-module.exports = { sessionTokenProblem, sessionVersionProblem, publicUserDto };
+module.exports = { sessionTokenProblem, sessionVersionProblem, passwordChangeAllowed, adminSessionProblem, publicUserDto };

@@ -172,7 +172,7 @@ export default function ForexOrderForm({
     setBusy(true);
     try {
       const fingerprint = intentFingerprint({ accountId, symbol, side, orderType, units, price: orderType === 'Limit' ? Number(limitPrice) : '', sl: computedSl, tp: computedTp });
-      const payload = { symbol, side, orderType, units, accountId, idempotencyKey: getOrCreateIntentKey('forex', fingerprint) };
+      const payload = { symbol, side, orderType, units, accountId, assetClass: 'forex', idempotencyKey: getOrCreateIntentKey('forex', fingerprint) };
       if (orderType === 'Limit') payload.price = Number(limitPrice);
       if (computedSl > 0) payload.sl = computedSl;
       if (computedTp > 0) payload.tp = computedTp;

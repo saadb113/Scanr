@@ -277,16 +277,17 @@ function validateBlocks(blocks, { cls = 'crypto' } = {}) {
             if (!block || typeof block !== 'object' || Array.isArray(block) || typeof block.type !== 'string' || !block.type.trim()) { fail(bp, 'Invalid condition block.'); return; }
             if (!countBlock()) return;
             const type = block.type;
-            if (isCustomType(type)) { validateGenericParams(block.params, bp, errors); return; }
-            const def = getDef(type);
-            if (!def || !isConditionType(type)) { fail(bp, `Unknown or invalid condition block "${type}".`); return; }
-            if (zone === 'filters' && !isFilterType(type)) { fail(bp, `Block "${type}" cannot be used in Filters.`); return; }
             // BOT-28: an optional per-block timeframe selects which candles a filter /
             // exit condition evaluates on (empty = the strategy timeframe).
+            // VERIFY-C1: custom blocks carry timeframes too — validate them as well.
             if (block.timeframe !== undefined && block.timeframe !== null && block.timeframe !== ''
                 && !/^(1m|3m|5m|15m|30m|1h|2h|4h|1d)$/.test(String(block.timeframe).toLowerCase())) {
                 fail(bp, `Unknown timeframe "${block.timeframe}" on ${type} — use 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h or 1d.`);
             }
+            if (isCustomType(type)) { validateGenericParams(block.params, bp, errors); return; }
+            const def = getDef(type);
+            if (!def || !isConditionType(type)) { fail(bp, `Unknown or invalid condition block "${type}".`); return; }
+            if (zone === 'filters' && !isFilterType(type)) { fail(bp, `Block "${type}" cannot be used in Filters.`); return; }
             validateParams(type, block.params, bp, errors);
             validateTimeBlocks(type, block.params, bp, errors);
         });
@@ -346,6 +347,23 @@ function validateBlocks(blocks, { cls = 'crypto' } = {}) {
     };
     checkChain(ifBlocks, 'blocks.ifBlocks', 1);
 
+    // VERIFY-C1: every distinct branch/block timeframe is fetched live and in
+    // backtests; cap the total so a crafted strategy cannot fan out unbounded
+    // candle fetches (the engines fetch at most 8 signal timeframes).
+    {
+        const tfs = new Set();
+        const visitList = (list) => { for (const b of list || []) if (b?.timeframe) tfs.add(String(b.timeframe).toLowerCase()); };
+        visitList(filters); visitList(exitConditions); visitList(blocks.conditions);
+        const visitChain = (chain) => {
+            for (const branch of chain || []) {
+                if (branch?.timeframe) tfs.add(String(branch.timeframe).toLowerCase());
+                visitList(branch?.conditions);
+                visitChain(branch?.children);
+            }
+        };
+        visitChain(ifBlocks);
+        if (tfs.size > 8) fail('blocks', `Strategy uses ${tfs.size} distinct branch/block timeframes (${[...tfs].join(', ')}); at most 8 are fetched. Remove some per-block or branch timeframes.`);
+    }
     if (ifBlocks.length === 0) fail('blocks.ifBlocks', 'Add at least one IF branch with an entry action.');
     if (!hasEntry) fail('blocks.ifBlocks', 'Strategy needs at least one entry action (Enter Position, Enter Long/Short or Alert Only).');
     return { errors, hasEntry };

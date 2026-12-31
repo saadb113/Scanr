@@ -286,13 +286,13 @@ function TerminalContent({ isForex = false }) {
     // TERM-38: only the dragged leg is sent; absent leg = keep current.
     if (!chartPosition) throw new Error('No single open position on this symbol (both hedge legs may be open — edit SL/TP per leg in the Positions tab).');
     if (isForex) {
-      const body = { symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId };
+      const body = { symbol: chartPosition.symbol, side: chartPosition.side, assetClass: 'forex', accountId: activeAccountId };
       if (sl !== undefined) body.sl = sl;
       if (tp !== undefined) body.tp = tp;
       const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/oanda/terminal/protection', body);
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else if (exchange === 'binance') {
-      const body = { symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId };
+      const body = { symbol: chartPosition.symbol, side: chartPosition.side, assetClass: 'crypto', accountId: activeAccountId };
       if (sl !== undefined) body.sl = sl;
       if (tp !== undefined) body.tp = tp;
       const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/binance/terminal/protection', body);
@@ -796,9 +796,11 @@ function TerminalContent({ isForex = false }) {
 
           {isForex ? (
             <ForexDockPanel
+              key={`${activeAccountId}-forex-dock`}
               tab={activeTab}
               store={fxStore}
               demo={demo}
+              accountId={activeAccountId}
               symbol={symbol}
               price={Number(ticker?.price) || 0}
               instruments={fxInstruments}
@@ -821,6 +823,7 @@ function TerminalContent({ isForex = false }) {
                 exchange={exchange}
                 demo={demo}
                 demoClass={isForex ? 'forex' : 'crypto'}
+                accountId={activeAccountId}
                 creds={creds} clockOffset={clockOffset} category={category}
                 onModify={(p) => setModifyPosition(p)}
                 onShareTrade={setShareTrade}
@@ -842,6 +845,7 @@ function TerminalContent({ isForex = false }) {
                 exchange={exchange}
                 demo={demo}
                 demoClass={isForex ? 'forex' : 'crypto'}
+                accountId={activeAccountId}
                 creds={creds} clockOffset={clockOffset} category={category} allowModify={exchange === 'bybit'}
                 onModify={(o) => setModifyOrder(o)}
                 onCountChange={setOrdCount}
