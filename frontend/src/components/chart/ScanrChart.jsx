@@ -74,6 +74,7 @@ import { valueAtTime, legendRowsAtTime, formatAxisLevel, clampLabelTop } from '.
 import {
   normalizePaneHeights, capturePaneHeights, paneTops,
   paneStretchFactors, separatorIndexAtY, paneLabelTop, shouldApplyServerPrefs,
+  scaleControlsAnchor, reconcilePaneBoxes,
 } from './paneLayout.js';
 import './ScanrChart.css';
 
@@ -662,7 +663,7 @@ export default function ScanrChart({
     const stageRect = stage?.getBoundingClientRect?.();
     const heights = panes.map((pane) => pane.getHeight());
     const tops = paneTops(heights);
-    return panes.map((pane, i) => {
+    const domBoxes = panes.map((pane, i) => {
       try {
         const el = pane.getHTMLElement?.();
         const rect = el?.getBoundingClientRect?.();
@@ -672,6 +673,10 @@ export default function ScanrChart({
       } catch { /* fall through */ }
       return { top: tops[i], height: Math.round(heights[i] || 0) };
     });
+    // Reject stale/overlapping DOM rects (mid-layout reads) in favour of
+    // deterministic height arithmetic — a bad price-pane box is what put
+    // A/L at the stage bottom over the lowest oscillator.
+    return reconcilePaneBoxes(domBoxes, heights);
   }, []);
 
   const refreshPaneTops = useCallback(() => {
@@ -690,6 +695,10 @@ export default function ScanrChart({
     paneTopsRafRef.current = raf(() => {
       paneTopsRafRef.current = 0;
       refreshPaneTops();
+      // LW layout can settle a frame or two after pane add/remove/resize;
+      // a delayed re-read keeps A/L + in-pane labels anchored to the real
+      // price-pane bottom instead of a stale mid-layout box.
+      setTimeout(refreshPaneTops, 160);
     });
   }, [refreshPaneTops]);
 
@@ -702,7 +711,9 @@ export default function ScanrChart({
     if (paneDragRef.current != null) { schedulePaneTops(); return; }
     try {
       const panes = chart.panes();
-      if (panes.length <= 1) { setPaneBoxList((prev) => (prev.length ? [] : prev)); return; }
+      // Single price pane: still measure it — A/L anchor to its bottom
+      // edge (above the time axis) in every layout, Altrady-style.
+      if (panes.length <= 1) { schedulePaneTops(); return; }
       const owners = paneOwners();
       const ids = [];
       for (let i = 1; i < panes.length; i += 1) ids.push(owners.get(i) || `pane-${i}`);
@@ -2731,6 +2742,9 @@ export default function ScanrChart({
       return { row, top: paneLabelTop(box.top, box.height) };
     })
     .filter(({ top }) => top != null);
+  // A/L anchor: price-pane bottom-right inside the axis gutter (Altrady),
+  // null until measured so they never flash over an oscillator.
+  const scaleAnchor = scaleControlsAnchor(paneBoxList, axisW);
   const paneLabelIds = new Set(paneLabelRows.map(({ row }) => row.id));
   const topLegendRows = displayLegendRows.filter((row) => !paneLabelIds.has(row.id));
   const topCustomRows = displayCustomRows.filter((row) => !paneLabelIds.has(row.id));
@@ -3826,18 +3840,14 @@ export default function ScanrChart({
               </button>
             </div>
 
-            {/* Altrady price-scale controls A / L (bottom of price axis) */}
-            <div className="sc-scale-controls" role="group" aria-label="Price scale" style={{
-              right: Math.max(2, axisW - 48),
-              // Anchor to the PRICE pane's bottom edge (paneBoxList[0]),
-              // not the stage bottom — with oscillator panes present the
-              // stage bottom is inside the lowest oscillator, where A/L
-              // overlapped it. translateY(-100%) keeps the buttons fully
-              // inside the price pane at any button height (touch 40px).
-              ...(paneBoxList.length > 1 && paneBoxList[0]?.height > 60
-                ? { top: Math.round(paneBoxList[0].top + paneBoxList[0].height - 6), bottom: 'auto', transform: 'translateY(-100%)' }
-                : {}),
-            }}>
+            {/* Altrady price-scale controls A / L: bottom-right of the
+                PRICE pane inside the axis gutter, above oscillator panes.
+                Hidden until the price pane is measured — the old
+                stage-bottom fallback sat inside the lowest oscillator. */}
+            <div className="sc-scale-controls" role="group" aria-label="Price scale" style={scaleAnchor ? {
+              right: scaleAnchor.right,
+              top: scaleAnchor.top, bottom: 'auto', transform: 'translateY(-100%)',
+            } : { visibility: 'hidden' }}>
               <button
                 type="button"
                 title="Auto (fit data to scale)"
@@ -3848,8 +3858,8 @@ export default function ScanrChart({
               >A</button>
               <button
                 type="button"
-                title="Logarithmic scale"
-                aria-label="Logarithmic scale"
+                title="Logarithmic price scale"
+                aria-label="Logarithmic price scale"
                 aria-pressed={logScale}
                 className={logScale ? 'active' : ''}
                 onClick={() => { setLogScale((v) => !v); setAutoScaleOn(true); }}

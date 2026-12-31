@@ -19,10 +19,15 @@ const shellCss = read('frontend/src/components/AppShell.css');
 const botsHub = read('frontend/src/pages/BotsHub.jsx');
 
 test('A/L anchor to price-pane bottom, not stage bottom over oscillators', () => {
-  assert.match(chartJsx, /paneBoxList\.length > 1 && paneBoxList\[0\]\?\.height > 60/);
-  assert.match(chartJsx, /top: Math\.round\(paneBoxList\[0\]\.top \+ paneBoxList\[0\]\.height - 6\), bottom: 'auto', transform: 'translateY\(-100%\)'/);
-  // No oscillator panes: original stage-bottom placement remains.
-  assert.match(chartCss, /\.sc-scale-controls \{ position: absolute; bottom: 28px;/);
+  // Anchor helper (unit-tested in chart-pane-layout): price-pane bottom
+  // inside the axis gutter, null until measured.
+  assert.match(chartJsx, /const scaleAnchor = scaleControlsAnchor\(paneBoxList, axisW\);/);
+  assert.match(chartJsx, /right: scaleAnchor\.right,\s*\n\s*top: scaleAnchor\.top, bottom: 'auto', transform: 'translateY\(-100%\)',/);
+  // Unmeasured: hidden — no stage-bottom fallback over oscillators.
+  assert.match(chartJsx, /\} : \{ visibility: 'hidden' \}\}>/);
+  assert.doesNotMatch(chartJsx, /paneBoxList\.length > 1 && paneBoxList\[0\]\?\.height > 60/);
+  // Single price pane still measured (balancePanes no longer clears boxes).
+  assert.match(chartJsx, /if \(panes\.length <= 1\) \{ schedulePaneTops\(\); return; \}/);
 });
 
 test('Crypto/Forex toggle widened desktop + mobile', () => {

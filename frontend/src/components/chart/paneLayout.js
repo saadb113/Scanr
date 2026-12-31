@@ -117,6 +117,45 @@ export function separatorIndexAtY(y, tops, tolerance = 8) {
   return null;
 }
 
+// A/L price-scale controls anchor (Altrady/TradingView): bottom-right of
+// the PRICE pane, inside the price-axis gutter, above any oscillator
+// panes — never at the stage bottom (which is inside the lowest
+// oscillator). Returns null until the price pane has been measured, so
+// the controls stay hidden rather than flashing over an oscillator
+// during load / pane changes. `top` is the price pane's bottom edge
+// minus a 2px inset; the element is translateY(-100%) so it sits fully
+// inside the price pane at any button height (22px desktop, 40px touch).
+export function scaleControlsAnchor(paneBoxes, axisWidth) {
+  const box = Array.isArray(paneBoxes) ? paneBoxes[0] : null;
+  const top = Number(box?.top);
+  const height = Number(box?.height);
+  if (!Number.isFinite(top) || !Number.isFinite(height) || height < 40) return null;
+  // Flush with the right edge of the axis gutter (Altrady exact): the
+  // ~50px pair sits inside the gutter whenever it is >=52px wide.
+  void axisWidth;
+  return { top: Math.round(top + height - 2), right: 2 };
+}
+
+// Sanity-check DOM-measured pane boxes against LW's own pane heights.
+// Stale/overlapping rects (read mid-layout) once parked overlays at the
+// stage bottom; when the DOM boxes disagree with the heights, fall back
+// to deterministic height arithmetic.
+export function reconcilePaneBoxes(domBoxes, heights, separator = 1) {
+  const hs = (heights || []).map((h) => Math.round(Number(h) || 0));
+  const arithmetic = paneTops(hs, separator).map((top, i) => ({ top, height: hs[i] }));
+  if (!Array.isArray(domBoxes) || domBoxes.length !== hs.length || !hs.length) return arithmetic;
+  for (let i = 0; i < hs.length; i += 1) {
+    const b = domBoxes[i];
+    if (!b || !Number.isFinite(Number(b.top)) || !Number.isFinite(Number(b.height))) return arithmetic;
+    if (Math.abs(Number(b.height) - hs[i]) > 3) return arithmetic;
+    if (i > 0) {
+      const expectedTop = Number(domBoxes[i - 1].top) + Number(domBoxes[i - 1].height) + separator;
+      if (Math.abs(Number(b.top) - expectedTop) > 3) return arithmetic;
+    }
+  }
+  return domBoxes.map((b) => ({ top: Math.round(Number(b.top)), height: Math.round(Number(b.height)) }));
+}
+
 // Prefs freshness: local mirror is written immediately on every change,
 // the server copy is debounced — a reload inside the debounce window (or
 // a failed PUT) left the server stale, and applying it on next load

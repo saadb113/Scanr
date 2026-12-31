@@ -172,3 +172,36 @@ test('drag -> save (local+server sanitize) -> reload restores heights', () => {
   assert.equal(L.shouldApplyServerPrefs({}, staleServer), true); // legacy
   assert.equal(L.shouldApplyServerPrefs(local, {}), false);
 });
+
+test('A/L anchor: price-pane bottom in axis gutter, hidden until measured', () => {
+  // With RSI pane below: anchor at price pane bottom (400-6), NOT stage
+  // bottom (600) inside the oscillator.
+  assert.deepEqual(
+    L.scaleControlsAnchor([{ top: 0, height: 400 }, { top: 401, height: 199 }], 64),
+    { top: 398, right: 2 },
+  );
+  // No oscillators: bottom of the single price pane, above time axis.
+  assert.deepEqual(L.scaleControlsAnchor([{ top: 0, height: 572 }], 56), { top: 570, right: 2 });
+  // Unmeasured / degenerate: null -> controls hidden, never stage-bottom.
+  assert.equal(L.scaleControlsAnchor([], 64), null);
+  assert.equal(L.scaleControlsAnchor(null, 64), null);
+  assert.equal(L.scaleControlsAnchor([{ top: 0, height: 20 }], 64), null);
+  // Narrow axis (mobile): hug right edge.
+  assert.deepEqual(L.scaleControlsAnchor([{ top: 0, height: 300 }], 44), { top: 298, right: 2 });
+});
+
+test('reconcilePaneBoxes rejects stale DOM rects, keeps good ones', () => {
+  const good = [{ top: 0, height: 400 }, { top: 401, height: 199 }];
+  assert.deepEqual(L.reconcilePaneBoxes(good, [400, 199]), good);
+  // Stale: price pane reported full-height (mid-layout) -> arithmetic.
+  assert.deepEqual(
+    L.reconcilePaneBoxes([{ top: 0, height: 600 }, { top: 401, height: 199 }], [400, 199]),
+    good,
+  );
+  // Overlapping tops -> arithmetic.
+  assert.deepEqual(
+    L.reconcilePaneBoxes([{ top: 0, height: 400 }, { top: 380, height: 199 }], [400, 199]),
+    good,
+  );
+  assert.deepEqual(L.reconcilePaneBoxes([], [572]), [{ top: 0, height: 572 }]);
+});

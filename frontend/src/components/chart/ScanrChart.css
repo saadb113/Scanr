@@ -444,17 +444,17 @@
 .sc-chart .sc-pane-controls button .sc-adc-ico svg { width: 16px; height: 16px; }
 
 /* price scale controls A / L (bottom of the price axis) */
-.sc-scale-controls { position: absolute; bottom: 28px; z-index: 6; display: flex; gap: 4px; pointer-events: auto; }
+.sc-scale-controls { position: absolute; z-index: 6; display: flex; gap: 2px; pointer-events: auto; }
 .sc-chart .sc-scale-controls button {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 22px; height: 22px; padding: 0; border-radius: 6px;
-  border: 1px solid var(--sc-border); background: var(--sc-bg); color: var(--sc-text3);
+  width: 24px; height: 20px; padding: 0; border-radius: 4px;
+  border: 1px solid #2a2e39; background: #2a2e39; color: #fff;
   font: 500 11px/1 var(--sc-font); letter-spacing: 0; cursor: pointer;
   transition: background-color .075s ease, color .075s ease;
 }
-.sc-chart .sc-scale-controls button:hover { color: var(--sc-text); }
+.sc-chart .sc-scale-controls button:hover { background: #363c4e; color: #fff; }
 .sc-chart .sc-scale-controls button.active,
-.sc-chart .sc-scale-controls button[aria-pressed="true"] { background: var(--sc-border); color: var(--sc-text); }
+.sc-chart .sc-scale-controls button[aria-pressed="true"] { background: #434651; color: #fff; }
 
 /* position chip (only while a position is open) */
 .sc-chart .sc-position-chip.term-chart-position {
@@ -611,7 +611,6 @@
   .sc-chart .sc-ranges button { padding: 0 4px; font-size: 11px; }
   .sc-goto-wrap { margin-left: 2px; }
   .sc-chart .sc-tz-launcher { padding: 0 4px; }
-  .sc-chart .sc-scale-controls { bottom: 26px; }
   .sc-chart .sc-position-chip.term-chart-position { display: none; }
 }
 @media (max-width: 480px) {
@@ -1316,6 +1315,7 @@
 .sc-goto-pop, .sc-ind-backdrop, .sc-ind-scroll, .sc-bottom-bar-presets, .sc-tz-row { min-height: 0; }
 @media (hover: none), (pointer: coarse) {
   .sc-dialog-x, .sc-tf-star, .sc-ctype-caret, .sc-object-row button,
-  .sc-chart .sc-pane-controls button, .sc-scale-controls button { min-width: 40px; min-height: 40px; }
+  .sc-chart .sc-pane-controls button { min-width: 40px; min-height: 40px; }
+  .sc-chart .sc-scale-controls button { width: 28px; height: 24px; }
   .sc-sel-pop-item, .sc-context-item { min-height: 40px; }
 }
