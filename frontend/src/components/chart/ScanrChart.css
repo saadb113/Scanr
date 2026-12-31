@@ -1255,6 +1255,10 @@
   font-family: var(--sc-font); user-select: none;
 }
 .sc-pane-label.is-menu-open { z-index: var(--sc-z-menu); }
+/* Separator drag: consistent resize cursor + no text selection anywhere
+   in the stage while LW resizes the panes live. */
+.sc-chart .sc-stage.is-pane-dragging,
+.sc-chart .sc-stage.is-pane-dragging * { cursor: row-resize !important; user-select: none !important; }
 .sc-pane-label .sc-legend-actions { display: none; }
 .sc-pane-label:hover .sc-legend-actions,
 .sc-pane-label:focus-within .sc-legend-actions,

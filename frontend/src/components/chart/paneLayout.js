@@ -1,9 +1,14 @@
 // Oscillator pane layout helpers (pure, DOM-free).
 //
-// Pane heights are persisted per indicator id as a FRACTION of the chart
-// height (not px), so a user-dragged height survives reloads and chart
-// resizes. balancePanes() in ScanrChart applies these shares; a pointer-up
-// capture after a separator drag writes them back into prefs.
+// Pane heights are persisted per indicator id as a FRACTION of the total
+// PANE height (main + oscillators, excluding separators and the time
+// axis), so a user-dragged height survives reloads and chart resizes.
+// balancePanes() in ScanrChart applies these shares as stretch factors
+// ONLY: LW distributes the pane area by stretch, whereas pane.setHeight()
+// steals the difference from the other panes — calling it per pane (with
+// the full chart height, time axis included) distorted every height and
+// made reload restore / drag capture non-deterministic. A pointer-up
+// capture after a separator drag writes the shares back into prefs.
 
 import { paneAllocation } from './overlayPosition.js';
 
@@ -49,12 +54,33 @@ export function paneShares(ids, saved = {}, { collapsed = false } = {}) {
   return { mainShare: 1 - shares.reduce((a, b) => a + b, 0), shares };
 }
 
+// Stretch factors for [main, ...oscillators] from saved shares. LW
+// distributes (chartHeight - separators - timeAxis) by stretch, so these
+// reproduce the saved shares exactly at any chart size.
+export function paneStretchFactors(ids, saved = {}, opts = {}) {
+  const { mainShare, shares } = paneShares(ids, saved, opts);
+  return [mainShare, ...shares].map((s) => Math.max(1, Math.round(s * 1000)));
+}
+
+// Deterministic pane heights (px) the stretch factors produce for a given
+// total pane height: heights sum to the total, main keeps its share.
+export function heightsFromShares(ids, saved, totalPaneHeight, opts = {}) {
+  const total = Number(totalPaneHeight);
+  if (!Number.isFinite(total) || total <= 0) return [];
+  const { mainShare, shares } = paneShares(ids, saved, opts);
+  const heights = [mainShare, ...shares].map((s) => Math.round(s * total));
+  heights[heights.length - 1] += total - heights.reduce((a, b) => a + b, 0);
+  return heights;
+}
+
 // Capture user-dragged pane heights (px, keyed by indicator id) as shares
-// of the total chart height. Merges over previously saved heights so panes
-// not currently mounted keep their saved height.
-export function capturePaneHeights(pxById, chartHeight, prevSaved = {}) {
+// of the total PANE height (sum of all pane heights — not the chart
+// height, which also contains separators + time axis and would shrink
+// every share on each save/reload cycle). Merges over previously saved
+// heights so panes not currently mounted keep their saved height.
+export function capturePaneHeights(pxById, totalPaneHeight, prevSaved = {}) {
   const next = normalizePaneHeights(prevSaved);
-  const total = Number(chartHeight);
+  const total = Number(totalPaneHeight);
   if (!Number.isFinite(total) || total <= 0 || !pxById) return next;
   for (const [id, px] of Object.entries(pxById)) {
     const h = Number(px);
@@ -76,4 +102,46 @@ export function paneTops(heights, separator = 1) {
     top += (Number(h) || 0) + separator;
   }
   return tops;
+}
+
+// Which separator (pane index >= 1, i.e. the boundary above that pane) a
+// stage-relative Y is grabbing, or null. Used to tell a real separator
+// drag apart from drawing/chart drags (only separator drags may capture
+// pane heights or block rebalancing).
+export function separatorIndexAtY(y, tops, tolerance = 8) {
+  const yy = Number(y);
+  if (!Number.isFinite(yy) || !Array.isArray(tops)) return null;
+  for (let i = 1; i < tops.length; i += 1) {
+    if (Math.abs(yy - tops[i]) <= tolerance) return i;
+  }
+  return null;
+}
+
+// Prefs freshness: local mirror is written immediately on every change,
+// the server copy is debounced — a reload inside the debounce window (or
+// a failed PUT) left the server stale, and applying it on next load
+// reset pane heights (and other prefs) to the older copy. Timestamped
+// saves let the newer copy win; legacy copies without a timestamp keep
+// the old server-wins behaviour.
+export function shouldApplyServerPrefs(localPrefs, serverPrefs) {
+  const localTs = Number(localPrefs?.prefsUpdatedAt);
+  const serverTs = Number(serverPrefs?.prefsUpdatedAt);
+  if (Number.isFinite(localTs) && localTs > 0
+    && (!Number.isFinite(serverTs) || localTs > serverTs)) return false;
+  return true;
+}
+
+// In-pane label top: 4px below the pane top, but never below the pane's
+// own bottom (minus label height) and never negative — a stale/oversized
+// top can no longer park the label on the time axis.
+export function paneLabelTop(paneTop, paneHeight, labelHeight = 20) {
+  if (paneTop == null || paneTop === '') return null;
+  const top = Number(paneTop);
+  if (!Number.isFinite(top)) return null;
+  const h = Number(paneHeight);
+  let y = Math.max(0, top + 4);
+  if (Number.isFinite(h) && h >= labelHeight + 4) {
+    y = Math.min(y, top + h - labelHeight - 2);
+  }
+  return Math.round(y);
 }

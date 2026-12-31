@@ -96,8 +96,15 @@ test('wiring: persistence, in-pane labels, crosshair tracking', () => {
   // Drag capture on pointer release; rebalance never fights a drag.
   assert.match(jsx, /capturePaneHeightsFromChart/);
   assert.match(jsx, /window\.addEventListener\('pointerup'/);
-  assert.match(jsx, /!stagePointerDownRef\.current/);
-  assert.match(jsx, /paneShares\(ids, paneHeightsRef\.current/);
+  assert.match(jsx, /paneDragRef\.current != null/);
+  assert.match(jsx, /paneStretchFactors\(ids, paneHeightsRef\.current/);
+  // Stretch-only allocation: setHeight steals from other panes and
+  // distorted reload heights / fought separator drags.
+  assert.doesNotMatch(jsx, /\.setHeight\(/);
+  // Labels from live pane DOM boxes, refreshed after layout (rAF).
+  assert.match(jsx, /getHTMLElement/);
+  assert.match(jsx, /schedulePaneTops/);
+  assert.match(css, /is-pane-dragging/);
   // In-pane labels with hover/tap options; pane rows leave the top legend.
   assert.match(jsx, /sc-pane-label sc-legend-row/);
   assert.match(jsx, /paneLabelRows\.map/);
@@ -109,4 +116,59 @@ test('wiring: persistence, in-pane labels, crosshair tracking', () => {
   assert.doesNotMatch(jsx, /coordinateToPrice\(param\.point\.y - paneTop\)/);
   assert.match(jsx, /clampLabelTop\(paneTop \+ param\.point\.y/);
   assert.doesNotMatch(jsx, /name="bell"/);
+});
+
+test('reload restore: stretch shares reproduce saved heights deterministically', () => {
+  // Saved Stoch 30% + RSI 20% of pane area; chart 700px incl. 28px time
+  // axis + 2 separators => pane area 670px.
+  const saved = { stoch: 0.3, rsi: 0.2 };
+  assert.deepEqual(L.paneStretchFactors(['stoch', 'rsi'], saved), [500, 300, 200]);
+  const heights = L.heightsFromShares(['stoch', 'rsi'], saved, 670);
+  assert.deepEqual(heights, [335, 201, 134]);
+  assert.equal(heights.reduce((a, b) => a + b, 0), 670);
+  // Capture those exact heights back: shares round-trip (no shrink cycle
+  // from dividing by full chart height incl. time axis).
+  const recaptured = L.capturePaneHeights({ stoch: 201, rsi: 134 }, 670, {});
+  assert.deepEqual(recaptured, saved);
+  // Labels sit inside their panes, never on the time axis below.
+  const tops = L.paneTops(heights);
+  assert.equal(L.paneLabelTop(tops[1], heights[1]), 340);
+  assert.equal(L.paneLabelTop(tops[2], heights[2]), 542);
+  assert.ok(L.paneLabelTop(tops[2], heights[2]) + 20 <= 670);
+  // Stale/oversized top is clamped inside the pane box.
+  assert.equal(L.paneLabelTop(660, 30), 664); // tiny pane: label at pane top
+  assert.equal(L.paneLabelTop(-50, 134), 0);
+  assert.equal(L.paneLabelTop(null, 134), null);
+});
+
+test('separator drag detection: only real separator grabs capture/block', () => {
+  const tops = L.paneTops([335, 201, 134]); // [0, 336, 538]
+  assert.equal(L.separatorIndexAtY(336, tops), 1);
+  assert.equal(L.separatorIndexAtY(532, tops), 2);
+  assert.equal(L.separatorIndexAtY(200, tops), null); // chart body drag
+  assert.equal(L.separatorIndexAtY(4, tops), null); // main pane top
+  assert.equal(L.separatorIndexAtY(NaN, tops), null);
+});
+
+test('drag -> save (local+server sanitize) -> reload restores heights', () => {
+  const { cleanPrefs } = require('../chart_routes.js');
+  // Drag: main 335 / Stoch 201 / RSI 134 of 670px pane area.
+  const saved = L.capturePaneHeights({ stoch: 201, rsi: 134 }, 670, {});
+  const local = { indicators: ['stoch', 'rsi'], paneHeights: saved, prefsUpdatedAt: 2000 };
+  // Server round-trip through the sanitize whitelist keeps heights + ts.
+  const server = cleanPrefs(JSON.parse(JSON.stringify(local)));
+  assert.deepEqual(server.paneHeights, { stoch: 0.3, rsi: 0.2 });
+  assert.equal(server.prefsUpdatedAt, 2000);
+  // Reload: restore from either copy reproduces the dragged heights.
+  for (const copy of [local, server]) {
+    const restored = L.normalizePaneHeights(copy.paneHeights);
+    assert.deepEqual(L.heightsFromShares(['stoch', 'rsi'], restored, 670), [335, 201, 134]);
+  }
+  // Reload inside the server-PUT debounce: local newer than stale server
+  // copy, stale copy must NOT reset heights; newer server copy applies.
+  const staleServer = { paneHeights: { stoch: 0.2, rsi: 0.2 }, prefsUpdatedAt: 1000 };
+  assert.equal(L.shouldApplyServerPrefs(local, staleServer), false);
+  assert.equal(L.shouldApplyServerPrefs(local, { ...staleServer, prefsUpdatedAt: 3000 }), true);
+  assert.equal(L.shouldApplyServerPrefs({}, staleServer), true); // legacy
+  assert.equal(L.shouldApplyServerPrefs(local, {}), false);
 });

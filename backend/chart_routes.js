@@ -28,6 +28,7 @@ function cleanPrefs(raw) {
             out.indicators.push(id);
         }
     }
+    if (Number.isFinite(Number(src.prefsUpdatedAt)) && Number(src.prefsUpdatedAt) > 0) out.prefsUpdatedAt = Math.floor(Number(src.prefsUpdatedAt));
     if (typeof src.timeframe === 'string' && TF_RE.test(src.timeframe)) out.timeframe = src.timeframe;
     if (typeof src.drawColor === 'string' && HEX_RE.test(src.drawColor)) out.drawColor = src.drawColor;
     if (Number.isFinite(Number(src.drawWidth))) out.drawWidth = Math.max(1, Math.min(4, Math.round(Number(src.drawWidth))));

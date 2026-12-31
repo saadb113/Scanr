@@ -62,7 +62,7 @@ test('P1-1/P1-3/P1-4/P2 source contracts', () => {
   assert.match(jsx, /Indicator limit reached \(40/);
   assert.match(jsx, /Oscillator pane limit reached \(8\)/);
   assert.match(jsx, /prefsDirtyRef/);
-  assert.match(jsx, /only the dragged pane/);
+  assert.match(jsx, /capture every mounted oscillator/); // separator drag resizes neighbour too
   assert.match(jsx, /indSettingsId\) \{ setIndSettingsId\(null\)/);
   assert.match(jsx, /confirmDeleteAll\) \{ setConfirmDeleteAll\(false\)/);
   assert.match(jsx, /no data/);

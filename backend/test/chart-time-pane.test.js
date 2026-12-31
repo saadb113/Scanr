@@ -108,6 +108,6 @@ test('timezone/12h wired everywhere: axis ticks, crosshair, clock, settings', ()
   assert.ok(jsx.includes('timezoneOptions(tzQuery)'), 'searchable timezone picker');
   assert.ok(jsx.includes("'hh:mm:ss A'"), '12h with seconds option');
   assert.ok(jsx.includes("openChartSettings('localization')"), 'clock opens timezone settings');
-  assert.ok(jsx.includes('paneShares(ids, paneHeightsRef.current'), 'pane sizing uses saved shares');
-  assert.ok(jsx.includes('panes[i].setHeight(target)'), 'explicit pane height');
+  assert.ok(jsx.includes('paneStretchFactors(ids, paneHeightsRef.current'), 'pane sizing uses saved shares');
+  assert.ok(!jsx.includes('.setHeight('), 'stretch-only: setHeight distorts other panes');
 });

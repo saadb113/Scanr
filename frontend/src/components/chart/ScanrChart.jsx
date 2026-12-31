@@ -71,7 +71,10 @@ import {
   loadSettingsTemplates, saveSettingsTemplate, draftFromTemplate, PRECISION_OPTIONS,
 } from './chartSettings.js';
 import { valueAtTime, legendRowsAtTime, formatAxisLevel, clampLabelTop } from './crosshairLegend.js';
-import { normalizePaneHeights, paneShares, capturePaneHeights, paneTops } from './paneLayout.js';
+import {
+  normalizePaneHeights, capturePaneHeights, paneTops,
+  paneStretchFactors, separatorIndexAtY, paneLabelTop, shouldApplyServerPrefs,
+} from './paneLayout.js';
 import './ScanrChart.css';
 
 const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
@@ -492,10 +495,15 @@ export default function ScanrChart({
   const [paneHeights, setPaneHeights] = useState(() => normalizePaneHeights(localPrefs.paneHeights));
   const paneHeightsRef = useRef(paneHeights);
   paneHeightsRef.current = paneHeights;
-  // Pane top offsets (px) for in-pane indicator labels.
-  const [paneTopList, setPaneTopList] = useState([]);
+  // Pane boxes ({top, height} px, stage-relative) for in-pane labels,
+  // read from the panes' own DOM elements after layout settles.
+  const [paneBoxList, setPaneBoxList] = useState([]);
   const [activePaneLabelId, setActivePaneLabelId] = useState(null);
-  const stagePointerDownRef = useRef(false);
+  // Separator drag in progress: pane index being resized, or null. While
+  // set, rebalancing must not touch stretch factors (that snapped the
+  // drag back on every poll / resize tick).
+  const paneDragRef = useRef(null);
+  const paneTopsRafRef = useRef(0);
   const legendDataRef = useRef(new Map());
   const customLegendDataRef = useRef(new Map());
   const [levels, setLevels] = useState({ sl: 0, tp: 0 });
@@ -640,82 +648,120 @@ export default function ScanrChart({
     return owners;
   }, []);
 
-  const refreshPaneTops = useCallback(() => {
+  // Live pane boxes from the panes' own DOM elements (ground truth after
+  // LW layout), falling back to height arithmetic. Reading getHeight()
+  // immediately after a stretch change returned pre-layout heights, which
+  // parked in-pane labels on the time axis after reload.
+  const livePaneBoxes = useCallback(() => {
     const chart = chartRef.current;
-    if (!chart) return;
-    try {
-      const tops = paneTops(chart.panes().map((pane) => pane.getHeight()));
-      setPaneTopList((prev) => (JSON.stringify(prev) === JSON.stringify(tops) ? prev : tops));
-    } catch { /* panes unavailable */ }
+    const stage = stageRef.current;
+    if (!chart) return [];
+    const panes = chart.panes();
+    const stageRect = stage?.getBoundingClientRect?.();
+    const heights = panes.map((pane) => pane.getHeight());
+    const tops = paneTops(heights);
+    return panes.map((pane, i) => {
+      try {
+        const el = pane.getHTMLElement?.();
+        const rect = el?.getBoundingClientRect?.();
+        if (rect && stageRect && rect.height > 0) {
+          return { top: Math.round(rect.top - stageRect.top), height: Math.round(rect.height) };
+        }
+      } catch { /* fall through */ }
+      return { top: tops[i], height: Math.round(heights[i] || 0) };
+    });
   }, []);
+
+  const refreshPaneTops = useCallback(() => {
+    try {
+      const boxes = livePaneBoxes();
+      setPaneBoxList((prev) => (JSON.stringify(prev) === JSON.stringify(boxes) ? prev : boxes));
+    } catch { /* panes unavailable */ }
+  }, [livePaneBoxes]);
+
+  // LW layout is async (rAF): refresh label positions once it settles,
+  // coalesced so pointermove storms become one refresh per frame.
+  const schedulePaneTops = useCallback(() => {
+    if (paneTopsRafRef.current) return;
+    const raf = typeof requestAnimationFrame !== 'undefined'
+      ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    paneTopsRafRef.current = raf(() => {
+      paneTopsRafRef.current = 0;
+      refreshPaneTops();
+    });
+  }, [refreshPaneTops]);
 
   const balancePanes = useCallback(() => {
     const chart = chartRef.current;
     if (!chart) return;
+    // Never fight an in-progress separator drag: LW owns the heights
+    // until release; resetting stretch here (poll / ResizeObserver)
+    // snapped the drag back and made resizing janky.
+    if (paneDragRef.current != null) { schedulePaneTops(); return; }
     try {
       const panes = chart.panes();
-      const extra = panes.length - 1;
-      if (extra <= 0) { setPaneTopList((prev) => (prev.length ? [] : prev)); return; }
+      if (panes.length <= 1) { setPaneBoxList((prev) => (prev.length ? [] : prev)); return; }
       const owners = paneOwners();
       const ids = [];
       for (let i = 1; i < panes.length; i += 1) ids.push(owners.get(i) || `pane-${i}`);
-      const { mainShare, shares } = paneShares(ids, paneHeightsRef.current, {
+      // Stretch factors ONLY. Explicit pane height setting steals the difference
+      // from the other panes, so applying it per pane (against the full
+      // chart height incl. time axis) distorted every height on reload
+      // and oscillated against the stretch reset on each poll.
+      const factors = paneStretchFactors(ids, paneHeightsRef.current, {
         collapsed: panesCollapsedRef.current,
       });
-      const chartHeight = containerRef.current?.clientHeight || stageRef.current?.clientHeight || 0;
-      panes[0].setStretchFactor(Math.max(1, Math.round(mainShare * 1000)));
-      for (let i = 1; i < panes.length; i += 1) {
-        panes[i].setStretchFactor(Math.max(1, Math.round(shares[i - 1] * 1000)));
-        // Explicit height too (LW v5): stretch alone left RSI squashed.
-        // Never fight an in-progress separator drag (pointer down on the
-        // stage): the poll-driven rebalance used to snap user heights back.
-        if (chartHeight > 0 && !stagePointerDownRef.current) {
-          const target = Math.round(shares[i - 1] * chartHeight);
-          if (Math.abs(panes[i].getHeight() - target) > 2) {
-            try { panes[i].setHeight(target); } catch { /* older LW */ }
-          }
+      panes.forEach((pane, i) => {
+        // Skip no-op writes: setStretchFactor forces a full chart update,
+        // and balance runs on every data poll.
+        let current = null;
+        try { current = pane.getStretchFactor(); } catch { /* older LW */ }
+        if (current == null || Math.abs(current - factors[i]) > 0.5) {
+          pane.setStretchFactor(factors[i]);
         }
-      }
-      refreshPaneTops();
+      });
+      schedulePaneTops();
     } catch { /* panes unavailable */ }
-  }, [paneOwners, refreshPaneTops]);
+  }, [paneOwners, schedulePaneTops]);
 
-  // Capture user-dragged pane heights after any pointer release: LW has no
-  // pane-resize event, so read heights back and persist fractions. Only
-  // writes when a height actually moved vs the saved share (no churn).
-  const draggedPaneRef = useRef(null);
+  // Capture user-dragged pane heights on separator release: LW has no
+  // pane-resize event, so read heights back and persist shares of the
+  // total PANE height. A separator drag also resizes the neighbouring
+  // pane, so capture every mounted oscillator (unmounted keep theirs).
   const capturePaneHeightsFromChart = useCallback(() => {
     const chart = chartRef.current;
     if (!chart || panesCollapsedRef.current) return;
     try {
       const panes = chart.panes();
       if (panes.length <= 1) return;
-      const chartHeight = containerRef.current?.clientHeight || stageRef.current?.clientHeight || 0;
-      if (!chartHeight) return;
+      const heights = panes.map((pane) => pane.getHeight());
+      const totalPaneHeight = heights.reduce((a, b) => a + (Number(b) || 0), 0);
+      if (!totalPaneHeight) return;
       const owners = paneOwners();
       const pxById = {};
       let changed = false;
-      const onlyPane = draggedPaneRef.current;
       for (let i = 1; i < panes.length; i += 1) {
-        if (onlyPane != null && i !== onlyPane) continue; // only the dragged pane
         const id = owners.get(i);
         if (!id) continue;
-        const px = panes[i].getHeight();
-        pxById[id] = px;
+        pxById[id] = heights[i];
         const saved = paneHeightsRef.current[id];
-        if (!Number.isFinite(saved) || Math.abs(px / chartHeight - saved) > 0.004) changed = true;
+        if (!Number.isFinite(saved) || Math.abs(heights[i] / totalPaneHeight - saved) > 0.004) changed = true;
       }
-      refreshPaneTops();
+      schedulePaneTops();
       if (!changed || !Object.keys(pxById).length) return;
-      setPaneHeights((prev) => capturePaneHeights(pxById, chartHeight, prev));
+      setPaneHeights((prev) => capturePaneHeights(pxById, totalPaneHeight, prev));
     } catch { /* panes unavailable */ }
-  }, [paneOwners, refreshPaneTops]);
+  }, [paneOwners, schedulePaneTops]);
   const capturePaneHeightsRef = useRef(capturePaneHeightsFromChart);
   capturePaneHeightsRef.current = capturePaneHeightsFromChart;
   const balancePanesRef = useRef(balancePanes);
   balancePanesRef.current = balancePanes;
   const refreshPaneTopsRef = useRef(refreshPaneTops);
   refreshPaneTopsRef.current = refreshPaneTops;
+  const schedulePaneTopsRef = useRef(schedulePaneTops);
+  schedulePaneTopsRef.current = schedulePaneTops;
+  const livePaneBoxesRef = useRef(livePaneBoxes);
+  livePaneBoxesRef.current = livePaneBoxes;
 
   // ── chart creation ──────────────────────────────────────────────────────────
   useEffect(() => {
@@ -794,8 +840,8 @@ export default function ScanrChart({
             // directly, label stage-top = paneTop + y. Subtracting paneTop
             // (previous code) extrapolated a wrong level and pinned the
             // label near the chart top instead of tracking the cursor.
-            const panes = chart.panes();
-            const paneTop = paneTops(panes.map((pane) => pane.getHeight()))[paneIndex] || 0;
+            const paneTop = livePaneBoxesRef.current?.()[paneIndex]?.top
+              ?? paneTops(chart.panes().map((pane) => pane.getHeight()))[paneIndex] ?? 0;
             const level = paneSeries.coordinateToPrice(param.point.y);
             const text = formatAxisLevel(level);
             if (text) {
@@ -965,8 +1011,14 @@ export default function ScanrChart({
     api.get('/api/chart/prefs')
       .then((d) => {
         if (!alive) return;
-        // Edits made while server prefs were loading win over the server copy.
-        if (!prefsDirtyRef.current && d?.prefs && Object.keys(d.prefs).length) applyPrefs(d.prefs);
+        // Edits made while server prefs were loading win over the server
+        // copy, and a newer local mirror (saved inside the server PUT
+        // debounce window before a reload) wins over a stale server copy
+        // — applying the stale copy reset pane heights on reload.
+        let localNow = {};
+        try { localNow = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); } catch { /* ignore */ }
+        if (!prefsDirtyRef.current && d?.prefs && Object.keys(d.prefs).length
+          && shouldApplyServerPrefs(localNow, d.prefs)) applyPrefs(d.prefs);
         setPrefsLoaded(true);
       })
       .catch(() => { if (alive) setPrefsLoaded(true); });
@@ -979,7 +1031,7 @@ export default function ScanrChart({
     if (prefsMountRef.current) { prefsMountRef.current = false; return; }
     if (!prefsLoaded) prefsDirtyRef.current = true;
   }, [activeIndicators, timeframe, drawColor, chartType, magnetMode, stayInDrawing,
-    chartSettings, hiddenIndicators, indicatorSettings, prefsLoaded]);
+    chartSettings, hiddenIndicators, indicatorSettings, paneHeights, prefsLoaded]);
   useEffect(() => {
     if (!prefsLoaded) return undefined;
     const prefs = {
@@ -988,6 +1040,7 @@ export default function ScanrChart({
       chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing,
       toolFavorites, favBarVisible, emojiGlyph, recentEmojis,
       recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, indicatorSettings, paneHeights, drawColorMigrated: true,
+      prefsUpdatedAt: Date.now(),
       chartSettings: { ...chartSettings, scaleAuto: autoScaleOn, scaleLog: logScale, timezone: tzMode },
     };
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
@@ -1312,34 +1365,32 @@ export default function ScanrChart({
   // Saved pane heights (server prefs landing after first paint) reapply.
   useEffect(() => { balancePanes(); }, [paneHeights, balancePanes]);
 
-  // Separator-drag capture: LW exposes no pane-resize event, so track
-  // pointer state on the stage and read heights back on release (window,
-  // so releasing outside the chart still saves). Touch included.
+  // Separator-drag tracking: LW exposes no pane-resize event and owns
+  // the live resize itself, so we only (a) mark the drag so rebalancing
+  // stays out of the way, (b) follow it with rAF-throttled label
+  // refreshes, and (c) capture heights on release (window, so releasing
+  // outside the chart still saves). Touch included via pointer events.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return undefined;
     const down = (event) => {
-      stagePointerDownRef.current = true;
-      // Remember which pane the separator drag started in (by Y offset).
       try {
-        const chart = chartRef.current;
         const rect = stage.getBoundingClientRect();
         const y = (event.clientY ?? 0) - rect.top;
-        const heights = chart ? chart.panes().map((pane) => pane.getHeight()) : [];
-        const tops = paneTops(heights);
-        let idx = null;
-        for (let i = 1; i < heights.length; i += 1) {
-          if (Math.abs(y - tops[i]) <= 8) { idx = i; break; }
-        }
-        draggedPaneRef.current = idx;
-      } catch { draggedPaneRef.current = null; }
+        const tops = (livePaneBoxesRef.current?.() || []).map((b) => b.top);
+        const idx = separatorIndexAtY(y, tops);
+        paneDragRef.current = idx;
+        if (idx != null) stage.classList.add('is-pane-dragging');
+      } catch { paneDragRef.current = null; }
     };
-    // In-pane labels follow the separator live during the drag.
-    const move = () => { if (stagePointerDownRef.current) refreshPaneTopsRef.current?.(); };
+    // In-pane labels follow the separator live, one refresh per frame.
+    const move = () => { if (paneDragRef.current != null) schedulePaneTopsRef.current?.(); };
     const up = () => {
-      if (!stagePointerDownRef.current) return;
-      stagePointerDownRef.current = false;
+      if (paneDragRef.current == null) return;
+      paneDragRef.current = null;
+      stage.classList.remove('is-pane-dragging');
       capturePaneHeightsRef.current?.();
+      schedulePaneTopsRef.current?.();
     };
     stage.addEventListener('pointerdown', down, true);
     stage.addEventListener('pointermove', move, true);
@@ -1350,6 +1401,7 @@ export default function ScanrChart({
       stage.removeEventListener('pointermove', move, true);
       window.removeEventListener('pointerup', up, true);
       window.removeEventListener('pointercancel', up, true);
+      stage.classList.remove('is-pane-dragging');
     };
   }, []);
 
@@ -2653,8 +2705,12 @@ export default function ScanrChart({
     return map;
   })();
   const paneLabelRows = [...displayLegendRows, ...displayCustomRows]
-    .filter((row) => row.pane && paneIndexById.has(row.id) && paneTopList[paneIndexById.get(row.id)] != null)
-    .map((row) => ({ row, top: paneTopList[paneIndexById.get(row.id)] + 4 }));
+    .filter((row) => row.pane && paneIndexById.has(row.id) && paneBoxList[paneIndexById.get(row.id)] != null)
+    .map((row) => {
+      const box = paneBoxList[paneIndexById.get(row.id)];
+      return { row, top: paneLabelTop(box.top, box.height) };
+    })
+    .filter(({ top }) => top != null);
   const paneLabelIds = new Set(paneLabelRows.map(({ row }) => row.id));
   const topLegendRows = displayLegendRows.filter((row) => !paneLabelIds.has(row.id));
   const topCustomRows = displayCustomRows.filter((row) => !paneLabelIds.has(row.id));
