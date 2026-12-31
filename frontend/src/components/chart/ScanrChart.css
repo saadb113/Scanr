@@ -1131,7 +1131,7 @@
 /* Legend hover actions (Altrady) + per-indicator settings dialog */
 .sc-legend-row { position: relative; }
 .sc-legend-actions { display: none; align-items: center; gap: 2px; margin-left: 8px; background: rgba(19,23,34,.92); border: 1px solid var(--sc-border); border-radius: 6px; padding: 1px 4px; }
-.sc-legend-row:hover .sc-legend-actions, .sc-legend-row:focus-within .sc-legend-actions { display: inline-flex; }
+.sc-legend-row:hover .sc-legend-actions, .sc-legend-row:focus-within .sc-legend-actions, .sc-legend-row.is-active .sc-legend-actions { display: inline-flex; }
 .sc-legend-actions button { background: none; border: 0; color: var(--sc-text2); cursor: pointer; font-size: 12px; padding: 2px 4px; border-radius: 4px; line-height: 1.4; }
 .sc-legend-actions button:hover { background: var(--sc-hover); color: var(--sc-text); }
 .sc-legend-more-wrap { position: relative; }
@@ -1145,7 +1145,13 @@
 .sc-legend-actions button { display: inline-grid; place-items: center; }
 .sc-ind-info { display: inline-grid; place-items: center; }
 @media (hover: none), (pointer: coarse) {
-  .sc-legend-actions { display: inline-flex; }
+  /* Touch: actions hidden by default (they permanently overlapped the
+     chart on mobile); tapping the legend row adds .is-active. Sticky
+     :hover after a tap must not keep them open once toggled off. */
+  .sc-legend-row .sc-legend-actions { display: none; }
+  .sc-legend-row.is-active .sc-legend-actions,
+  .sc-legend-row:focus-within .sc-legend-actions { display: inline-flex; }
+  .sc-legend-row:hover:not(.is-active):not(:focus-within) .sc-legend-actions { display: none; }
   .sc-legend-actions button { min-width: 36px; min-height: 36px; }
   .sc-ind-star, .sc-ind-add { opacity: 1; min-height: 40px; }
   .sc-ind-search { font-size: 16px; }
@@ -1185,11 +1191,13 @@
 .sc-legend-more button { white-space: nowrap; min-height: 34px; }
 /* Mobile/coarse: compact legend actions so rows don't cover the chart. */
 @media (hover: none), (pointer: coarse) {
-  .sc-legend-actions { margin-left: 4px; padding: 0 2px; gap: 0; }
+  .sc-legend-actions { margin-left: 4px; padding: 0 2px; gap: 0; flex: 0 0 auto; }
   .sc-legend-actions button { min-width: 32px; min-height: 32px; padding: 2px; }
-  .sc-legend-row { gap: 6px; max-width: 100%; }
-  .sc-legend-name { max-width: 34vw; }
-  .sc-legend-vals { gap: 6px; }
+  /* Row itself is the tap target; name/values shrink+ellipsis so the
+     revealed actions never overlap legend text or leave the chart. */
+  .sc-legend-row { gap: 6px; max-width: 100%; min-height: 32px; height: auto; }
+  .sc-legend-name { max-width: 34vw; flex: 0 1 auto; }
+  .sc-legend-vals { gap: 6px; flex: 0 1 auto; }
 }
 @media (max-width: 640px) {
   .sc-legend { max-width: calc(100% - 52px); }
@@ -1269,6 +1277,7 @@
   .sc-pane-label .sc-legend-actions { display: none; }
   .sc-pane-label.is-active .sc-legend-actions,
   .sc-pane-label:focus-within .sc-legend-actions { display: inline-flex; }
+  .sc-pane-label:hover:not(.is-active):not(:focus-within) .sc-legend-actions { display: none; }
   .sc-pane-label { min-height: 32px; max-width: calc(100% - 58px); }
 }
 

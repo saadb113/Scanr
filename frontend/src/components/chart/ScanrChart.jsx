@@ -498,7 +498,9 @@ export default function ScanrChart({
   // Pane boxes ({top, height} px, stage-relative) for in-pane labels,
   // read from the panes' own DOM elements after layout settles.
   const [paneBoxList, setPaneBoxList] = useState([]);
-  const [activePaneLabelId, setActivePaneLabelId] = useState(null);
+  // Touch: legend/pane-label actions hidden until the row is tapped
+  // (is-active); one open row at a time, outside tap clears it.
+  const [activeLegendRowId, setActiveLegendRowId] = useState(null);
   // Separator drag in progress: pane index being resized, or null. While
   // set, rebalancing must not touch stretch factors (that snapped the
   // drag back on every poll / resize tick).
@@ -1312,6 +1314,7 @@ export default function ScanrChart({
       if (sideRef.current && !sideRef.current.contains(t) && !(t && typeof t.closest === 'function' && t.closest('.sc-confirm'))) { setRailOpen(null); setConfirmDeleteAll(false); }
       if (gotoRef.current && !gotoRef.current.contains(t)) setGotoOpen(false);
       if (!(t && typeof t.closest === 'function' && t.closest('.sc-legend-more-wrap'))) setLegendMoreId(null);
+      if (!(t && typeof t.closest === 'function' && t.closest('.sc-legend-row'))) setActiveLegendRowId(null);
       if (scaleRef.current && !scaleRef.current.contains(t)) setScaleSettingsOpen(false);
       // Colour-picker popovers also live in dialogs; closing on mousedown
       // would unmount them before the swatch click fires.
@@ -1319,7 +1322,8 @@ export default function ScanrChart({
       if (t && typeof t.closest === 'function' && !t.closest('.sc-context-menu')) setContextMenu(null);
     };
     document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('pointerdown', onDown); };
   }, []);
 
   useEffect(() => {
@@ -1328,6 +1332,7 @@ export default function ScanrChart({
       if (indSettingsId) { setIndSettingsId(null); setIndSettingsDraft(null); return; }
       if (confirmDeleteAll) { setConfirmDeleteAll(false); setRailOpen(null); return; }
       if (legendMoreId) { setLegendMoreId(null); return; }
+      if (activeLegendRowId) { setActiveLegendRowId(null); return; }
       if (stylePop) { setStylePop(null); return; }
       if (indicatorsOpen) { setIndicatorsOpen(false); return; }
       if (tfMenuOpen) { setTfMenuOpen(false); return; }
@@ -1342,7 +1347,7 @@ export default function ScanrChart({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen, contextMenu, settingsId, chartSettingsOpen, objectTreeOpen, indSettingsId, confirmDeleteAll, legendMoreId, stylePop]); // cancelDrawingSettings via closure
+  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen, contextMenu, settingsId, chartSettingsOpen, objectTreeOpen, indSettingsId, confirmDeleteAll, legendMoreId, stylePop, activeLegendRowId]); // cancelDrawingSettings via closure
 
   // Price scale mode (A = auto fit, L = logarithmic).
   useEffect(() => {
@@ -2317,6 +2322,7 @@ export default function ScanrChart({
       const paneCount = activeIndicators.filter((x) => INDICATOR_DEFS[x]?.pane && x !== 'volume').length;
       if (isPane && paneCount >= 8) { showToast('Oscillator pane limit reached (8)'); return; }
     }
+    setActiveLegendRowId((v) => (v === id ? null : v));
     setActiveIndicators((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id].slice(0, 40)));
   }
   function openIndicatorSettings(id) {
@@ -2325,6 +2331,7 @@ export default function ScanrChart({
     setIndSettingsDraft(JSON.parse(JSON.stringify(indicatorSettingsFor(indicatorSettings, id))));
     setIndSettingsTab('inputs');
     setLegendMoreId(null);
+    setActiveLegendRowId(null);
   }
   function saveIndicatorSettings() {
     if (!indSettingsId || !indSettingsDraft) return;
@@ -2335,6 +2342,19 @@ export default function ScanrChart({
   function toggleHiddenIndicator(id) {
     setHiddenIndicators((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id]));
   }
+  // Tap toggles a legend/pane-label row's actions on touch (desktop
+  // hover is pure CSS and unaffected). Turning a row off also blurs any
+  // focused action button so :focus-within / sticky :hover can't keep
+  // the actions visible on mobile.
+  function toggleLegendRow(id, event) {
+    // Desktop keeps pure hover behaviour; tap-to-toggle is touch-only.
+    if (typeof window !== 'undefined' && window.matchMedia
+      && !window.matchMedia('(hover: none), (pointer: coarse)').matches) return;
+    const turningOff = activeLegendRowId === id;
+    if (turningOff && event?.currentTarget?.contains?.(document.activeElement)) document.activeElement.blur();
+    if (turningOff) setLegendMoreId((v) => (v === id ? null : v));
+    setActiveLegendRowId(turningOff ? null : id);
+  }
   // Legend hover actions: eye / code-info / settings / trash / more (real SVG icons, no alert button).
   function legendActions(row) {
     const id = row.id;
@@ -2342,7 +2362,7 @@ export default function ScanrChart({
     const hidden = hiddenIndicators.includes(id);
     const def = INDICATOR_DEFS[id];
     return (
-      <span className="sc-legend-actions" onPointerDown={(e) => e.stopPropagation()}>
+      <span className="sc-legend-actions" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
         <button type="button" title={hidden ? 'Show' : 'Hide'} aria-label={`${hidden ? 'Show' : 'Hide'} ${row.name}`}
           onClick={() => toggleHiddenIndicator(id)}><ChartIcon name={hidden ? 'eyeOff' : 'eye'} size={15} /></button>
         <button type="button" title={isCustom ? 'Open in Script editor' : 'About'} aria-label={`About ${row.name}`}
@@ -3413,7 +3433,8 @@ export default function ScanrChart({
                 {chartSettings.statusIndicators && !legendCollapsed && (topLegendRows.length > 0 || topCustomRows.length > 0) && (
                   <div className="sc-legend-rows">
                     {topLegendRows.map((row) => (
-                      <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
+                      <div key={row.id} className={`sc-legend-row${activeLegendRowId === row.id ? ' is-active' : ''}`} title={row.title || row.name}
+                        onClick={(e) => toggleLegendRow(row.id, e)}>
                         {chartSettings.statusIndicatorTitles && (
                           <span className="sc-legend-name">
                             {row.name}
@@ -3430,7 +3451,8 @@ export default function ScanrChart({
                       </div>
                     ))}
                     {topCustomRows.map((row) => (
-                      <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
+                      <div key={row.id} className={`sc-legend-row${activeLegendRowId === row.id ? ' is-active' : ''}`} title={row.title || row.name}
+                        onClick={(e) => toggleLegendRow(row.id, e)}>
                         {chartSettings.statusIndicatorTitles && <span className="sc-legend-name">{row.name}</span>}
                         <span className="sc-legend-vals">
                           {row.values.map((v, i) => <span key={i} style={{ color: v.color }}>{v.text}</span>)}
@@ -3460,10 +3482,10 @@ export default function ScanrChart({
             {chartSettings.statusIndicators && paneLabelRows.map(({ row, top }) => (
               <div
                 key={row.id}
-                className={`sc-pane-label sc-legend-row${activePaneLabelId === row.id ? ' is-active' : ''}${legendMoreId === row.id ? ' is-menu-open' : ''}`}
+                className={`sc-pane-label sc-legend-row${activeLegendRowId === row.id ? ' is-active' : ''}${legendMoreId === row.id ? ' is-menu-open' : ''}`}
                 style={{ top, fontSize: chartSettings.statusFontSize, color: chartSettings.statusTextColor }}
                 title={row.title || row.name}
-                onClick={() => setActivePaneLabelId((v) => (v === row.id ? null : row.id))}
+                onClick={(e) => toggleLegendRow(row.id, e)}
               >
                 {chartSettings.statusIndicatorTitles && (
                   <span className="sc-legend-name">

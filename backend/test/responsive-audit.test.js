@@ -55,9 +55,12 @@ test('CoinDetail header wraps; auth form usable + 16px touch inputs', () => {
   assert.match(shared, /\.modal \{[^}]*max-height: calc\(100dvh - 24px\)/);
 });
 
-test('chart touch: legend actions visible, indicator nav becomes top strip', () => {
+test('chart touch: legend actions hidden until row tapped, indicator nav becomes top strip', () => {
   const css = read('frontend/src/components/chart/ScanrChart.css');
-  assert.match(css, /@media \(hover: none\), \(pointer: coarse\)[\s\S]*\.sc-legend-actions \{ display: inline-flex/);
+  // Owner screenshot: always-visible actions overlapped the chart on
+  // mobile. Hidden by default on touch; .is-active (tap) reveals.
+  assert.match(css, /@media \(hover: none\), \(pointer: coarse\)[\s\S]*\.sc-legend-row \.sc-legend-actions \{ display: none; \}/);
+  assert.match(css, /\.sc-legend-row\.is-active \.sc-legend-actions/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.sc-ind-modal-body \{ flex-direction: column/);
 });
 
