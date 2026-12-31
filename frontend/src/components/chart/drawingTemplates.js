@@ -6,9 +6,24 @@
 // (pts), whether it is freehand / editable text, and a renderer used by
 // useDrawingLayer.js to paint + hit-test the drawing on the chart overlay.
 
+import {
+  TV_BLUE, TV_UP, TV_DOWN,
+  FIB_RETRACE, FIB_EXTENSION, FIB_CHANNEL, FIB_TIME_COEFFS, FIB_TIME_TREND_COEFFS,
+  SPEED_FAN_LEVELS, ARC_LEVELS, GANN_BOX_LEVELS, GANN_SQUARE_LEVELS,
+  mid, dist, fibPriceLevels, parallelChannelCorners, pitchforkConstruction,
+  regressionChannel, gannFanRays, patternRatios, threeDrivesRatios,
+  ELLIOTT_LABELS, labelAbove, positionMaths, rangeMaths, durationText,
+  forecastOutcome, anchoredVwapSeries, volumeProfile, rotatedRectCorners,
+  spiralPoints, semicirclePoints, sectorSweep, arcPoints, barsPatternCopy,
+  ghostSeed, seededRandom, DRAWING_DEFAULT_COLOR, TEXT_DEFAULT_COLOR,
+  TEXT_DEFAULT_SIZE, RECT_DEFAULT_COLOR, fibLevelColor, defaultFibLevels,
+  normalizeFibLevels, normalizeAnchors, wrapTextLines, positionSizing,
+} from './drawingGeometry.js';
+export { DRAWING_DEFAULT_COLOR, TEXT_DEFAULT_COLOR, RECT_DEFAULT_COLOR };
+
+export { TV_BLUE };
+
 const FIB = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
-const FIB_EXT = [0, 0.618, 1, 1.272, 1.618, 2, 2.618];
-const FIB_SEQ = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
 
 const t = (id, label, pts, group, section, extra = {}) => ({ id, label, pts, group, section, ...extra });
 const T = (arr) => arr.map((x) => ({ id: x[0], label: x[1] }));
@@ -18,16 +33,28 @@ const EMOJI_TOOLS = [
   ['emojiIdea', 'Idea', '💡'], ['emojiWarning', 'Warning', '⚠️'], ['emojiRocket', 'Rocket', '🚀'], ['emojiFire', 'Fire', '🔥'],
 ];
 
+// Full emoji picker catalogue (Altrady/TradingView tabbed picker): categories
+// of glyphs; the chosen glyph is stored as the drawing's text.
+export const EMOJI_CATEGORIES = [
+  { id: 'smileys', label: 'Smileys & People', glyphs: ['😀','😁','😂','🤣','😊','😍','😎','🤔','😴','😱','🥳','😡','👍','👎','👏','🙏','💪','👀','🧠','🤝'] },
+  { id: 'symbols', label: 'Symbols', glyphs: ['❤️','⭐','🔥','💡','⚠️','✅','❌','⬆️','⬇️','➡️','⬅️','🔴','🟢','🟡','🔵','💎','🎯','📌','🔔','💰'] },
+  { id: 'objects', label: 'Objects', glyphs: ['🚀','📈','📉','💹','🏦','⚖️','🔍','🗓️','⏰','🧲','🛡️','⚔️','🏆','🎲','🔑','💣','🧨','📊','🪙','💵'] },
+  { id: 'nature', label: 'Animals & Nature', glyphs: ['🐂','🐻','🦅','🦈','🐋','🦁','🐺','🌙','☀️','⚡','🌊','🍀','🌋','❄️','🌈','🦄','🐢','🦉','🌵','🍋'] },
+  { id: 'flags', label: 'Flags', glyphs: ['🏁','🚩','🏳️','🏴','🇺🇸','🇬🇧','🇪🇺','🇯🇵','🇨🇳','🇮🇳','🇵🇰','🇦🇪','🇸🇦','🇧🇷','🇰🇷','🇦🇺','🇨🇦','🇨🇭','🇸🇬','🇹🇷'] },
+];
+
 export const ALT_DRAW_GROUPS = [
   {
     id: 'cursor', face: 'cursor', label: 'Cursor', defaultTool: 'cursor',
-    sections: [{ title: '', tools: T([['cursor', 'Crosshair'], ['dot', 'Dot'], ['cursorArrow', 'Arrow'], ['eraser', 'Eraser']]) }],
+    sections: [{ title: '', tools: T([['cursor', 'Cross'], ['dot', 'Dot'], ['cursorArrow', 'Arrow'], ['eraser', 'Eraser']]) }],
   },
   {
     id: 'trendline', face: 'trendline', label: 'Trend line tools', defaultTool: 'trend',
     sections: [
       { title: 'Lines', tools: T([
         ['trend', 'Trend Line'], ['ray', 'Ray'], ['infoLine', 'Info Line'], ['extendedLine', 'Extended Line'], ['trendAngle', 'Trend Angle'],
+      ]) },
+      { title: 'Horizontal and Vertical Lines', tools: T([
         ['hline', 'Horizontal Line'], ['horizontalRayLine', 'Horizontal Ray'], ['vline', 'Vertical Line'], ['crossLine', 'Cross Line'],
         ['horizontalSegment', 'Horizontal Segment'], ['verticalRayLine', 'Vertical Ray'], ['verticalSegment', 'Vertical Segment'], ['priceLine', 'Price Line'],
       ]) },
@@ -57,7 +84,7 @@ export const ALT_DRAW_GROUPS = [
     id: 'patterns', face: 'patterns', label: 'Patterns', defaultTool: 'xabcd',
     sections: [
       { title: 'Patterns', tools: T([
-        ['xabcd', 'XABCD Pattern'], ['cypherPattern', 'Cypher Pattern'], ['headAndShoulders', 'Head and Shoulders'], ['abcd', 'ABCD Pattern'], ['trianglePattern', 'Triangle Pattern'], ['threeDrives', 'Three Drives Pattern'],
+        ['xabcd', 'XABCD Pattern'], ['cypherPattern', 'Cypher Pattern'], ['headAndShoulders', 'Head and Shoulders'], ['trianglePattern', 'Triangle Pattern'], ['threeDrives', 'Three Drives Pattern'], ['abcd', 'ABCD Pattern'],
       ]) },
       { title: 'Elliott waves', tools: T([
         ['fiveWaves', 'Elliott Impulse Wave (12345)'], ['threeWaves', 'Elliott Correction Wave (ABC)'], ['elliottTriangleWave', 'Elliott Triangle Wave (ABCDE)'], ['elliottDoubleCombo', 'Elliott Double Combo Wave (WXY)'], ['elliottTripleCombo', 'Elliott Triple Combo Wave (WXYXZ)'], ['eightWaves', 'Eight Waves'], ['anyWaves', 'Any Waves'],
@@ -93,14 +120,16 @@ export const ALT_DRAW_GROUPS = [
     id: 'annotations', face: 'annotations', label: 'Annotations', defaultTool: 'text',
     sections: [
       { title: 'Text & Notes', tools: T([
-        ['text', 'Text'], ['anchoredText', 'Anchored Text'], ['note', 'Note'], ['anchoredNote', 'Anchored Note'], ['callout', 'Callout'], ['comment', 'Comment'], ['priceLabel', 'Price Label'], ['priceNote', 'Price Note'], ['signpost', 'Signpost'], ['flagMark', 'Flag Mark'], ['balloon', 'Balloon'], ['pin', 'Pin'], ['table', 'Table'],
+        ['text', 'Text'], ['anchoredText', 'Anchored Text'], ['note', 'Note'], ['anchoredNote', 'Anchored Note'], ['priceNote', 'Price Note'],
+        ['pin', 'Pin'], ['table', 'Table'], ['callout', 'Callout'], ['balloon', 'Balloon'], ['priceLabel', 'Price Label'], ['signpost', 'Signpost'],
+        ['flagMark', 'Flag Mark'], ['comment', 'Comment'],
       ]) },
       { title: 'Content', tools: T([['image', 'Image']]) },
     ],
   },
   {
-    id: 'emoji', face: 'emoji', label: 'Emoji and icons', defaultTool: 'emojiThumbUp',
-    sections: [{ title: '', tools: EMOJI_TOOLS.map(([id, label]) => ({ id, label })) }],
+    id: 'emoji', face: 'emoji', label: 'Emoji and icons', defaultTool: 'emoji',
+    sections: [{ title: '', tools: [{ id: 'emoji', label: 'Emoji' }] }],
   },
 ];
 
@@ -115,31 +144,32 @@ for (const g of ALT_DRAW_GROUPS) {
 const CUR = new Set(['cursor', 'dot', 'cursorArrow', 'eraser']);
 const DEFS = [
   // Lines
-  t('trend', 'Trend Line', 2, 'trendline', 'Lines', { hint: 'Trend Line · click two points or drag' }),
-  t('ray', 'Ray', 2, 'trendline', 'Lines'),
+  t('trend', 'Trend Line', 2, 'trendline', 'Lines', { hint: 'Trend Line · click two points or drag', shortcut: 'Alt+T' }),
+  t('ray', 'Ray', 2, 'trendline', 'Lines', { shortcut: 'Alt+W' }),
   t('infoLine', 'Info Line', 2, 'trendline', 'Lines'),
   t('extendedLine', 'Extended Line', 2, 'trendline', 'Lines'),
   t('trendAngle', 'Trend Angle', 2, 'trendline', 'Lines'),
-  t('hline', 'Horizontal Line', 1, 'trendline', 'Lines'),
-  t('horizontalRayLine', 'Horizontal Ray', 1, 'trendline', 'Lines'),
-  t('vline', 'Vertical Line', 1, 'trendline', 'Lines'),
-  t('crossLine', 'Cross Line', 1, 'trendline', 'Lines'),
-  t('horizontalSegment', 'Horizontal Segment', 2, 'trendline', 'Lines', { editable: true, defaultText: '+ Add text' }),
+  t('hline', 'Horizontal Line', 1, 'trendline', 'Lines', { shortcut: 'Alt+H' }),
+  t('horizontalRayLine', 'Horizontal Ray', 1, 'trendline', 'Lines', { shortcut: 'Alt+J' }),
+  t('vline', 'Vertical Line', 1, 'trendline', 'Lines', { shortcut: 'Alt+V' }),
+  t('crossLine', 'Cross Line', 1, 'trendline', 'Lines', { shortcut: 'Alt+C' }),
+  t('horizontalSegment', 'Horizontal Segment', 2, 'trendline', 'Lines', { editable: true, noAutoEdit: true, defaultText: '' }),
   t('verticalRayLine', 'Vertical Ray', 2, 'trendline', 'Lines'),
   t('verticalSegment', 'Vertical Segment', 2, 'trendline', 'Lines'),
   t('priceLine', 'Price Line', 1, 'trendline', 'Lines'),
-  t('parallelChannel', 'Parallel Channel', 3, 'trendline', 'Channels'),
+  t('parallelChannel', 'Parallel Channel', 3, 'trendline', 'Channels', { editable: true, noAutoEdit: true, defaultText: '' }),
   t('regressionTrend', 'Regression Trend', 2, 'trendline', 'Channels'),
-  t('flatBottom', 'Flat Top/Bottom', 3, 'trendline', 'Channels'),
-  t('disjointAngle', 'Disjoint Channel', 3, 'trendline', 'Channels'),
-  t('priceChannelLine', 'Price Channel Line', 3, 'trendline', 'Channels'),
-  t('parallelStraightLine', 'Parallel Line', 3, 'trendline', 'Channels'),
+  t('flatBottom', 'Flat Top/Bottom', 3, 'trendline', 'Channels', { editable: true, noAutoEdit: true, defaultText: '' }),
+  // 3 clicks place it (line + offset point); stored as 4 anchors so each line edits independently.
+  t('disjointAngle', 'Disjoint Channel', 4, 'trendline', 'Channels', { placementPts: 3, editable: true, noAutoEdit: true, defaultText: '' }),
+  t('priceChannelLine', 'Price Channel Line', 3, 'trendline', 'Channels', { editable: true, noAutoEdit: true, defaultText: '' }),
+  t('parallelStraightLine', 'Parallel Line', 3, 'trendline', 'Channels', { editable: true, noAutoEdit: true, defaultText: '' }),
   t('pitchfork', 'Pitchfork', 3, 'trendline', 'Pitchforks'),
   t('schiffPitchfork', 'Schiff Pitchfork', 3, 'trendline', 'Pitchforks'),
   t('modifiedSchiffPitchfork', 'Modified Schiff Pitchfork', 3, 'trendline', 'Pitchforks'),
   t('insidePitchfork', 'Inside Pitchfork', 3, 'trendline', 'Pitchforks'),
   // Fibonacci / Gann
-  t('fib', 'Fib Retracement', 2, 'gannFib', 'Fibonacci'),
+  t('fib', 'Fib Retracement', 2, 'gannFib', 'Fibonacci', { shortcut: 'Alt+F' }),
   t('fibonacciExtension', 'Trend-Based Fib Extension', 3, 'gannFib', 'Fibonacci'),
   t('fibonacciLine', 'Fib Channel', 3, 'gannFib', 'Fibonacci'),
   t('fibTimeZone', 'Fib Time Zone', 2, 'gannFib', 'Fibonacci'),
@@ -165,15 +195,16 @@ const DEFS = [
   t('threeWaves', 'Elliott Correction Wave (ABC)', 4, 'patterns', 'Elliott waves'),
   t('elliottTriangleWave', 'Elliott Triangle Wave (ABCDE)', 6, 'patterns', 'Elliott waves'),
   t('elliottDoubleCombo', 'Elliott Double Combo (WXY)', 4, 'patterns', 'Elliott waves'),
-  t('elliottTripleCombo', 'Elliott Triple Combo', 6, 'patterns', 'Elliott waves'),
+  t('elliottTripleCombo', 'Elliott Triple Combo (WXYZ)', 5, 'patterns', 'Elliott waves'),
   t('eightWaves', 'Eight Waves', 9, 'patterns', 'Elliott waves'),
   t('anyWaves', 'Any Waves', 'multi', 'patterns', 'Elliott waves', { hint: 'Any Waves · click points, double-click or Enter to finish' }),
   t('cyclicLines', 'Cyclic Lines', 2, 'patterns', 'Cycles'),
   t('timeCycles', 'Time Cycles', 2, 'patterns', 'Cycles'),
   t('sineLine', 'Sine Line', 2, 'patterns', 'Cycles'),
   // Forecast / measurement
-  t('longPosition', 'Long Position', 3, 'forecast', 'Projection'),
-  t('shortPosition', 'Short Position', 3, 'forecast', 'Projection'),
+  // 1 click places entry with default target/stop; stored as 3 anchors (entry, target, stop).
+  t('longPosition', 'Long Position', 3, 'forecast', 'Projection', { placementPts: 1 }),
+  t('shortPosition', 'Short Position', 3, 'forecast', 'Projection', { placementPts: 1 }),
   t('forecast', 'Forecast', 2, 'forecast', 'Projection'),
   t('barsPattern', 'Bars Pattern', 2, 'forecast', 'Projection'),
   t('ghostFeed', 'Ghost Feed', 'multi', 'forecast', 'Projection'),
@@ -221,7 +252,7 @@ const DEFS = [
 ];
 
 export const TOOL_SPECS = {
-  cursor: { id: 'cursor', label: 'Crosshair', pts: 0, cursor: 'cross', group: 'cursor' },
+  cursor: { id: 'cursor', label: 'Cross', pts: 0, cursor: 'cross', group: 'cursor' },
   dot: { id: 'dot', label: 'Dot', pts: 0, cursor: 'dot', group: 'cursor' },
   cursorArrow: { id: 'cursorArrow', label: 'Arrow', pts: 0, cursor: 'arrow', group: 'cursor' },
   eraser: { id: 'eraser', label: 'Eraser', pts: 0, cursor: 'eraser', group: 'cursor' },
@@ -232,16 +263,14 @@ export const TOOL_SPECS = {
 for (const [id, label, glyph] of EMOJI_TOOLS) {
   TOOL_SPECS[id] = { id, label, pts: 1, group: 'emoji', glyph, defaultText: glyph };
 }
+// Generic emoji tool: glyph chosen in the picker, stored as drawing text.
+TOOL_SPECS.emoji = { id: 'emoji', label: 'Emoji', pts: 1, group: 'emoji', glyph: '😀', defaultText: '😀' };
 
 export const DRAW_TOOL_IDS = Object.keys(TOOL_SPECS);
 export const isCursorTool = (id) => CUR.has(id);
 export const isFreehand = (id) => TOOL_SPECS[id]?.pts === 'free';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-const clamp01 = (v) => Math.max(0, Math.min(1, v));
-const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
-const dist = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
-
 function rayEnd(a, b, pw, ph, both = false) {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
@@ -260,24 +289,19 @@ function rayEnd(a, b, pw, ph, both = false) {
   return { sx: a.x + dx * kMin, sy: a.y + dy * kMin, ex: a.x + dx * kMax, ey: a.y + dy * kMax };
 }
 
-function fibLevels(p1, p2, ratios = FIB) {
-  return ratios.map((r) => ({ r, price: p1.price + (p2.price - p1.price) * r, y: p1.y + (p2.y - p1.y) * r }));
-}
-
 function touchRec(rec, key, val) { rec[key].push(val); }
 
 function renderOne(g, d, ctx) {
   const { mk, line, addLabel, px, hexToRgba, pw, ph, fmt, fmtTime, intraday, preview, rec, series } = ctx;
-  const color = d.color || '#155dfc';
+  const color = d.color || TV_BLUE;
   const sw = Math.max(1, Math.min(6, Number(d.width) || 1.5));
   const dashRaw = d.lineStyle === 'dashed' ? '7 5' : d.lineStyle === 'dotted' ? '2 4' : '';
   const dash = preview ? '5 4' : dashRaw;
   const op = preview ? 0.85 : 1;
   const type = d.type;
   const A = (d.points || []).map(px);
-  const PAL = ['#ff637e', '#ff8904', '#fdc700', '#9ae600', '#05df72', '#00d3f3', '#155dfc', '#9810fa', '#fb64b6', '#00d5be'];
-  const FIBCOL = { 0: '#7a7a85', 0.236: '#ff637e', 0.382: '#ff8904', 0.5: '#fdc700', 0.618: '#05df72', 0.786: '#00d3f3', 1: '#155dfc' };
-  const fibCol = (r) => FIBCOL[r] || PAL[Math.abs(Math.round(r * 10)) % PAL.length];
+  const PAL = ['#F23645', '#ff9800', '#fdc700', '#9ae600', '#089981', '#00bcd4', DRAWING_DEFAULT_COLOR, '#9c27b0', '#e91e63', '#00d5be'];
+  const fibCol = (r) => fibLevelColor(r);
   const ratioTxt = (r) => (r === 0 ? '0' : r === 1 ? '1' : String(Number(r.toFixed(3))));
   const ok = (p) => p && p.x != null && p.y != null && Number.isFinite(p.x) && Number.isFinite(p.y);
 
@@ -311,8 +335,7 @@ function renderOne(g, d, ctx) {
     }
     const el = mk('path', {
       d: dAttr, fill: fill || 'none', stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', opacity: opa,
-      ...(dashArr ? { 'stroke-dasharray': dashArr } : (dash && !preview ? {} : {})),
-      ...(preview ? { 'stroke-dasharray': '5 4' } : {}),
+      ...((dashArr ?? dash) ? { 'stroke-dasharray': dashArr ?? dash } : {}),
     });
     g.appendChild(el);
     const loop = close ? usable.concat([usable[0]]) : usable;
@@ -320,12 +343,12 @@ function renderOne(g, d, ctx) {
   };
   const rect = (x, y, w, h, { fill = null, stroke = color, sw: lw = sw, rx = 0, dashArr = null, opa = op } = {}) => {
     if (![x, y, w, h].every(Number.isFinite)) return;
-    g.appendChild(mk('rect', { x, y, width: Math.max(0, w), height: Math.max(0, h), rx, fill: fill || 'none', stroke: stroke || 'none', 'stroke-width': lw, opacity: opa, ...(dashArr ? { 'stroke-dasharray': dashArr } : {}), ...(preview ? { 'stroke-dasharray': '5 4' } : {}) }));
+    g.appendChild(mk('rect', { x, y, width: Math.max(0, w), height: Math.max(0, h), rx, fill: fill || 'none', stroke: stroke || 'none', 'stroke-width': lw, opacity: opa, ...((dashArr ?? dash) ? { 'stroke-dasharray': dashArr ?? dash } : {}) }));
     touchRec(rec, 'boxes', [x, y, w, h]);
   };
   const ellipse = (cx, cy, rx, ry, { fill = null, stroke = color, sw: lw = sw, opa = op, dashArr = null } = {}) => {
     if (![cx, cy, rx, ry].every(Number.isFinite) || rx <= 0 || ry <= 0) return;
-    g.appendChild(mk('ellipse', { cx, cy, rx, ry, fill: fill || 'none', stroke: stroke || 'none', 'stroke-width': lw, opacity: opa, ...(dashArr ? { 'stroke-dasharray': dashArr } : {}), ...(preview ? { 'stroke-dasharray': '5 4' } : {}) }));
+    g.appendChild(mk('ellipse', { cx, cy, rx, ry, fill: fill || 'none', stroke: stroke || 'none', 'stroke-width': lw, opacity: opa, ...((dashArr ?? dash) ? { 'stroke-dasharray': dashArr ?? dash } : {}) }));
     touchRec(rec, 'boxes', [cx - rx, cy - ry, rx * 2, ry * 2]);
   };
   const arrowHead = (x1, y1, x2, y2, size = 9, col = color) => {
@@ -345,6 +368,27 @@ function renderOne(g, d, ctx) {
     if (!s) return;
     addLabel(g, x, y, String(s), { color: textCol || col, bg, align, size });
   };
+  // Plain coloured text at the geometry (TradingView labels are not boxed).
+  const fillRgba = (alpha) => hexToRgba(d.fillColor || color, alpha * (d.fillOpacity ?? 1));
+  const plain = (x, y, s, { col = color, align = 'left', size = 11, weight = 600 } = {}) => {
+    if (preview || d.showLabels === false || s == null || s === '') return;
+    const tx = mk('text', {
+      x, y, fill: col, 'font-size': size, 'font-family': ctx.font, 'font-weight': weight,
+      'text-anchor': align === 'right' ? 'end' : align === 'center' ? 'middle' : 'start',
+      'paint-order': 'stroke', stroke: 'rgba(19,23,34,0.85)', 'stroke-width': 3, 'stroke-linejoin': 'round',
+    });
+    tx.textContent = String(s); g.appendChild(tx);
+  };
+  // "+ Add text" affordance / user text for channels and segments. The
+  // affordance only shows while the drawing is selected (ctx.selected).
+  const addTextAt = (x, y) => {
+    if (preview) return;
+    if (d.text && d.text.trim()) {
+      pill(x, y, [d.text.trim()], { bg: 'rgba(19,23,34,0.85)', col: d.textColor || '#d1d4dc', align: 'center', size: 11, padX: 7, padY: 2, valign: 'bottom' });
+    } else if (ctx.selected) {
+      pill(x, y, ['+ Add text'], { bg: 'rgba(19,23,34,0.85)', col: '#d1d4dc', align: 'center', size: 11, padX: 7, padY: 2, valign: 'bottom' });
+    }
+  };
   const stats = (a, b) => {
     const diff = b.price - a.price;
     const pct = a.price ? (diff / a.price) * 100 : 0;
@@ -354,13 +398,13 @@ function renderOne(g, d, ctx) {
   };
   const badge = (cx, cy, label, { col = color, bg = col, textCol = '#fff', size = 10, minW = 0 } = {}) => {
     const w = Math.max(minW, String(label).length * (size * 0.62) + 12); const h = size + 8;
-    const x = cx - w / 2; const y = cy - h / 2;
+    const x = Math.max(2, Math.min(cx - w / 2, pw - w - 2)); const y = cy - h / 2;
     rect(x, y, w, h, { fill: bg, stroke: col, sw: 1, rx: 2, opa: 1 });
-    const tx = mk('text', { x: cx, y: cy + size * 0.36, fill: textCol, 'font-size': size, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' });
+    const tx = mk('text', { x: x + w / 2, y: cy + size * 0.36, fill: textCol, 'font-size': size, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' });
     tx.textContent = String(label); g.appendChild(tx);
     return { x, y, w, h };
   };
-  const pill = (x, y, lines, { bg = '#2962ff', col = '#ffffff', align = 'center', size = 11.5, padX = 6, padY = 3, valign = 'middle', weight = 500, border = null, lh = 1.35 } = {}) => {
+  const pill = (x, y, lines, { bg = DRAWING_DEFAULT_COLOR, col = '#ffffff', align = 'center', size = 11.5, padX = 6, padY = 3, valign = 'middle', weight = 500, border = null, lh = 1.35 } = {}) => {
     const arr = (Array.isArray(lines) ? lines : [lines]).map(String).filter((s) => s !== '');
     const tw = Math.max(10, ...arr.map((l) => l.length)) * size * 0.585;
     const w = tw + padX * 2; const h = arr.length * size * lh + padY * 2;
@@ -375,19 +419,6 @@ function renderOne(g, d, ctx) {
     }
     touchRec(rec, 'boxes', [bx, by, w, h]);
     return { bx, by, w, h };
-  };
-  const smoothThrough = (P, col, w) => {
-    // Catmull-Rom spline converted to cubic Béziers: passes through every anchor (Altrady Path style).
-    if (P.length < 2) return;
-    let dAttr = 'M' + P[0].x.toFixed(1) + ' ' + P[0].y.toFixed(1);
-    for (let i = 0; i < P.length - 1; i += 1) {
-      const p0 = P[i - 1] || P[i]; const p1 = P[i]; const p2 = P[i + 1]; const p3 = P[i + 2] || P[i + 1];
-      const c1x = p1.x + (p2.x - p0.x) / 6; const c1y = p1.y + (p2.y - p0.y) / 6;
-      const c2x = p2.x - (p3.x - p1.x) / 6; const c2y = p2.y - (p3.y - p1.y) / 6;
-      dAttr += ' C' + c1x.toFixed(1) + ' ' + c1y.toFixed(1) + ' ' + c2x.toFixed(1) + ' ' + c2y.toFixed(1) + ' ' + p2.x.toFixed(1) + ' ' + p2.y.toFixed(1);
-    }
-    g.appendChild(mk('path', { d: dAttr, fill: 'none', stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', opacity: op, ...(preview ? { 'stroke-dasharray': '5 4' } : {}) }));
-    for (let i = 0; i < P.length - 1; i += 1) touchRec(rec, 'segments', [P[i].x, P[i].y, P[i + 1].x, P[i + 1].y]);
   };
   const noteBox = (x, y, text, { col = color, bg = hexToRgba(color, 0.18), align = 'left', size = 11.5, maxW = 190, fixedW = null, fixedH = null, fold = true } = {}) => {
     const lines = String(text || '').split('\n').slice(0, 8);
@@ -406,13 +437,50 @@ function renderOne(g, d, ctx) {
     return { x: bx, y: by, w, h };
   };
 
+  // Text / anchored text block: light-gray 14px default, multi-line with
+  // optional word wrap, background, border and alignment (settings Text tab).
+  const drawTextBlock = (x, y, rawText) => {
+    const fs = Math.max(8, Math.min(48, Number(d.fontSize) || TEXT_DEFAULT_SIZE));
+    const lines = wrapTextLines(String(rawText || ''), { wrap: !!d.wordWrap, maxChars: 28 });
+    const lh = fs * 1.3;
+    const tw = Math.max(10, ...lines.map((l) => l.length)) * fs * 0.58;
+    const align = d.textAlign || 'left';
+    const bx = align === 'center' ? x - tw / 2 : align === 'right' ? x - tw : x;
+    const by = y - fs;
+    const pad = (d.showTextBg || d.showTextBorder) ? 6 : 0;
+    if (d.showTextBg || d.showTextBorder) {
+      g.appendChild(mk('rect', {
+        x: bx - pad, y: by - pad, width: tw + pad * 2, height: lines.length * lh + pad * 2, rx: 4,
+        fill: d.showTextBg ? hexToRgba(d.textBgColor || '#1e222d', 0.92) : 'none',
+        stroke: d.showTextBorder ? (d.textBorderColor || TEXT_DEFAULT_COLOR) : 'none',
+        'stroke-width': d.showTextBorder ? 1 : 0, opacity: op,
+      }));
+    }
+    lines.forEach((ln, i) => {
+      const tx = mk('text', {
+        x: align === 'center' ? x : align === 'right' ? x : bx, y: by + fs + i * lh,
+        fill: d.textColor || TEXT_DEFAULT_COLOR, 'font-size': fs,
+        'font-weight': d.bold ? 700 : 500, 'font-style': d.italic ? 'italic' : 'normal',
+        'font-family': ctx.font, 'text-anchor': align === 'center' ? 'middle' : align === 'right' ? 'end' : 'start',
+        'paint-order': 'stroke', stroke: 'rgba(19,23,34,0.85)', 'stroke-width': 3, 'stroke-linejoin': 'round',
+        opacity: op * (d.textOpacity ?? 1),
+      });
+      tx.textContent = ln; g.appendChild(tx);
+    });
+    touchRec(rec, 'boxes', [bx - pad, by - pad, tw + pad * 2, lines.length * lh + pad * 2]);
+  };
+
   // Single-anchor line tools ───────────────────────────────────────────────────
   if (type === 'hline' || type === 'priceLine') {
     const p = A[0]; if (!ok(p)) return;
-    g.appendChild(line(0, p.y, pw, p.y, color, sw, type === 'priceLine' ? '4 4' : dash));
+    g.appendChild(line(0, p.y, pw, p.y, color, sw, type === 'priceLine' && !d.lineStyle && !preview ? '4 4' : dash));
     touchRec(rec, 'segments', [0, p.y, pw, p.y]);
-    if (!preview) badge(pw - 1, p.y, fmt(d.points[0].price), { col: type === 'priceLine' ? color : '#303036', bg: type === 'priceLine' ? color : '#303036', textCol: '#0c0c0d', minW: 56 });
-    // keep the badge inside the pane (right aligned near price scale)
+    // Axis label sits fully inside the pane: Price Line gets the blue label
+    // with white text, Horizontal Line the grey TV label with white text.
+    if (!preview) {
+      const bg = type === 'priceLine' ? color : '#2a2e39';
+      badge(pw - 30, p.y, fmt(d.points[0].price), { col: bg, bg, textCol: '#ffffff', minW: 56 });
+    }
   } else if (type === 'horizontalRayLine') {
     const p = A[0]; if (!ok(p)) return;
     seg(p.x, p.y, pw, p.y);
@@ -423,10 +491,10 @@ function renderOne(g, d, ctx) {
   } else if (type === 'crossLine') {
     const p = A[0]; if (!ok(p)) return;
     seg(0, p.y, pw, p.y); seg(p.x, 0, p.x, ph);
-    if (!preview) tag(pw - 6, p.y - 9, fmt(d.points[0].price), { align: 'right' });
+    if (!preview) badge(pw - 30, p.y, fmt(d.points[0].price), { col: '#2a2e39', bg: '#2a2e39', textCol: '#ffffff', minW: 56 });
   } else if (type === 'arrowMarkUp' || type === 'arrowMarkDown' || type === 'arrowMarkLeft' || type === 'arrowMarkRight') {
     const p = A[0]; if (!ok(p)) return;
-    const L = 26;
+    const L = 22 + sw * 4;
     const dir = type === 'arrowMarkUp' ? [0, -L] : type === 'arrowMarkDown' ? [0, L] : type === 'arrowMarkLeft' ? [-L, 0] : [L, 0];
     arrowLine({ x: p.x - dir[0] / 2, y: p.y - dir[1] / 2 }, { x: p.x + dir[0] / 2, y: p.y + dir[1] / 2 }, color, Math.max(2, sw), 11);
     touchRec(rec, 'points', [p.x, p.y]);
@@ -434,37 +502,40 @@ function renderOne(g, d, ctx) {
     const p = A[0]; if (!ok(p)) return;
     seg(p.x, p.y, p.x, p.y - 26, color, Math.max(1.5, sw));
     const w = Math.max(34, Math.min(110, String(d.text || 'Flag').length * 6.4 + 12));
-    g.appendChild(mk('path', { d: `M${p.x} ${p.y - 26} L${p.x + w} ${p.y - 19} L${p.x} ${p.y - 11} Z`, fill: hexToRgba(color, 0.9), stroke: color, 'stroke-width': 1 }));
+    g.appendChild(mk('path', { d: `M${p.x} ${p.y - 26} L${p.x + w} ${p.y - 19} L${p.x} ${p.y - 11} Z`, fill: fillRgba( 0.9), stroke: color, 'stroke-width': 1 }));
     touchRec(rec, 'boxes', [p.x, p.y - 27, w, 16]);
-    if (d.text) { const tx = mk('text', { x: p.x + 5, y: p.y - 16, fill: '#0c0c0d', 'font-size': 9.5, 'font-family': ctx.font, 'font-weight': 700 }); tx.textContent = d.text; g.appendChild(tx); }
+    if (d.text) { const tx = mk('text', { x: p.x + 5, y: p.y - 16, fill: d.textColor || '#ffffff', 'font-size': Math.max(9, Math.min(16, Number(d.fontSize) || 10)), 'font-family': ctx.font, 'font-weight': 700 }); tx.textContent = d.text; g.appendChild(tx); }
   } else if (type === 'pin') {
     const p = A[0]; if (!ok(p)) return;
-    g.appendChild(mk('path', { d: `M${p.x} ${p.y} C${p.x - 4} ${p.y - 10} ${p.x - 11} ${p.y - 15} ${p.x - 11} ${p.y - 24} A11 11 0 1 1 ${p.x + 11} ${p.y - 24} C${p.x + 11} ${p.y - 15} ${p.x + 4} ${p.y - 10} ${p.x} ${p.y} Z`, fill: hexToRgba(color, 0.9), stroke: '#fff', 'stroke-width': 1.2 }));
+    g.appendChild(mk('path', { d: `M${p.x} ${p.y} C${p.x - 4} ${p.y - 10} ${p.x - 11} ${p.y - 15} ${p.x - 11} ${p.y - 24} A11 11 0 1 1 ${p.x + 11} ${p.y - 24} C${p.x + 11} ${p.y - 15} ${p.x + 4} ${p.y - 10} ${p.x} ${p.y} Z`, fill: fillRgba( 0.9), stroke: '#fff', 'stroke-width': 1.2 }));
     g.appendChild(mk('circle', { cx: p.x, cy: p.y - 24, r: 4, fill: '#fff' }));
     touchRec(rec, 'boxes', [p.x - 12, p.y - 36, 24, 36]);
-    if (d.text) tag(p.x + 10, p.y - 34, d.text, { align: 'left', col: color });
+    if (d.text) plain(p.x + 14, p.y - 30, d.text, { col: d.textColor || color, size: Number(d.fontSize) || 11 });
   } else if (type === 'comment') {
     const p = A[0]; if (!ok(p)) return;
     const b = noteBox(p.x, p.y - 10, d.text || 'Comment', { fold: false, maxW: 180 });
-    g.appendChild(mk('path', { d: `M${p.x + 8} ${b.y + b.h} L${p.x + 14} ${b.y + b.h + 7} L${p.x + 20} ${b.y + b.h} Z`, fill: hexToRgba(color, 0.18), stroke: color, 'stroke-width': 1 }));
+    g.appendChild(mk('path', { d: `M${p.x + 8} ${b.y + b.h} L${p.x + 14} ${b.y + b.h + 7} L${p.x + 20} ${b.y + b.h} Z`, fill: fillRgba( 0.18), stroke: color, 'stroke-width': 1 }));
     touchRec(rec, 'boxes', [b.x, b.y, b.w, b.h + 7]);
   } else if (type === 'priceLabel') {
     const p = A[0]; if (!ok(p)) return;
     const label = d.text && d.text.trim() ? d.text.trim() : fmt(d.points[0].price);
     segDash(0, p.y, pw, p.y, hexToRgba(color, 0.55), 1, '2 3');
-    badge(pw - 1, p.y, label, { col: color, bg: color, textCol: '#fff', minW: 56 });
+    badge(pw - 30, p.y, label, { col: color, bg: color, textCol: '#fff', minW: 56 });
   } else if (type === 'table') {
     const p = A[0]; if (!ok(p)) return;
     const cells = String(d.text || 'Title|Value|A|B').split('|').map((s) => s.trim());
     const cols = 2; const rows = Math.max(1, Math.ceil(cells.length / cols));
-    const cw = 78; const ch = 24; const w = cw * cols; const h = ch * rows;
-    rect(p.x, p.y, w, h, { fill: 'rgba(24,24,27,0.92)', stroke: color, sw: 1, rx: 4 });
+    const q = A[1];
+    const cw = q && ok(q) ? Math.max(44, Math.abs(q.x - p.x) / cols) : 78;
+    const ch = q && ok(q) ? Math.max(18, Math.abs(q.y - p.y) / rows) : 24;
+    const w = cw * cols; const h = ch * rows;
+    rect(p.x, p.y, w, h, { fill: 'rgba(19,23,34,0.92)', stroke: color, sw: 1, rx: 4 });
     for (let r = 0; r < rows; r += 1) {
       for (let c = 0; c < cols; c += 1) {
         const x = p.x + c * cw; const y = p.y + r * ch;
         if (r > 0) { g.appendChild(line(x, y, x + cw, y, color, 0.7)); touchRec(rec, 'segments', [x, y, x + cw, y]); }
         if (c > 0) { g.appendChild(line(x, y, x, y + ch, color, 0.7)); touchRec(rec, 'segments', [x, y, x, y + ch]); }
-        const tx = mk('text', { x: x + 6, y: y + 16, fill: r === 0 ? '#f4f4f5' : '#cacace', 'font-size': 10.5, 'font-family': ctx.font, 'font-weight': r === 0 ? 600 : 400 });
+        const tx = mk('text', { x: x + 6, y: y + ch / 2 + 4, fill: d.textColor || (r === 0 ? '#f4f4f5' : '#d1d4dc'), 'font-size': Math.max(9, Math.min(20, Number(d.fontSize) || 11)), 'font-family': ctx.font, 'font-weight': r === 0 ? 600 : 400 });
         tx.textContent = cells[r * cols + c] || ''; g.appendChild(tx);
       }
     }
@@ -485,50 +556,48 @@ function renderOne(g, d, ctx) {
     }
   } else if (type.startsWith('emoji')) {
     const p = A[0]; if (!ok(p)) return;
-    const tx = mk('text', { x: p.x, y: p.y + 7, 'font-size': 22, 'text-anchor': 'middle', opacity: op });
-    tx.textContent = d.text || '👍';
+    const fs = Math.max(14, Math.min(64, (Number(d.fontSize) || 14) * 1.8));
+    const tx = mk('text', { x: p.x, y: p.y + fs * 0.35, 'font-size': fs, 'text-anchor': 'middle', opacity: op });
+    tx.textContent = d.text || TOOL_SPECS[type]?.glyph || '😀';
     g.appendChild(tx);
     touchRec(rec, 'boxes', [p.x - 14, p.y - 16, 28, 32]);
   } else if (type === 'anchoredText') {
     const p = A[0]; if (!ok(p)) return;
-    g.appendChild(mk('circle', { cx: p.x, cy: p.y, r: 3, fill: color }));
-    const tx = mk('text', { x: p.x + 8, y: p.y - 8, fill: color, 'font-size': 13, 'font-weight': 600, 'font-family': ctx.font, 'paint-order': 'stroke', stroke: 'rgba(12,12,13,0.85)', 'stroke-width': 3, opacity: op });
-    tx.textContent = String(d.text || 'Anchored text'); g.appendChild(tx);
-    touchRec(rec, 'boxes', [p.x + 4, p.y - 24, Math.max(40, String(d.text || '').length * 7.4), 24]);
+    g.appendChild(mk('circle', { cx: p.x, cy: p.y, r: 3, fill: d.textColor || TEXT_DEFAULT_COLOR }));
+    drawTextBlock(p.x + 8, p.y - 8, d.text || 'Anchored text');
   } else if (type === 'note') {
     const p = A[0]; if (!ok(p)) return;
     noteBox(p.x + 6, p.y - 18, d.text || 'Note', { col: color });
   } else if (type === 'text') {
     const p = A[0]; if (!ok(p)) return;
-    const tx = mk('text', { x: p.x, y: p.y, fill: d.textColor || color, 'font-size': Number(d.fontSize) || 13, 'font-weight': 600, 'font-family': ctx.font, 'paint-order': 'stroke', stroke: 'rgba(12,12,13,0.85)', 'stroke-width': 3, 'stroke-linejoin': 'round', opacity: op });
-    tx.textContent = String(d.text || 'Text'); g.appendChild(tx);
-    touchRec(rec, 'boxes', [p.x - 4, p.y - 16, Math.max(30, String(d.text || '').length * 7.6), 22]);
+    drawTextBlock(p.x, p.y, d.text || 'Text');
   } else if (type === 'anchoredVwap') {
-    // Altrady Anchored VWAP: from the anchor bar to the latest bar, hlc3 volume-weighted average with ±1 standard-deviation bands
-    // (#1e88e5 line, #4caf50 bands, soft green band fill) and a right-hand price pill.
+    // Anchored VWAP from the anchor bar to the latest bar: hlc3
+    // volume-weighted average with ±1σ (green) and ±2σ (faint) bands
+    // tracking price; the anchor handle sits on the VWAP line itself.
     const p = A[0]; if (!ok(p)) return;
     const candles = ctx.candles || [];
     if (!candles.length) return;
-    let idx = candles.findIndex((c) => c.time >= d.points[0].time);
-    if (idx < 0) idx = candles.length - 1;
-    let c1 = 0; let c2 = 0; let c3 = 0; let lastVw = 0;
-    const vwapPts = []; const upPts = []; const loPts = [];
-    for (let i = idx; i < candles.length; i += 1) {
-      const c = candles[i]; const vol = Math.max(0, Number(c.volume) || 0); const tp = (c.high + c.low + c.close) / 3;
-      c1 += tp * vol; c2 += tp * tp * vol; c3 += vol;
-      const vw = c3 > 0 ? c1 / c3 : tp; const sd = c3 > 0 ? Math.sqrt(Math.max(0, c2 / c3 - vw * vw)) : 0;
-      lastVw = vw;
-      const q = px({ time: c.time, price: vw }); const qu = px({ time: c.time, price: vw + sd }); const ql = px({ time: c.time, price: vw - sd });
-      if (ok(q)) vwapPts.push(q); if (ok(qu)) upPts.push(qu); if (ok(ql)) loPts.push(ql);
-    }
-    if (upPts.length >= 2 && loPts.length >= 2) {
-      g.appendChild(mk('polygon', { points: upPts.concat(loPts.slice().reverse()).map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: 'rgba(76, 175, 80, 0.07)' }));
-    }
-    if (upPts.length >= 2) poly(upPts, { col: '#4caf50', w: Math.max(1, sw - 0.3), opa: op });
-    if (loPts.length >= 2) poly(loPts, { col: '#4caf50', w: Math.max(1, sw - 0.3), opa: op });
-    if (vwapPts.length >= 2) poly(vwapPts, { col: '#1e88e5', w: Math.max(1.2, sw - 0.2), opa: op });
+    const seriesPts = anchoredVwapSeries(candles, d.points[0].time, { source: d.vwapSource || 'hlc3', offset: d.vwapOffset || 0 });
+    if (!seriesPts.length) return;
+    const bands = (Array.isArray(d.vwapBands) && d.vwapBands.length ? d.vwapBands
+      : [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 }))).filter((b) => b.visible !== false);
+    const bandPts = (mult, sign) => seriesPts.map((q) => px({ time: q.time, price: q.vwap + sign * mult * (q.sd || 0) })).filter(ok);
+    const vwapPts = seriesPts.map((q) => px({ time: q.time, price: q.vwap })).filter(ok);
+    const bandCols = [TV_UP, 'rgba(242, 54, 69, 0.55)', 'rgba(255, 152, 0, 0.55)'];
+    bands.forEach((band, bi) => {
+      const up = bandPts(band.mult, 1); const lo = bandPts(band.mult, -1);
+      if (bi === 0 && up.length >= 2 && lo.length >= 2) {
+        g.appendChild(mk('polygon', { points: up.concat(lo.slice().reverse()).map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: 'rgba(8, 153, 129, 0.07)' }));
+        touchRec(rec, 'boxes', [up[0].x, Math.min(...up.map((q) => q.y)), up[up.length - 1].x - up[0].x, Math.max(...lo.map((q) => q.y)) - Math.min(...up.map((q) => q.y))]);
+      }
+      if (up.length >= 2) poly(up, { col: bandCols[bi] || bandCols[2], w: Math.max(1, sw - 0.3), opa: op });
+      if (lo.length >= 2) poly(lo, { col: bandCols[bi] || bandCols[2], w: Math.max(1, sw - 0.3), opa: op });
+    });
+    if (vwapPts.length >= 2) poly(vwapPts, { col: color, w: Math.max(1.2, sw), opa: op });
+    if (vwapPts.length) touchRec(rec, 'points', [vwapPts[0].x, vwapPts[0].y]);
     const lastV = vwapPts[vwapPts.length - 1];
-    if (lastV && !preview) pill(pw - 4, lastV.y, [fmt(lastVw)], { bg: '#1e88e5', col: '#ffffff', align: 'right', size: 10.5, padX: 5, padY: 2 });
+    if (lastV && !preview) pill(pw - 4, lastV.y, [fmt(seriesPts[seriesPts.length - 1].vwap)], { bg: color, col: '#ffffff', align: 'right', size: 10.5, padX: 5, padY: 2 });
   } else if (type === 'anchoredText' || type === 'comment') {
     // handled above
   } else if (type === 'image') {
@@ -547,26 +616,49 @@ function renderOne(g, d, ctx) {
     const a = A[0]; let b = A[1] || a;
     if (type === 'horizontalSegment') {
       b = { x: b.x, y: a.y }; seg(a.x, a.y, b.x, b.y, color, sw);
-      if (d.text && !preview) pill((a.x + b.x) / 2, a.y - 6, [d.text], { bg: 'rgba(24,24,27,0.85)', col: '#d1d4dc', align: 'center', size: 10.5, padX: 7, padY: 2, valign: 'bottom' });
+      addTextAt((a.x + b.x) / 2, a.y - 6);
     }
     else if (type === 'verticalSegment') { b = { x: a.x, y: b.y }; seg(a.x, a.y, b.x, b.y, color, sw); }
     else if (type === 'verticalRayLine') {
       const ey = b.y >= a.y ? ph : 0; seg(a.x, a.y, a.x, ey, color, sw);
     } else if (type === 'trend' || type === 'infoLine' || type === 'trendAngle') {
-      seg(a.x, a.y, b.x, b.y, color, sw);
+      if (type === 'trend' && (d.extendLeft || d.extendRight)) {
+        const e = rayEnd(a, b, pw, ph, !!(d.extendLeft && d.extendRight));
+        const sx = d.extendLeft ? e.sx : a.x; const sy = d.extendLeft ? e.sy : a.y;
+        const ex = d.extendRight ? e.ex : b.x; const ey = d.extendRight ? e.ey : b.y;
+        seg(sx, sy, ex, ey, color, sw);
+      } else seg(a.x, a.y, b.x, b.y, color, sw);
+      if (type === 'trend' && !preview) {
+        const mx = (a.x + b.x) / 2; const my = (a.y + b.y) / 2;
+        if (d.middleLine) segDash(mx, 0, mx, ph, hexToRgba(color, 0.55), 1, '4 4');
+        if (d.middlePoint) g.appendChild(mk('circle', { cx: mx, cy: my, r: 3.5, fill: '#131722', stroke: color, 'stroke-width': 1.5 }));
+        if (d.priceLabels) {
+          const alignRight = d.priceLabelAlign !== 'left';
+          plain(alignRight ? b.x + 8 : a.x - 8, (alignRight ? b.y : a.y) - 6, fmt(d.points[alignRight ? 1 : 0].price), { col: color, size: 11, align: alignRight ? 'left' : 'right' });
+          plain(alignRight ? a.x + 8 : b.x - 8, (alignRight ? a.y : b.y) - 6, fmt(d.points[alignRight ? 0 : 1].price), { col: color, size: 11, align: alignRight ? 'left' : 'right' });
+        }
+        if (d.showStats) tag(mx, Math.min(a.y, b.y) - 16, stats(d.points[0], d.points[1]).text, { align: 'center', col: color, size: 9.5 });
+      }
       if (type === 'infoLine' && !preview) tag((a.x + b.x) / 2, Math.min(a.y, b.y) - 16, stats(d.points[0], d.points[1]).text, { align: 'center', col: color, size: 9.5 });
       if (type === 'trendAngle' && !preview) {
         const ang = Math.atan2(-(b.y - a.y), b.x - a.x) * 180 / Math.PI;
-        tag(b.x + 8, b.y - 10, `${ang.toFixed(2)}°`, { align: 'left', col: color, size: 9.5 });
+        // Horizontal reference + arc so the angle reads against the axis.
+        segDash(a.x, a.y, a.x + Math.sign(b.x - a.x || 1) * 44, a.y, 'rgba(209,212,220,0.55)', 1, '3 3');
+        const arcPts = [];
+        const a0 = b.x >= a.x ? 0 : Math.PI;
+        const a1 = Math.atan2(b.y - a.y, b.x - a.x);
+        for (let i = 0; i <= 16; i += 1) { const t = a0 + ((a1 - a0) * i) / 16; arcPts.push({ x: a.x + 30 * Math.cos(t), y: a.y + 30 * Math.sin(t) }); }
+        poly(arcPts, { col: color, w: 1, opa: op });
+        plain(b.x + 8, b.y - 8, `${ang.toFixed(2)}°`, { col: color, size: 11 });
       }
     } else if (type === 'ray') {
-      const e = rayEnd(a, b, pw, ph, false); seg(e.sx, e.sy, e.ex, e.ey, color, sw);
+      const e = rayEnd(a, b, pw, ph, !!d.extendLeft); seg(e.sx, e.sy, e.ex, e.ey, color, sw);
     } else if (type === 'extendedLine') {
       const e = rayEnd(a, b, pw, ph, true); seg(e.sx, e.sy, e.ex, e.ey, color, sw);
     } else if (type === 'arrowMarker') {
       const dx = b.x - a.x; const dy = b.y - a.y; const len = Math.hypot(dx, dy) || 1;
       const ux = dx / len; const uy = dy / len; const nx = -uy; const ny = ux;
-      const hw = Math.max(3, sw * 2.2); const hl = Math.min(18, len * 0.42); const hh = Math.max(7, hw * 2.4);
+      const hw = Math.max(5, sw * 3.2); const hl = Math.min(26, len * 0.45); const hh = Math.max(11, hw * 2.2);
       const bx = a.x + ux * (len - hl); const by = a.y + uy * (len - hl);
       poly([{ x: a.x + nx * hw, y: a.y + ny * hw }, { x: bx + nx * hw, y: by + ny * hw }, { x: bx + nx * hh, y: by + ny * hh }, b, { x: bx - nx * hh, y: by - ny * hh }, { x: bx - nx * hw, y: by - ny * hw }, { x: a.x - nx * hw, y: a.y - ny * hw }], { close: true, fill: color, col: color, w: 1 });
       if (!preview && d.text) tag(a.x - ux * 10, a.y - uy * 10, d.text, { align: ux >= 0 ? 'right' : 'left', col: color });
@@ -574,11 +666,12 @@ function renderOne(g, d, ctx) {
       arrowLine(a, b, color, Math.max(1.5, sw), 12);
     }
   } else if (type === 'forecast') {
-    // Altrady Forecast: quarter-ellipse from the source anchor to the target anchor with a filled arrowhead, target dot,
-    // blue source/target label pills (price + date, move % and duration) and a ✓ SUCCESS / ✕ FAILURE status pill.
+    // Forecast: curved (quarter-ellipse) arrow from source to target with
+    // price+datetime labels (UTC, matching the chart clock), move/duration
+    // label, and a SUCCESS/FAILURE pill once the deadline resolves.
     if (!ok(A[0]) || !ok(A[1]) || !d.points || !d.points[1]) return;
     const I = A[0]; const R = A[1];
-    const BLUE = '#2962FF'; const fw = Math.max(1.6, sw);
+    const BLUE = TV_BLUE; const fw = Math.max(1.6, sw);
     const arc = [];
     for (let i = 0; i <= 32; i += 1) { const ang = (i / 32) * (Math.PI / 2); arc.push({ x: I.x + (R.x - I.x) * Math.sin(ang), y: R.y + (I.y - R.y) * Math.cos(ang) }); }
     poly(arc, { col: BLUE, w: fw, opa: op });
@@ -586,31 +679,18 @@ function renderOne(g, d, ctx) {
     const ax1 = R.x - hs * Math.cos(angA) + hw * Math.sin(angA); const ay1 = R.y - hs * Math.sin(angA) - hw * Math.cos(angA);
     const ax2 = R.x - hs * Math.cos(angA) - hw * Math.sin(angA); const ay2 = R.y - hs * Math.sin(angA) + hw * Math.cos(angA);
     g.appendChild(mk('polygon', { points: R.x + ',' + R.y + ' ' + ax1 + ',' + ay1 + ' ' + ax2 + ',' + ay2, fill: BLUE, stroke: BLUE, 'stroke-width': 1 }));
-    ellipse(R.x, R.y, 3, 3, { fill: '#202020', stroke: '#202020', sw: 0 });
+    ellipse(R.x, R.y, 3, 3, { fill: '#131722', stroke: BLUE, sw: 1.5 });
     const p0 = d.points[0]; const p1 = d.points[1];
-    const pDec = (v) => { const t = String(fmt(v)).replace(/[^0-9.]/g, ''); return (t.split('.')[1] || '').length; };
-    const digits = Math.max(2, Math.min(6, Math.max(pDec(p0.price), pDec(p1.price))));
-    const nf = (v, dd) => Number(v).toLocaleString('en-US', { minimumFractionDigits: dd, maximumFractionDigits: dd });
-    const dt = (t) => { const dd = new Date(t * 1000); const p2 = (n) => String(n).padStart(2, '0'); return dd.getFullYear() + '-' + p2(dd.getMonth() + 1) + '-' + p2(dd.getDate()) + ' ' + p2(dd.getHours()) + ':' + p2(dd.getMinutes()); };
-    const durTxt = (ms) => { const t = Math.floor(Math.abs(ms) / 1000); const parts = [[Math.floor(t / 86400), 'd'], [Math.floor(t / 3600) % 24, 'h'], [Math.floor(t / 60) % 60, 'm'], [t % 60, 's']].filter(([v]) => v !== 0); return parts.length === 0 ? '0s' : parts.slice(0, 2).map(([v, u]) => v + u).join(' '); };
-    const up = R.y <= I.y;
+    const dt = (t) => { const dd = new Date(t * 1000); const p2 = (n) => String(n).padStart(2, '0'); return dd.getUTCFullYear() + '-' + p2(dd.getUTCMonth() + 1) + '-' + p2(dd.getUTCDate()) + ' ' + p2(dd.getUTCHours()) + ':' + p2(dd.getUTCMinutes()); };
+    const up = p1.price >= p0.price;
     if (!preview) {
-      pill(I.x, I.y + (up ? 8 : -8), [nf(p0.price, digits), dt(p0.time)], { bg: 'rgba(41, 98, 255, 0.9)', col: '#ffffff', align: 'center', size: 11.5, padX: 6, padY: 3, valign: up ? 'top' : 'bottom', border: BLUE });
+      pill(I.x, I.y + (up ? 8 : -8), [fmt(p0.price), dt(p0.time)], { bg: 'rgba(22, 119, 255, 0.9)', col: '#ffffff', align: 'center', size: 11.5, padX: 6, padY: 3, valign: up ? 'top' : 'bottom', border: BLUE });
       const chg = p1.price - p0.price; const pct = p0.price ? (chg / p0.price) * 100 : 0;
-      const lines = [(chg >= 0 ? '+' : '-') + nf(Math.abs(chg), digits) + ' (' + Math.abs(pct).toFixed(2) + '%) in ' + durTxt((p1.time - p0.time) * 1000), nf(p1.price, digits) + ' ' + dt(p1.time)];
+      const lines = [(chg >= 0 ? '+' : '-') + fmt(Math.abs(chg)) + ' (' + (chg >= 0 ? '+' : '-') + Math.abs(pct).toFixed(2) + '%) in ' + durationText(p1.time - p0.time), fmt(p1.price) + ' ' + dt(p1.time)];
       const tb = pill(R.x, R.y + (up ? -8 : 8), lines, { bg: BLUE, col: '#ffffff', align: 'center', size: 11.5, padX: 6, padY: 3, valign: up ? 'bottom' : 'top', border: BLUE });
-      const candles = ctx.candles || [];
-      let hit = false; let passed = false;
-      const i0 = candles.findIndex((c) => c.time >= p0.time);
-      if (i0 >= 0) {
-        for (let i = i0; i < candles.length; i += 1) {
-          const c = candles[i];
-          if (up ? c.high >= p1.price : c.low <= p1.price) { hit = true; break; }
-          if (c.time > p1.time) { passed = true; break; }
-        }
-      }
-      if (hit) pill(R.x, up ? tb.by - 4 : tb.by + tb.h + 4, ['✓ SUCCESS'], { bg: '#4caf50', col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 2, valign: up ? 'bottom' : 'top', weight: 700 });
-      else if (passed) pill(R.x, up ? tb.by - 4 : tb.by + tb.h + 4, ['✕ FAILURE'], { bg: '#F23645', col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 2, valign: up ? 'bottom' : 'top', weight: 700 });
+      const outcome = forecastOutcome(ctx.candles || [], p0, p1);
+      if (outcome === 'success') pill(R.x, up ? tb.by - 4 : tb.by + tb.h + 4, ['✓ SUCCESS'], { bg: TV_UP, col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 2, valign: up ? 'bottom' : 'top', weight: 700 });
+      else if (outcome === 'failure') pill(R.x, up ? tb.by - 4 : tb.by + tb.h + 4, ['✕ FAILURE'], { bg: TV_DOWN, col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 2, valign: up ? 'bottom' : 'top', weight: 700 });
     }
   } else if (type === 'projection') {
     // Altrady Projection: base line P0→P1 plus a circular sector of radius |P0P1| sweeping from P0→P1 to P0→P2,
@@ -632,471 +712,470 @@ function renderOne(g, d, ctx) {
     let grad = null;
     try {
       grad = mk('radialGradient', { id: gid, gradientUnits: 'userSpaceOnUse', cx: f.x, cy: f.y, r: rad });
-      grad.appendChild(mk('stop', { offset: '0%', 'stop-color': '#2962ff', 'stop-opacity': preview ? 0.14 : 0.24 }));
+      grad.appendChild(mk('stop', { offset: '0%', 'stop-color': DRAWING_DEFAULT_COLOR, 'stop-opacity': preview ? 0.14 : 0.24 }));
       grad.appendChild(mk('stop', { offset: '100%', 'stop-color': '#9c27b0', 'stop-opacity': preview ? 0.14 : 0.24 }));
     } catch { grad = null; }
     const pts = [f].concat(arc);
-    g.appendChild(mk('polygon', { points: pts.map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: grad ? 'url(#' + gid + ')' : 'rgba(41, 98, 255, 0.2)' }));
+    g.appendChild(mk('polygon', { points: pts.map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: grad ? 'url(#' + gid + ')' : 'rgba(22, 119, 255, 0.2)' }));
     if (grad) g.appendChild(grad);
     const edge = arc[arc.length - 1];
+    touchRec(rec, 'points', [edge.x, edge.y]);
+    touchRec(rec, 'boxes', [Math.min(f.x, m.x, edge.x), Math.min(f.y, m.y, edge.y), Math.abs(Math.max(f.x, m.x, edge.x) - Math.min(f.x, m.x, edge.x)), Math.abs(Math.max(f.y, m.y, edge.y) - Math.min(f.y, m.y, edge.y))]);
     seg(f.x, f.y, edge.x, edge.y, PC, pw2, { dash: '' });
     poly(arc, { col: PC, w: pw2, opa: op });
     for (let i = 0; i < arc.length - 1; i += 1) touchRec(rec, 'segments', [arc[i].x, arc[i].y, arc[i + 1].x, arc[i + 1].y]);
   } else if (type === 'parallelChannel' || type === 'priceChannelLine' || type === 'parallelStraightLine') {
+    // Three distinct channel tools (they used to share one renderer):
+    //  - Parallel Channel: finite channel, tinted fill, dashed midline.
+    //  - Price Channel Line: three parallels extended across the pane
+    //    (upper/middle/lower), no fill, no closed ends.
+    //  - Parallel Line: two extended parallels, no midline, no fill.
+    // The third click sets the width: the far boundary is the base line
+    // translated by the perpendicular offset through that point.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
-    const x1 = Math.min(a.x, b.x); const x2 = Math.max(a.x, b.x);
-    if (x2 - x1 < 2) return;
-    const yAt = (x) => a.y + ((b.y - a.y) * (x - a.x)) / (b.x - a.x);
-    const baseL = { x: x1, y: yAt(x1) }; const baseR = { x: x2, y: yAt(x2) };
-    let off = (b.y - a.y) >= 0 ? Math.max(40, Math.abs(b.x - a.x) * 0.35) : -Math.max(40, Math.abs(b.x - a.x) * 0.35);
-    if (ok(A[2])) off = A[2].y - yAt(A[2].x);
-    const l2 = { x: x1, y: baseL.y + off }; const r2 = { x: x2, y: baseR.y + off };
-    g.appendChild(mk('polygon', { points: baseL.x + ',' + baseL.y + ' ' + baseR.x + ',' + baseR.y + ' ' + r2.x + ',' + r2.y + ' ' + l2.x + ',' + l2.y, fill: hexToRgba(color, preview ? 0.08 : 0.2) }));
-    seg(baseL.x, baseL.y, baseR.x, baseR.y, color, Math.max(1.5, sw));
-    seg(l2.x, l2.y, r2.x, r2.y, color, Math.max(1.5, sw));
-    segDash(baseL.x, baseL.y + off / 2, baseR.x, baseR.y + off / 2, hexToRgba(color, 0.85), 1, '5 4');
-    seg(baseL.x, baseL.y, l2.x, l2.y, hexToRgba(color, 0.45), 1, '3 3');
-    seg(baseR.x, baseR.y, r2.x, r2.y, hexToRgba(color, 0.45), 1, '3 3');
-    touchRec(rec, 'points', [(baseL.x + baseR.x) / 2, (baseL.y + baseR.y) / 2]);
-    touchRec(rec, 'points', [(l2.x + r2.x) / 2, (l2.y + r2.y) / 2]);
+    const c = ok(A[2]) ? A[2] : { x: b.x, y: b.y + 60 };
+    const ch = parallelChannelCorners(a, b, c);
+    const ext = (p1, p2) => rayEnd(p1, p2, pw, ph, true);
+    if (type === 'parallelChannel') {
+      g.appendChild(mk('polygon', { points: [ch.a, ch.b, ch.b2, ch.a2].map((q) => q.x + ',' + q.y).join(' '), fill: fillRgba( preview ? 0.08 : 0.16) }));
+      touchRec(rec, 'boxes', [Math.min(ch.a.x, ch.b.x, ch.a2.x, ch.b2.x), Math.min(ch.a.y, ch.b.y, ch.a2.y, ch.b2.y), Math.abs(Math.max(ch.a.x, ch.b.x, ch.a2.x, ch.b2.x) - Math.min(ch.a.x, ch.b.x, ch.a2.x, ch.b2.x)), Math.abs(Math.max(ch.a.y, ch.b.y, ch.a2.y, ch.b2.y) - Math.min(ch.a.y, ch.b.y, ch.a2.y, ch.b2.y))]);
+      seg(ch.a.x, ch.a.y, ch.b.x, ch.b.y, color, Math.max(1.5, sw));
+      seg(ch.a2.x, ch.a2.y, ch.b2.x, ch.b2.y, color, Math.max(1.5, sw));
+      segDash(ch.midA.x, ch.midA.y, ch.midB.x, ch.midB.y, hexToRgba(color, 0.85), 1, '5 4');
+      addTextAt((ch.midA.x + ch.midB.x) / 2, (ch.midA.y + ch.midB.y) / 2 - 6);
+    } else if (type === 'priceChannelLine') {
+      const e1 = ext(ch.a, ch.b); seg(e1.sx, e1.sy, e1.ex, e1.ey, color, Math.max(1.5, sw));
+      const e2 = ext(ch.a2, ch.b2); seg(e2.sx, e2.sy, e2.ex, e2.ey, color, Math.max(1.5, sw));
+      const e3 = ext(ch.midA, ch.midB); seg(e3.sx, e3.sy, e3.ex, e3.ey, color, Math.max(1.2, sw));
+      addTextAt((ch.midA.x + ch.midB.x) / 2, (ch.midA.y + ch.midB.y) / 2 - 6);
+    } else {
+      const e1 = ext(ch.a, ch.b); seg(e1.sx, e1.sy, e1.ex, e1.ey, color, Math.max(1.5, sw));
+      const e2 = ext(ch.a2, ch.b2); seg(e2.sx, e2.sy, e2.ex, e2.ey, color, Math.max(1.5, sw));
+      addTextAt((ch.a.x + ch.b2.x) / 2, (ch.a.y + ch.b2.y) / 2 - 6);
+    }
   } else if (type === 'flatBottom') {
+    // Flat Top/Bottom: one slanted boundary (a-b), one flat boundary at the
+    // third point's price spanning the same x-range, fill between.
     if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
     const a = A[0]; const b = A[1]; const c = A[2];
+    const x1 = Math.min(a.x, b.x); const x2 = Math.max(a.x, b.x);
+    g.appendChild(mk('polygon', { points: a.x + ',' + a.y + ' ' + b.x + ',' + b.y + ' ' + b.x + ',' + c.y + ' ' + a.x + ',' + c.y, fill: fillRgba( preview ? 0.07 : 0.16) }));
+    touchRec(rec, 'boxes', [x1, Math.min(a.y, b.y, c.y), x2 - x1, Math.abs(Math.max(a.y, b.y, c.y) - Math.min(a.y, b.y, c.y))]);
     seg(a.x, a.y, b.x, b.y, color, Math.max(1.5, sw));
-    seg(0, c.y, pw, c.y, color, Math.max(1.5, sw));
-    g.appendChild(mk('polygon', { points: a.x + ',' + a.y + ' ' + b.x + ',' + b.y + ' ' + b.x + ',' + c.y + ' ' + a.x + ',' + c.y, fill: hexToRgba(color, preview ? 0.07 : 0.16) }));
-    segDash(a.x, a.y, a.x, c.y, hexToRgba(color, 0.45), 1, '3 3');
-    segDash(b.x, b.y, b.x, c.y, hexToRgba(color, 0.45), 1, '3 3');
-    touchRec(rec, 'points', [c.x, c.y]);
+    seg(x1, c.y, x2, c.y, color, Math.max(1.5, sw));
+    addTextAt((x1 + x2) / 2, Math.min(a.y, b.y, c.y) - 6);
   } else if (type === 'disjointAngle') {
-    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
-    const a = A[0]; const b = A[1]; const c = A[2];
-    const dx = b.x - a.x; const dy = b.y - a.y;
-    if (Math.hypot(dx, dy) < 2) return;
-    const e1 = rayEnd(a, b, pw, ph, false);
-    const e2 = rayEnd(c, { x: c.x + dx, y: c.y + dy }, pw, ph, false);
-    seg(e1.sx, e1.sy, e1.ex, e1.ey, color, Math.max(1.5, sw));
-    seg(e2.sx, e2.sy, e2.ex, e2.ey, color, Math.max(1.5, sw));
-    const cEnd = { x: c.x + dx, y: c.y + dy };
-    g.appendChild(mk('polygon', { points: a.x + ',' + a.y + ' ' + b.x + ',' + b.y + ' ' + cEnd.x + ',' + cEnd.y + ' ' + c.x + ',' + c.y, fill: hexToRgba(color, preview ? 0.06 : 0.14) }));
-    segDash(a.x, a.y, c.x, c.y, hexToRgba(color, 0.4), 1, '3 3');
-    segDash(b.x, b.y, cEnd.x, cEnd.y, hexToRgba(color, 0.4), 1, '3 3');
-  } else if (type === 'regressionTrend') {
+    // Disjoint Channel: two independent trend lines (4 anchors), tinted fill
+    // between them, ends not joined. Lines may converge/diverge freely.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
+    const c = ok(A[2]) ? A[2] : { x: a.x, y: a.y + 60 };
+    const dpt = ok(A[3]) ? A[3] : { x: c.x + (b.x - a.x), y: c.y + (b.y - a.y) };
+    g.appendChild(mk('polygon', { points: [a, b, dpt, c].map((q) => q.x + ',' + q.y).join(' '), fill: fillRgba( preview ? 0.06 : 0.14) }));
+    touchRec(rec, 'boxes', [Math.min(a.x, b.x, c.x, dpt.x), Math.min(a.y, b.y, c.y, dpt.y), Math.abs(Math.max(a.x, b.x, c.x, dpt.x) - Math.min(a.x, b.x, c.x, dpt.x)), Math.abs(Math.max(a.y, b.y, c.y, dpt.y) - Math.min(a.y, b.y, c.y, dpt.y))]);
+    seg(a.x, a.y, b.x, b.y, color, Math.max(1.5, sw));
+    seg(c.x, c.y, dpt.x, dpt.y, color, Math.max(1.5, sw));
+    addTextAt((a.x + b.x + c.x + dpt.x) / 4, (a.y + b.y + c.y + dpt.y) / 4 - 6);
+  } else if (type === 'regressionTrend') {
+    // Regression Trend: least-squares line over the anchored bar range with
+    // ±2σ bands (blue upper / red lower tint). Handles are tied to the
+    // channel ends (see handlePointsFor) and resize the range.
+    if (!ok(A[0]) || !ok(A[1])) return;
     const candles = ctx.candles || [];
     const t0 = Math.min(d.points[0].time, d.points[1].time); const t1 = Math.max(d.points[0].time, d.points[1].time);
-    const seg0 = candles.filter((c) => c.time >= t0 && c.time <= t1);
-    if (seg0.length >= 3) {
-      // linear regression of close vs bar index → convert to screen
-      const n = seg0.length; let sx = 0; let sy = 0; let sxx = 0; let sxy = 0;
-      for (let i = 0; i < n; i += 1) { sx += i; sy += seg0[i].close; sxx += i * i; sxy += i * seg0[i].close; }
-      const denom = n * sxx - sx * sx; const m = denom ? (n * sxy - sx * sy) / denom : 0; const c0 = (sy - m * sx) / n;
-      const pts = seg0.map((c, i) => px({ time: c.time, price: c0 + m * i })).filter(ok);
-      let sd = 0; seg0.forEach((c, i) => { sd += (c.close - (c0 + m * i)) ** 2; }); sd = Math.sqrt(sd / n);
-      const upPts = seg0.map((c, i) => px({ time: c.time, price: c0 + m * i + sd })).filter(ok);
-      const dnPts = seg0.map((c, i) => px({ time: c.time, price: c0 + m * i - sd })).filter(ok);
-      if (pts.length >= 2) {
-        poly(pts, { col: color, w: Math.max(1.5, sw) });
-        poly(upPts, { col: hexToRgba(color, 0.55), w: 1, dashArr: '4 3' });
-        poly(dnPts, { col: hexToRgba(color, 0.55), w: 1, dashArr: '4 3' });
-        const fillPts = upPts.concat(dnPts.slice().reverse());
-        if (fillPts.length >= 4) { g.appendChild(mk('polygon', { points: fillPts.map((q) => `${q.x},${q.y}`).join(' '), fill: hexToRgba(color, preview ? 0.05 : 0.09) })); }
-        const pEndA = pts[0]; const pEndB = pts[pts.length - 1];
-        touchRec(rec, 'points', [pEndA.x, pEndA.y]); touchRec(rec, 'points', [pEndB.x, pEndB.y]);
+    const inRange = candles.filter((c) => c.time >= t0 && c.time <= t1);
+    const reg = inRange.length >= 3 ? regressionChannel(inRange, 2) : null;
+    if (reg) {
+      const midPts = reg.points.map((q) => px({ time: q.time, price: q.mid })).filter(ok);
+      const upPts = reg.points.map((q) => px({ time: q.time, price: q.upper })).filter(ok);
+      const dnPts = reg.points.map((q) => px({ time: q.time, price: q.lower })).filter(ok);
+      if (midPts.length >= 2 && upPts.length >= 2 && dnPts.length >= 2) {
+        g.appendChild(mk('polygon', { points: upPts.concat(midPts.slice().reverse()).map((q) => q.x + ',' + q.y).join(' '), fill: 'rgba(22, 119, 255, 0.10)' }));
+        g.appendChild(mk('polygon', { points: midPts.concat(dnPts.slice().reverse()).map((q) => q.x + ',' + q.y).join(' '), fill: 'rgba(242, 54, 69, 0.10)' }));
+        touchRec(rec, 'boxes', [midPts[0].x, Math.min(...upPts.map((q) => q.y)), midPts[midPts.length - 1].x - midPts[0].x, Math.max(...dnPts.map((q) => q.y)) - Math.min(...upPts.map((q) => q.y))]);
+        poly(upPts, { col: TV_BLUE, w: Math.max(1.2, sw) });
+        poly(dnPts, { col: TV_DOWN, w: Math.max(1.2, sw) });
+        poly(midPts, { col: color, w: Math.max(1.5, sw) });
+        touchRec(rec, 'points', [midPts[0].x, midPts[0].y]);
+        touchRec(rec, 'points', [midPts[midPts.length - 1].x, midPts[midPts.length - 1].y]);
       }
     } else {
-      seg(a.x, a.y, b.x, b.y, color, sw);
-      seg(a.x, a.y + 14, b.x, b.y + 14, color, sw);
-      seg(a.x, a.y - 14, b.x, b.y - 14, color, sw);
+      seg(A[0].x, A[0].y, A[1].x, A[1].y, color, sw);
+      if (!preview) plain((A[0].x + A[1].x) / 2, Math.min(A[0].y, A[1].y) - 8, 'Regression Trend · select at least 3 bars', { col: '#d1d4dc', align: 'center', size: 10.5 });
     }
   } else if (type === 'pitchfork' || type === 'schiffPitchfork' || type === 'modifiedSchiffPitchfork' || type === 'insidePitchfork') {
+    // Andrews pitchfork family: red median, blue outer tines through the
+    // tine pivots, green inner (warning) lines halfway to the median,
+    // tinted bands, red connector between the tine pivots. The variants
+    // differ only in median origin / tine placement (pitchforkConstruction).
     if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
     const P0 = A[0]; const P1 = A[1]; const P2 = A[2];
-    let O; let M; let S1 = P1; let S2 = P2;
-    if (type === 'pitchfork') { O = P0; M = mid(P1, P2); }
-    else if (type === 'schiffPitchfork') { O = mid(P0, P1); M = mid(P1, P2); }
-    else if (type === 'modifiedSchiffPitchfork') { const mm = mid(P1, P2); O = { x: (P0.x + mm.x) / 2, y: (P0.y + mm.y) / 2 }; M = mm; S1 = mid(P1, P2); S2 = P2; }
-    else { O = mid(P0, P1); M = mid(P1, P1) ; M = mid(mid(P0, P1), P2); S1 = mid(P1, P2); S2 = P2; }
+    const { origin: O, medianEnd: M, tine1: S1, tine2: S2 } = pitchforkConstruction(type, P0, P1, P2);
     const dx = M.x - O.x; const dy = M.y - O.y;
-    const fwd = (start) => rayEnd(start, { x: start.x + dx, y: start.y + dy }, pw, ph, false);
-    const e0 = fwd(O); seg(O.x, O.y, e0.ex, e0.ey, color, Math.max(1.6, sw));
-    const e1 = fwd(S1); const e2 = fwd(S2);
-    seg(S1.x, S1.y, e1.ex, e1.ey, color, sw); seg(S2.x, S2.y, e2.ex, e2.ey, color, sw);
-    g.appendChild(mk('polygon', { points: S1.x + ',' + S1.y + ' ' + e1.ex + ',' + e1.ey + ' ' + e2.ex + ',' + e2.ey + ' ' + S2.x + ',' + S2.y, fill: hexToRgba(color, preview ? 0.05 : 0.1) }));
-    segDash(P1.x, P1.y, P2.x, P2.y, hexToRgba(color, 0.5), 1, '3 3');
-    touchRec(rec, 'points', [S1.x, S1.y]); touchRec(rec, 'points', [S2.x, S2.y]);
-  } else if (type === 'fib') {
-    if (!ok(A[0]) || !ok(A[1])) return;
-    const a = A[0]; const b = A[1];
-    const x1 = Math.min(a.x, b.x); const x2 = Math.max(a.x, b.x);
-    if (x2 - x1 < 2) return;
-    const lvls = fibLevels(a, b);
-    for (let i = 0; i < lvls.length - 1; i += 1) {
-      const y0 = lvls[i].y; const y1 = lvls[i + 1].y;
-      g.appendChild(mk('rect', { x: x1, y: Math.min(y0, y1), width: x2 - x1, height: Math.abs(y1 - y0), fill: hexToRgba(fibCol(lvls[i + 1].r), preview ? 0.07 : 0.15) }));
-      touchRec(rec, 'boxes', [x1, Math.min(y0, y1), x2 - x1, Math.abs(y1 - y0)]);
-    }
-    for (const lv of lvls) {
-      const col = fibCol(lv.r);
-      seg(x1, lv.y, x2, lv.y, col, lv.r === 0 || lv.r === 1 ? Math.max(1.4, sw) : Math.max(1, sw));
-      if (!preview) tag(x2, lv.y - 9, ratioTxt(lv.r), { align: 'right', col, size: 9.5 });
-    }
-    segDash(a.x, a.y, b.x, b.y, 'rgba(202,202,206,0.6)', 1, '2 4');
-  } else if (type === 'fibonacciLine') {
-    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
-    const a = A[0]; const b = A[1]; const c = A[2];
-    const offx = c.x - a.x; const offy = c.y - a.y;
-    const at = (r) => ({ p1: { x: a.x + offx * r, y: a.y + offy * r }, p2: { x: b.x + offx * r, y: b.y + offy * r } });
-    const lv = FIB;
-    for (let i = 0; i < lv.length - 1; i += 1) {
-      const L1 = at(lv[i]); const L2 = at(lv[i + 1]);
-      g.appendChild(mk('polygon', { points: L1.p1.x + ',' + L1.p1.y + ' ' + L1.p2.x + ',' + L1.p2.y + ' ' + L2.p2.x + ',' + L2.p2.y + ' ' + L2.p1.x + ',' + L2.p1.y, fill: hexToRgba(fibCol(lv[i + 1]), preview ? 0.06 : 0.13) }));
-    }
-    lv.forEach((r) => {
-      const L = at(r); const col = fibCol(r);
-      seg(L.p1.x, L.p1.y, L.p2.x, L.p2.y, col, r === 0 || r === 1 ? Math.max(1.5, sw) : Math.max(1, sw));
-      if (!preview) tag(L.p2.x + 4, L.p2.y - 8, ratioTxt(r), { align: 'left', col, size: 9 });
-    });
-    segDash(a.x, a.y, c.x, c.y, 'rgba(202,202,206,0.5)', 1, '3 3');
-    segDash(b.x, b.y, c.x + (b.x - a.x), c.y + (b.y - a.y), 'rgba(202,202,206,0.5)', 1, '3 3');
-  } else if (type === 'fibonacciExtension') {
-    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
-    const a = A[0]; const b = A[1]; const c = A[2];
-    segDash(a.x, a.y, b.x, b.y, 'rgba(202,202,206,0.7)', 1.2, '4 3'); segDash(b.x, b.y, c.x, c.y, 'rgba(202,202,206,0.7)', 1.2, '4 3');
-    const x1 = Math.min(b.x, c.x); const x2 = Math.max(b.x, c.x);
-    FIB_EXT.forEach((r, i) => {
-      const y = c.y + (b.y - a.y) * r;
-      if (!Number.isFinite(y)) return;
-      const col = r === 1 ? '#05df72' : PAL[(i + 1) % PAL.length];
-      seg(x1, y, x2, y, col, r === 1 || r === 0 ? Math.max(1.3, sw) : Math.max(1, sw));
-      if (!preview) tag(x1, y - 9, ratioTxt(r), { align: 'left', col, size: 9.5 });
-    });
-  } else if (type === 'fibTimeZone' || type === 'trendBasedFibTime') {
-    // Altrady Fib Time Zone: vertical lines on rounded data indexes A + (B−A)·coeff (1,2,3,5,8…), top pills with the coefficient.
-    // Trend-Based Fib Time: wedge A→B→C, lines measured from C in (B−A) steps at 0/.382/.618/1/1.382/1.618/2/2.382/2.618/3 with tinted bands.
-    if (!ok(A[0]) || !ok(A[1])) return;
-    const a = A[0]; const b = A[1];
-    let baseT = d.points[0].time; let stepT = d.points[1].time - d.points[0].time;
-    const trend = type === 'trendBasedFibTime';
-    if (trend) {
-      if (!ok(A[2])) return;
-      segDash(a.x, a.y, b.x, b.y, '#787b86', Math.max(1.3, sw), preview ? '5 4' : '5 3');
-      segDash(b.x, b.y, A[2].x, A[2].y, '#787b86', Math.max(1.3, sw), preview ? '5 4' : '5 3');
-      baseT = d.points[2].time; stepT = d.points[1].time - d.points[0].time;
-    } else {
-      segDash(a.x, a.y, b.x, b.y, '#787b86', 1, preview ? '5 4' : '4 3');
-    }
-    if (Math.abs(stepT) < 1) return;
-    const anchorX = ctx.xForTime(baseT);
-    const stepX = ctx.xForTime(baseT + stepT) - anchorX;
-    if (!Number.isFinite(anchorX) || !Number.isFinite(stepX) || Math.abs(stepX) < 0.01) return;
-    if (!trend) {
-      const FC = ['#787b86', '#fdc700', '#9ae600', '#05df72', '#05df72', '#00d3f3', '#00d3f3', '#155dfc', '#9810fa', '#fb64b6', '#ff8904'];
-      const cf = [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
-      cf.forEach((v, i) => {
-        const x = anchorX + stepX * Math.round(v);
-        if (x < -2 || x > pw + 2) return;
-        const col = FC[i] || '#155dfc';
-        seg(x, 0, x, ph, col, Math.max(1.2, sw), { dash: '' });
-        if (!preview) {
-          const txt = String(v); const bw = Math.max(18, txt.length * 7 + 10);
-          const bx = Math.min(Math.max(2, x - bw / 2), pw - bw - 2);
-          g.appendChild(mk('rect', { x: bx, y: 4, width: bw, height: 18, rx: 3, fill: col, opacity: 0.95 }));
-          const tx = mk('text', { x: bx + bw / 2, y: 17, fill: '#0c0c0d', 'font-size': 10, 'font-family': ctx.font, 'font-weight': 700, 'text-anchor': 'middle' }); tx.textContent = txt; g.appendChild(tx);
-          touchRec(rec, 'boxes', [bx, 4, bw, 18]);
-        }
-      });
-    } else {
-      const TL = [[0, '#787b86'], [0.382, '#f23645'], [0.618, '#4caf50'], [1, '#089981'], [1.382, '#00bcd4'], [1.618, '#787b86'], [2, '#2962ff'], [2.382, '#e91e63'], [2.618, '#9c27b0'], [3, '#673ab7']];
-      let prevX = null;
-      TL.forEach(([cf, col]) => {
-        const x = anchorX + stepX * Math.round(cf);
-        if (!Number.isFinite(x)) return;
-        if (prevX != null && x >= -2 && x <= pw + 2) {
-          g.appendChild(mk('rect', { x: Math.min(prevX, x), y: 0, width: Math.abs(x - prevX), height: ph, fill: hexToRgba(col, preview ? 0.03 : 0.1), opacity: op }));
-          touchRec(rec, 'boxes', [Math.min(prevX, x), 0, Math.abs(x - prevX), ph]);
-        }
-        prevX = x;
-        if (x < -2 || x > pw + 2) return;
-        seg(x, 0, x, ph, col, Math.max(1.2, sw), { dash: '' });
-        if (!preview) tag(x + 3, ph - 12, String(cf), { align: 'left', col, size: 9.5, bg: 'rgba(12,12,13,0.72)' });
-      });
-    }
+    if (Math.hypot(dx, dy) < 2) return;
+    const fwd = (start) => { const e = rayEnd(start, { x: start.x + dx, y: start.y + dy }, pw, ph, false); return { x: e.ex, y: e.ey }; };
+    const eM = fwd(O); const e1 = fwd(S1); const e2 = fwd(S2);
+    const inner1 = mid(S1, M); const inner2 = mid(S2, M);
+    const ei1 = fwd(inner1); const ei2 = fwd(inner2);
+    g.appendChild(mk('polygon', { points: [S1, e1, eM, M].map((q) => q.x + ',' + q.y).join(' '), fill: 'rgba(22, 119, 255, 0.08)' }));
+    g.appendChild(mk('polygon', { points: [M, eM, e2, S2].map((q) => q.x + ',' + q.y).join(' '), fill: 'rgba(8, 153, 129, 0.08)' }));
+    touchRec(rec, 'boxes', [Math.min(P0.x, P1.x, P2.x, e1.x, e2.x), Math.min(P0.y, P1.y, P2.y, e1.y, e2.y), Math.abs(Math.max(P0.x, P1.x, P2.x, e1.x, e2.x) - Math.min(P0.x, P1.x, P2.x, e1.x, e2.x)), Math.abs(Math.max(P0.y, P1.y, P2.y, e1.y, e2.y) - Math.min(P0.y, P1.y, P2.y, e1.y, e2.y))]);
+    seg(inner1.x, inner1.y, ei1.x, ei1.y, TV_UP, Math.max(1, sw - 0.2));
+    seg(inner2.x, inner2.y, ei2.x, ei2.y, TV_UP, Math.max(1, sw - 0.2));
+    seg(S1.x, S1.y, e1.x, e1.y, TV_BLUE, Math.max(1.4, sw));
+    seg(S2.x, S2.y, e2.x, e2.y, TV_BLUE, Math.max(1.4, sw));
+    seg(P1.x, P1.y, P2.x, P2.y, TV_DOWN, Math.max(1.2, sw));
+    seg(O.x, O.y, eM.x, eM.y, TV_DOWN, Math.max(1.6, sw));
+    touchRec(rec, 'points', [O.x, O.y]);
   } else if (type === 'pitchfan') {
-    // Altrady Pitchfan: Andrews pitchfork "fan" variant — median P0→mid(P1,P2), rays through ±25% and ±50%… of the P1→P2 chord,
-    // cyan inner bands, blue outer bands, red median + channel segment.
+    // Pitchfan: rays from the handle pivot through the quartile/median/end
+    // points of the tine-pivot chord, filled wedges, red median + connector.
     if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
     const p0 = A[0]; const p1 = A[1]; const p2 = A[2];
-    const mp = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+    const mp = mid(p1, p2);
     const half = { x: (p2.x - p1.x) / 2, y: (p2.y - p1.y) / 2 };
     const lvl = (v, h) => ({ x: mp.x + half.x * v * h, y: mp.y + half.y * v * h });
     const ext = (pt) => { const e = rayEnd(p0, pt, pw, ph, false); return { x: e.ex, y: e.ey }; };
-    const MID = '#f23645';
     [1, -1].forEach((h) => {
       let W = ext(mp);
-      [[0.5, '#00bcd4'], [1, '#2962ff']].forEach(([v, col]) => {
+      [[0.5, '#00bcd4'], [1, TV_BLUE]].forEach(([v, col]) => {
         const far = ext(lvl(v, h));
-        g.appendChild(mk('polygon', { points: p0.x + ',' + p0.y + ' ' + W.x + ',' + W.y + ' ' + far.x + ',' + far.y, fill: hexToRgba(col, preview ? 0.06 : 0.18) }));
+        g.appendChild(mk('polygon', { points: p0.x + ',' + p0.y + ' ' + W.x + ',' + W.y + ' ' + far.x + ',' + far.y, fill: hexToRgba(col, preview ? 0.06 : 0.16) }));
         touchRec(rec, 'segments', [p0.x, p0.y, far.x, far.y]);
         W = far;
       });
     });
-    seg(p1.x, p1.y, p2.x, p2.y, MID, Math.max(1.5, sw), { dash: '' });
-    const med = ext(mp); seg(p0.x, p0.y, med.x, med.y, MID, Math.max(1.5, sw), { dash: '' });
-    [[0.5, '#00bcd4'], [1, '#2962ff']].forEach(([v, col]) => {
+    seg(p1.x, p1.y, p2.x, p2.y, TV_DOWN, Math.max(1.5, sw), { dash: '' });
+    const med = ext(mp); seg(p0.x, p0.y, med.x, med.y, TV_DOWN, Math.max(1.5, sw), { dash: '' });
+    [[0.5, '#00bcd4'], [1, TV_BLUE]].forEach(([v, col]) => {
       [1, -1].forEach((h) => { const far = ext(lvl(v, h)); seg(p0.x, p0.y, far.x, far.y, col, Math.max(1.4, sw), { dash: '' }); });
     });
+  } else if (type === 'fib') {
+    // Fib Retracement: 7 default levels (extensions opt-in via settings),
+    // per-level colour/width/style/visibility, translucent bands, labels
+    // left by default, extend/reverse/show-prices/show-levels/trend-line.
+    if (!ok(A[0]) || !ok(A[1])) return;
+    const a = A[0]; const b = A[1];
+    let x1 = Math.min(a.x, b.x); let x2 = Math.max(a.x, b.x);
+    if (x2 - x1 < 2) return;
+    if (d.fibExtend) { x1 = 0; x2 = pw; }
+    const levels = (normalizeFibLevels(d.fibLevels) || normalizeFibLevels(d.levels) || defaultFibLevels())
+      .filter((l) => l.visible !== false);
+    const p0 = d.fibReverse ? d.points[1].price : d.points[0].price;
+    const p1 = d.fibReverse ? d.points[0].price : d.points[1].price;
+    const y0 = d.fibReverse ? b.y : a.y; const y1 = d.fibReverse ? a.y : b.y;
+    const lvls = levels.map((l) => ({ ...l, price: p0 + (p1 - p0) * l.ratio, y: y0 + (y1 - y0) * l.ratio }))
+      .sort((u, v) => u.ratio - v.ratio);
+    if (d.showBandBg !== false) {
+      for (let i = 0; i < lvls.length - 1; i += 1) {
+        const yy0 = lvls[i].y; const yy1 = lvls[i + 1].y;
+        g.appendChild(mk('rect', { x: x1, y: Math.min(yy0, yy1), width: x2 - x1, height: Math.abs(yy1 - yy0), fill: hexToRgba(lvls[i + 1].color, preview ? 0.06 : 0.13) }));
+        touchRec(rec, 'boxes', [x1, Math.min(yy0, yy1), x2 - x1, Math.abs(yy1 - yy0)]);
+      }
+    }
+    const labelPos = d.labelsPosition || 'left';
+    for (const lv of lvls) {
+      const dashArr = preview ? dash : (lv.style === 'dashed' ? '7 5' : lv.style === 'dotted' ? '2 4' : '');
+      seg(x1, lv.y, x2, lv.y, lv.color, lv.ratio === 0 || lv.ratio === 1 ? Math.max(1.4, lv.width) : Math.max(1, lv.width), { dash: dashArr });
+      if (d.showLevels !== false || d.showPrices !== false) {
+        const parts = [];
+        if (d.showLevels !== false) parts.push(ratioTxt(lv.ratio));
+        if (d.showPrices !== false) parts.push(`(${fmt(lv.price)})`);
+        const lx = labelPos === 'right' ? x2 - 4 : labelPos === 'center' ? (x1 + x2) / 2 : x1 + 4;
+        plain(lx, lv.y - 4, parts.join(' '), { col: lv.color, size: 11, align: labelPos === 'right' ? 'right' : labelPos === 'center' ? 'center' : 'left' });
+      }
+    }
+    if (d.showTrendLine !== false) segDash(a.x, a.y, b.x, b.y, 'rgba(209,212,220,0.6)', 1, '2 4');
+  } else if (type === 'fibonacciLine') {
+    // Fib Channel: diagonal parallels at fib offsets of the third point,
+    // extended past the base edge, ratio + price labels, filled bands.
+    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
+    const a = A[0]; const b = A[1]; const c = A[2];
+    const offx = c.x - a.x; const offy = c.y - a.y;
+    const at = (r) => ({ p1: { x: a.x + offx * r, y: a.y + offy * r }, p2: { x: b.x + offx * r, y: b.y + offy * r } });
+    const lv = d.levels?.length ? d.levels : FIB_CHANNEL;
+    for (let i = 0; i < lv.length - 1; i += 1) {
+      const L1 = at(lv[i]); const L2 = at(lv[i + 1]);
+      g.appendChild(mk('polygon', { points: L1.p1.x + ',' + L1.p1.y + ' ' + L1.p2.x + ',' + L1.p2.y + ' ' + L2.p2.x + ',' + L2.p2.y + ' ' + L2.p1.x + ',' + L2.p1.y, fill: hexToRgba(fibCol(lv[i + 1]), preview ? 0.05 : 0.11) }));
+      touchRec(rec, 'boxes', [Math.min(L1.p1.x, L2.p2.x), Math.min(L1.p1.y, L2.p2.y), Math.abs(L2.p2.x - L1.p1.x), Math.abs(L2.p2.y - L1.p1.y)]);
+    }
+    lv.forEach((r) => {
+      const L = at(r); const col = fibCol(r);
+      const e = rayEnd(L.p1, L.p2, pw, ph, false);
+      seg(L.p1.x, L.p1.y, e.ex, e.ey, col, r === 0 || r === 1 ? Math.max(1.5, sw) : Math.max(1, sw));
+      const price = d.points[0].price + (d.points[2].price - d.points[0].price) * r;
+      plain(L.p1.x + 4, L.p1.y - 4, `${ratioTxt(r)} (${fmt(price)})`, { col, size: 11 });
+    });
+    segDash(a.x, a.y, c.x, c.y, 'rgba(209,212,220,0.5)', 1, '3 3');
+  } else if (type === 'fibonacciExtension') {
+    // Trend-Based Fib Extension: levels projected from the third point by
+    // fib multiples of the first leg, extending right, ratio + price labels.
+    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
+    const a = A[0]; const b = A[1]; const c = A[2];
+    segDash(a.x, a.y, b.x, b.y, 'rgba(209,212,220,0.7)', 1.2, '4 3');
+    segDash(b.x, b.y, c.x, c.y, 'rgba(209,212,220,0.7)', 1.2, '4 3');
+    const leg = d.points[1].price - d.points[0].price;
+    const lvls = (d.levels?.length ? d.levels : FIB_EXTENSION).map((r) => ({ r, price: d.points[2].price + leg * r, y: c.y + (b.y - a.y) * r }));
+    for (let i = 0; i < lvls.length - 1; i += 1) {
+      const y0 = lvls[i].y; const y1 = lvls[i + 1].y;
+      g.appendChild(mk('rect', { x: c.x, y: Math.min(y0, y1), width: Math.max(0, pw - c.x), height: Math.abs(y1 - y0), fill: hexToRgba(fibCol(lvls[i + 1].r), preview ? 0.05 : 0.11) }));
+      touchRec(rec, 'boxes', [c.x, Math.min(y0, y1), Math.max(0, pw - c.x), Math.abs(y1 - y0)]);
+    }
+    lvls.forEach((lv) => {
+      const col = fibCol(lv.r);
+      seg(c.x, lv.y, pw, lv.y, col, lv.r === 1 || lv.r === 0 ? Math.max(1.3, sw) : Math.max(1, sw));
+      plain(c.x + 4, lv.y - 4, `${ratioTxt(lv.r)} (${fmt(lv.price)})`, { col, size: 11 });
+    });
+  } else if (type === 'fibTimeZone' || type === 'trendBasedFibTime') {
+    // Fib Time Zone: verticals at fib multiples of the 0->1 interval,
+    // labels along the bottom. Trend-Based Fib Time: fractional
+    // coefficients measured from the third point (never rounded to whole
+    // steps — that collapsed the lines onto each other).
+    if (!ok(A[0]) || !ok(A[1])) return;
+    const a = A[0]; const b = A[1];
+    const trend = type === 'trendBasedFibTime';
+    let baseT = d.points[0].time;
+    const stepT = d.points[1].time - d.points[0].time;
+    if (trend) {
+      if (!ok(A[2])) return;
+      segDash(a.x, a.y, b.x, b.y, '#787b86', Math.max(1.3, sw), '5 3');
+      segDash(b.x, b.y, A[2].x, A[2].y, '#787b86', Math.max(1.3, sw), '5 3');
+      baseT = d.points[2].time;
+    } else {
+      segDash(a.x, a.y, b.x, b.y, '#787b86', 1, '4 3');
+    }
+    if (Math.abs(stepT) < 1) return;
+    if (!trend) {
+      FIB_TIME_COEFFS.forEach((v, i) => {
+        const x = ctx.xForTime(baseT + v * stepT);
+        if (x == null || !Number.isFinite(x) || x < -2 || x > pw + 2) return;
+        const col = v === 0 ? '#787b86' : TV_BLUE;
+        seg(x, 0, x, ph, col, Math.max(1.2, sw), { dash: '' });
+        plain(x + 3, ph - 8, String(v), { col, size: 11 });
+        void i;
+      });
+    } else {
+      let prevX = null;
+      FIB_TIME_TREND_COEFFS.forEach((cf, i) => {
+        const x = ctx.xForTime(baseT + cf * stepT);
+        if (x == null || !Number.isFinite(x)) return;
+        const col = PAL[i % PAL.length];
+        if (prevX != null) {
+          const bx = Math.min(prevX, x); const bw = Math.abs(x - prevX);
+          g.appendChild(mk('rect', { x: bx, y: 0, width: bw, height: ph, fill: hexToRgba(col, preview ? 0.03 : 0.09), opacity: op }));
+          touchRec(rec, 'boxes', [bx, 0, bw, ph]);
+        }
+        prevX = x;
+        if (x < -2 || x > pw + 2) return;
+        seg(x, 0, x, ph, col, Math.max(1.2, sw), { dash: '' });
+        plain(x + 3, ph - 8, String(cf), { col, size: 11 });
+      });
+    }
   } else if (type === 'fibonacciSpeedResistanceFan') {
-    // Altrady Fib Speed Resistance Fan: origin P0 and opposite corner P1 define a grid.
-    // Price levels fan from P0 to x=P1.x (y between P0.y and P1.y); time levels fan from P0 to y=P1.y (x between P0.x and P1.x).
-    // Filled wedges between adjacent rays, grid lines, clipped rays, labels on the four sides.
+    // Fib Speed Resistance Fan: rays from the origin through fib price
+    // levels of the opposite corner, filled wedges, ratio labels where the
+    // rays cross the corner's vertical.
     if (!ok(A[0]) || !ok(A[1])) return;
     const P0 = A[0]; const P1 = A[1];
-    const I = P1.x - P0.x; const R = P1.y - P0.y;
-    if (Math.abs(I) < 2 || Math.abs(R) < 2) return;
-    const D = Math.min(P0.x, P1.x); const N = Math.max(P0.x, P1.x); const Bt = Math.min(P0.y, P1.y); const F = Math.max(P0.y, P1.y);
-    const PL = [[0, '#787b86'], [0.25, '#ff9800'], [0.382, '#00bcd4'], [0.5, '#4caf50'], [0.618, '#089981'], [0.75, '#2962ff'], [1, '#787b86']];
-    const TL = PL;
-    const rev = (v) => 1 - v;
-    const pY = (v) => P0.y + R * rev(v);
-    const pX = (v) => P0.x + I * rev(v);
-    // far intersection of the price ray P0 → (P1.x, pY(v)) with the pane's right/left edge
-    const farPrice = (v) => {
-      const tx = P1.x; const ty = pY(v); const dx = tx - P0.x; const dy = ty - P0.y;
-      if (dx === 0) return { x: P0.x, y: dy > 0 ? ph : 0 };
-      const t = ((dx > 0 ? pw : 0) - P0.x) / dx;
-      return { x: P0.x + dx * t, y: P0.y + dy * t };
-    };
-    const farTime = (v) => {
-      const tx = pX(v); const ty = P1.y; const dx = tx - P0.x; const dy = ty - P0.y;
-      if (dy === 0) return { x: dx > 0 ? pw : 0, y: P0.y };
-      const t = ((dy > 0 ? ph : 0) - P0.y) / dy;
-      return { x: P0.x + dx * t, y: P0.y + dy * t };
-    };
-    // background wedges (colour of the outer / next level, 20% alpha)
-    for (let i = 0; i < PL.length - 1; i += 1) {
-      const f1 = farPrice(PL[i][0]); const f2 = farPrice(PL[i + 1][0]);
-      g.appendChild(mk('polygon', { points: P0.x + ',' + P0.y + ' ' + f1.x + ',' + f1.y + ' ' + f2.x + ',' + f2.y, fill: hexToRgba(PL[i + 1][1], preview ? 0.06 : 0.2) }));
+    if (Math.abs(P1.x - P0.x) < 2 || Math.abs(P1.y - P0.y) < 2) return;
+    const levelY = (v) => P0.y + (P1.y - P0.y) * v;
+    const far = (v) => { const e = rayEnd(P0, { x: P1.x, y: levelY(v) }, pw, ph, false); return { x: e.ex, y: e.ey }; };
+    for (let i = 0; i < SPEED_FAN_LEVELS.length - 1; i += 1) {
+      const f1 = far(SPEED_FAN_LEVELS[i]); const f2 = far(SPEED_FAN_LEVELS[i + 1]);
+      g.appendChild(mk('polygon', { points: P0.x + ',' + P0.y + ' ' + f1.x + ',' + f1.y + ' ' + f2.x + ',' + f2.y, fill: hexToRgba(PAL[(i + 1) % PAL.length], preview ? 0.05 : 0.16) }));
     }
-    for (let i = 0; i < TL.length - 1; i += 1) {
-      const f1 = farTime(TL[i][0]); const f2 = farTime(TL[i + 1][0]);
-      g.appendChild(mk('polygon', { points: P0.x + ',' + P0.y + ' ' + f1.x + ',' + f1.y + ' ' + f2.x + ',' + f2.y, fill: hexToRgba(TL[i + 1][1], preview ? 0.06 : 0.2) }));
-    }
-    // grid rectangle lines
-    const GRID = 'rgba(21, 56, 153, 0.8)';
-    PL.forEach(([v]) => { const y = pY(v); seg(P0.x, y, P1.x, y, GRID, 1, { dash: '' }); });
-    TL.forEach(([v]) => { const x = pX(v); seg(x, P0.y, x, P1.y, GRID, 1, { dash: '' }); });
-    // price rays (clipped to the pane) through y = pY(v) at x = P1.x
-    PL.forEach(([v, col]) => {
-      const e = rayEnd(P0, { x: P1.x, y: pY(v) }, pw, ph, false);
+    rect(Math.min(P0.x, P1.x), Math.min(P0.y, P1.y), Math.abs(P1.x - P0.x), Math.abs(P1.y - P0.y), { fill: 'none', stroke: 'rgba(120,123,134,0.55)', sw: 1, dashArr: '3 3' });
+    SPEED_FAN_LEVELS.forEach((v, i) => {
+      const col = v === 0 || v === 1 ? '#787b86' : PAL[i % PAL.length];
+      const e = rayEnd(P0, { x: P1.x, y: levelY(v) }, pw, ph, false);
       seg(e.sx, e.sy, e.ex, e.ey, col, Math.max(1.3, sw), { dash: '' });
-      if (!preview) {
-        const txt = String(Number(v.toFixed(3)));
-        const txL = mk('text', { x: D - 8, y: pY(v), fill: col, 'font-size': 11.5, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'end', 'dominant-baseline': 'middle' }); txL.textContent = txt; g.appendChild(txL);
-        const txR = mk('text', { x: N + 8, y: pY(v), fill: col, 'font-size': 11.5, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'start', 'dominant-baseline': 'middle' }); txR.textContent = txt; g.appendChild(txR);
-      }
+      seg(P0.x, levelY(v), P1.x, levelY(v), 'rgba(22,119,255,0.35)', 1, { dash: '' });
+      plain(P1.x + 6, levelY(v) + 4, ratioTxt(v), { col, size: 11 });
     });
-    // time rays through x = pX(v) at y = P1.y
-    TL.forEach(([v, col]) => {
-      const e = rayEnd(P0, { x: pX(v), y: P1.y }, pw, ph, false);
-      seg(e.sx, e.sy, e.ex, e.ey, col, Math.max(1.3, sw), { dash: '' });
-      if (!preview) {
-        const txt = String(Number(v.toFixed(3)));
-        const txT = mk('text', { x: pX(v), y: Bt - 8, fill: col, 'font-size': 11.5, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' }); txT.textContent = txt; g.appendChild(txT);
-        const txB = mk('text', { x: pX(v), y: F + 16, fill: col, 'font-size': 11.5, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' }); txB.textContent = txt; g.appendChild(txB);
-      }
-    });
-  } else if (type === 'fibonacciCircle' || type === 'fibSpeedResistanceArcs') {
-    // Altrady: circles are ellipses inscribed in the bounding box of the two anchors (centre = midpoint).
+  } else if (type === 'fibonacciCircle') {
+    // Fibonacci Circles: concentric ellipses (circles in bar/price space)
+    // inscribed in the anchor bounding box, ratio labels, filled bands.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
     const cx = (a.x + b.x) / 2; const cy = (a.y + b.y) / 2;
     const rx = Math.abs(b.x - a.x) / 2; const ry = Math.abs(b.y - a.y) / 2;
     if (rx < 2 || ry < 2) return;
     const rs = FIB.slice(1);
-    // outer bounding frame
-    rect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y), { fill: 'none', stroke: 'rgba(122,122,133,0.55)', sw: 1, dashArr: '3 3' });
     rs.forEach((r, i) => {
       const col = PAL[i % PAL.length];
-      ellipse(cx, cy, rx * r, ry * r, { fill: hexToRgba(col, preview ? 0.035 : 0.065), stroke: col, sw: Math.max(1.2, sw) });
-      const lx = cx + rx * r * 0.72; const ly = cy - ry * r * 0.72;
-      if (!preview) tag(lx + 3, ly - 5, ratioTxt(r), { align: 'left', col, size: 8.5 });
+      ellipse(cx, cy, rx * r, ry * r, { fill: hexToRgba(col, preview ? 0.03 : 0.06), stroke: col, sw: Math.max(1.2, sw) });
+      plain(cx + rx * r * 0.72 + 3, cy - ry * r * 0.72, ratioTxt(r), { col, size: 10.5 });
     });
-    ellipse(cx, cy, rx, ry, { stroke: '#155dfc', sw: Math.max(1.4, sw) });
-    // radial spokes
-    for (let i = 0; i < 12; i += 1) {
-      const ang = (i / 12) * Math.PI * 2;
-      const col = PAL[i % PAL.length];
-      seg(cx, cy, cx + Math.cos(ang) * rx, cy + Math.sin(ang) * ry, hexToRgba(col, 0.8), 1);
-    }
-    if (type === 'fibSpeedResistanceArcs') {
-      // quarter arcs emphasise the speed-resistance look
-      rs.forEach((r, i) => {
-        const col = PAL[(i + 3) % PAL.length];
-        const pts = [];
-        for (let k = 0; k <= 16; k += 1) { const ang = -Math.PI / 2 + (Math.PI / 2) * (k / 16); pts.push({ x: cx + rx * r * Math.cos(ang), y: cy + ry * r * Math.sin(ang) }); }
-        poly(pts, { col, w: Math.max(1, sw - 0.2) });
-      });
-    }
-  } else if (type === 'fibonacciSpiral') {
-    // Golden (logarithmic) spiral from anchor A through anchor B, like Altrady's Fibonacci Spiral.
+  } else if (type === 'fibSpeedResistanceArcs') {
+    // Fib Speed Resistance Arcs: semicircular arcs centred on the first
+    // anchor, radii at fib multiples of the anchor distance, bulging
+    // toward the second anchor, filled bands, labels along the radius.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
-    const dx = b.x - a.x; const dy = b.y - a.y; const f0 = Math.hypot(dx, dy);
-    if (f0 < 2) return;
-    const th0 = Math.atan2(dy, dx);
-    const growth = Math.log((1 + Math.sqrt(5)) / 2) / (Math.PI / 2);
-    const maxR = Math.hypot(pw, ph) * 1.6;
-    const pts = [];
-    for (let i = -120; i <= 120; i += 1) {
-      const th = th0 + i * (Math.PI / 60);
-      const r = f0 * Math.exp(growth * (th - th0));
-      if (r > maxR) break;
-      pts.push({ x: a.x + r * Math.cos(th), y: a.y + r * Math.sin(th), seg: Math.floor((th - th0) / (Math.PI / 2)) });
+    const baseR = dist(a, b);
+    if (baseR < 2) return;
+    const dir = Math.atan2(b.y - a.y, b.x - a.x);
+    for (let i = ARC_LEVELS.length - 1; i >= 0; i -= 1) {
+      const r = ARC_LEVELS[i];
+      const col = PAL[i % PAL.length];
+      const outer = semicirclePoints(a, baseR * r, dir);
+      const innerR = i > 0 ? baseR * ARC_LEVELS[i - 1] : 0;
+      if (innerR > 0) {
+        const inner = semicirclePoints(a, innerR, dir).reverse();
+        g.appendChild(mk('polygon', { points: outer.concat(inner).map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: hexToRgba(col, preview ? 0.04 : 0.12) }));
+      }
+      poly(outer, { col, w: Math.max(1.3, sw), opa: op });
+      plain(a.x + baseR * r * Math.cos(dir) + 4, a.y + baseR * r * Math.sin(dir) - 4, ratioTxt(r), { col, size: 10.5 });
     }
-    let cur = null; let curSeg = null; let buf = [];
-    const flush = () => { if (buf.length >= 2) poly(buf, { col: PAL[((curSeg % PAL.length) + PAL.length) % PAL.length], w: Math.max(1.3, sw) }); buf = []; };
-    pts.forEach((p) => {
-      if (curSeg !== null && p.seg !== curSeg) { buf.push(p); flush(); curSeg = p.seg; buf.push(p); } else { if (curSeg === null) curSeg = p.seg; buf.push(p); }
-      cur = p;
-    });
-    flush();
-    segDash(a.x, a.y, b.x, b.y, 'rgba(202,202,206,0.65)', 1, '3 3');
-    ellipse(a.x, a.y, 3, 3, { fill: '#cacace', stroke: '#cacace', sw: 1 });
-    if (!preview) tag(b.x + 6, b.y - 8, '1', { align: 'left', col: '#00d3f3', size: 8.5 });
+    segDash(a.x, a.y, b.x, b.y, 'rgba(209,212,220,0.55)', 1, '3 3');
+  } else if (type === 'fibonacciSpiral') {
+    // Fibonacci Spiral: one continuous golden spiral centred on the first
+    // anchor through the second, with a horizontal radius line.
+    if (!ok(A[0]) || !ok(A[1])) return;
+    const a = A[0]; const b = A[1];
+    const pts = spiralPoints(a, b, Math.hypot(pw, ph) * 1.6);
+    if (pts.length < 2) return;
+    poly(pts, { col: '#00bcd4', w: Math.max(1.4, sw), opa: op });
+    seg(a.x, a.y, pw, a.y, 'rgba(0,188,212,0.55)', 1, { dash: '' });
+    ellipse(a.x, a.y, 3, 3, { fill: '#00bcd4', stroke: '#00bcd4', sw: 1 });
   } else if (type === 'fibWedge') {
-    // Altrady Fib Wedge: two solid grey rays from A at radius |AB| (towards B and towards C's direction), concentric arcs at
-    // 0.236/0.382/0.5/0.618/0.786/1 × |AB| sweeping the ≤180° angle between them, tinted annular bands and ratio labels.
+    // Fib Wedge: sector from the apex sweeping toward the third click,
+    // concentric arc levels with filled annular bands and ratio labels.
     if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
     const a = A[0]; const b = A[1]; const c = A[2];
-    const dAB = Math.hypot(b.x - a.x, b.y - a.y);
+    const dAB = dist(a, b);
     if (dAB < 2) return;
-    const ang = (p, q) => { let r = Math.atan2(q.y - p.y, q.x - p.x); if (r < 0) r += Math.PI * 2; return r; };
-    let from = ang(a, b); let to = ang(a, c);
-    if (to < from) { const sw2 = from; from = to; to = sw2; }
-    if (to - from > Math.PI) { const oldFrom = from; from = to; to = oldFrom + Math.PI * 2; }
+    const { from, to } = sectorSweep(a, b, c);
     const midAng = (from + to) / 2;
-    const vAng = ang(a, c);
-    const arcPts = (r, a0, a1) => {
-      const steps = Math.max(2, Math.ceil((48 * Math.abs(a1 - a0)) / Math.PI));
-      const out = [];
-      for (let i = 0; i <= steps; i += 1) { const t = a0 + ((a1 - a0) * i) / steps; out.push({ x: a.x + r * Math.cos(t), y: a.y + r * Math.sin(t) }); }
-      return out;
-    };
-    // grey outer rays
-    seg(a.x, a.y, b.x, b.y, '#808080', Math.max(1.6, sw), { dash: '' });
-    seg(a.x, a.y, a.x + dAB * Math.cos(vAng), a.y + dAB * Math.sin(vAng), '#808080', Math.max(1.6, sw), { dash: '' });
-    const LV = [[0.236, '#f23645'], [0.382, '#ff9800'], [0.5, '#4caf50'], [0.618, '#089981'], [0.786, '#00bcd4'], [1, '#787b86']];
+    seg(a.x, a.y, b.x, b.y, '#787b86', Math.max(1.6, sw), { dash: '' });
+    seg(a.x, a.y, a.x + dAB * Math.cos(to), a.y + dAB * Math.sin(to), '#787b86', Math.max(1.6, sw), { dash: '' });
+    const LV = FIB.slice(1);
     for (let i = LV.length - 1; i >= 0; i -= 1) {
-      const [cf, col] = LV[i];
-      const R = dAB * cf; const Rprev = i > 0 ? dAB * LV[i - 1][0] : 0;
+      const r = LV[i];
+      const col = fibCol(r);
+      const R = dAB * r; const Rprev = i > 0 ? dAB * LV[i - 1] : 0;
       if (Rprev > 0) {
-        const outer = arcPts(R, from, to); const inner = arcPts(Rprev, from, to).reverse();
-        g.appendChild(mk('polygon', { points: outer.concat(inner).map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: hexToRgba(col, preview ? 0.05 : 0.16) }));
+        const outer = arcPoints(a, R, from, to); const inner = arcPoints(a, Rprev, from, to).reverse();
+        g.appendChild(mk('polygon', { points: outer.concat(inner).map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: hexToRgba(col, preview ? 0.05 : 0.15) }));
       }
-      const arc = arcPts(R, from, to);
-      poly(arc, { col, w: Math.max(1.6, sw), opa: op });
-      if (!preview) {
-        const lx = a.x + R * Math.cos(midAng); const ly = a.y + R * Math.sin(midAng);
-        const tx = mk('text', { x: lx, y: ly + 4, fill: col, 'font-size': 12, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' }); tx.textContent = String(cf); g.appendChild(tx);
+      poly(arcPoints(a, R, from, to), { col, w: Math.max(1.5, sw), opa: op });
+      plain(a.x + R * Math.cos(midAng), a.y + R * Math.sin(midAng) + 4, ratioTxt(r), { col, size: 11, align: 'center' });
+    }
+    touchRec(rec, 'points', [a.x + dAB * Math.cos(to), a.y + dAB * Math.sin(to)]);
+  } else if (type === 'gannFan') {
+    // Gann Fan: rays from the origin at Gann ratios of the 1x1 line.
+    // 8/1 is steepest, 1/8 shallowest; labels sit where each ray crosses
+    // the anchor box edge.
+    if (!ok(A[0]) || !ok(A[1])) return;
+    const a = A[0]; const b = A[1];
+    if (dist(a, b) < 2) return;
+    const rays = gannFanRays(a, b);
+    const cols = ['#F23645', '#e91e63', '#9c27b0', DRAWING_DEFAULT_COLOR, '#00bcd4', '#089981', '#4caf50', '#ff9800', '#F23645'];
+    const far = (ray) => { const e = rayEnd(a, ray.end, pw, ph, false); return { x: e.ex, y: e.ey }; };
+    rays.forEach((ray, i) => {
+      if (i < rays.length - 1) {
+        const f1 = far(ray); const f2 = far(rays[i + 1]);
+        g.appendChild(mk('polygon', { points: a.x + ',' + a.y + ' ' + f1.x + ',' + f1.y + ' ' + f2.x + ',' + f2.y, fill: hexToRgba(cols[i], preview ? 0.04 : 0.1) }));
+      }
+    });
+    rays.forEach((ray, i) => {
+      const f = far(ray);
+      seg(a.x, a.y, f.x, f.y, cols[i], ray.ratio === 1 ? Math.max(1.6, sw) : Math.max(1.2, sw), { dash: '' });
+      plain(ray.end.x + 4, ray.end.y + 4, ray.label, { col: cols[i], size: 11 });
+    });
+  } else if (type === 'tvGannBox') {
+    // Gann Box: horizontal + vertical levels labelled on all four sides,
+    // filled cells, no diagonals.
+    if (!ok(A[0]) || !ok(A[1])) return;
+    const a = A[0]; const b = A[1];
+    const x1 = Math.min(a.x, b.x); const x2 = Math.max(a.x, b.x);
+    const y1 = Math.min(a.y, b.y); const y2 = Math.max(a.y, b.y);
+    const w = x2 - x1; const h = y2 - y1;
+    if (w < 3 || h < 3) return;
+    for (let i = 0; i < GANN_BOX_LEVELS.length - 1; i += 1) {
+      for (let j = 0; j < GANN_BOX_LEVELS.length - 1; j += 1) {
+        if ((i + j) % 2 === 0) continue;
+        g.appendChild(mk('rect', {
+          x: x1 + w * GANN_BOX_LEVELS[i], y: y1 + h * GANN_BOX_LEVELS[j],
+          width: w * (GANN_BOX_LEVELS[i + 1] - GANN_BOX_LEVELS[i]),
+          height: h * (GANN_BOX_LEVELS[j + 1] - GANN_BOX_LEVELS[j]),
+          fill: fillRgba( preview ? 0.03 : 0.07),
+        }));
       }
     }
-  } else if (type === 'gannFan') {
-    // Altrady Gann Fan: 9 rays from A through the 1×1 anchor B at ratios 1/8,1/4,1/3,1/2,1,2,3,4,8 with Altrady colours,
-    // shaded bands between each ray and its neighbour toward the 1×1 ray, and ratio labels at the ray ends.
-    if (!ok(A[0]) || !ok(A[1])) return;
-    const a = A[0]; const b = A[1];
-    const dx = b.x - a.x; const dy = b.y - a.y;
-    if (Math.hypot(dx, dy) < 2) return;
-    const LV = [[1 / 8, '#ff9800'], [1 / 4, '#089981'], [1 / 3, '#4caf50'], [0.5, '#089981'], [1, '#00bcd4'], [2, '#2962ff'], [3, '#9c27b0'], [4, '#e91e63'], [8, '#f23645']];
-    const endPt = (v) => (v > 1 ? { x: b.x, y: a.y + dy / v } : { x: a.x + dx * v, y: b.y });
-    const far = (pt) => { const e = rayEnd(a, pt, pw, ph, false); return { x: e.ex, y: e.ey }; };
-    const ends = LV.map(([v]) => far(endPt(v)));
-    LV.forEach(([v, col], t) => {
-      const idx = t + 1; let nb = -1;
-      if (idx < 4) nb = t + 1; else if (idx > 4 && t > 0) nb = t - 1;
-      if (nb < 0) return;
-      g.appendChild(mk('polygon', { points: a.x + ',' + a.y + ' ' + ends[t].x + ',' + ends[t].y + ' ' + ends[nb].x + ',' + ends[nb].y, fill: hexToRgba(col, preview ? 0.06 : 0.2) }));
-    });
-    LV.forEach(([v, col], t) => {
-      seg(a.x, a.y, ends[t].x, ends[t].y, col, Math.max(1.3, sw), { dash: '' });
-      if (!preview) {
-        const ep = endPt(v); const txt = v < 1 ? '1/' + Math.round(1 / v) : Math.round(v) + '/1';
-        const tx = mk('text', { x: ep.x + 4, y: ep.y + 5, fill: col, 'font-size': 11.5, 'font-family': ctx.font, 'font-weight': 600 }); tx.textContent = txt; g.appendChild(tx);
+    rect(x1, y1, w, h, { fill: 'none', stroke: '#787b86', sw: Math.max(1.2, sw) });
+    GANN_BOX_LEVELS.forEach((r, i) => {
+      const col = r === 0 || r === 1 ? '#787b86' : PAL[i % PAL.length];
+      if (r > 0 && r < 1) {
+        seg(x1, y1 + h * r, x2, y1 + h * r, col, Math.max(1.1, sw));
+        seg(x1 + w * r, y1, x1 + w * r, y2, col, Math.max(1, sw - 0.2));
       }
+      const txt = ratioTxt(r);
+      plain(x1 - 4, y1 + h * r + 4, txt, { col, size: 10.5, align: 'right' });
+      plain(x2 + 4, y1 + h * r + 4, txt, { col, size: 10.5, align: 'left' });
+      plain(x1 + w * r, y1 - 5, txt, { col, size: 10.5, align: 'center' });
+      plain(x1 + w * r, y2 + 14, txt, { col, size: 10.5, align: 'center' });
     });
   } else if (type === 'gannSquare' || type === 'gannSquareFixed') {
-    // Altrady's Gann Square: a boxed Gann wheel — quarter arcs + fan rays + ratio grid from the bottom-left origin.
+    // Gann Square vs Square Fixed are distinct tools:
+    //  - Square: freely resizable rectangle, handles at opposite corners,
+    //    arcs/fan/grid from the first-clicked corner.
+    //  - Square Fixed: aspect locked square (side = top-edge width),
+    //    both handles on the top edge, arcs fan from the top-left corner.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
-    const xL = Math.min(a.x, b.x); const xR = Math.max(a.x, b.x); const yT = Math.min(a.y, b.y); const yB = Math.max(a.y, b.y);
-    const w = xR - xL; const h = yB - yT; if (w < 3 || h < 3) return;
-    const ox = xL; const oy = yB;
-    const arcCols = ['#155dfc', '#00d3f3', '#05df72', '#9ae600', '#fdc700', '#ff8904', '#ff637e', '#a684ff'];
-    const gcols = ['#ff9800', '#00bcd4', '#4caf50', '#089981', '#3179f5'];
-    rect(xL, yT, w, h, { fill: 'rgba(21,93,252,0.05)', stroke: '#7a7a85', sw: 1.2 });
-    const cid = 'gsc-' + String(d.id || 'x').replace(/[^a-z0-9]/gi, '');
+    const fixed = type === 'gannSquareFixed';
+    const xL = Math.min(a.x, b.x); const xR = Math.max(a.x, b.x);
+    let yT; let yB;
+    if (fixed) { yT = Math.min(a.y, b.y); yB = yT + (xR - xL); }
+    else { yT = Math.min(a.y, b.y); yB = Math.max(a.y, b.y); }
+    const w = xR - xL; const h = yB - yT;
+    if (w < 3 || h < 3) return;
+    const ox = fixed ? xL : a.x;
+    const oy = fixed ? yT : a.y;
+    const sx = ox === xL ? 1 : -1;
+    const sy = oy === yT ? 1 : -1;
+    rect(xL, yT, w, h, { fill: fillRgba( preview ? 0.03 : 0.05), stroke: '#787b86', sw: 1.2 });
+    const cid = 'gsc-' + String(d.id || 'x').replace(/[^a-z0-9]/gi, '') + '-' + Math.round(xL) + '-' + Math.round(yT);
     const cp = mk('clipPath', { id: cid }); cp.appendChild(mk('rect', { x: xL, y: yT, width: w, height: h })); g.appendChild(cp);
     const cg = mk('g', { 'clip-path': `url(#${cid})` }); g.appendChild(cg);
     const maxR = Math.hypot(w, h);
-    const N = 9;
-    for (let i = N; i >= 1; i -= 1) {
-      const rr = (maxR * i) / N;
-      const col = arcCols[i % arcCols.length];
+    for (let i = 8; i >= 1; i -= 1) {
+      const rr = (maxR * i) / 8;
+      const col = PAL[i % PAL.length];
       const pts = [];
-      for (let k = 0; k <= 24; k += 1) { const ang = -Math.PI / 2 + (Math.PI / 2) * (k / 24); pts.push(`${(ox + rr * Math.cos(ang)).toFixed(1)},${(oy + rr * Math.sin(ang)).toFixed(1)}`); }
-      cg.appendChild(mk('path', { d: `M${ox} ${oy} L${pts[0]} ${pts.slice(1).map((p) => 'L' + p).join(' ')} Z`, fill: hexToRgba(col, preview ? 0.035 : 0.075) }));
-      cg.appendChild(mk('path', { d: `M${pts[0]} ${pts.slice(1).map((p) => 'L' + p).join(' ')}`, fill: 'none', stroke: col, 'stroke-width': Math.max(1.3, sw), opacity: 0.95 }));
-      touchRec(rec, 'segments', [ox, oy, ox + rr, oy]);
+      for (let k = 0; k <= 24; k += 1) {
+        const ang = (Math.PI / 2) * (k / 24);
+        pts.push({ x: ox + sx * rr * Math.cos(ang), y: oy + sy * rr * Math.sin(ang) });
+      }
+      cg.appendChild(mk('path', {
+        d: `M${ox} ${oy} ` + pts.map((q) => `L${q.x.toFixed(1)} ${q.y.toFixed(1)}`).join(' ') + ' Z',
+        fill: hexToRgba(col, preview ? 0.03 : 0.07),
+      }));
+      cg.appendChild(mk('path', {
+        d: pts.map((q, k) => `${k === 0 ? 'M' : 'L'}${q.x.toFixed(1)} ${q.y.toFixed(1)}`).join(' '),
+        fill: 'none', stroke: col, 'stroke-width': Math.max(1.2, sw), opacity: 0.95,
+      }));
+      touchRec(rec, 'segments', [ox, oy, ox + sx * rr, oy]);
     }
-    // Gann fan rays from the origin through top/right ratios
-    const fanCols = ['#00d3f3', '#05df72', '#9ae600', '#fdc700', '#ff8904', '#ff637e', '#a684ff', '#155dfc'];
-    let fi = 0;
-    [0.146, 0.25, 0.382, 0.5, 0.618, 0.75, 1].forEach((f) => {
-      [[ox + w * f, yT], [xR, oy - h * f]].forEach((pt) => {
-        const e = rayEnd({ x: ox, y: oy }, pt, xR + w, yT - h, false);
-        const col = fanCols[fi % fanCols.length]; fi += 1;
-        cg.appendChild(mk('line', { x1: ox, y1: oy, x2: e.ex, y2: e.ey, stroke: col, 'stroke-width': Math.max(1, sw), opacity: 0.9 }));
-        touchRec(rec, 'segments', [ox, oy, e.ex, e.ey]);
-      });
+    // Fan rays at Gann ratios from the origin corner.
+    gannFanRays({ x: ox, y: oy }, { x: ox + sx * w, y: oy + sy * h }).forEach((ray, i) => {
+      const col = PAL[i % PAL.length];
+      cg.appendChild(mk('line', { x1: ox, y1: oy, x2: ray.end.x, y2: ray.end.y, stroke: col, 'stroke-width': Math.max(1, sw), opacity: 0.85 }));
+      touchRec(rec, 'segments', [ox, oy, ray.end.x, ray.end.y]);
     });
-    // ratio grid
-    [0.25, 0.382, 0.5, 0.618, 0.75].forEach((f, i) => {
-      const col = gcols[i % gcols.length];
-      cg.appendChild(mk('line', { x1: xL + w * f, y1: yT, x2: xL + w * f, y2: yB, stroke: col, 'stroke-width': 1.1, opacity: 0.95 }));
-      cg.appendChild(mk('line', { x1: xL, y1: yT + h * f, x2: xR, y2: yT + h * f, stroke: col, 'stroke-width': 1.1, opacity: 0.95 }));
+    GANN_SQUARE_LEVELS.forEach((f, i) => {
+      const col = PAL[i % PAL.length];
+      cg.appendChild(mk('line', { x1: xL + w * f, y1: yT, x2: xL + w * f, y2: yB, stroke: col, 'stroke-width': 1, opacity: 0.8 }));
+      cg.appendChild(mk('line', { x1: xL, y1: yT + h * f, x2: xR, y2: yT + h * f, stroke: col, 'stroke-width': 1, opacity: 0.8 }));
       touchRec(rec, 'segments', [xL + w * f, yT, xL + w * f, yB]);
       touchRec(rec, 'segments', [xL, yT + h * f, xR, yT + h * f]);
     });
-    // main diagonal
-    cg.appendChild(mk('line', { x1: ox, y1: oy, x2: xR, y2: yT, stroke: '#3179f5', 'stroke-width': Math.max(1.6, sw), 'stroke-dasharray': '5 3' }));
-    touchRec(rec, 'segments', [ox, oy, xR, yT]);
-    if (!preview) {
-      tag(xR, yT - 9, '1', { align: 'right', col: '#cacace', size: 8.5 });
-      tag(xL, yT - 9, '1', { align: 'left', col: '#cacace', size: 8.5 });
-      tag(xR + 4, yT + 2, type === 'gannSquareFixed' ? 'Gann Square Fixed' : 'Gann Square', { align: 'left', col: '#a684ff', size: 8.5 });
-    }
-  } else if (type === 'tvGannBox') {
-    // Altrady Gann Box: horizontal + vertical Gann levels in the Altrady level colours with a translucent fill.
-    if (!ok(A[0]) || !ok(A[1])) return;
-    const a = A[0]; const b = A[1];
-    const x1 = Math.min(a.x, b.x); const x2 = Math.max(a.x, b.x); const y1 = Math.min(a.y, b.y); const y2 = Math.max(a.y, b.y);
-    const w = x2 - x1; const h = y2 - y1;
-    const lv = [[0.25, '#ff9800'], [0.382, '#00bcd4'], [0.5, '#4caf50'], [0.618, '#089981'], [0.75, '#3179f5']];
-    g.appendChild(mk('rect', { x: x1, y: y1, width: w, height: h, fill: hexToRgba(color, preview ? 0.03 : 0.06) }));
-    rect(x1, y1, w, h, { fill: 'none', stroke: '#787b86', sw: Math.max(1.2, sw) });
-    lv.forEach(([r, col]) => {
-      seg(x1, y1 + h * r, x2, y1 + h * r, col, Math.max(1.1, sw));
-      seg(x1 + w * r, y1, x1 + w * r, y2, col, Math.max(1, sw - 0.2));
-      if (!preview) {
-        tag(x1 - 4, y1 + h * r - 8, ratioTxt(r), { align: 'right', col, size: 8.5 });
-        tag(x1 + w * r + 2, y2 + 12, ratioTxt(r), { align: 'left', col, size: 8.5 });
-      }
-    });
-    segDash(x1, y1, x2, y2, hexToRgba('#cacace', 0.45), 1, '5 4');
-    segDash(x2, y1, x1, y2, hexToRgba('#cacace', 0.45), 1, '5 4');
+    plain(xL, yT - 6, '0', { col: '#d1d4dc', size: 10.5 });
+    plain(xR, yT - 6, '1', { col: '#d1d4dc', size: 10.5, align: 'right' });
+    plain(xL, yB + 14, '1', { col: '#d1d4dc', size: 10.5 });
+    plain(xR, yB + 14, '0', { col: '#d1d4dc', size: 10.5, align: 'right' });
     } else if (type === 'headAndShoulders') {
     // Altrady: 7 anchors — [start, Left Shoulder, trough1, Head, trough2, Right Shoulder, end].
     const P = A.filter(ok);
@@ -1129,111 +1208,110 @@ function renderOne(g, d, ctx) {
     if (!preview) {
       [[1, 'Left Shoulder'], [3, 'Head'], [5, 'Right Shoulder']].forEach(([idx, label]) => {
         if (!P[idx]) return;
-        const peak = idx > 0 && P[idx].y < P[idx - 1].y;
-        pill(P[idx].x, P[idx].y + (peak ? -4 : 4), [label], { bg: col, col: '#ffffff', align: 'center', size: 11.5, padX: 6, padY: 3, valign: peak ? 'bottom' : 'top' });
+        const above = labelAbove(P, idx);
+        plain(P[idx].x, P[idx].y + (above ? -8 : 16), label, { col, size: 11.5, align: 'center' });
       });
     }
   } else if (type === 'threeDrives') {
-    // Altrady: purple zig-zag, dotted 1→3 and 3→5 connectors with retracement-ratio pills at their midpoints.
+    // Three Drives: 7 vertices (start + 3 drives with corrections), purple
+    // zigzag, dotted connectors between drive extremes with extension
+    // ratio labels, no numbered vertex labels.
     const P = A.filter(ok);
     if (P.length < 2) return;
-    const col = '#673AB7';
+    const col = '#9c27b0';
     poly(P, { col, w: Math.max(1.6, sw), opa: op });
-    const ratio = (i, j, k) => {
-      const pr = d.points || []; const a = pr[i] && pr[i].price; const b = pr[j] && pr[j].price; const c = pr[k] && pr[k].price;
-      return (a != null && b != null && c != null && b !== a) ? Math.round(Math.abs((c - b) / (b - a)) * 100) / 100 : null;
-    };
-    const links = [];
-    if (P.length >= 4) links.push([1, 3, ratio(1, 2, 3)]);
-    if (P.length >= 6) links.push([3, 5, ratio(3, 4, 5)]);
-    links.forEach(([i, j, r]) => {
-      segDash(P[i].x, P[i].y, P[j].x, P[j].y, col, 1, preview ? '5 4' : '2 4');
-      if (!preview && r != null) pill((P[i].x + P[j].x) / 2, (P[i].y + P[j].y) / 2, [String(r)], { bg: col, col: '#ffffff', align: 'center', size: 11, padX: 6, padY: 3 });
+    const prices = (d.points || []).map((q) => Number(q && q.price));
+    threeDrivesRatios(prices).forEach(({ from, to, value }) => {
+      if (!P[from] || !P[to]) return;
+      segDash(P[from].x, P[from].y, P[to].x, P[to].y, col, 1, '2 4');
+      if (!preview && Number.isFinite(value)) {
+        pill((P[from].x + P[to].x) / 2, (P[from].y + P[to].y) / 2, [String(Math.round(value * 100) / 100)], { bg: col, col: '#ffffff', align: 'center', size: 11, padX: 6, padY: 3 });
+      }
     });
   } else if (type === 'trianglePattern') {
-    // Altrady: converging A→C and B→D trendlines, wedge triangle filled to the far vertical edge, dashed wedge border, A-D badges.
+    // Triangle Pattern: A-B-C-D zigzag with the converging A-C / B-D lines
+    // projected to their apex; the dotted filled triangle sits between the
+    // pattern edge and the apex on whichever side they converge.
     const P = A.filter(ok);
     if (P.length < 2) return;
-    const col = '#2962FF';
+    const col = '#9c27b0';
     let wedge = null;
     if (P.length === 4) {
-      const n = P[0]; const r = P[1]; const o = P[2]; const i = P[3];
+      const [n, r, o, i] = P;
       if (Math.abs(o.x - n.x) >= 1 && Math.abs(i.x - r.x) >= 1) {
-        const a = (o.y - n.y) / (o.x - n.x); const s = (i.y - r.y) / (i.x - r.x);
-        if (Math.abs(a - s) >= 1e-6) {
-          const l = (r.y - n.y + (n.x * a - r.x * s)) / (a - s);
-          const c = { x: l, y: n.y + (l - n.x) * a };
-          let u = Math.min(n.x, r.x, o.x, i.x);
-          if (l < u) u = Math.max(n.x, r.x, o.x, i.x);
-          wedge = [{ x: u, y: n.y + (u - n.x) * a }, { x: u, y: r.y + (u - r.x) * s }, c];
+        const a1 = (o.y - n.y) / (o.x - n.x); const a2 = (i.y - r.y) / (i.x - r.x);
+        if (Math.abs(a1 - a2) >= 1e-6) {
+          const apexX = (r.y - n.y + (n.x * a1 - r.x * a2)) / (a1 - a2);
+          const apex = { x: apexX, y: n.y + (apexX - n.x) * a1 };
+          const maxX = Math.max(n.x, r.x, o.x, i.x);
+          const minX = Math.min(n.x, r.x, o.x, i.x);
+          if (apexX > maxX) wedge = [{ x: maxX, y: n.y + (maxX - n.x) * a1 }, { x: maxX, y: r.y + (maxX - r.x) * a2 }, apex];
+          else if (apexX < minX) wedge = [{ x: minX, y: n.y + (minX - n.x) * a1 }, { x: minX, y: r.y + (minX - r.x) * a2 }, apex];
         }
       }
     }
     if (wedge) {
-      g.appendChild(mk('polygon', { points: wedge.map((q) => q.x + ',' + q.y).join(' '), fill: 'rgba(41, 98, 255, 0.15)', stroke: col, 'stroke-width': Math.max(1.2, sw), 'stroke-dasharray': preview ? '5 4' : (Math.max(1.2, sw) + ' ' + Math.max(1.2, sw) * 2) }));
+      g.appendChild(mk('polygon', { points: wedge.map((q) => q.x + ',' + q.y).join(' '), fill: 'rgba(156, 39, 176, 0.15)', stroke: col, 'stroke-width': Math.max(1.2, sw), 'stroke-dasharray': '2 3' }));
       for (let i = 0; i < 3; i += 1) { const q = wedge[i]; const n2 = wedge[(i + 1) % 3]; touchRec(rec, 'segments', [q.x, q.y, n2.x, n2.y]); }
+      touchRec(rec, 'boxes', [Math.min(...wedge.map((q) => q.x)), Math.min(...wedge.map((q) => q.y)), Math.abs(Math.max(...wedge.map((q) => q.x)) - Math.min(...wedge.map((q) => q.x))), Math.abs(Math.max(...wedge.map((q) => q.y)) - Math.min(...wedge.map((q) => q.y)))]);
     }
     poly(P, { col, w: Math.max(1.6, sw), opa: op });
     if (!preview) P.forEach((q, i) => {
-      const peak = i > 0 && P[i].y < P[i - 1].y;
-      pill(q.x, q.y + (peak ? -4 : 4), ['ABCD'[i] || ''], { bg: col, col: '#ffffff', align: 'center', size: 11.5, padX: 6, padY: 3, valign: peak ? 'bottom' : 'top' });
+      const above = labelAbove(P, i);
+      plain(q.x, q.y + (above ? -8 : 16), 'ABCD'[i] || '', { col, size: 12, align: 'center', weight: 700 });
     });
   } else if (type === 'xabcd' || type === 'cypherPattern' || type === 'abcd') {
-    // Altrady harmonic patterns: zig-zag, dotted ratio connectors, blue/green fills (XABCD, Cypher) or none (ABCD),
-    // white-on-colour letter pills above peaks / below valleys and ratio pills at connector midpoints.
+    // Harmonic patterns — XABCD and Cypher are different constructions:
+    //  - XABCD: filled triangles X-A-B and B-C-D, dotted X-D / A-C / B-D.
+    //  - Cypher: filled bowtie X-A-C and X-C-D sharing the X-C diagonal,
+    //    dotted X-D and A-C.
+    //  - ABCD: green zigzag, dotted A-C / B-D, no fill.
+    // Letter labels are plain text at the vertices; ratio pills sit on the
+    // dotted connectors.
     const P = A.filter(ok);
     if (P.length < 2) return;
     const isX = type !== 'abcd';
-    const col = isX ? '#2962FF' : '#089981';
-    const fillC = isX ? 'rgba(41, 98, 255, 0.15)' : null;
-    const prices = (d.points || []).map((p) => Number(p && p.price));
-    const r3 = (v) => Math.round(v * 1000) / 1000;
-    const links = [];
-    if (P.length >= 3) links.push([0, 2, r3(Math.abs((prices[2] - prices[1]) / (prices[1] - prices[0])))]);
-    if (P.length >= 4) links.push([1, 3, r3(Math.abs((prices[3] - prices[2]) / (prices[2] - prices[1])))]);
-    if (isX && P.length >= 5) {
-      links.push([2, 4, r3(Math.abs((prices[4] - prices[3]) / (prices[3] - prices[2])))]);
-      // XABCD: |D−B|/|X−B|; Cypher: |D−C|/|X−C|
-      const last = type === 'xabcd' ? r3(Math.abs((prices[4] - prices[1]) / (prices[0] - prices[1]))) : r3(Math.abs((prices[4] - prices[3]) / (prices[0] - prices[3])));
-      links.push([0, 4, last]);
-    }
-    if (fillC) {
-      if (P.length >= 3) { g.appendChild(mk('polygon', { points: [P[0], P[1], P[2]].map((q) => q.x + ',' + q.y).join(' '), fill: fillC })); touchRec(rec, 'segments', [P[0].x, P[0].y, P[1].x, P[1].y, P[2].x, P[2].y, P[0].x, P[0].y]); }
-      if (P.length >= 5) { g.appendChild(mk('polygon', { points: [P[2], P[3], P[4]].map((q) => q.x + ',' + q.y).join(' '), fill: fillC })); touchRec(rec, 'segments', [P[2].x, P[2].y, P[3].x, P[3].y, P[4].x, P[4].y, P[2].x, P[2].y]); }
-    }
+    const col = isX ? TV_BLUE : TV_UP;
+    const fillC = isX ? 'rgba(22, 119, 255, 0.15)' : null;
+    const prices = (d.points || []).map((q) => Number(q && q.price));
+    const tri = (idxs) => {
+      if (!fillC || idxs.some((i) => !P[i])) return;
+      g.appendChild(mk('polygon', { points: idxs.map((i) => P[i].x + ',' + P[i].y).join(' '), fill: fillC }));
+      touchRec(rec, 'boxes', [Math.min(...idxs.map((i) => P[i].x)), Math.min(...idxs.map((i) => P[i].y)), Math.abs(Math.max(...idxs.map((i) => P[i].x)) - Math.min(...idxs.map((i) => P[i].x))), Math.abs(Math.max(...idxs.map((i) => P[i].y)) - Math.min(...idxs.map((i) => P[i].y)))]);
+    };
+    if (type === 'xabcd') { tri([0, 1, 2]); tri([2, 3, 4]); }
+    else if (type === 'cypherPattern') { tri([0, 1, 3]); tri([0, 3, 4]); }
     poly(P, { col, w: Math.max(1.6, sw), opa: op });
-    links.forEach(([i, j, r]) => {
-      if (!P[i] || !P[j]) return;
-      segDash(P[i].x, P[i].y, P[j].x, P[j].y, col, 1, preview ? '5 4' : '1.5 2');
-      if (!preview && Number.isFinite(r)) pill((P[i].x + P[j].x) / 2, (P[i].y + P[j].y) / 2, [String(r)], { bg: col, col: '#ffffff', align: 'center', size: 11, padX: 5, padY: 3 });
+    patternRatios(type, prices).forEach(({ from, to, value }) => {
+      if (!P[from] || !P[to]) return;
+      segDash(P[from].x, P[from].y, P[to].x, P[to].y, col, 1, '1.5 2.5');
+      if (!preview && Number.isFinite(value)) {
+        pill((P[from].x + P[to].x) / 2, (P[from].y + P[to].y) / 2, [String(Math.round(value * 1000) / 1000)], { bg: col, col: '#ffffff', align: 'center', size: 11, padX: 5, padY: 3 });
+      }
     });
     const labels = isX ? ['X', 'A', 'B', 'C', 'D'] : ['A', 'B', 'C', 'D'];
     if (!preview) P.forEach((q, i) => {
       if (i >= labels.length) return;
-      const peak = i > 0 && P[i].y < P[i - 1].y;
-      pill(q.x, q.y + (peak ? -4 : 4), [labels[i]], { bg: col, col: '#ffffff', align: 'center', size: 11.5, padX: 6, padY: 3, valign: peak ? 'bottom' : 'top' });
+      const above = labelAbove(P, i);
+      plain(q.x, q.y + (above ? -8 : 16), labels[i], { col, size: 12, align: 'center', weight: 700 });
     });
   } else if (type === 'fiveWaves' || type === 'threeWaves' || type === 'elliottTriangleWave' || type === 'elliottDoubleCombo' || type === 'elliottTripleCombo' || type === 'eightWaves' || type === 'anyWaves') {
-    // Altrady Elliott waves: zig-zag in the wave's colour + parenthesised labels ((1) (2) … / (A) (B) …) placed above peaks / below troughs.
+    // Elliott waves: plain zigzag + parenthesised labels at the wave
+    // endpoints (start unlabelled), above peaks / below troughs. No boxes,
+    // no fill, no extra labels.
     const P = A.filter(ok);
     if (P.length < 2) return;
-    const labelsFor = {
-      fiveWaves: ['1', '2', '3', '4', '5'], threeWaves: ['A', 'B', 'C'], elliottTriangleWave: ['A', 'B', 'C', 'D', 'E'],
-      elliottDoubleCombo: ['W', 'X', 'Y'], elliottTripleCombo: ['W', 'X', 'Y', 'X', 'Z'], eightWaves: ['1', '2', '3', '4', '5', 'a', 'b', 'c'],
-    };
-    const col = type === 'elliottTriangleWave' ? '#FF9800' : (type === 'elliottDoubleCombo' || type === 'elliottTripleCombo') ? '#6AA84F' : '#3D85C6';
-    const labels = type === 'anyWaves' ? P.slice(1).map((_, i) => String(i + 1)) : (labelsFor[type] || []);
+    const col = type === 'elliottTriangleWave' ? '#ff9800'
+      : (type === 'elliottDoubleCombo' || type === 'elliottTripleCombo') ? '#6AA84F' : TV_BLUE;
+    const labels = type === 'anyWaves' ? P.slice(1).map((_, i) => String(i + 1)) : (ELLIOTT_LABELS[type] || []);
     poly(P, { col, w: Math.max(1.7, sw), opa: op });
     if (!preview) {
-      const upFirst = P.length > 2 && P[2].y < P[1].y;
       P.forEach((q, i) => {
         if (i === 0) return;
         const txt = labels[i - 1]; if (!txt) return;
-        const below = (i % 2 === 0) !== upFirst;
-        const cy = q.y + (below ? 21 : -21);
-        const tx = mk('text', { x: q.x, y: cy + 6, fill: col, 'font-size': 18, 'font-family': ctx.font, 'font-weight': 400, 'text-anchor': 'middle' });
-        tx.textContent = '(' + txt + ')'; g.appendChild(tx);
-        touchRec(rec, 'boxes', [q.x - 18, cy - 11, 36, 22]);
+        const above = labelAbove(P, i);
+        plain(q.x, q.y + (above ? -10 : 22), `(${txt})`, { col, size: 15, align: 'center', weight: 500 });
+        touchRec(rec, 'boxes', [q.x - 18, q.y + (above ? -28 : 6), 36, 22]);
       });
     }
   } else if (type === 'cyclicLines') {
@@ -1247,7 +1325,7 @@ function renderOne(g, d, ctx) {
       const x = ctx.xForTime(d.points[0].time + k * dt);
       if (!Number.isFinite(x)) continue;
       if (x < -2 || x > pw + 2) { if ((dt > 0 && x > pw + 2) || (dt < 0 && x < -2)) break; continue; }
-      seg(x, 0, x, ph, '#80ccdb', 1, { dash: '' });
+      seg(x, 0, x, ph, TV_BLUE, 1, { dash: '' });
     }
   } else if (type === 'timeCycles') {
     // Altrady Time Cycles: a row of adjacent upward semicircles (domes) one cycle-width wide, baseline at the first anchor's level.
@@ -1256,16 +1334,19 @@ function renderOne(g, d, ctx) {
     const xA = Math.min(a.x, b.x); const xB = Math.max(a.x, b.x);
     const w = xB - xA; if (w < 2) return;
     const r = w / 2;
+    seg(0, a.y, pw, a.y, 'rgba(209,212,220,0.45)', 1, { dash: '' });
     const kMin = Math.floor(-xA / w) - 1; const kMax = Math.ceil((pw - xA) / w) + 1;
     for (let k = kMin; k <= kMax; k += 1) {
       const x0 = xA + k * w; const cx = x0 + r;
       const pts = [];
       for (let i = 0; i <= 32; i += 1) { const ang = Math.PI + (Math.PI * i) / 32; pts.push({ x: cx + r * Math.cos(ang), y: a.y + r * Math.sin(ang) }); }
-      g.appendChild(mk('polygon', { points: pts.map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: 'rgba(106, 168, 79, 0.35)', stroke: '#159980', 'stroke-width': Math.max(1.2, sw), opacity: preview ? 0.7 : 1 }));
+      g.appendChild(mk('polygon', { points: pts.map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill: 'rgba(8, 153, 129, 0.30)', stroke: '#089981', 'stroke-width': Math.max(1.2, sw), opacity: preview ? 0.7 : 1 }));
       for (let i = 0; i < pts.length - 1; i += 1) touchRec(rec, 'segments', [pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y]);
     }
   } else if (type === 'sineLine') {
-    // Altrady Sine Line: a full-pane sine wave with period |Δx|; it starts on anchor A and reaches anchor B after one period.
+    // Sine Line: repeating sine across the pane; A and B are adjacent
+    // trough/peak (half a period apart), so period = 2|Δx| and the wave
+    // passes through both anchors.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
     const u = Math.abs(b.x - a.x); if (u < 0.5) return;
@@ -1276,92 +1357,91 @@ function renderOne(g, d, ctx) {
     for (let x = h; x <= pw + stepPx; x += stepPx) {
       pts.push({ x, y: a.y + dy / 2 + Math.sin(((x - h) * Math.PI) / u - Math.PI / 2) * (dy / 2) });
     }
-    poly(pts, { col: '#159980', w: Math.max(1.5, sw), opa: op });
+    poly(pts, { col: TV_UP, w: Math.max(1.5, sw), opa: op });
   } else if (type === 'longPosition' || type === 'shortPosition') {
-    // Altrady Long/Short Position: green profit zone (entry→target), red risk zone (entry→stop), entry line,
-    // right-aligned % / price badges inside each zone and a Risk/Reward pill above the entry line.
+    // Long/Short Position: entry/target/stop by click order (never
+    // re-sorted), faint profit/risk zones, solid level lines and TV pills:
+    // Target | diff (pct) ticks | Amount, LONG/SHORT qty @ entry | R:R |
+    // PnL, Stop | diff (pct) ticks | Amount.
     if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return;
     const a = A[0]; const b = A[1]; const c = A[2];
     const long = type === 'longPosition';
     const p = d.points || [];
     if (p.length < 3) return;
-    const entry = Number(p[0].price); const p1 = Number(p[1].price); const p2 = Number(p[2].price);
-    if (![entry, p1, p2].every(Number.isFinite)) return;
-    const target = long ? Math.max(p1, p2) : Math.min(p1, p2);
-    const stop = long ? Math.min(p1, p2) : Math.max(p1, p2);
-    const yT = ctx.yForPrice(target); const yS = ctx.yForPrice(stop); const yE = a.y;
-    if (![yT, yS, yE].every(Number.isFinite)) return;
+    const entry = Number(p[0].price); const target = Number(p[1].price); const stop = Number(p[2].price);
+    if (![entry, target, stop].every(Number.isFinite)) return;
+    const yT = b.y; const yS = c.y; const yE = a.y;
     const xL = Math.min(a.x, b.x, c.x);
-    const xR = Math.max(b.x, c.x, xL + 60);
+    const xR = Math.max(b.x, c.x, xL + 80);
     const w = xR - xL;
-    const GREEN = '#05df72'; const RED = '#ff637e';
-    // frame
-    g.appendChild(mk('rect', { x: xL, y: Math.min(yE, yT, yS), width: w, height: Math.max(yE, yT, yS) - Math.min(yE, yT, yS), rx: 4, fill: 'none', stroke: 'rgba(120, 124, 140, 0.3)', 'stroke-width': 1 }));
-    // profit + risk zones
-    rect(xL, Math.min(yE, yT), w, Math.abs(yT - yE), { fill: hexToRgba('#089981', preview ? 0.1 : 0.2), stroke: GREEN, sw: 1.2, dashArr: preview ? '5 4' : '4 3' });
-    rect(xL, Math.min(yE, yS), w, Math.abs(yS - yE), { fill: hexToRgba('#f23645', preview ? 0.1 : 0.2), stroke: RED, sw: 1.2, dashArr: preview ? '5 4' : '4 3' });
-    seg(xL, yE, xR, yE, '#d1d4dc', 1.2, { dash: '' });
+    rect(xL, Math.min(yE, yT), w, Math.abs(yT - yE), { fill: hexToRgba(TV_UP, preview ? 0.08 : 0.16), stroke: 'none', sw: 0, dashArr: '' });
+    rect(xL, Math.min(yE, yS), w, Math.abs(yS - yE), { fill: hexToRgba(TV_DOWN, preview ? 0.08 : 0.16), stroke: 'none', sw: 0, dashArr: '' });
+    seg(xL, yT, xR, yT, TV_UP, Math.max(1.2, sw), { dash: '' });
+    seg(xL, yS, xR, yS, TV_DOWN, Math.max(1.2, sw), { dash: '' });
+    seg(xL, yE, xR, yE, '#d1d4dc', Math.max(1.2, sw), { dash: '' });
+    touchRec(rec, 'points', [xR, yT]); touchRec(rec, 'points', [xR, yS]);
     if (!preview) {
-      const pPct = entry ? ((target - entry) / entry) * 100 : 0; const sPct = entry ? ((stop - entry) / entry) * 100 : 0;
-      const rr = Math.abs(target - entry) / Math.max(1e-9, Math.abs(stop - entry));
-      pill(xR - 6, yT + (yT <= yE ? 5 : -5), [(pPct >= 0 ? '+' : '') + pPct.toFixed(2) + '%  +' + fmt(Math.abs(target - entry))], { bg: 'rgba(8, 153, 129, 0.95)', col: '#ffffff', align: 'right', size: 11.5, padX: 7, padY: 3, valign: yT <= yE ? 'top' : 'bottom' });
-      pill(xR - 6, yS + (yS >= yE ? -5 : 5), [sPct.toFixed(2) + '%  ' + (sPct >= 0 ? '+' : '-') + fmt(Math.abs(stop - entry))], { bg: 'rgba(242, 54, 69, 0.95)', col: '#ffffff', align: 'right', size: 11.5, padX: 7, padY: 3, valign: yS >= yE ? 'bottom' : 'top' });
-      pill(xL + 5, yE - 5, ['Risk/Reward 1:' + rr.toFixed(2)], { bg: 'rgba(44, 47, 56, 0.95)', col: '#f4f4f5', align: 'left', size: 11.5, padX: 7, padY: 3, valign: 'bottom' });
+      const dec = Math.max(0, Math.min(8, (String(fmt(entry)).split('.')[1] || '').replace(/[^0-9]/g, '').length));
+      const sizing = positionSizing({ entry, stop, qty: d.qty, accountSize: d.accountSize, riskPct: d.riskPct, riskAmount: d.riskAmount, leverage: d.leverage || 1 });
+      const m = positionMaths({ entry, target, stop, qty: sizing.qty, tickSize: 10 ** (-dec) });
+      const signed = (v) => (v >= 0 ? '+' : '-') + fmt(Math.abs(v));
+      const pctTxt = (v) => (v >= 0 ? '+' : '-') + Math.abs(v).toFixed(2) + '%';
+      pill(xL + 4, yT, [`Target | ${signed(m.targetDiff)} (${pctTxt(m.targetPct)}) ${m.targetTicks} | Amount ${fmt(m.targetAmount)}`],
+        { bg: TV_UP, col: '#ffffff', align: 'left', size: 11.5, padX: 7, padY: 3, valign: yT <= yE ? 'bottom' : 'top' });
+      pill(xL + 4, yE, [`${long ? 'LONG' : 'SHORT'} ${Number(m.qty.toFixed(4))} @ ${fmt(entry)} | R:R ${m.rr.toFixed(2)} | PnL ${m.pnl.toFixed(2)}`],
+        { bg: TV_UP, col: '#ffffff', align: 'left', size: 11.5, padX: 7, padY: 3, valign: 'middle' });
+      pill(xL + 4, yS, [`Stop | ${signed(m.stopDiff)} (${pctTxt(m.stopPct)}) ${m.stopTicks} | Amount ${fmt(m.stopAmount)}`],
+        { bg: TV_DOWN, col: '#ffffff', align: 'left', size: 11.5, padX: 7, padY: 3, valign: yS >= yE ? 'top' : 'bottom' });
     }
   } else if (type === 'barsPattern') {
-    // Altrady Bars Pattern: thin OHLC bars copied from the source range between the two anchor prices across the anchor x-span.
+    // Bars Pattern: the source bars between the anchors copied at their
+    // original scale, shifted so the first close sits on the first anchor
+    // price, with a dashed baseline. No stretching, no name tag.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
     const candles = ctx.candles || [];
-    if (!candles.length || !d.points || d.points.length < 2) { seg(a.x, a.y, b.x, b.y, color, sw); return; }
     const t0 = Math.min(d.points[0].time, d.points[1].time); const t1 = Math.max(d.points[0].time, d.points[1].time);
     const src = candles.filter((c) => c.time >= t0 && c.time <= t1);
     if (src.length < 2) { seg(a.x, a.y, b.x, b.y, color, sw); return; }
-    const first = src[0]; const last = src[src.length - 1];
-    const p0 = d.points[0].time <= d.points[1].time ? d.points[0].price : d.points[1].price;
-    const p1 = d.points[0].time <= d.points[1].time ? d.points[1].price : d.points[0].price;
-    const C = first.high; const S = last.low;
-    const T = S !== C ? (p1 - p0) / (S - C) : 1;
-    const yOf = (v) => ctx.yForPrice(p0 + (v - C) * T);
-    const xL = a.x; const xR = b.x; const n = src.length;
-    const col = color === '#155dfc' ? '#2962FF' : color;
-    let any = false;
-    src.forEach((c, i) => {
-      const x = n > 1 ? xL + ((xR - xL) * i) / (n - 1) : xL;
-      const yh = yOf(c.high); const yl = yOf(c.low);
-      if (![x, yh, yl].every(Number.isFinite) || x < -10 || x > pw + 10) return;
-      any = true;
-      const top = Math.min(yh, yl); const h = Math.max(1, Math.abs(yl - yh));
-      g.appendChild(mk('rect', { x: Math.round(x) - 1, y: top, width: 2, height: h, fill: col, opacity: preview ? 0.5 : 0.9 }));
-      touchRec(rec, 'boxes', [x - 1, top, 3, h]);
+    const copied = barsPatternCopy(src, d.points[0].price);
+    segDash(Math.min(a.x, b.x), a.y, Math.max(a.x, b.x), a.y, 'rgba(209,212,220,0.55)', 1, '4 3');
+    let barPx = 6;
+    if (copied.length > 1) {
+      const x0 = ctx.xForTime(copied[0].time); const x1 = ctx.xForTime(copied[1].time);
+      if (x0 != null && x1 != null && Math.abs(x1 - x0) > 0.5) barPx = Math.abs(x1 - x0);
+    }
+    const bw = Math.max(1, barPx * 0.35);
+    copied.forEach((c) => {
+      const x = ctx.xForTime(c.time);
+      const yo = ctx.yForPrice(c.open); const yh = ctx.yForPrice(c.high);
+      const yl = ctx.yForPrice(c.low); const yc = ctx.yForPrice(c.close);
+      if (![x, yo, yh, yl, yc].every(Number.isFinite) || x < -12 || x > pw + 12) return;
+      const up = c.close >= c.open;
+      g.appendChild(line(x, yh, x, yl, TV_BLUE, 1, ''));
+      const top = Math.min(yo, yc); const bh = Math.max(1, Math.abs(yc - yo));
+      g.appendChild(mk('rect', { x: x - bw, y: top, width: bw * 2, height: bh, fill: up ? TV_BLUE : 'rgba(22,119,255,0.35)', stroke: TV_BLUE, 'stroke-width': 1, opacity: preview ? 0.6 : 0.95 }));
+      touchRec(rec, 'boxes', [x - bw, top, bw * 2, bh]);
     });
-    if (!any) seg(a.x, a.y, b.x, b.y, color, sw);
-    if (!preview) tag(Math.max(40, Math.min(pw - 70, b.x + 8)), Math.max(16, b.y - 8), 'Bars pattern', { align: 'left', col: '#f4f4f5', bg: 'rgba(24,24,27,0.85)', size: 9.5 });
   } else if (type === 'ghostFeed') {
-    // Altrady Ghost Feed: seeded random-walk candles riding along the anchor polyline (one random candle per bar).
+    // Ghost Feed: semi-transparent seeded random-walk candles riding the
+    // anchor polyline. The seed comes from the anchors, so the pattern is
+    // identical in preview and after commit.
     const P = A.filter(ok);
     if (P.length < 1 || !d.points || !d.points.length) return;
     const candles = ctx.candles || [];
     const barSec = Math.max(1, ctx.barSec());
     const baseT = d.points[0].time;
-    let seed = 2166136261;
-    const idStr = String(d.id || 'ghost');
-    for (let i = 0; i < idStr.length; i += 1) { seed ^= idStr.charCodeAt(i); seed = Math.imul(seed, 16777619); }
-    let st = seed >>> 0;
-    const rnd = () => { st = (st + 0x6D2B79F5) >>> 0; let t = st; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-    if (P.length >= 2) poly(P, { col: '#787B86', w: 1, opa: op });
-    else ellipse(P[0].x, P[0].y, 3, 3, { fill: '#787B86', stroke: '#787B86', sw: 1 });
+    const rnd = seededRandom(ghostSeed(d.points));
+    if (P.length >= 2) poly(P, { col: '#787b86', w: 1, opa: op });
     let avgHL = 0;
-    if (candles.length) avgHL = candles.reduce((s, c) => s + (c.high - c.low), 0) / candles.length;
+    if (candles.length) avgHL = candles.reduce((sum, c) => sum + (c.high - c.low), 0) / candles.length;
     if (!(avgHL > 0)) return;
-    const variance = 50; const r = variance / 100;
+    const r = 0.5;
     let barPx = 6;
-    try { const x1 = ctx.xForTime(baseT); const x2 = ctx.xForTime(baseT + barSec); if (Number.isFinite(x1) && Number.isFinite(x2) && Math.abs(x2 - x1) > 0.5) barPx = Math.abs(x2 - x1); } catch { /* default */ }
+    const bx1 = ctx.xForTime(baseT); const bx2 = ctx.xForTime(baseT + barSec);
+    if (bx1 != null && bx2 != null && Math.abs(bx2 - bx1) > 0.5) barPx = Math.abs(bx2 - bx1);
     const bw = Math.max(1, 0.35 * barPx);
     const aOp = preview ? 0.25 : 0.5;
-    const upFill = hexToRgba('#ACE5DC', aOp); const dnFill = hexToRgba('#FAA1A4', aOp);
-    const upBord = hexToRgba('#089981', aOp); const dnBord = hexToRgba('#F23645', aOp);
-    const wickCol = hexToRgba('#787B86', aOp);
     const maxCandles = 1400; let made = 0;
     const anchorIdx = (t) => Math.round((t - baseT) / barSec);
     for (let anchor = 0; anchor < d.points.length - 1 && made < maxCandles; anchor += 1) {
@@ -1375,18 +1455,23 @@ function renderOne(g, d, ctx) {
         const q = { low: aa, high: aa + ih, open: aa + rnd() * ih, close: aa + rnd() * ih };
         made += 1;
         const x = ctx.xForTime(baseT + u * barSec);
-        const yo = ctx.yForPrice(base + q.open); const yh = ctx.yForPrice(base + q.high); const yl = ctx.yForPrice(base + q.low); const yc = ctx.yForPrice(base + q.close);
+        const yo = ctx.yForPrice(base + q.open); const yh = ctx.yForPrice(base + q.high);
+        const yl = ctx.yForPrice(base + q.low); const yc = ctx.yForPrice(base + q.close);
         if (![x, yo, yh, yl, yc].every(Number.isFinite) || x < -12 || x > pw + 12) continue;
         const up = yc <= yo;
-        g.appendChild(line(x, yh, x, yl, wickCol, 1, ''));
+        g.appendChild(line(x, yh, x, yl, hexToRgba('#787b86', aOp), 1, ''));
         const top = Math.min(yo, yc); const bh = Math.max(1, Math.abs(yc - yo));
-        g.appendChild(mk('rect', { x: x - bw, y: top, width: bw * 2, height: bh, fill: up ? upFill : dnFill, stroke: up ? upBord : dnBord, 'stroke-width': 1, opacity: 1 }));
+        g.appendChild(mk('rect', {
+          x: x - bw, y: top, width: bw * 2, height: bh,
+          fill: hexToRgba(up ? TV_UP : TV_DOWN, aOp), stroke: hexToRgba(up ? TV_UP : TV_DOWN, aOp + 0.2), 'stroke-width': 1,
+        }));
         touchRec(rec, 'boxes', [x - bw, top, bw * 2, bh]);
       }
     }
   } else if (type === 'fixedRangeVolumeProfile') {
-    // Altrady Fixed Range Volume Profile: 24 price rows from the real high/low of the anchored range, volume split across rows
-    // (up/down by candle), 70% value area brightened, POC row highlighted, POC price pill.
+    // Fixed Range Volume Profile: teal (buy/up) + red (sell/down)
+    // stacked bars inside the selected range, red POC line across the
+    // whole range, dashed value-area edges, shaded range background.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
     const candles = ctx.candles || [];
@@ -1394,75 +1479,57 @@ function renderOne(g, d, ctx) {
     const src = candles.filter((c) => c.time >= t0 && c.time <= t1);
     const xL = Math.min(a.x, b.x); const xR = Math.max(a.x, b.x);
     if (xR - xL < 2) return;
-    const H = 24; const vaPct = 70;
-    let minLow = Infinity; let maxHigh = -Infinity;
-    src.forEach((c) => { if (c.low < minLow) minLow = c.low; if (c.high > maxHigh) maxHigh = c.high; });
-    if (!(maxHigh > minLow)) { rect(xL, 0, xR - xL, ph, { fill: 'rgba(240,240,245,0.05)', stroke: 'rgba(240,240,245,0.35)', sw: 1, dashArr: '4 3' }); return; }
-    const step = (maxHigh - minLow) / H;
-    const rows = Array.from({ length: H }, (_, i) => ({ low: minLow + i * step, high: minLow + (i + 1) * step, up: 0, down: 0 }));
-    src.forEach((c) => {
-      const w = Math.max(0, Number(c.volume) || 0); if (w <= 0) return;
-      const key = c.close >= c.open ? 'up' : 'down';
-      const x = Math.max(0, Math.min(H - 1, Math.floor((c.low - minLow) / step + 1e-9)));
-      const k = Math.max(x, Math.min(H - 1, Math.ceil((c.high - minLow) / step - 1e-9) - 1));
-      if (c.high !== c.low) {
-        const ch = c.high - c.low;
-        for (let S = x; S <= k; S += 1) { const ov = Math.min(c.high, rows[S].high) - Math.max(c.low, rows[S].low); if (ov > 0) rows[S][key] += (w * ov) / ch; }
-      } else rows[x][key] += w;
-    });
-    const tot = rows.map((q) => q.up + q.down); const maxV = Math.max.apply(null, tot);
-    if (!(maxV > 0)) return;
-    const midP = (minLow + maxHigh) / 2;
-    let poc = -1;
-    for (let i = H - 1; i >= 0; i -= 1) {
-      if (tot[i] === maxV && (poc === -1 || Math.abs((rows[i].low + rows[i].high) / 2 - midP) <= Math.abs((rows[poc].low + rows[poc].high) / 2 - midP))) poc = i;
+    const prof = volumeProfile(src, Math.max(1, Math.min(200, Math.round(Number(d.vpRows) || 24))), Math.max(1, Math.min(100, Number(d.vpValueArea) || 70)));
+    if (!prof) {
+      rect(xL, 0, xR - xL, ph, { fill: 'rgba(209,212,220,0.04)', stroke: 'rgba(209,212,220,0.35)', sw: 1, dashArr: '4 3' });
+      if (!preview) plain((xL + xR) / 2, 20, 'No volume in range', { col: '#d1d4dc', align: 'center', size: 10.5 });
+      return;
     }
-    let I = poc - 1; let R = poc + 1; let D = tot[poc] || 0; let N = 0; let B = null;
-    const targetVA = (tot.reduce((s, v) => s + v, 0) * vaPct) / 100;
-    while ((I !== -1 || R !== H) && D + N <= targetVA) {
-      D += N;
-      if (B === 'below') I -= 1; else if (B === 'above') R += 1;
-      if (I > -1 && (R >= H || tot[I] > tot[R] || (tot[I] === tot[R] && poc - I < R - poc))) { N = tot[I]; B = 'below'; }
-      else if (R < H) { N = tot[R]; B = 'above'; } else break;
-    }
-    const vaFrom = I + 1; const vaTo = R - 1;
-    const yT = ctx.yForPrice(maxHigh); const yB = ctx.yForPrice(minLow);
+    const yT = ctx.yForPrice(prof.maxHigh); const yB = ctx.yForPrice(prof.minLow);
     if (![yT, yB].every(Number.isFinite)) return;
-    rect(xL, Math.min(yT, yB), xR - xL, Math.abs(yB - yT), { fill: 'rgba(220, 224, 235, 0.045)', stroke: '#787b86', sw: 1, dashArr: preview ? '5 4' : '4 3' });
-    const maxW = Math.max(8, ((xR - xL) * 30) / 100);
-    const pocVol = tot[poc] || 1;
-    rows.forEach((row, i) => {
-      const total = tot[i]; if (!(total > 0)) return;
-      const inVA = i >= vaFrom && i <= vaTo;
+    rect(xL, Math.min(yT, yB), xR - xL, Math.abs(yB - yT), { fill: 'rgba(209, 212, 220, 0.045)', stroke: '#787b86', sw: 1, dashArr: '4 3' });
+    const maxW = Math.max(8, (xR - xL) * 0.85);
+    const pocVol = prof.totals[prof.poc] || 1;
+    prof.buckets.forEach((row, i) => {
+      if (!(prof.totals[i] > 0)) return;
+      const inVA = i >= prof.vaLo && i <= prof.vaHi;
       const wUp = (row.up / pocVol) * maxW; const wDn = (row.down / pocVol) * maxW;
       const yHigh = ctx.yForPrice(row.high); const yLow = ctx.yForPrice(row.low);
       if (![yHigh, yLow].every(Number.isFinite)) return;
       const yy = Math.min(yHigh, yLow); const hh = Math.max(1, Math.abs(yLow - yHigh) - 1);
-      if (i === poc) {
-        rect(xL, yy, Math.max(wUp + wDn, 2), hh, { fill: 'rgba(250,250,252,0.82)', stroke: null, sw: 0 });
-      } else {
-        if (wUp > 0) rect(xL, yy, wUp, hh, { fill: inVA ? 'rgba(244,244,245,0.58)' : 'rgba(244,244,245,0.32)', stroke: null, sw: 0 });
-        if (wDn > 0) rect(xL + wUp, yy, wDn, hh, { fill: inVA ? 'rgba(244,244,245,0.44)' : 'rgba(244,244,245,0.24)', stroke: null, sw: 0 });
-      }
+      const fromRight = d.vpLayout === 'right';
+      const bx = fromRight ? xR - wUp - wDn : xL;
+      // Teal up-volume, red down-volume (Altrady/TV VP), brighter in value area.
+      if (wUp > 0) rect(bx, yy, wUp, hh, { fill: inVA ? 'rgba(8, 153, 129, 0.9)' : 'rgba(8, 153, 129, 0.45)', stroke: 'none', sw: 0, dashArr: '' });
+      if (wDn > 0) rect(bx + wUp, yy, wDn, hh, { fill: inVA ? 'rgba(242, 54, 69, 0.9)' : 'rgba(242, 54, 69, 0.45)', stroke: 'none', sw: 0, dashArr: '' });
     });
-    if (!preview) {
-      const pocY = (ctx.yForPrice(rows[poc].high) + ctx.yForPrice(rows[poc].low)) / 2;
-      pill(xL + maxW + 6, pocY, ['POC ' + fmt((rows[poc].low + rows[poc].high) / 2)], { bg: 'rgba(30, 32, 38, 0.92)', col: '#f4f4f5', align: 'left', size: 11, padX: 6, padY: 3 });
+    const pocY = ctx.yForPrice(prof.pocPrice);
+    const pocX1 = d.vpExtendPoc ? 0 : xL; const pocX2 = d.vpExtendPoc ? pw : xR;
+    if (d.showPoc !== false && Number.isFinite(pocY)) seg(pocX1, pocY, pocX2, pocY, TV_DOWN, Math.max(1.4, sw), { dash: '' });
+    const vahY = ctx.yForPrice(prof.vah); const valY = ctx.yForPrice(prof.val);
+    const vaX1 = d.vpExtendVa ? 0 : xL; const vaX2 = d.vpExtendVa ? pw : xR;
+    if (d.showVa !== false && Number.isFinite(vahY)) segDash(vaX1, vahY, vaX2, vahY, 'rgba(209,212,220,0.6)', 1, '4 3');
+    if (d.showVa !== false && Number.isFinite(valY)) segDash(vaX1, valY, vaX2, valY, 'rgba(209,212,220,0.6)', 1, '4 3');
+    if (!preview && d.showPoc !== false && Number.isFinite(pocY)) {
+      pill(pocX2 - 4, pocY, ['POC ' + fmt(prof.pocPrice)], { bg: TV_DOWN, col: '#ffffff', align: 'right', size: 10.5, padX: 6, padY: 2 });
     }
   } else if (type === 'priceRange' || type === 'dateRange' || type === 'dateAndPriceRange') {
-    // Altrady measures: translucent blue box + open-V arrows. Price range = top/bottom lines + vertical arrow;
-    // Date range = left/right lines + horizontal arrow; Date & price = both arrows. Dark label pill with the stats.
+    // Measurers: blue shaded band, boundary lines on the measured axis
+    // (both pairs for date+price), direction arrows following click order,
+    // stats label below the band.
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
-    const BLUE = '#2962FF';
-    const x1 = Math.min(a.x, b.x); const x2 = Math.max(a.x, b.x); const y1 = Math.min(a.y, b.y); const y2 = Math.max(a.y, b.y);
+    const BLUE = TV_BLUE;
+    const x1 = Math.min(a.x, b.x); const x2 = Math.max(a.x, b.x);
+    const y1 = Math.min(a.y, b.y); const y2 = Math.max(a.y, b.y);
     const cx = (a.x + b.x) / 2; const cy = (a.y + b.y) / 2;
-    g.appendChild(mk('rect', { x: x1, y: y1, width: x2 - x1, height: y2 - y1, fill: 'rgba(41, 98, 255, 0.15)', opacity: op }));
+    g.appendChild(mk('rect', { x: x1, y: y1, width: x2 - x1, height: y2 - y1, fill: 'rgba(22, 119, 255, 0.15)', opacity: op }));
     touchRec(rec, 'boxes', [x1, y1, x2 - x1, y2 - y1]);
-    if (type === 'priceRange') {
+    if (type !== 'dateRange') {
       seg(x1, a.y, x2, a.y, BLUE, 2, { dash: '' });
       seg(x1, b.y, x2, b.y, BLUE, 2, { dash: '' });
-    } else if (type === 'dateRange') {
+    }
+    if (type !== 'priceRange') {
       seg(a.x, y1, a.x, y2, BLUE, 2, { dash: '' });
       seg(b.x, y1, b.x, y2, BLUE, 2, { dash: '' });
     }
@@ -1474,53 +1541,52 @@ function renderOne(g, d, ctx) {
       seg(mx - uy * f, my + ux * f, to.x, to.y, BLUE, 1.5, { dash: '' });
       seg(mx + uy * f, my - ux * f, to.x, to.y, BLUE, 1.5, { dash: '' });
     };
-    if (type !== 'dateRange') vArrow({ x: cx, y: y1 }, { x: cx, y: y2 });
-    if (type !== 'priceRange') vArrow({ x: x1, y: cy }, { x: x2, y: cy });
+    if (type !== 'dateRange') vArrow({ x: cx, y: a.y }, { x: cx, y: b.y });
+    if (type !== 'priceRange') vArrow({ x: a.x, y: cy }, { x: b.x, y: cy });
     if (!preview) {
       const p0 = d.points[0]; const p1 = d.points[1];
-      const pDec = (v) => { const t = String(fmt(v)).replace(/[^0-9.]/g, ''); return (t.split('.')[1] || '').length; };
-      const dec = Math.max(2, Math.min(6, Math.max(pDec(p0.price), pDec(p1.price))));
-      const diff = p1.price - p0.price; const pct = p0.price ? (diff / p0.price) * 100 : 0;
-      const tick = diff * Math.pow(10, dec);
-      const nf = (v, dd) => Number(v).toLocaleString('en-US', { minimumFractionDigits: dd, maximumFractionDigits: dd });
-      const priceTxt = (diff >= 0 ? '+' : '-') + nf(Math.abs(diff), dec) + ' (' + Math.abs(pct).toFixed(2) + '%) ' + nf(Math.abs(tick), 0);
-      const secs = Math.round(Math.abs(p1.time - p0.time));
-      const durTxt = (ms) => { const t = Math.floor(Math.abs(ms) / 1000); const parts = [[Math.floor(t / 86400), 'd'], [Math.floor(t / 3600) % 24, 'h'], [Math.floor(t / 60) % 60, 'm'], [t % 60, 's']].filter(([v]) => v !== 0); return parts.length === 0 ? '0s' : parts.slice(0, 2).map(([v, u]) => v + u).join(' '); };
-      let vol = 0; const cds = ctx.candles || []; const bt0 = Math.min(p0.time, p1.time); const bt1 = Math.max(p0.time, p1.time);
-      cds.forEach((c) => { if (c.time >= bt0 && c.time <= bt1) vol += Number(c.volume) || 0; });
-      const bars = Math.round(secs / Math.max(1, ctx.barSec()));
+      const dec = Math.max(0, Math.min(8, (String(fmt(p0.price)).split('.')[1] || '').replace(/[^0-9]/g, '').length));
+      const cds = ctx.candles || [];
+      const bt0 = Math.min(p0.time, p1.time); const bt1 = Math.max(p0.time, p1.time);
+      let vol = 0; let barCount = 0;
+      cds.forEach((c) => { if (c.time >= bt0 && c.time <= bt1) { vol += Number(c.volume) || 0; barCount += 1; } });
+      const m = rangeMaths(p0, p1, { barSec: ctx.barSec(), decimals: dec, volume: vol, barCount: barCount || null });
+      const priceTxt = `${m.diff >= 0 ? '+' : '-'}${fmt(Math.abs(m.diff))} (${m.pct >= 0 ? '+' : '-'}${Math.abs(m.pct).toFixed(2)}%) ${m.ticks >= 0 ? '+' : '-'}${Math.abs(m.ticks)}`;
       const volTxt = (v) => (v >= 1e9 ? Number((v / 1e9).toFixed(3)) + ' B' : v >= 1e6 ? Number((v / 1e6).toFixed(3)) + ' M' : v >= 1e3 ? Number((v / 1e3).toFixed(3)) + ' K' : String(Number(v.toFixed(3))));
-      const dateLines = [bars + ' bars, ' + durTxt(secs * 1000)];
+      const dateLines = [`${m.bars} bars, ${durationText(m.secs)}`];
       if (vol > 0) dateLines.push('Vol ' + volTxt(vol));
       const labelLines = type === 'priceRange' ? [priceTxt] : type === 'dateRange' ? dateLines : [priceTxt].concat(dateLines);
-      const above = b.y <= a.y;
-      pill(cx, above ? y1 - 6 : y2 + 6, labelLines, { bg: 'rgba(42, 46, 57, 0.78)', col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 4, valign: above ? 'bottom' : 'top' });
+      pill(cx, y2 + 6, labelLines, { bg: 'rgba(42, 46, 57, 0.9)', col: '#ffffff', align: 'center', size: 11.5, padX: 8, padY: 4, valign: 'top' });
     }
   } else if (type === 'rotatedRectangle' || type === 'parallelogram' || type === 'triangle' || type === 'arc' || type === 'curve' || type === 'doubleCurve') {
     if (!ok(A[0]) || !ok(A[1])) return;
     if (type === 'rotatedRectangle') {
+      // A-B is one edge; C sets the width. Corners a, b, b+n*d, a+n*d —
+      // opposite sides stay parallel when rotating/resizing.
       if (!ok(A[2])) return;
-      const a = A[0]; const b = A[1]; const c = A[2];
-      const vx = b.x - a.x; const vy = b.y - a.y; const len = Math.hypot(vx, vy) || 1;
-      const nx = -vy / len; const ny = vx / len;
-      const d = (c.x - a.x) * nx + (c.y - a.y) * ny;
-      const q = [{ x: a.x + nx * d, y: a.y + ny * d }, { x: b.x + nx * d, y: b.y + ny * d }, { x: b.x - nx * d, y: b.y - ny * d }, { x: a.x - nx * d, y: a.y - ny * d }];
-      poly(q, { close: true, fill: hexToRgba(color, preview ? 0.07 : 0.12), col: color, w: sw });
+      const { corners } = rotatedRectCorners(A[0], A[1], A[2]);
+      poly(corners, { close: true, fill: fillRgba( preview ? 0.07 : 0.12), col: color, w: sw });
+      touchRec(rec, 'boxes', [Math.min(...corners.map((q) => q.x)), Math.min(...corners.map((q) => q.y)), Math.abs(Math.max(...corners.map((q) => q.x)) - Math.min(...corners.map((q) => q.x))), Math.abs(Math.max(...corners.map((q) => q.y)) - Math.min(...corners.map((q) => q.y)))]);
     } else if (type === 'parallelogram') {
       if (!ok(A[2])) return;
       const a = A[0]; const b = A[1]; const c = A[2];
-      poly([a, b, c, { x: a.x + c.x - b.x, y: a.y + c.y - b.y }], { close: true, fill: hexToRgba(color, preview ? 0.07 : 0.12), col: color, w: sw });
+      const q = [a, b, c, { x: a.x + c.x - b.x, y: a.y + c.y - b.y }];
+      poly(q, { close: true, fill: fillRgba( preview ? 0.07 : 0.12), col: color, w: sw });
+      touchRec(rec, 'boxes', [Math.min(...q.map((v) => v.x)), Math.min(...q.map((v) => v.y)), Math.abs(Math.max(...q.map((v) => v.x)) - Math.min(...q.map((v) => v.x))), Math.abs(Math.max(...q.map((v) => v.y)) - Math.min(...q.map((v) => v.y)))]);
     } else if (type === 'triangle') {
       if (!ok(A[2])) return;
-      poly([A[0], A[1], A[2]], { close: true, fill: hexToRgba(color, preview ? 0.07 : 0.12), col: color, w: sw });
+      poly([A[0], A[1], A[2]], { close: true, fill: fillRgba( preview ? 0.07 : 0.12), col: color, w: sw });
+      touchRec(rec, 'boxes', [Math.min(A[0].x, A[1].x, A[2].x), Math.min(A[0].y, A[1].y, A[2].y), Math.abs(Math.max(A[0].x, A[1].x, A[2].x) - Math.min(A[0].x, A[1].x, A[2].x)), Math.abs(Math.max(A[0].y, A[1].y, A[2].y) - Math.min(A[0].y, A[1].y, A[2].y))]);
     } else if (type === 'curve') {
       if (!ok(A[2])) return;
-      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} Q${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round' }));
-      touchRec(rec, 'segments', [A[0].x, A[0].y, A[1].x, A[1].y]); touchRec(rec, 'segments', [A[1].x, A[1].y, A[2].x, A[2].y]);
+      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} Q${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round', ...(dash ? { 'stroke-dasharray': dash } : {}) }));
+      segDash(A[0].x, A[0].y, A[1].x, A[1].y, 'rgba(209,212,220,0.4)', 1, '3 3');
+      segDash(A[1].x, A[1].y, A[2].x, A[2].y, 'rgba(209,212,220,0.4)', 1, '3 3');
     } else if (type === 'doubleCurve') {
       if (!ok(A[2]) || !ok(A[3])) return;
-      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} C${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y} ${A[3].x} ${A[3].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round' }));
-      touchRec(rec, 'segments', [A[0].x, A[0].y, A[1].x, A[1].y]); touchRec(rec, 'segments', [A[1].x, A[1].y, A[2].x, A[2].y]); touchRec(rec, 'segments', [A[2].x, A[2].y, A[3].x, A[3].y]);
+      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} C${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y} ${A[3].x} ${A[3].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round', ...(dash ? { 'stroke-dasharray': dash } : {}) }));
+      segDash(A[0].x, A[0].y, A[1].x, A[1].y, 'rgba(209,212,220,0.4)', 1, '3 3');
+      segDash(A[3].x, A[3].y, A[2].x, A[2].y, 'rgba(209,212,220,0.4)', 1, '3 3');
     } else if (type === 'arc') {
       if (!ok(A[2])) return;
       const [p0, p1, p2] = [A[0], A[1], A[2]];
@@ -1541,21 +1607,22 @@ function renderOne(g, d, ctx) {
     if (!ok(A[0]) || !ok(A[1])) return;
     const cx0 = (A[0].x + A[1].x) / 2; const cy0 = (A[0].y + A[1].y) / 2;
     const rx0 = Math.abs(A[1].x - A[0].x) / 2; const ry0 = Math.abs(A[1].y - A[0].y) / 2;
-    ellipse(cx0, cy0, rx0, ry0, { fill: hexToRgba(color, preview ? 0.07 : 0.12), stroke: color, sw });
-    segDash(A[0].x, cy0, A[1].x, cy0, hexToRgba(color, 0.4), 1, '3 3');
-    segDash(cx0, A[0].y, cx0, A[1].y, hexToRgba(color, 0.4), 1, '3 3');
+    ellipse(cx0, cy0, rx0, ry0, { fill: fillRgba( preview ? 0.07 : 0.12), stroke: color, sw });
   } else if (type === 'circle') {
     if (!ok(A[0]) || !ok(A[1])) return;
     const r = dist(A[0], A[1]);
-    ellipse(A[0].x, A[0].y, r, r, { fill: hexToRgba(color, preview ? 0.07 : 0.12), stroke: color, sw });
+    ellipse(A[0].x, A[0].y, r, r, { fill: fillRgba( preview ? 0.07 : 0.12), stroke: color, sw });
     segDash(A[0].x, A[0].y, A[1].x, A[1].y, hexToRgba(color, 0.45), 1, '3 3');
   } else if (type === 'rect') {
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
-    rect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y), { fill: hexToRgba(color, preview ? 0.07 : 0.12), stroke: color, sw });
+    const rectCol = d.color || RECT_DEFAULT_COLOR;
+    rect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y), { fill: hexToRgba(d.fillColor || rectCol, preview ? 0.14 : (d.fillOpacity ?? 0.2)), stroke: rectCol, sw });
   } else if (type === 'path') {
+    // Path: straight segments joining the handles exactly (no smoothing —
+    // the old spline floated off its own points).
     const P = A.filter(ok);
-    if (P.length >= 2) smoothThrough(P, color, Math.max(1.5, sw));
+    if (P.length >= 2) poly(P, { col: color, w: Math.max(1.5, sw) });
   } else if (type === 'polyline') {
     const P = A.filter(ok);
     if (P.length >= 2) poly(P, { col: color, w: Math.max(1.5, sw) });
@@ -1579,19 +1646,20 @@ function renderOne(g, d, ctx) {
       seg(a.x, a.y, b.x, b.y, color, Math.max(2, sw));
       const label = String(d.text || 'Signpost');
       const w = Math.max(60, label.length * 6.6 + 22);
-      rect(b.x + 2, b.y - 12, w, 24, { fill: hexToRgba(color, 0.22), stroke: color, sw: 1.2, rx: 3 });
-      const tx = mk('text', { x: b.x + 12, y: b.y + 4, fill: '#f4f4f5', 'font-size': 11, 'font-family': ctx.font, 'font-weight': 600 }); tx.textContent = label; g.appendChild(tx);
+      const bx = Math.max(4, Math.min(b.x + 2, pw - w - 4));
+      rect(bx, b.y - 12, w, 24, { fill: fillRgba( 0.22), stroke: color, sw: 1.2, rx: 3 });
+      const tx = mk('text', { x: bx + 10, y: b.y + 4, fill: d.textColor || '#f4f4f5', 'font-size': Math.max(9, Math.min(20, Number(d.fontSize) || 11)), 'font-family': ctx.font, 'font-weight': 600 }); tx.textContent = label; g.appendChild(tx);
     } else if (type === 'callout') {
       segDash(a.x, a.y, b.x, b.y, hexToRgba(color, 0.6), 1, '3 3');
       g.appendChild(mk('circle', { cx: a.x, cy: a.y, r: 3, fill: color }));
-      const nbx = Math.min(b.x, a.x >= b.x ? pw - 170 : 0);
+      const nbx = Math.max(4, Math.min(b.x, pw - 174));
       noteBox(nbx, b.y - 14, d.text || 'Callout', { col: color, fold: false, maxW: 170 });
     } else if (type === 'balloon') {
       segDash(a.x, a.y, b.x, b.y, hexToRgba(color, 0.6), 1, '3 3');
       const label = String(d.text || 'Balloon'); const rw = Math.max(54, label.length * 6.4 + 26);
-      ellipse(b.x, b.y - 22, rw / 2, 18, { fill: hexToRgba(color, 0.22), stroke: color, sw: 1.3 });
-      g.appendChild(mk('path', { d: `M${b.x - 7} ${b.y - 7} L${b.x - 13} ${b.y + 6} L${b.x + 6} ${b.y - 6} Z`, fill: hexToRgba(color, 0.22), stroke: color, 'stroke-width': 1 }));
-      const tx = mk('text', { x: b.x, y: b.y - 18, fill: '#f4f4f5', 'font-size': 11, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' }); tx.textContent = label; g.appendChild(tx);
+      ellipse(b.x, b.y - 22, rw / 2, 18, { fill: fillRgba( 0.22), stroke: color, sw: 1.3 });
+      g.appendChild(mk('path', { d: `M${b.x - 7} ${b.y - 7} L${b.x - 13} ${b.y + 6} L${b.x + 6} ${b.y - 6} Z`, fill: fillRgba( 0.22), stroke: color, 'stroke-width': 1 }));
+      const tx = mk('text', { x: b.x, y: b.y - 18, fill: d.textColor || '#f4f4f5', 'font-size': Math.max(9, Math.min(20, Number(d.fontSize) || 11)), 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' }); tx.textContent = label; g.appendChild(tx);
       touchRec(rec, 'boxes', [b.x - rw / 2, b.y - 40, rw, 46]);
     } else if (type === 'anchoredNote') {
       segDash(a.x, a.y, b.x, b.y, hexToRgba(color, 0.6), 1, '3 3');
@@ -1609,10 +1677,6 @@ function renderOne(g, d, ctx) {
   A.forEach((q) => { if (ok(q)) touchRec(rec, 'points', [q.x, q.y]); });
 }
 
-function xForTimeSafe(ctx, time) {
-  try { const x = ctx.xForTime(time); return Number.isFinite(x) ? x : 0; } catch { return 0; }
-}
-
 export function renderDrawing(g, d, ctx) {
   try { renderOne(g, d, ctx); } catch { /* never let one bad drawing break the overlay */ }
 }
@@ -1621,4 +1685,171 @@ export function renderDrawing(g, d, ctx) {
 export function defaultTextFor(tool) {
   const spec = TOOL_SPECS[tool];
   return spec?.defaultText || '';
+}
+
+// ── handles ──────────────────────────────────────────────────────────────────
+// Handle descriptors for the selected drawing: hollow circles ON the
+// geometry. kind tells useDrawingLayer how a drag maps back to anchors:
+//  anchor       -> points[index] follows the cursor (axis constraints by type)
+//  channelCorner/channelMid -> parallel-channel corners / edge midpoints
+//  regressionEnd-> resize the regression bar range (time only, tied to line)
+//  position     -> entry/target/stop level (price; x extends the box)
+//  arcEnd       -> angle-only handle on an arc (wedge/projection)
+//  flatLevel    -> flat top/bottom level (price only)
+//  vwapAnchor   -> anchored VWAP anchor bar (time only, on the VWAP line)
+//  gannFixed    -> top-edge corners of the fixed square
+//  rotated      -> rotated-rectangle corners / short-side midpoints
+//  rectCorner   -> rectangle/ellipse bounding-box corners
+export function handlePointsFor(d, ctx) {
+  const spec = TOOL_SPECS[d.type];
+  if (!spec || spec.pts === 'free') return [];
+  const A = (d.points || []).map(ctx.px);
+  const ok = (p) => p && Number.isFinite(p.x) && Number.isFinite(p.y);
+  const anchors = () => A.map((p, i) => (ok(p) ? { x: p.x, y: p.y, kind: 'anchor', index: i } : null)).filter(Boolean);
+  const type = d.type;
+
+  if (type === 'parallelChannel' || type === 'priceChannelLine' || type === 'parallelStraightLine') {
+    if (!ok(A[0]) || !ok(A[1])) return anchors();
+    const c = ok(A[2]) ? A[2] : { x: A[1].x, y: A[1].y + 60 };
+    const ch = parallelChannelCorners(A[0], A[1], c);
+    const handles = [
+      { ...ch.a, kind: 'channelCorner', corner: 'a' },
+      { ...ch.b, kind: 'channelCorner', corner: 'b' },
+      { ...ch.a2, kind: 'channelCorner', corner: 'a2' },
+      { ...ch.b2, kind: 'channelCorner', corner: 'b2' },
+      { ...ch.baseMid, kind: 'channelMid', edge: 'base' },
+      { ...ch.farMid, kind: 'channelMid', edge: 'far' },
+    ];
+    if (type === 'priceChannelLine') handles.push({ ...ch.midA, kind: 'channelMid', edge: 'mid' }, { ...ch.midB, kind: 'channelMid', edge: 'mid' });
+    return handles;
+  }
+  if (type === 'flatBottom') {
+    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return anchors();
+    return [
+      { x: A[0].x, y: A[0].y, kind: 'anchor', index: 0 },
+      { x: A[1].x, y: A[1].y, kind: 'anchor', index: 1 },
+      { x: (A[0].x + A[1].x) / 2, y: A[2].y, kind: 'flatLevel', index: 2 },
+    ];
+  }
+  if (type === 'regressionTrend') {
+    const candles = ctx.candles || [];
+    const t0 = Math.min(d.points[0].time, d.points[1].time);
+    const t1 = Math.max(d.points[0].time, d.points[1].time);
+    const inRange = candles.filter((c) => c.time >= t0 && c.time <= t1);
+    const reg = inRange.length >= 3 ? regressionChannel(inRange, 2) : null;
+    if (!reg) return anchors();
+    const first = reg.points[0]; const last = reg.points[reg.points.length - 1];
+    const pA = ctx.px({ time: first.time, price: first.mid });
+    const pB = ctx.px({ time: last.time, price: last.mid });
+    const out = [];
+    if (ok(pA)) out.push({ x: pA.x, y: pA.y, kind: 'regressionEnd', index: d.points[0].time <= d.points[1].time ? 0 : 1 });
+    if (ok(pB)) out.push({ x: pB.x, y: pB.y, kind: 'regressionEnd', index: d.points[0].time <= d.points[1].time ? 1 : 0 });
+    return out;
+  }
+  if (type === 'longPosition' || type === 'shortPosition') {
+    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return anchors();
+    const xL = Math.min(A[0].x, A[1].x, A[2].x);
+    const xR = Math.max(A[1].x, A[2].x, xL + 80);
+    return [
+      { x: xL, y: A[0].y, kind: 'position', index: 0 },
+      { x: xR, y: A[1].y, kind: 'position', index: 1 },
+      { x: xR, y: A[2].y, kind: 'position', index: 2 },
+    ];
+  }
+  if (type === 'horizontalSegment') {
+    if (!ok(A[0]) || !ok(A[1])) return anchors();
+    return [
+      { x: A[0].x, y: A[0].y, kind: 'anchor', index: 0 },
+      { x: A[1].x, y: A[0].y, kind: 'anchor', index: 1 },
+    ];
+  }
+  if (type === 'verticalSegment' || type === 'verticalRayLine') {
+    if (!ok(A[0]) || !ok(A[1])) return anchors();
+    return [
+      { x: A[0].x, y: A[0].y, kind: 'anchor', index: 0 },
+      { x: A[0].x, y: A[1].y, kind: 'anchor', index: 1 },
+    ];
+  }
+  if (type === 'fibWedge' || type === 'projection') {
+    if (!ok(A[0]) || !ok(A[1])) return anchors();
+    const out = [
+      { x: A[0].x, y: A[0].y, kind: 'anchor', index: 0 },
+      { x: A[1].x, y: A[1].y, kind: 'anchor', index: 1 },
+    ];
+    if (ok(A[2])) {
+      const r = dist(A[0], A[1]);
+      const ang = Math.atan2(A[2].y - A[0].y, A[2].x - A[0].x);
+      out.push({ x: A[0].x + r * Math.cos(ang), y: A[0].y + r * Math.sin(ang), kind: 'arcEnd', index: 2 });
+    }
+    return out;
+  }
+  if (type === 'timeCycles') {
+    if (!ok(A[0]) || !ok(A[1])) return anchors();
+    return [
+      { x: A[0].x, y: A[0].y, kind: 'anchor', index: 0 },
+      { x: A[1].x, y: A[0].y, kind: 'anchor', index: 1 },
+    ];
+  }
+  if (type === 'anchoredVwap') {
+    const candles = ctx.candles || [];
+    if (!candles.length || !ok(A[0])) return anchors();
+    const pts = anchoredVwapSeries(candles, d.points[0].time, { source: d.vwapSource || 'hlc3', offset: d.vwapOffset || 0 });
+    if (!pts.length) return anchors();
+    const q = ctx.px({ time: pts[0].time, price: pts[0].vwap });
+    return ok(q) ? [{ x: q.x, y: q.y, kind: 'vwapAnchor', index: 0 }] : anchors();
+  }
+  if (type === 'gannSquareFixed') {
+    if (!ok(A[0]) || !ok(A[1])) return anchors();
+    const xL = Math.min(A[0].x, A[1].x); const xR = Math.max(A[0].x, A[1].x);
+    const yT = Math.min(A[0].y, A[1].y);
+    return [
+      { x: xL, y: yT, kind: 'gannFixed', corner: 'tl' },
+      { x: xR, y: yT, kind: 'gannFixed', corner: 'tr' },
+    ];
+  }
+  if (type === 'rotatedRectangle') {
+    if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return anchors();
+    const { corners } = rotatedRectCorners(A[0], A[1], A[2]);
+    return [
+      ...corners.map((q, i) => ({ x: q.x, y: q.y, kind: 'rotated', corner: i })),
+      { ...mid(corners[0], corners[3]), kind: 'rotated', corner: 'mid0' },
+      { ...mid(corners[1], corners[2]), kind: 'rotated', corner: 'mid1' },
+    ];
+  }
+  if (type === 'rect' || type === 'ellipse') {
+    if (!ok(A[0]) || !ok(A[1])) return anchors();
+    const x1 = Math.min(A[0].x, A[1].x); const x2 = Math.max(A[0].x, A[1].x);
+    const y1 = Math.min(A[0].y, A[1].y); const y2 = Math.max(A[0].y, A[1].y);
+    return [
+      { x: x1, y: y1, kind: 'rectCorner', corner: 'tl' },
+      { x: x2, y: y1, kind: 'rectCorner', corner: 'tr' },
+      { x: x2, y: y2, kind: 'rectCorner', corner: 'br' },
+      { x: x1, y: y2, kind: 'rectCorner', corner: 'bl' },
+      { x: (x1 + x2) / 2, y: y1, kind: 'rectCorner', corner: 'tm' },
+      { x: (x1 + x2) / 2, y: y2, kind: 'rectCorner', corner: 'bm' },
+      { x: x1, y: (y1 + y2) / 2, kind: 'rectCorner', corner: 'lm' },
+      { x: x2, y: (y1 + y2) / 2, kind: 'rectCorner', corner: 'rm' },
+    ];
+  }
+  if ((d.points || []).length > 60) return [];
+  return anchors();
+}
+
+// Expand a just-placed draft to its stored anchor count:
+//  - disjointAngle: 3 clicks -> 4 anchors (second line starts parallel)
+//  - long/short position: 1 click (entry) -> entry/target/stop defaults
+export function expandPlacement(type, points, barSec = 300) {
+  const pts = normalizeAnchors(type, points || []);
+  if (type === 'disjointAngle' && pts.length === 3) {
+    const [a, b, c] = pts;
+    pts.push({ time: c.time + (b.time - a.time), price: c.price + (b.price - a.price) });
+  }
+  if ((type === 'longPosition' || type === 'shortPosition') && pts.length === 1) {
+    const entry = pts[0];
+    const span = Math.max(1, Math.abs(entry.price) * 0.02);
+    const dir = type === 'longPosition' ? 1 : -1;
+    pts.push({ time: entry.time + barSec * 20, price: entry.price + dir * span });
+    pts.push({ time: entry.time + barSec * 20, price: entry.price - dir * span * 0.6 });
+  }
+  return pts;
 }

@@ -20,8 +20,8 @@ import {
 
 // Altrady Charts dark-theme tokens captured from the live widget.
 export const CT_COLORS = {
-  up: '#37cb95',
-  down: '#f15959',
+  up: '#089981',
+  down: '#F23645',
   neutral: '#7a7a85',
   line: '#3ea6ff',
   areaTop: '#155dfc3d',

@@ -8,14 +8,21 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../api/client';
-import { TOOL_SPECS, DRAW_TOOL_IDS, isCursorTool, defaultTextFor, renderDrawing } from './drawingTemplates';
+import {
+  TOOL_SPECS, DRAW_TOOL_IDS, isCursorTool, defaultTextFor, renderDrawing,
+  handlePointsFor, expandPlacement,
+} from './drawingTemplates';
+import {
+  magnetSnap, candleAtTime, rotatedRectCorners, DRAWING_DEFAULT_COLOR,
+  toolDefaults, normalizeAnchors, isDegenerateDrawing, sanitizeDrawingFields,
+  TEMPLATE_FIELDS, defaultFibLevels,
+} from './drawingGeometry.js';
 
 export { DRAW_TOOL_IDS };
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const DEFAULT_COLOR = '#155dfc';
+const DEFAULT_COLOR = DRAWING_DEFAULT_COLOR;
 const HIT_TOLERANCE = 7;
-const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
 
 const hexRe = /^#[0-9a-f]{3,8}$/i;
 const uid = () => `d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -36,24 +43,31 @@ function normalizeDrawing(raw) {
   if (spec.pts === 'free' || spec.pts === 'multi') {
     if (pts.length < (spec.pts === 'free' ? 1 : 2)) return null;
     points = pts.slice(0, spec.pts === 'free' ? 1500 : 400);
+  } else if (type === 'disjointAngle' && pts.length === 3) {
+    points = expandPlacement(type, pts);
   } else {
     if (pts.length < spec.pts) return null;
     points = pts.slice(0, spec.pts);
   }
+  // Legacy segment anchors normalize to a shared price/time.
+  points = normalizeAnchors(type, points);
+  const defaults = toolDefaults(type, {});
   const out = {
     id: String(raw.id || uid()).slice(0, 48),
     type,
     points,
-    color: hexRe.test(String(raw.color || '')) ? raw.color : DEFAULT_COLOR,
+    color: hexRe.test(String(raw.color || '')) ? raw.color : defaults.color,
     width: Math.max(1, Math.min(4, Math.round(Number(raw.width) || 1))),
+    // Per-tool defaults for fields the saved drawing never set (rect fill,
+    // text colour/size, fib levels, VWAP/VP inputs).
+    ...Object.fromEntries(Object.entries(defaults).filter(([k]) => !['color', 'width'].includes(k) && raw[k] == null)),
+    ...sanitizeDrawingFields(raw),
   };
-  if (spec.editable || raw.text != null) out.text = String(raw.text ?? '').slice(0, 500);
-  if (['solid', 'dashed', 'dotted'].includes(raw.lineStyle)) out.lineStyle = raw.lineStyle;
-  if (hexRe.test(String(raw.textColor || ''))) out.textColor = raw.textColor;
-  if (Number.isFinite(Number(raw.fontSize))) out.fontSize = Math.max(9, Math.min(32, Math.round(Number(raw.fontSize))));
+  if (spec.editable && out.text == null) out.text = String(raw.text ?? '').slice(0, 1000);
+  if (type === 'fib' && !out.fibLevels) out.fibLevels = defaultFibLevels({ extensions: true });
   return out;
 }
-
+export { normalizeDrawing };
 function distToSegment(px, py, x1, y1, x2, y2) {
   const dx = x2 - x1;
   const dy = y2 - y1;
@@ -92,8 +106,8 @@ function formatTimeShort(time, intraday) {
 export default function useDrawingLayer({
   stageRef, svgRef, chartRef, seriesRef, candlesRef,
   symbol, timeframe, timeframeMinutes = 5,
-  tool, setTool, color, width, hidden, locked, magnet, cursorMode = 'cross',
-  formatPrice,
+  tool, setTool, color, width, hidden, locked, magnet, magnetMode, stayInDrawing = false,
+  emojiGlyph = '', cursorMode = 'cross', formatPrice, onOpenSettings = null,
 }) {
   const [drawings, setDrawings] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
@@ -108,8 +122,13 @@ export default function useDrawingLayer({
   const selectedRef = useRef(null);
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
-  const toolbarRef = useRef({ tool, color, width, hidden, locked, magnet, cursorMode });
-  toolbarRef.current = { tool, color, width, hidden, locked, magnet, cursorMode };
+  const effectiveMagnetMode = magnetMode || (magnet ? 'weak' : 'off');
+  const toolbarRef = useRef({});
+  toolbarRef.current = {
+    tool, color, width, hidden, locked, magnetMode: effectiveMagnetMode,
+    stayInDrawing, emojiGlyph, cursorMode, onOpenSettings,
+  };
+  const tempMagnetRef = useRef(false); // Ctrl held = temporary weak magnet
   const formatPriceRef = useRef(formatPrice);
   formatPriceRef.current = formatPrice;
   const timeframeMinRef = useRef(timeframeMinutes);
@@ -300,22 +319,99 @@ export default function useDrawingLayer({
     commit([]);
   }, [commit, select]);
 
-  const applyStyleToSelected = useCallback((patch) => {
-    const id = selectedRef.current;
-    if (!id) return;
+  // Generic per-drawing patch (style, settings dialog, object tree).
+  // All schema fields pass through sanitizeDrawingFields so nothing the
+  // settings dialog writes is stripped on save/reload.
+  const updateDrawing = useCallback((id, patch) => {
+    if (!id || !patch) return;
     const next = drawingsRef.current.map((d) => {
       if (d.id !== id) return d;
-      const out = { ...d };
+      let out = { ...d, ...sanitizeDrawingFields(patch, { partial: true }) };
       if (patch.color && hexRe.test(patch.color)) out.color = patch.color;
       if (patch.width) out.width = Math.max(1, Math.min(4, Math.round(patch.width)));
-      if (patch.lineStyle && ['solid', 'dashed', 'dotted'].includes(patch.lineStyle)) out.lineStyle = patch.lineStyle;
-      if (patch.textColor && hexRe.test(patch.textColor)) out.textColor = patch.textColor;
-      if (patch.fontSize && Number.isFinite(Number(patch.fontSize))) out.fontSize = Math.max(9, Math.min(32, Math.round(Number(patch.fontSize))));
-      if (patch.reset) { delete out.lineStyle; delete out.textColor; delete out.fontSize; }
+      if (Array.isArray(patch.points) && patch.points.length) {
+        const pts = patch.points.map((pt) => ({ time: Math.round(Number(pt.time)), price: Number(pt.price) }))
+          .filter((pt) => Number.isFinite(pt.time) && Number.isFinite(pt.price));
+        if (pts.length) out.points = normalizeAnchors(d.type, pts);
+      }
+      if (patch.reset) {
+        for (const k of TEMPLATE_FIELDS) delete out[k];
+        const defaults = toolDefaults(d.type, {});
+        out = { ...out, ...defaults };
+        if (d.type === 'fib') out.fibLevels = defaultFibLevels({ extensions: true });
+      }
+      // Drop default-valued booleans / empty group so storage stays lean.
+      for (const k of ['hidden', 'locked', 'bold', 'italic', 'extendLeft', 'extendRight', 'alert',
+        'fibExtend', 'fibReverse', 'middlePoint', 'middleLine', 'priceLabels', 'showStats',
+        'wordWrap', 'showTextBg', 'showTextBorder', 'vpExtendPoc', 'vpExtendVa']) {
+        if (out[k] === false) delete out[k];
+      }
+      for (const k of ['showLabels', 'showPrices', 'showLevels', 'showBandBg', 'showTrendLine', 'showPoc', 'showVa']) {
+        if (out[k] === true) delete out[k];
+      }
+      if (!out.groupId) delete out.groupId;
+      if (!out.name) delete out.name;
       return out;
     });
     commit(next);
   }, [commit]);
+
+  // Bulk patch/delete (object-tree groups) as a single undo step.
+  const bulkUpdateDrawings = useCallback((ids, patch) => {
+    const set = new Set(ids || []);
+    if (!set.size) return;
+    commit(drawingsRef.current.map((d) => (set.has(d.id)
+      ? { ...d, ...sanitizeDrawingFields(patch, { partial: true }) } : d)));
+  }, [commit]);
+  const deleteManyDrawings = useCallback((ids) => {
+    const set = new Set(ids || []);
+    if (!set.size) return;
+    if (selectedRef.current && set.has(selectedRef.current)) select(null);
+    commit(drawingsRef.current.filter((d) => !set.has(d.id)));
+  }, [commit, select]);
+
+  const applyStyleToSelected = useCallback((patch) => {
+    if (selectedRef.current) updateDrawing(selectedRef.current, patch);
+  }, [updateDrawing]);
+
+  const deleteDrawing = useCallback((id) => {
+    if (!id) return;
+    if (selectedRef.current === id) select(null);
+    commit(drawingsRef.current.filter((d) => d.id !== id));
+  }, [commit, select]);
+
+  const cloneDrawing = useCallback((id) => {
+    const src = drawingsRef.current.find((d) => d.id === id);
+    if (!src) return null;
+    const step = Math.max(1, (timeframeMinRef.current || 5) * 60);
+    const copy = {
+      ...src, id: uid(),
+      points: src.points.map((pt) => ({ time: pt.time + step * 4, price: pt.price })),
+    };
+    delete copy.locked;
+    commit([...drawingsRef.current, copy]);
+    select(copy.id);
+    return copy;
+  }, [commit, select]);
+
+  // Copy: distinct from Clone — larger time offset plus a price offset, so
+  // the duplicate never sits on top of the original or a clone.
+  const copyDrawing = useCallback((id) => {
+    const src = drawingsRef.current.find((d) => d.id === id);
+    if (!src) return null;
+    const step = Math.max(1, (timeframeMinRef.current || 5) * 60);
+    const base = Math.abs(src.points[0]?.price || 0);
+    const priceOff = base > 0 ? base * 0.01 : 1;
+    const copy = {
+      ...src, id: uid(), name: src.name ? `${src.name} copy` : undefined,
+      points: src.points.map((pt) => ({ time: pt.time + step * 12, price: pt.price + priceOff })),
+    };
+    delete copy.locked;
+    if (!copy.name) delete copy.name;
+    commit([...drawingsRef.current, copy]);
+    select(copy.id);
+    return copy;
+  }, [commit, select]);
 
   // Bring the selected drawing to the front of the z-order (Altrady's layers button).
   const bringToFront = useCallback((id) => {
@@ -390,27 +486,27 @@ export default function useDrawingLayer({
     return { time: Math.round(time), price };
   }, [seriesRef, timeForX]);
 
-  const snapPrice = useCallback((price, y) => {
-    if (!toolbarRef.current.magnet) return price;
+  // Magnet: weak snaps to the hovered candle's OHLC only when close on
+  // screen; strong always snaps to its nearest OHLC. Ctrl held = temporary
+  // weak magnet (TradingView behaviour).
+  const snapPrice = useCallback((price, y, time) => {
+    const mode = toolbarRef.current.magnetMode !== 'off'
+      ? toolbarRef.current.magnetMode
+      : (tempMagnetRef.current ? 'weak' : 'off');
+    if (mode === 'off') return price;
     const candles = candlesRef.current || [];
     const series = seriesRef.current;
     if (!candles.length || !series) return price;
-    // Magnet: snap to the nearest OHLC price of the latest visible candles when
-    // the pointer is close to one of those price levels.
-    let best = price;
-    let bestDist = Infinity;
-    const start = Math.max(0, candles.length - 400);
-    for (let i = start; i < candles.length; i += 1) {
-      const c = candles[i];
-      for (const v of [c.open, c.high, c.low, c.close]) {
-        const cy = series.priceToCoordinate(v);
-        if (cy == null) continue;
-        const d = Math.abs(cy - y);
-        if (d < bestDist) { bestDist = d; best = v; }
-      }
-    }
-    return bestDist < 36 ? best : price;
+    const candle = candleAtTime(candles, time);
+    return magnetSnap({
+      mode, price, y, candle,
+      yForPrice: (v) => series.priceToCoordinate(v),
+    });
   }, [candlesRef, seriesRef]);
+
+  const snapAnchor = useCallback((anchor, y) => (
+    anchor ? { ...anchor, price: snapPrice(anchor.price, y, anchor.time) } : anchor
+  ), [snapPrice]);
 
   const localXY = useCallback((event) => {
     const stage = stageRef.current;
@@ -488,9 +584,10 @@ export default function useDrawingLayer({
     const geom = new Map();
     const order = [];
     for (const d of list) {
-      const g = mkEl('g');
+      if (d.hidden) continue;
+      const g = mkEl('g', d.opacity != null && d.opacity < 1 ? { opacity: d.opacity } : {});
       const rec = { segments: [], boxes: [], points: [] };
-      renderDrawing(g, d, { ...ctxBase, preview: false, rec });
+      renderDrawing(g, d, { ...ctxBase, preview: false, rec, selected: d.id === selected });
       geom.set(d.id, rec);
       order.push(d.id);
       root.appendChild(g);
@@ -504,16 +601,18 @@ export default function useDrawingLayer({
       const spec = SPEC(dr.type);
       const g = mkEl('g');
       let dpts = dr.points || [];
-      if (spec && (spec.pts === 'multi' || (typeof spec.pts === 'number' && spec.pts > 2)) && dr.hover) {
+      if (spec && (spec.pts === 'multi' || (typeof spec.pts === 'number' && spec.pts > 2) || spec.placementPts) && dr.hover) {
         const lastP0 = dpts[dpts.length - 1];
         if (!lastP0 || lastP0.time !== dr.hover.time || Math.abs(lastP0.price - dr.hover.price) > 1e-12) dpts = dpts.concat([dr.hover]);
       }
-      renderDrawing(g, { ...dr, points: dpts, color: toolbarRef.current.color, width: toolbarRef.current.width }, { ...ctxBase, preview: true, rec: { segments: [], boxes: [], points: [] } });
+      renderDrawing(g, { ...toolDefaults(dr.type, { color: toolbarRef.current.color, width: toolbarRef.current.width }), ...dr, points: dpts }, { ...ctxBase, preview: true, rec: { segments: [], boxes: [], points: [] } });
       root.appendChild(g);
-      if (spec && (spec.pts === 'multi' || (typeof spec.pts === 'number' && spec.pts > 2))) {
+      if (spec && spec.pts !== 'free') {
         for (const pt of dr.points || []) {
           const q = px(pt);
-          if (q && q.x != null && q.y != null) g.appendChild(mkEl('circle', { cx: q.x, cy: q.y, r: 3.2, fill: toolbarRef.current.color, stroke: '#fff', 'stroke-width': 1 }));
+          if (q && q.x != null && q.y != null) {
+            g.appendChild(mkEl('circle', { cx: q.x, cy: q.y, r: 4.2, fill: '#131722', stroke: DRAWING_DEFAULT_COLOR, 'stroke-width': 1.6 }));
+          }
         }
       }
     }
@@ -541,23 +640,16 @@ export default function useDrawingLayer({
       }
     }
 
-    // Selection handles: every anchor of the selected drawing is draggable.
+    // Selection handles: hollow circles on the geometry (handlePointsFor),
+    // tied to the shape — regression ends, channel corners/midpoints,
+    // position levels, rotated-rectangle corners, etc.
     const sel = list.find((d) => d.id === selected);
-    if (sel && !toolbarRef.current.locked) {
-      const spec = SPEC(sel.type);
-      const total = (sel.points || []).length;
-      if (sel.type === 'regressionTrend') {
-        // Altrady ties Regression Trend handles to the channel's base line endpoints.
-        const gr = geom.get(sel.id);
-        const ends = (gr && gr.points && gr.points.length >= 2) ? gr.points.slice(0, 2) : [];
-        ends.forEach((pt) => root.appendChild(mkEl('circle', { cx: pt[0], cy: pt[1], r: 4.6, fill: '#155dfc', stroke: '#ffffff', 'stroke-width': 1.5 })));
-      } else if (spec && spec.pts !== 'free' && total <= 12) {
-        (sel.points || []).forEach((pt) => {
-          const q = px(pt);
-          if (q && q.x != null && q.y != null) {
-            root.appendChild(mkEl('circle', { cx: q.x, cy: q.y, r: 4.6, fill: '#155dfc', stroke: '#ffffff', 'stroke-width': 1.5 }));
-          }
-        });
+    if (sel && !sel.hidden && !sel.locked && !toolbarRef.current.locked) {
+      const handles = handlePointsFor(sel, { ...ctxBase });
+      for (const h of handles) {
+        root.appendChild(mkEl('circle', {
+          cx: h.x, cy: h.y, r: 4.6, fill: '#131722', stroke: DRAWING_DEFAULT_COLOR, 'stroke-width': 1.6,
+        }));
       }
     }
   }, [barSec, chartRef, candlesRef, seriesRef, stageRef, svgRef, timeForX, xForTime, yForPrice]);
@@ -583,6 +675,8 @@ export default function useDrawingLayer({
           drawTickRef.current, selectedRef.current || '', dragRef.current ? 1 : 0,
           measureRef.current ? `${measureRef.current.a?.price}|${measureRef.current.b?.price}|${measureRef.current.b?.time}` : '',
           draftRef.current ? `${draftRef.current.points?.[1]?.price}|${draftRef.current.points?.[1]?.time}` : '',
+          candles.length, last?.time || '', last ? Math.round(last.close * 1e6) : '',
+          toolbarRef.current.hidden ? 1 : 0, toolbarRef.current.locked ? 1 : 0,
         ].join('|');
         if (sig !== lastSigRef.current) {
           lastSigRef.current = sig;
@@ -596,7 +690,7 @@ export default function useDrawingLayer({
   }, [chartRef, candlesRef, seriesRef, stageRef]);
 
   // Repaint when visibility/tool/style settings change.
-  useEffect(() => { bump(); }, [hidden, locked, tool, color, width, cursorMode, bump]);
+  useEffect(() => { bump(); }, [hidden, locked, tool, color, width, cursorMode, effectiveMagnetMode, stayInDrawing, bump]);
 
   // ── hit testing ─────────────────────────────────────────────────────────────
 
@@ -604,17 +698,17 @@ export default function useDrawingLayer({
     const list = drawingsRef.current || [];
     const selected = selectedRef.current;
     const sel = list.find((d) => d.id === selected);
-    if (sel) {
-      const spec = SPEC(sel.type);
-      if (sel.type === 'regressionTrend') {
-        const gr = geomRef.current.get(sel.id);
-        const ends = (gr && gr.points && gr.points.length >= 2) ? gr.points.slice(0, 2) : [];
-        for (let i = 0; i < ends.length; i += 1) { if (Math.hypot(x - ends[i][0], y - ends[i][1]) <= 9) return { id: sel.id, handleIndex: i }; }
-      } else if (spec && spec.pts !== 'free' && (sel.points || []).length <= 12) {
-        for (let i = 0; i < sel.points.length; i += 1) {
-          const hx = xForTime(sel.points[i].time); const hy = yForPrice(sel.points[i].price);
-          if (hx != null && hy != null && Math.hypot(x - hx, y - hy) <= 9) return { id: sel.id, handleIndex: i };
-        }
+    if (sel && !sel.hidden && !sel.locked && !toolbarRef.current.locked) {
+      const ctx = {
+        px: (pt) => {
+          const hx = xForTime(pt.time); const hy = yForPrice(pt.price);
+          return hx == null || hy == null ? null : { x: hx, y: hy };
+        },
+        candles: candlesRef.current || [], xForTime, yForPrice,
+      };
+      const handles = handlePointsFor(sel, ctx);
+      for (const h of handles) {
+        if (Math.hypot(x - h.x, y - h.y) <= 10) return { id: sel.id, handle: h };
       }
     }
     const geom = geomRef.current;
@@ -622,6 +716,8 @@ export default function useDrawingLayer({
     const tol = HIT_TOLERANCE;
     for (let k = order.length - 1; k >= 0; k -= 1) {
       const id = order[k];
+      const d = list.find((v) => v.id === id);
+      if (!d || d.hidden || d.locked) continue;
       const rec = geom.get(id);
       if (!rec) continue;
       for (const sgm of rec.segments) {
@@ -635,15 +731,33 @@ export default function useDrawingLayer({
       }
     }
     return null;
-  }, [chartRef, xForTime, yForPrice]);
+  }, [candlesRef, xForTime, yForPrice]);
+
+  // Screen bounds of a drawing (floating toolbar anchoring).
+  const getDrawingBounds = useCallback((id) => {
+    const rec = geomRef.current.get(id);
+    if (!rec) return null;
+    let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+    const eat = (x, y) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      minX = Math.min(minX, x); minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+    };
+    rec.segments.forEach((sgm) => { eat(sgm[0], sgm[1]); eat(sgm[2], sgm[3]); });
+    rec.boxes.forEach((bx) => { eat(bx[0], bx[1]); eat(bx[0] + bx[2], bx[1] + bx[3]); });
+    rec.points.forEach((pt) => eat(pt[0], pt[1]));
+    if (!Number.isFinite(minX)) return null;
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  }, []);
 
   // ── editing actions ─────────────────────────────────────────────────────────
 
   const createDrawing = useCallback((type, points, extra = {}) => {
     const { color: col, width: w } = toolbarRef.current;
     const d = {
-      id: uid(), type, points: points.map((p) => ({ time: Math.round(p.time), price: p.price })),
-      color: hexRe.test(col) ? col : DEFAULT_COLOR, width: Math.max(1, Math.min(4, Math.round(Number(w) || 1))),
+      id: uid(), type,
+      points: normalizeAnchors(type, points),
+      ...toolDefaults(type, { color: hexRe.test(col) ? col : DEFAULT_COLOR, width: w }),
       ...extra,
     };
     commit([...drawingsRef.current, d]);
@@ -673,37 +787,47 @@ export default function useDrawingLayer({
         pts[1] = endAnchor;
       }
     }
+    const need = spec.placementPts || spec.pts;
     if (spec.pts === 'free' || spec.pts === 'multi') {
       if (pts.length < 2) { bump(); return; }
-    } else if (spec.pts === 2) {
+    } else if (need === 2) {
       const [a, b0] = pts; const b = b0 || a;
       const same = Math.abs(b.time - a.time) <= 1 && Math.abs(b.price - a.price) / Math.max(1e-9, Math.abs(a.price)) < 0.00002;
       if (same && !spec.editable) { bump(); return; }
       pts = [a, b];
     } else {
-      if (pts.length < spec.pts) { bump(); return; }
-      pts = pts.slice(0, spec.pts);
+      if (pts.length < need) { bump(); return; }
+      pts = pts.slice(0, need);
     }
+    pts = expandPlacement(dr.type, pts, barSec());
+    if (isDegenerateDrawing(dr.type, pts)) { bump(); return; } // zero-length segment rejected
     let extra;
     if (spec.editable) {
       extra = { text: dr.text != null ? dr.text : defaultTextFor(dr.type) };
     }
     const d = createDrawing(dr.type, pts, extra);
-    setTool('cursor');
-    if (spec.editable) {
+    if (!toolbarRef.current.stayInDrawing) setTool('cursor');
+    if ((dr.type === 'text' || dr.type === 'anchoredText') && toolbarRef.current.onOpenSettings) {
+      toolbarRef.current.onOpenSettings(d.id); // settings dialog opens on place
+    } else if (spec.editable && !spec.noAutoEdit) {
       const last = pts[pts.length - 1];
       const sx = xForTime(last.time); const sy = yForPrice(last.price);
       if (sx != null && sy != null) setTextEditor({ id: d.id, x: sx, y: sy, value: (extra && extra.text) || '' });
     }
     bump();
-  }, [bump, createDrawing, setTextEditor, setTool, xForTime, yForPrice]);
+  }, [barSec, bump, createDrawing, setTextEditor, setTool, xForTime, yForPrice]);
 
   const openTextAt = useCallback((tool, x, y, anchor) => {
     const d = createDrawing(tool, [anchor], { text: defaultTextFor(tool) });
+    if (!toolbarRef.current.stayInDrawing) setTool('cursor');
+    if ((tool === 'text' || tool === 'anchoredText') && toolbarRef.current.onOpenSettings) {
+      toolbarRef.current.onOpenSettings(d.id);
+      return;
+    }
     const stage = stageRef.current;
     const rect = stage?.getBoundingClientRect();
     setTextEditor({ id: d.id, x: rect ? x : 0, y: rect ? y : 0, value: defaultTextFor(tool) });
-  }, [createDrawing, stageRef]);
+  }, [createDrawing, setTool, stageRef]);
 
   const commitTextEditor = useCallback((value) => {
     const ed = editorRef.current;
@@ -775,12 +899,28 @@ export default function useDrawingLayer({
         select(d.id);
         return;
       }
+      // "+ Add text" affordance: clicking the centre pill of an already
+      // selected channel/segment opens its text editor.
+      const spec0 = SPEC(d.type);
+      if (selectedRef.current === d.id && spec0?.editable && spec0?.noAutoEdit && !hit.handle) {
+        const xs = d.points.map((pt) => xForTime(pt.time)).filter((v) => v != null);
+        const ys = d.points.map((pt) => yForPrice(pt.price)).filter((v) => v != null);
+        if (xs.length && ys.length) {
+          const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+          const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+          if (Math.abs(local.x - cx) < 48 && Math.abs(local.y - (cy - 16)) < 13) {
+            setTextEditor({ id: d.id, x: cx, y: cy, value: d.text || '' });
+            return;
+          }
+        }
+      }
       select(d.id);
       const anchor = pixelToAnchor(local.x, local.y);
       dragRef.current = {
-        mode: hit.handleIndex != null ? 'handle' : 'move',
-        id: d.id, handleIndex: hit.handleIndex ?? 0,
+        mode: hit.handle ? 'handle' : 'move',
+        id: d.id, handle: hit.handle || null,
         startX: local.x, startY: local.y,
+        startAnchor: anchor ? { ...anchor } : null,
         startPrice: anchor ? anchor.price : 0,
         orig: clonePoints(d.points),
         before: JSON.stringify(drawingsRef.current),
@@ -796,7 +936,7 @@ export default function useDrawingLayer({
     event.stopPropagation();
     const anchor = pixelToAnchor(local.x, local.y);
     if (!anchor) return;
-    const snapped = { ...anchor, price: snapPrice(anchor.price, local.y) };
+    const snapped = snapAnchor(anchor, local.y);
 
     if (currentTool === 'measure') {
       measureRef.current = { a: snapped, b: snapped };
@@ -815,8 +955,7 @@ export default function useDrawingLayer({
         const dr = draftRef.current;
         if (event.detail >= 2) {
           if (dr.points.length >= 2) finishDraft(null);
-          else { draftRef.current = null; bump(); }
-          return;
+          return; // keep an incomplete draft instead of discarding it
         }
         const last = dr.points[dr.points.length - 1];
         if (last && last.time === snapped.time && Math.abs(last.price - snapped.price) < 1e-12) return;
@@ -831,22 +970,19 @@ export default function useDrawingLayer({
       return;
     }
 
-    // Sequential multi-anchor tools (3+ anchors). Altrady gesture: press-drag from the first anchor to the second
-    // (the base line / channel stretches under the cursor), release, then move and click to place the remaining
-    // anchors; plain click-per-anchor also still works.
-    if (typeof maxPts === 'number' && maxPts > 2) {
+    // Sequential multi-anchor tools (3+ placement anchors). Altrady
+    // gesture: click-click with live preview (press-drag from the first
+    // anchor to the second also works), Esc cancels.
+    const placementPts = spec.placementPts || maxPts;
+    if (typeof placementPts === 'number' && placementPts > 2) {
       if (draftRef.current && draftRef.current.type === currentTool) {
         const dr = draftRef.current;
-        if (event.detail >= 2) {
-          if (dr.points.length >= 2) finishDraft(null);
-          else { draftRef.current = null; bump(); }
-          return;
-        }
+        if (event.detail >= 2) return; // never discard an unfinished draft
         const last = dr.points[dr.points.length - 1];
         if (last && last.time === snapped.time && Math.abs(last.price - snapped.price) < 1e-12) return;
         dr.points.push(snapped);
         dr.hover = snapped;
-        if (dr.points.length >= maxPts) finishDraft(null);
+        if (dr.points.length >= placementPts) finishDraft(null);
         else bump();
         return;
       }
@@ -856,10 +992,15 @@ export default function useDrawingLayer({
       return;
     }
 
-    if (maxPts === 1) {
-      if (spec.editable) openTextAt(currentTool, local.x, local.y, snapped);
-      else createDrawing(currentTool, [snapped], spec.defaultText ? { text: spec.defaultText } : {});
-      setTool('cursor');
+    if (maxPts === 1 || spec.placementPts === 1) {
+      if (spec.editable && maxPts === 1) {
+        openTextAt(currentTool, local.x, local.y, snapped);
+      } else {
+        const glyph = currentTool === 'emoji' ? (toolbarRef.current.emojiGlyph || spec.defaultText) : spec.defaultText;
+        createDrawing(currentTool, expandPlacement(currentTool, [snapped], barSec()),
+          glyph ? { text: glyph } : {});
+        if (!toolbarRef.current.stayInDrawing) setTool('cursor');
+      }
       bump();
       return;
     }
@@ -880,7 +1021,7 @@ export default function useDrawingLayer({
       dragRef.current = { mode: 'draft', startX: local.x, startY: local.y, moved: false };
       bump();
     }
-  }, [bump, chartRef, commit, createDrawing, finishDraft, hitTest, localXY, openTextAt, pixelToAnchor, select, seriesRef, setTool, snapPrice, xForTime, yForPrice]);
+  }, [barSec, bump, chartRef, commit, createDrawing, finishDraft, hitTest, localXY, openTextAt, pixelToAnchor, select, seriesRef, setTool, snapAnchor, xForTime, yForPrice]);
 
   const onMove = useCallback((event) => {
     const drag = dragRef.current;
@@ -892,14 +1033,19 @@ export default function useDrawingLayer({
     const x = Math.max(0, Math.min(pw, local.x));
     const y = Math.max(0, Math.min(ph, local.y));
     if (!drag) {
-      // Hover preview for click-to-place drafts (3+ anchors / polyline).
+      // Hover preview for click-click placement (every tool, incl. 2-point).
       const dr = draftRef.current;
       if (dr && dr.awaitingSecond) {
-        const spec = SPEC(dr.type);
-        if (spec && (spec.pts === 'multi' || (typeof spec.pts === 'number' && spec.pts > 2))) {
-          const anchor = pixelToAnchor(x, y);
-          if (anchor) {
-            const snapped = { ...anchor, price: snapPrice(anchor.price, y) };
+        const anchor = pixelToAnchor(x, y);
+        if (anchor) {
+          const snapped = snapAnchor(anchor, y);
+          const spec = SPEC(dr.type);
+          if (spec && spec.pts === 2 && !spec.placementPts) {
+            const cur = dr.points[1];
+            if (!cur || cur.time !== snapped.time || cur.price !== snapped.price) {
+              dr.points[1] = snapped; bump();
+            }
+          } else {
             const hv = dr.hover;
             if (!hv || hv.time !== snapped.time || hv.price !== snapped.price) { dr.hover = snapped; bump(); }
           }
@@ -910,7 +1056,7 @@ export default function useDrawingLayer({
     if (Math.abs(x - drag.startX) > 2 || Math.abs(y - drag.startY) > 2) drag.moved = true;
     const anchor = pixelToAnchor(x, y);
     if (!anchor) return;
-    const snapped = { ...anchor, price: snapPrice(anchor.price, y) };
+    const snapped = snapAnchor(anchor, y);
 
     if (drag.mode === 'multiDraft') {
       const dr = draftRef.current;
@@ -946,29 +1092,119 @@ export default function useDrawingLayer({
     const idx = drawingsRef.current.findIndex((d) => d.id === drag.id);
     if (idx < 0) return;
     const d = drawingsRef.current[idx];
-    if (drag.mode === 'handle') {
-      const hi = Math.max(0, Math.min(d.points.length - 1, drag.handleIndex));
-      if (d.type === 'hline' || d.type === 'horizontalRayLine' || d.type === 'priceLine') {
-        d.points[0] = { time: d.points[0].time, price: snapped.price };
-      } else if (d.type === 'vline') {
-        d.points[0] = { time: Math.round(timeForX(x) ?? d.points[0].time), price: d.points[0].price };
-      } else {
-        d.points[hi] = snapped;
+    const orig = drag.orig;
+    const dTime = drag.startAnchor ? snapped.time - drag.startAnchor.time : 0;
+    const dPrice = drag.startAnchor ? snapped.price - drag.startAnchor.price : 0;
+    const shifted = (pt, k = 1) => ({ time: Math.round(pt.time + dTime * k), price: pt.price + dPrice * k });
+
+    if (drag.mode === 'handle' && drag.handle) {
+      const h = drag.handle;
+      const pts = orig.map((pt) => ({ ...pt }));
+      if (h.kind === 'anchor') {
+        const i = Math.max(0, Math.min(pts.length - 1, h.index));
+        if (['hline', 'horizontalRayLine', 'priceLine', 'priceLabel'].includes(d.type)) {
+          pts[0] = { time: orig[0].time, price: snapped.price };
+        } else if (d.type === 'vline') {
+          pts[0] = { time: snapped.time, price: orig[0].price };
+        } else if (d.type === 'horizontalSegment') {
+          if (i === 0) { pts[0] = snapped; pts[1] = { time: orig[1].time, price: snapped.price }; }
+          else pts[1] = { time: snapped.time, price: orig[0].price };
+        } else if (d.type === 'verticalSegment' || d.type === 'verticalRayLine') {
+          if (i === 0) { pts[0] = snapped; pts[1] = { time: snapped.time, price: orig[1].price }; }
+          else pts[1] = { time: orig[0].time, price: snapped.price };
+        } else if (d.type === 'timeCycles' && i === 1) {
+          pts[1] = { time: snapped.time, price: orig[0].price };
+        } else {
+          pts[i] = snapped;
+        }
+      } else if (h.kind === 'channelCorner') {
+        if (h.corner === 'a') pts[0] = snapped;
+        else if (h.corner === 'b') pts[1] = snapped;
+        else pts[2] = shifted(orig[2]); // far corners resize the width
+      } else if (h.kind === 'channelMid') {
+        if (h.edge === 'base') { pts[0] = shifted(orig[0]); pts[1] = shifted(orig[1]); }
+        else if (h.edge === 'far') pts[2] = shifted(orig[2]);
+        else pts[2] = shifted(orig[2], 2); // midline: width moves twice as far
+      } else if (h.kind === 'flatLevel') {
+        pts[2] = { time: orig[2].time, price: snapped.price };
+      } else if (h.kind === 'regressionEnd') {
+        const candle = candleAtTime(candlesRef.current || [], snapped.time);
+        pts[h.index] = { time: candle ? candle.time : snapped.time, price: orig[h.index].price };
+      } else if (h.kind === 'position') {
+        pts[h.index] = h.index === 0
+          ? snapped
+          : { time: Math.max(orig[0].time, snapped.time), price: snapped.price };
+      } else if (h.kind === 'arcEnd') {
+        pts[2] = snapped; // angle only; radius comes from the second anchor
+      } else if (h.kind === 'vwapAnchor') {
+        const candle = candleAtTime(candlesRef.current || [], snapped.time);
+        pts[0] = { time: candle ? candle.time : snapped.time, price: orig[0].price };
+      } else if (h.kind === 'gannFixed' || h.kind === 'rectCorner' || h.kind === 'rotated') {
+        // Pixel-space reshape, converted back to anchors.
+        const pxOf = (pt) => {
+          const hx = xForTime(pt.time); const hy = yForPrice(pt.price);
+          return hx == null || hy == null ? null : { x: hx, y: hy };
+        };
+        const A = orig.map(pxOf);
+        if (A.every(Boolean)) {
+          const dxPx = x - drag.startX; const dyPx = y - drag.startY;
+          if (h.kind === 'gannFixed') {
+            const xL = Math.min(A[0].x, A[1].x); const xR = Math.max(A[0].x, A[1].x);
+            const yT = Math.min(A[0].y, A[1].y);
+            const tl = h.corner === 'tl' ? { x: xL + dxPx, y: yT + dyPx } : { x: xL, y: yT + dyPx };
+            const tr = h.corner === 'tr' ? { x: xR + dxPx, y: yT + dyPx } : { x: xR, y: yT + dyPx };
+            const pa = pixelToAnchor(tl.x, tl.y); const pb = pixelToAnchor(tr.x, tr.y);
+            if (pa && pb) { pts[0] = pa; pts[1] = pb; }
+          } else if (h.kind === 'rectCorner') {
+            let x1 = Math.min(A[0].x, A[1].x); let x2 = Math.max(A[0].x, A[1].x);
+            let y1 = Math.min(A[0].y, A[1].y); let y2 = Math.max(A[0].y, A[1].y);
+            if (h.corner.includes('l')) x1 += dxPx;
+            if (h.corner.includes('r')) x2 += dxPx;
+            if (h.corner.startsWith('t')) y1 += dyPx;
+            if (h.corner.startsWith('b')) y2 += dyPx;
+            const pa = pixelToAnchor(x1, y1); const pb = pixelToAnchor(x2, y2);
+            if (pa && pb) { pts[0] = pa; pts[1] = pb; }
+          } else {
+            const { corners, normal, edgeDir, width } = rotatedRectCorners(A[0], A[1], A[2]);
+            let aPx = { ...A[0] }; let bPx = { ...A[1] }; let wNew = width;
+            const along = dxPx * edgeDir.x + dyPx * edgeDir.y;
+            const across = dxPx * normal.x + dyPx * normal.y;
+            if (h.corner === 0) aPx = { x: A[0].x + dxPx, y: A[0].y + dyPx };
+            else if (h.corner === 1) bPx = { x: A[1].x + dxPx, y: A[1].y + dyPx };
+            else if (h.corner === 2) {
+              bPx = { x: A[1].x + edgeDir.x * along, y: A[1].y + edgeDir.y * along };
+              wNew = width + across;
+            } else if (h.corner === 3) {
+              aPx = { x: A[0].x + edgeDir.x * along, y: A[0].y + edgeDir.y * along };
+              wNew = width + across;
+            } else { wNew = width + across; }
+            void corners;
+            const cPx = { x: aPx.x + normal.x * wNew, y: aPx.y + normal.y * wNew };
+            const pa = pixelToAnchor(aPx.x, aPx.y);
+            const pb = pixelToAnchor(bPx.x, bPx.y);
+            const pc = pixelToAnchor(cPx.x, cPx.y);
+            if (pa && pb && pc) { pts[0] = pa; pts[1] = pb; pts[2] = pc; }
+          }
+        }
       }
+      d.points = pts;
     } else if (drag.mode === 'move') {
+      // Body move: no magnet (it made drawings jump), log-scale aware.
       const dx = x - drag.startX;
-      const dy = y - drag.startY;
-      const dyPrice = snapped.price - drag.startPrice;
-      d.points = drag.orig.map((orig) => {
-        const ox = xForTime(orig.time);
-        let newTime = orig.time;
+      let logMode = false;
+      try { logMode = chart.priceScale('right').options().mode === 1; } catch { logMode = false; }
+      const ratio = logMode && drag.startPrice > 0 && anchor.price > 0 ? anchor.price / drag.startPrice : null;
+      const dyPrice = anchor.price - drag.startPrice;
+      d.points = orig.map((pt) => {
+        const ox = xForTime(pt.time);
+        let newTime = pt.time;
         if (ox != null) { const tt = timeForX(ox + dx); if (tt != null) newTime = Math.round(tt); }
-        return { time: newTime, price: orig.price + dyPrice };
+        return { time: newTime, price: ratio ? pt.price * ratio : pt.price + dyPrice };
       });
     }
     drag.moved = true;
     bump();
-  }, [bump, chartRef, localXY, pixelToAnchor, snapPrice, timeForX, xForTime, yForPrice]);
+  }, [bump, candlesRef, chartRef, localXY, pixelToAnchor, snapAnchor, timeForX, xForTime, yForPrice]);
 
   const onUp = useCallback((event) => {
     const drag = dragRef.current;
@@ -981,7 +1217,7 @@ export default function useDrawingLayer({
       const x = Math.max(0, Math.min(pane?.width || 0, local.x));
       const y = Math.max(0, Math.min(pane?.height || 0, local.y));
       const anchor = pixelToAnchor(x, y);
-      if (anchor) snapped = { ...anchor, price: snapPrice(anchor.price, y) };
+      if (anchor) snapped = snapAnchor(anchor, y);
     }
     dragRef.current = null;
 
@@ -1040,7 +1276,7 @@ export default function useDrawingLayer({
     setList(snapshot);
     queueSave(snapshot);
     bump();
-  }, [bump, chartRef, finishDraft, localXY, pixelToAnchor, queueSave, setList, setTool, snapPrice, syncHistoryFlags]);
+  }, [bump, chartRef, finishDraft, localXY, pixelToAnchor, queueSave, setList, setTool, snapAnchor, syncHistoryFlags]);
 
   const onDblClick = useCallback((event) => {
     const target = event.target;
@@ -1103,7 +1339,9 @@ export default function useDrawingLayer({
   // Keyboard: Escape cancels / returns to cursor, Delete removes selection,
   // Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z / Ctrl+Y redoes.
   useEffect(() => {
+    const onKeyUp = (event) => { if (event.key === 'Control') tempMagnetRef.current = false; };
     const onKey = (event) => {
+      if (event.key === 'Control') tempMagnetRef.current = true;
       const t = event.target;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
       const key = event.key;
@@ -1137,7 +1375,11 @@ export default function useDrawingLayer({
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKeyUp);
+    };
   }, [bump, deleteSelected, finishDraft, redo, select, setTool, undo]);
 
   return {
@@ -1150,9 +1392,24 @@ export default function useDrawingLayer({
     undo,
     redo,
     deleteSelected,
+    deleteDrawing,
+    cloneDrawing,
+    copyDrawing,
+    bulkUpdateDrawings,
+    deleteManyDrawings,
     clearAll,
     applyStyleToSelected,
+    updateDrawing,
     bringToFront,
+    hitTestAt: hitTest,
+    getDrawingBounds,
+    openTextEditor: (id) => {
+      const d = drawingsRef.current.find((v) => v.id === id);
+      if (!d) return;
+      const last = d.points[d.points.length - 1];
+      const ex = xForTime(last.time); const ey = yForPrice(last.price);
+      if (ex != null && ey != null) setTextEditor({ id: d.id, x: ex, y: ey, value: d.text || '' });
+    },
     syncState,
     storeReady,
     dragging,

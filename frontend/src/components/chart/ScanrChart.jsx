@@ -38,7 +38,12 @@ import {
   buildChartIndicator, withAlpha, createZonePrimitive, numericRange, candlePriceRange, overlapsPriceRange,
 } from './chartIndicators';
 import useDrawingLayer from './useDrawingLayer';
-import { ALT_DRAW_GROUPS, TOOL_SPECS, isCursorTool } from './drawingTemplates';
+import { ALT_DRAW_GROUPS, TOOL_SPECS, EMOJI_CATEGORIES, isCursorTool } from './drawingTemplates';
+import {
+  toolCapabilities, TEXT_SIZES, LINE_WIDTHS, swatchGrid, hexToHsv, hsvToHex,
+  defaultFibLevels, normalizeFibLevels, TEMPLATE_FIELDS, DRAWING_DEFAULT_COLOR,
+  TEXT_DEFAULT_COLOR, VWAP_SOURCES, positionSizing, isFibType, isChannelType, isTextType,
+} from './drawingGeometry.js';
 import ChartIcon, { AdcIcon, ToolIcon, ChartTypeIcon } from './ChartIcons';
 import ChartTypeMenu from './ChartTypeMenu';
 import {
@@ -52,32 +57,33 @@ const HEX_RE = /^#[0-9a-f]{6}$/i;
 const PREFS_KEY = 'scanr-chart-prefs';
 
 // Altrady Charts dark-theme tokens (from the live chart's computed CSS variables).
+// TradingView/Altrady dark tokens: #131722 panels, #2a2e39 borders,
+// #2962FF accent, #089981/#F23645 candles.
 const ADC = {
-  bg: '#0c0c0d',
-  border: '#303036',
-  border2: '#242428',
-  text: '#f4f4f5',
-  text2: '#cacace',
-  text3: '#a2a2aa',
-  disabled: '#7a7a85',
-  up: '#37cb95',
-  down: '#f15959',
-  positive: '#05df72',
-  negative: '#ff637e',
+  bg: '#131722',
+  border: '#2a2e39',
+  border2: '#1e222d',
+  text: '#d1d4dc',
+  text2: '#b2b5be',
+  text3: '#787b86',
+  disabled: '#5d606b',
+  up: '#089981',
+  down: '#F23645',
+  positive: '#089981',
+  negative: '#F23645',
   last: '#faaf31',
-  grid: '#24292f',
-  axisText: '#8b8d92',
-  crosshair: '#7a7a85',
-  hover: '#242428',
-  active: '#494950',
-  brand: '#51a2ff',
+  grid: '#1e222d',
+  axisText: '#787b86',
+  crosshair: '#758696',
+  hover: '#2a2e39',
+  active: '#363c4e',
+  brand: '#2962FF',
 };
 const FONT = "Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
 
 // Drawing colour palette (Altrady drawing / series colours) + line widths.
-const DRAW_COLORS = ['#155dfc', '#ff8904', '#05df72', '#ff637e', '#fb64b6', '#f4f4f5', '#fdc700', '#00d3f3'];
 const DRAW_TOOLS = [
-  { id: 'cursor', label: 'Crosshair', hint: 'Click a drawing to select it · drag to move · Delete removes it' },
+  { id: 'cursor', label: 'Cross', hint: 'Click a drawing to select it · drag to move · Delete removes it' },
   { id: 'trend', label: 'Trend Line', hint: 'Trend Line · click two points (or click-drag)' },
   { id: 'fib', label: 'Fib Retracement', hint: 'Fib Retracement · click the swing start then the swing end' },
   { id: 'ray', label: 'Ray', hint: 'Ray · click the start then a point in the direction it extends' },
@@ -192,6 +198,117 @@ function StarGlyph({ filled }) {
   );
 }
 
+
+// ── shared colour picker (floating toolbar / rail / settings) ───────────────
+// 10x8 swatch grid + recent colours + "Add colour" custom panel with an SV
+// square, hue slider, hex input and opacity slider.
+function ColorPicker({ value, onChange, opacity = null, onOpacity = null, recent = [], onRecent = null, label = 'Colour' }) {
+  const [customOpen, setCustomOpen] = useState(false);
+  const [hsv, setHsv] = useState(() => hexToHsv(value));
+  const [hexText, setHexText] = useState(value || '');
+  useEffect(() => { setHsv(hexToHsv(value)); setHexText(value || ''); }, [value]);
+  const pick = (c) => { onChange(c); if (onRecent) onRecent(c); };
+  const applyHsv = (next) => { setHsv(next); pick(hsvToHex(next.h, next.s, next.v)); };
+  const svFromEvent = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const sv = {
+      ...hsv,
+      s: Math.round(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * 100),
+      v: Math.round((1 - Math.max(0, Math.min(1, (e.clientY - r.top) / r.height))) * 100),
+    };
+    applyHsv(sv);
+  };
+  return (
+    <div className="sc-color-picker" role="dialog" aria-label={label}>
+      <div className="sc-swatch-grid" role="listbox" aria-label={`${label} swatches`}>
+        {swatchGrid().flat().map((c) => (
+          <button
+            key={c} type="button" role="option" aria-selected={String(value).toLowerCase() === c}
+            className={`sc-swatch-cell${String(value).toLowerCase() === c ? ' active' : ''}`}
+            style={{ background: c }} title={c} aria-label={`${label} ${c}`}
+            onClick={() => pick(c)}
+          />
+        ))}
+      </div>
+      {recent.length > 0 && (
+        <>
+          <span className="sc-palette-label">Recent</span>
+          <div className="sc-recent-row">
+            {recent.slice(0, 10).map((c) => (
+              <button key={c} type="button" className={`sc-swatch-cell${String(value).toLowerCase() === String(c).toLowerCase() ? ' active' : ''}`}
+                style={{ background: c }} title={c} aria-label={`Recent colour ${c}`} onClick={() => pick(c)} />
+            ))}
+          </div>
+        </>
+      )}
+      <button type="button" className="sc-add-colour" aria-expanded={customOpen} onClick={() => setCustomOpen((v) => !v)}>
+        {customOpen ? 'Hide custom colour' : '+ Add colour'}
+      </button>
+      {customOpen && (
+        <div className="sc-custom-colour">
+          <div
+            className="sc-sv-square" role="slider" aria-label="Saturation and brightness"
+            aria-valuetext={`Saturation ${hsv.s}%, brightness ${hsv.v}%`}
+            style={{ background: `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, hsl(${hsv.h}, 100%, 50%))` }}
+            onPointerDown={(e) => { e.currentTarget.setPointerCapture?.(e.pointerId); svFromEvent(e); }}
+            onPointerMove={(e) => { if (e.buttons) svFromEvent(e); }}
+          >
+            <span className="sc-sv-marker" style={{ left: `${hsv.s}%`, top: `${100 - hsv.v}%` }} />
+          </div>
+          <input type="range" className="sc-hue-slider" min="0" max="360" value={hsv.h} aria-label="Hue"
+            onChange={(e) => applyHsv({ ...hsv, h: Number(e.target.value) })} />
+          <label className="sc-hex-row"><span>Hex</span>
+            <input type="text" value={hexText} aria-label="Hex colour" spellCheck={false}
+              onChange={(e) => { setHexText(e.target.value); if (HEX_RE.test(e.target.value)) pick(e.target.value); }} />
+          </label>
+        </div>
+      )}
+      {onOpacity && (
+        <label className="sc-opacity-row">
+          <span>Opacity</span>
+          <input type="range" min="0" max="100" value={Math.round((opacity ?? 1) * 100)}
+            aria-label={`${label} opacity`} onChange={(e) => onOpacity(Number(e.target.value) / 100)} />
+          <span>{Math.round((opacity ?? 1) * 100)}%</span>
+        </label>
+      )}
+    </div>
+  );
+}
+
+// Chart settings (Symbol / Status Line / Scales / Canvas) defaults + merge.
+const CHART_SETTINGS_DEFAULTS = {
+  grid: true, crosshairLabels: true, scaleBorders: true,
+  upColor: '#089981', downColor: '#F23645', borderUpColor: '#089981', borderDownColor: '#F23645',
+  wickUpColor: '#089981', wickDownColor: '#F23645',
+  precision: 'auto', timezone: 'utc', session: 'regular',
+  statusSymbol: true, statusOhlc: true, statusIndicators: true,
+  scalePlacement: 'right', scalePercent: false, scaleInvert: false,
+  dateFormat: 'yyyy-MM-dd', timeFormat: 'HH:mm',
+  canvasBg: '#131722', gridColor: '#1e222d', gridStyle: 'solid',
+  crosshairColor: '#758696', crosshairStyle: 'dashed',
+  textColor: '#787b86', textSize: 12, watermark: true, marginTop: 8, marginBottom: 24,
+};
+function normalizeChartSettings(raw) {
+  const out = { ...CHART_SETTINGS_DEFAULTS };
+  if (!raw || typeof raw !== 'object') return out;
+  for (const k of Object.keys(out)) if (raw[k] !== undefined) out[k] = raw[k];
+  for (const k of ['upColor', 'downColor', 'borderUpColor', 'borderDownColor', 'wickUpColor', 'wickDownColor', 'canvasBg', 'gridColor', 'crosshairColor', 'textColor']) {
+    if (!HEX_RE.test(out[k] || '')) out[k] = CHART_SETTINGS_DEFAULTS[k];
+  }
+  out.textSize = clampNum(Math.round(Number(out.textSize) || 12), 8, 24);
+  out.marginTop = clampNum(Number(out.marginTop) || 0, 0, 60);
+  out.marginBottom = clampNum(Number(out.marginBottom) || 0, 0, 80);
+  return out;
+}
+const migrateDrawColor = (prefs) => {
+  const c = prefs?.drawColor;
+  if (!HEX_RE.test(c || '')) return DRAWING_DEFAULT_COLOR;
+  // One-time migration: the old default #2962FF becomes #1677FF; a colour
+  // the user picks after migration (flag set) is never rewritten.
+  if (c.toLowerCase() === '#2962ff' && !prefs.drawColorMigrated) return DRAWING_DEFAULT_COLOR;
+  return c;
+};
+
 export default function ScanrChart({
   symbol,
   exchange = 'bybit',
@@ -292,20 +409,53 @@ export default function ScanrChart({
   const [savingProtection, setSavingProtection] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [drawTool, setDrawTool] = useState('cursor');
-  const [drawColor, setDrawColor] = useState(() => (HEX_RE.test(localPrefs.drawColor || '') ? localPrefs.drawColor : '#155dfc'));
+  const [drawColor, setDrawColor] = useState(() => migrateDrawColor(localPrefs));
   const [drawWidth, setDrawWidth] = useState(() => (Number.isFinite(Number(localPrefs.drawWidth)) ? clampNum(Math.round(Number(localPrefs.drawWidth)), 1, 4) : 1));
   const [drawingsHidden, setDrawingsHidden] = useState(() => localPrefs.drawingsVisible === false);
   const [drawingsLocked, setDrawingsLocked] = useState(() => localPrefs.drawingsLocked === true);
-  const [magnet, setMagnet] = useState(false);
+  const [magnetMode, setMagnetMode] = useState(() => (['weak', 'strong'].includes(localPrefs.magnetMode) ? localPrefs.magnetMode : 'off'));
+  const [stayInDrawing, setStayInDrawing] = useState(() => localPrefs.stayInDrawing === true);
+  const [toolFavorites, setToolFavorites] = useState(() => (Array.isArray(localPrefs.toolFavorites) ? localPrefs.toolFavorites.filter((id) => TOOL_SPECS[id]) : []));
+  const [favBarVisible, setFavBarVisible] = useState(() => localPrefs.favBarVisible !== false);
+  const [emojiGlyph, setEmojiGlyph] = useState(() => (typeof localPrefs.emojiGlyph === 'string' && localPrefs.emojiGlyph ? localPrefs.emojiGlyph : '😀'));
+  const [recentEmojis, setRecentEmojis] = useState(() => (Array.isArray(localPrefs.recentEmojis) ? localPrefs.recentEmojis.slice(0, 16) : []));
+  const [emojiQuery, setEmojiQuery] = useState('');
+  const [objectTreeOpen, setObjectTreeOpen] = useState(false);
+  const [settingsId, setSettingsId] = useState(null);
+  const [contextMenu, setContextMenu] = useState(null); // {x, y, id}
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [indicatorsHidden, setIndicatorsHidden] = useState(false);
+  const [chartSettingsOpen, setChartSettingsOpen] = useState(false);
+  const [chartSettings, setChartSettings] = useState(() => normalizeChartSettings(localPrefs.chartSettings));
+  const [chartSettingsTab, setChartSettingsTab] = useState('symbol');
+  const [settingsTab, setSettingsTab] = useState('style');
+  const [recentColors, setRecentColors] = useState(() => (Array.isArray(localPrefs.recentColors) ? localPrefs.recentColors.filter((c) => HEX_RE.test(c)).slice(0, 10) : []));
+  const [drawingGroups, setDrawingGroups] = useState(() => (Array.isArray(localPrefs.drawingGroups) ? localPrefs.drawingGroups.filter((g) => g && g.id).slice(0, 24) : []));
+  const [hiddenIndicators, setHiddenIndicators] = useState(() => (Array.isArray(localPrefs.hiddenIndicators) ? localPrefs.hiddenIndicators.slice(0, 40) : []));
+  const [toast, setToast] = useState('');
+  const toastTimerRef = useRef(null);
+  const showToast = useCallback((msg) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(''), 3600);
+  }, []);
+  const pushRecentColor = useCallback((c) => {
+    if (!HEX_RE.test(c || '')) return;
+    setRecentColors((prev) => [c, ...prev.filter((v) => v.toLowerCase() !== c.toLowerCase())].slice(0, 10));
+  }, []);
+  const [templates, setTemplates] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('scanr-drawing-templates') || '[]') || []; } catch { return []; }
+  });
+  const selToolbarRef = useRef(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [activeRange, setActiveRange] = useState(null);
   const [olderBusy, setOlderBusy] = useState(false);
   const [clockUtc, setClockUtc] = useState(() => new Date().toISOString().slice(11, 19));
   const [clockLocal, setClockLocal] = useState(() => new Date().toLocaleTimeString('en-GB', { hour12: false }));
-  const [tzMode, setTzMode] = useState('utc');
+  const [tzMode, setTzMode] = useState(() => (localPrefs.chartSettings?.timezone === 'local' ? 'local' : 'utc'));
   const [axisW, setAxisW] = useState(56);
-  const [autoScaleOn, setAutoScaleOn] = useState(true);
-  const [logScale, setLogScale] = useState(false);
+  const [autoScaleOn, setAutoScaleOn] = useState(() => localPrefs.chartSettings?.scaleAuto !== false);
+  const [logScale, setLogScale] = useState(() => localPrefs.chartSettings?.scaleLog === true);
   const [panesCollapsed, setPanesCollapsed] = useState(false);
   const [gotoOpen, setGotoOpen] = useState(false);
   const [gotoDate, setGotoDate] = useState(() => fmtDateInput(Math.floor(Date.now() / 1000)));
@@ -350,13 +500,16 @@ export default function ScanrChart({
     tool: layerTool,
     setTool: (next) => { if (next === 'cursor' && isCursorTool(drawTool)) return; setDrawTool(next); },
     color: drawColor, width: drawWidth,
-    hidden: drawingsHidden, locked: drawingsLocked, magnet, cursorMode: activeCursorMode,
-    formatPrice,
+    hidden: drawingsHidden, locked: drawingsLocked, magnetMode, stayInDrawing,
+    emojiGlyph, cursorMode: activeCursorMode, formatPrice,
+    onOpenSettings: (id) => { setSettingsTab('text'); setSettingsId(id); },
   });
   const {
     drawings, selectedId, select, count: drawingCount, canUndo, canRedo, undo, redo,
-    clearAll, applyStyleToSelected, bringToFront, deleteSelected, syncState, dragging, textEditor,
-    setTextEditorValue, commitTextEditor, cancelTextEditor,
+    clearAll, applyStyleToSelected, updateDrawing, deleteDrawing, cloneDrawing, copyDrawing,
+    bulkUpdateDrawings, deleteManyDrawings,
+    bringToFront, deleteSelected, hitTestAt, getDrawingBounds, openTextEditor,
+    syncState, dragging, textEditor, setTextEditorValue, commitTextEditor, cancelTextEditor,
   } = layer;
 
   const updateAxisW = useCallback(() => {
@@ -389,22 +542,22 @@ export default function ScanrChart({
     const chart = createChart(element, {
       autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: ADC.bg },
-        textColor: ADC.axisText,
+        background: { type: ColorType.Solid, color: chartSettings.canvasBg },
+        textColor: chartSettings.textColor,
         fontFamily: FONT,
-        fontSize: 12,
+        fontSize: chartSettings.textSize,
         attributionLogo: false,
       },
       grid: {
-        vertLines: { color: ADC.grid },
-        horzLines: { color: ADC.grid },
+        vertLines: { color: chartSettings.gridColor, visible: chartSettings.grid, style: LW_LINE_STYLE[chartSettings.gridStyle] ?? LineStyle.Solid },
+        horzLines: { color: chartSettings.gridColor, visible: chartSettings.grid, style: LW_LINE_STYLE[chartSettings.gridStyle] ?? LineStyle.Solid },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
-        vertLine: { color: ADC.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: ADC.border },
-        horzLine: { color: ADC.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: ADC.border },
+        vertLine: { color: chartSettings.crosshairColor, width: 1, style: LW_LINE_STYLE[chartSettings.crosshairStyle] ?? LineStyle.Dashed, labelBackgroundColor: ADC.border, labelVisible: chartSettings.crosshairLabels },
+        horzLine: { color: chartSettings.crosshairColor, width: 1, style: LW_LINE_STYLE[chartSettings.crosshairStyle] ?? LineStyle.Dashed, labelBackgroundColor: ADC.border, labelVisible: chartSettings.crosshairLabels },
       },
-      rightPriceScale: { borderColor: ADC.grid, scaleMargins: { top: 0.08, bottom: 0.24 } },
+      rightPriceScale: { borderColor: ADC.grid, scaleMargins: { top: chartSettings.marginTop / 100, bottom: chartSettings.marginBottom / 100 } },
       timeScale: {
         borderColor: ADC.grid, timeVisible: true, secondsVisible: false,
         rightOffset: 7, barSpacing: 7, minBarSpacing: 0.35,
@@ -554,13 +707,28 @@ export default function ScanrChart({
         setActiveIndicators(p.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 40));
       }
       if (CHART_TIMEFRAMES.some((t) => t.label === p.timeframe)) { savedTimeframeRef.current = p.timeframe; if (!forcedTf) setTimeframe(p.timeframe); }
-      if (HEX_RE.test(p.drawColor || '')) setDrawColor(p.drawColor);
+      if (HEX_RE.test(p.drawColor || '')) setDrawColor(migrateDrawColor(p));
       if (Number.isFinite(Number(p.drawWidth))) setDrawWidth(clampNum(Math.round(Number(p.drawWidth)), 1, 4));
       if (typeof p.drawingsVisible === 'boolean') setDrawingsHidden(!p.drawingsVisible);
       if (typeof p.drawingsLocked === 'boolean') setDrawingsLocked(p.drawingsLocked);
       if (isChartType(p.chartType)) setChartType(p.chartType);
       if (Array.isArray(p.chartFavorites)) setChartFavorites([...new Set(p.chartFavorites.filter(isChartType))].slice(0, 16));
       if (Array.isArray(p.tfFavorites)) setTfFavorites(normalizeTfFavorites(p.tfFavorites));
+      if (['off', 'weak', 'strong'].includes(p.magnetMode)) setMagnetMode(p.magnetMode);
+      if (typeof p.stayInDrawing === 'boolean') setStayInDrawing(p.stayInDrawing);
+      if (Array.isArray(p.toolFavorites)) setToolFavorites(p.toolFavorites.filter((id) => TOOL_SPECS[id]).slice(0, 24));
+      if (typeof p.favBarVisible === 'boolean') setFavBarVisible(p.favBarVisible);
+      if (typeof p.emojiGlyph === 'string' && p.emojiGlyph) setEmojiGlyph(p.emojiGlyph);
+      if (Array.isArray(p.recentEmojis)) setRecentEmojis(p.recentEmojis.slice(0, 16));
+      if (Array.isArray(p.recentColors)) setRecentColors(p.recentColors.filter((c) => HEX_RE.test(c)).slice(0, 10));
+      if (Array.isArray(p.drawingGroups)) setDrawingGroups(p.drawingGroups.filter((g) => g && g.id).slice(0, 24));
+      if (Array.isArray(p.hiddenIndicators)) setHiddenIndicators(p.hiddenIndicators.slice(0, 40));
+      if (p.chartSettings && typeof p.chartSettings === 'object') {
+        setChartSettings(normalizeChartSettings(p.chartSettings));
+        if (typeof p.chartSettings.scaleAuto === 'boolean') setAutoScaleOn(p.chartSettings.scaleAuto);
+        if (typeof p.chartSettings.scaleLog === 'boolean') setLogScale(p.chartSettings.scaleLog);
+        if (p.chartSettings.timezone) setTzMode(p.chartSettings.timezone === 'local' ? 'local' : 'utc');
+      }
     };
     try { applyPrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* ignore */ }
     api.get('/api/chart/prefs')
@@ -574,12 +742,15 @@ export default function ScanrChart({
     const prefs = {
       indicators: activeIndicators, timeframe: forcedTf ? (savedTimeframeRef.current || '5m') : timeframe, drawColor, drawWidth,
       drawingsVisible: !drawingsHidden, drawingsLocked, historyCandles: INITIAL_HISTORY,
-      chartType, chartFavorites, tfFavorites,
+      chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing,
+      toolFavorites, favBarVisible, emojiGlyph, recentEmojis,
+      recentColors, drawingGroups, hiddenIndicators, drawColorMigrated: true,
+      chartSettings: { ...chartSettings, scaleAuto: autoScaleOn, scaleLog: logScale, timezone: tzMode },
     };
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
     const id = setTimeout(() => { api.put('/api/chart/prefs', { prefs }).catch(() => {}); }, 450);
     return () => clearTimeout(id);
-  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites]);
+  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing, toolFavorites, favBarVisible, emojiGlyph, recentEmojis, chartSettings, recentColors, drawingGroups, hiddenIndicators, autoScaleOn, logScale, tzMode]);
 
   // Every tool belongs to a rail group; selecting a tool from a flyout makes it
   // that group's active face (Altrady behaviour: the main icon becomes the tool).
@@ -590,6 +761,114 @@ export default function ScanrChart({
   }, [drawTool]);
 
   useEffect(() => { setStylePop(null); }, [selectedId]);
+
+  // TradingView Alt+key tool shortcuts (shown in the flyouts).
+  useEffect(() => {
+    const byKey = {};
+    for (const spec of Object.values(TOOL_SPECS)) {
+      if (spec.shortcut) byKey[spec.shortcut.replace('Alt+', '').toLowerCase()] = spec.id;
+    }
+    const onKey = (event) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      const t = event.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      const id = byKey[String(event.key || '').toLowerCase()];
+      if (id) { event.preventDefault(); setDrawTool(id); setRailOpen(null); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Chart settings dialog -> lightweight-charts options (Symbol / Scales /
+  // Canvas tabs; Status Line toggles drive the legend JSX below).
+  const chartSettingsRef = useRef(chartSettings);
+  chartSettingsRef.current = chartSettings;
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const cs = chartSettings;
+    try {
+      chart.applyOptions({
+        layout: {
+          background: { type: ColorType.Solid, color: cs.canvasBg },
+          textColor: cs.textColor, fontSize: cs.textSize,
+        },
+        grid: {
+          vertLines: { visible: cs.grid, color: cs.gridColor, style: LW_LINE_STYLE[cs.gridStyle] ?? LineStyle.Solid },
+          horzLines: { visible: cs.grid, color: cs.gridColor, style: LW_LINE_STYLE[cs.gridStyle] ?? LineStyle.Solid },
+        },
+        crosshair: {
+          vertLine: { labelVisible: cs.crosshairLabels, color: cs.crosshairColor, style: LW_LINE_STYLE[cs.crosshairStyle] ?? LineStyle.Dashed },
+          horzLine: { labelVisible: cs.crosshairLabels, color: cs.crosshairColor, style: LW_LINE_STYLE[cs.crosshairStyle] ?? LineStyle.Dashed },
+        },
+        rightPriceScale: {
+          borderVisible: cs.scaleBorders, visible: cs.scalePlacement !== 'left',
+          invertScale: !!cs.scaleInvert,
+          scaleMargins: { top: cs.marginTop / 100, bottom: cs.marginBottom / 100 },
+        },
+        leftPriceScale: {
+          borderVisible: cs.scaleBorders, visible: cs.scalePlacement === 'left',
+          invertScale: !!cs.scaleInvert,
+          scaleMargins: { top: cs.marginTop / 100, bottom: cs.marginBottom / 100 },
+        },
+        timeScale: { borderVisible: cs.scaleBorders },
+        localization: {
+          dateFormat: cs.dateFormat || 'yyyy-MM-dd',
+          timeFormatter: (t) => {
+            const d = new Date((typeof t === 'number' ? t : timeToUnix(t) || 0) * 1000);
+            const tz = tzMode === 'local' ? undefined : 'UTC';
+            const date = d.toLocaleDateString('en-CA', { timeZone: tz });
+            const time = d.toLocaleTimeString('en-GB', { timeZone: tz, hour12: cs.timeFormat === 'hh:mm A', hour: '2-digit', minute: '2-digit', ...(cs.timeFormat === 'HH:mm:ss' ? { second: '2-digit' } : {}) });
+            return `${date} ${time}`;
+          },
+        },
+      });
+    } catch { /* chart not ready */ }
+    // Candle / border / wick colours + precision on the main series.
+    try {
+      candlesSeriesRef.current?.applyOptions({
+        upColor: cs.upColor, downColor: cs.downColor,
+        borderUpColor: cs.borderUpColor, borderDownColor: cs.borderDownColor,
+        wickUpColor: cs.wickUpColor, wickDownColor: cs.wickDownColor,
+        ...(cs.precision !== 'auto' ? { priceFormat: { type: 'price', precision: Number(cs.precision), minMove: 10 ** -Number(cs.precision) } } : {}),
+      });
+    } catch { /* non-candle series ignores candle colours */ }
+  }, [chartSettings, candlesRev, tzMode, seriesVersion]);
+
+  // Hide-all flyout: indicators visibility (series-level, SMC zone
+  // primitives stay attached to the main series).
+  useEffect(() => {
+    const applyTo = (series, id) => {
+      try { series.applyOptions({ visible: !indicatorsHidden && !hiddenIndicators.includes(id) }); } catch { /* gone */ }
+    };
+    builtinSeriesRef.current.forEach((entry, id) => entry.series.forEach((series) => applyTo(series, id)));
+    customSeriesRef.current.forEach((entry, id) => (entry.series || []).forEach((series) => applyTo(series, `custom:${id}`)));
+    if (volumeRef.current) applyTo(volumeRef.current, 'volume');
+  }, [indicatorsHidden, hiddenIndicators, candlesRev]);
+
+  // Anchor the floating style toolbar to the selected drawing.
+  useEffect(() => {
+    if (!selectedId) return undefined;
+    let raf = 0;
+    const tick = () => {
+      const el = selToolbarRef.current;
+      const stage = stageRef.current;
+      if (el && stage) {
+        const bounds = getDrawingBounds(selectedId);
+        if (bounds) {
+          const w = el.offsetWidth || 420;
+          const left = Math.max(6, Math.min(bounds.x + bounds.width / 2 - w / 2, stage.clientWidth - w - 6));
+          const top = bounds.y > 56 ? bounds.y - 50 : bounds.y + bounds.height + 8;
+          el.style.left = `${left}px`;
+          el.style.top = `${Math.max(6, Math.min(top, stage.clientHeight - 52))}px`;
+          el.style.transform = 'none';
+        }
+      }
+      raf = window.requestAnimationFrame(tick);
+    };
+    raf = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(raf);
+  }, [selectedId, getDrawingBounds]);
 
   useEffect(() => {
     const onFs = () => setFullscreen(document.fullscreenElement === rootRef.current);
@@ -616,7 +895,10 @@ export default function ScanrChart({
       if (sideRef.current && !sideRef.current.contains(t)) setRailOpen(null);
       if (gotoRef.current && !gotoRef.current.contains(t)) setGotoOpen(false);
       if (scaleRef.current && !scaleRef.current.contains(t)) setScaleSettingsOpen(false);
-      if (t && typeof t.closest === 'function' && !t.closest('.sc-sel-toolbar')) setStylePop((cur) => (cur ? null : cur));
+      // Colour-picker popovers also live in dialogs; closing on mousedown
+      // would unmount them before the swatch click fires.
+      if (t && typeof t.closest === 'function' && !t.closest('.sc-sel-toolbar, .sc-dialog, .sc-color-picker')) setStylePop((cur) => (cur ? null : cur));
+      if (t && typeof t.closest === 'function' && !t.closest('.sc-context-menu')) setContextMenu(null);
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
@@ -631,22 +913,26 @@ export default function ScanrChart({
       if (railOpen) { setRailOpen(null); return; }
       if (gotoOpen) { setGotoOpen(false); return; }
       if (scaleSettingsOpen) { setScaleSettingsOpen(false); return; }
+      if (contextMenu) { setContextMenu(null); return; }
+      if (settingsId) { setSettingsId(null); return; }
+      if (chartSettingsOpen) { setChartSettingsOpen(false); return; }
+      if (objectTreeOpen) { setObjectTreeOpen(false); return; }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen]);
+  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen, contextMenu, settingsId, chartSettingsOpen, objectTreeOpen]);
 
   // Price scale mode (A = auto fit, L = logarithmic).
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     try {
-      chart.priceScale('right').applyOptions({
-        autoScale: autoScaleOn,
-        mode: logScale ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal,
-      });
+      const mode = chartSettings.scalePercent ? PriceScaleMode.Percentage
+        : logScale ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal;
+      chart.priceScale('right').applyOptions({ autoScale: autoScaleOn, mode, invertScale: !!chartSettings.scaleInvert });
+      chart.priceScale('left').applyOptions({ autoScale: autoScaleOn, mode, invertScale: !!chartSettings.scaleInvert });
     } catch { /* ignore */ }
-  }, [autoScaleOn, logScale]);
+  }, [autoScaleOn, logScale, chartSettings.scalePercent, chartSettings.scaleInvert]);
 
   // Collapsed / restored indicator panes.
   useEffect(() => {
@@ -718,7 +1004,7 @@ export default function ScanrChart({
       const up = lastC.close >= lastC.open;
       nextRows.push({
         id: 'volume', name: 'Volume', params: '', title: 'Volume',
-        values: [{ color: up ? 'rgba(55,203,149,0.5)' : 'rgba(241,89,89,0.5)', text: fmtCompactVol(lastC.volume) }],
+        values: [{ color: up ? 'rgba(8,153,129,0.5)' : 'rgba(242,54,69,0.5)', text: fmtCompactVol(lastC.volume) }],
       });
     }
     for (const reg of CHART_INDICATORS) {
@@ -896,7 +1182,10 @@ export default function ScanrChart({
     // last-price tag and grid TP/SL labels never collapse to 0.00.
     if (!isForex && last && Number(last.close) > 0) {
       const px = Math.abs(Number(last.close));
-      const precision = px >= 1 ? 2 : px >= 0.1 ? 4 : Math.min(12, Math.max(5, -Math.floor(Math.log10(px)) + 3));
+      const prefPrecision = chartSettingsRef.current?.precision;
+      const precision = prefPrecision !== 'auto' && prefPrecision != null
+        ? Number(prefPrecision)
+        : px >= 1 ? 2 : px >= 0.1 ? 4 : Math.min(12, Math.max(5, -Math.floor(Math.log10(px)) + 3));
       try {
         const curFmt = candlesSeriesRef.current.options?.()?.priceFormat || null;
         if (!curFmt || curFmt.precision !== precision) {
@@ -1153,12 +1442,12 @@ export default function ScanrChart({
       try { gridLinesRef.current.push(series.createPriceLine({ price: Number(price), color, lineWidth: 1, lineStyle: style, axisLabelVisible, title })); } catch { /* ignore */ }
     };
     if (gridOverlay.showGrids !== false) {
-      for (const l of (gridOverlay.levels || [])) add(Number(l.price), String(l.side) === 'buy' ? '#37cb95' : '#f15959', '', LineStyle.Solid, false);
+      for (const l of (gridOverlay.levels || [])) add(Number(l.price), String(l.side) === 'buy' ? '#089981' : '#F23645', '', LineStyle.Solid, false);
     }
     if (Number(gridOverlay.upper) > 0) add(Number(gridOverlay.upper), '#2b7fff', 'UPPER', LineStyle.Dashed, true);
     if (Number(gridOverlay.lower) > 0) add(Number(gridOverlay.lower), '#2b7fff', 'LOWER', LineStyle.Dashed, true);
-    if (Number(gridOverlay.tp) > 0) add(Number(gridOverlay.tp), '#37cb95', 'TP', LineStyle.Dashed, true);
-    if (Number(gridOverlay.sl) > 0) add(Number(gridOverlay.sl), '#f15959', 'SL', LineStyle.Dashed, true);
+    if (Number(gridOverlay.tp) > 0) add(Number(gridOverlay.tp), '#089981', 'TP', LineStyle.Dashed, true);
+    if (Number(gridOverlay.sl) > 0) add(Number(gridOverlay.sl), '#F23645', 'SL', LineStyle.Dashed, true);
     // Let the price scale frame the whole ladder (all grid levels + TP/SL) with
     // the candles, the way Altrady's grid setup chart does.
     const overlayPrices = [
@@ -1467,7 +1756,7 @@ export default function ScanrChart({
       const g = ALT_DRAW_GROUPS.find((x) => `group-${x.id}` === id);
       const count = g ? g.sections.reduce((n, s) => n + s.tools.length, 0) : 10;
       const secs = g ? g.sections.length : 1;
-      estH = 24 + count * 32 + secs * 24 + (g && g.id === 'cursor' ? 76 : 8);
+      estH = g && g.id === 'emoji' ? 540 : 24 + count * 32 + secs * 24 + 110;
     }
     const maxH = Math.max(140, Math.floor(bot0 - top0 - 8));
     const h = Math.min(estH, maxH);
@@ -1480,12 +1769,50 @@ export default function ScanrChart({
   }
   function pickColor(color) {
     setDrawColor(color);
+    pushRecentColor(color);
     if (selectedId) applyStyleToSelected({ color });
+  }
+  function addAlertFor(id) {
+    const d = drawings.find((v) => v.id === id);
+    if (!d) return;
+    updateDrawing(id, { alert: true });
+    showToast(`Alert set on ${TOOL_SPECS[d.type]?.label || d.type} (stored on the drawing; no trigger engine yet)`);
+  }
+  function saveTemplateFor(d) {
+    if (!d) return;
+    const name = `${TOOL_SPECS[d.type]?.label || d.type} style ${templates.length + 1}`;
+    const tpl = { name, color: d.color, width: d.width };
+    for (const k of TEMPLATE_FIELDS) if (d[k] !== undefined) tpl[k] = d[k];
+    const next = [...templates, tpl].slice(0, 24);
+    setTemplates(next);
+    try { localStorage.setItem('scanr-drawing-templates', JSON.stringify(next)); } catch { /* ignore */ }
+    setStylePop(null);
+    showToast(`Template saved: ${name}`);
+  }
+  function applyTemplateTo(id, tpl) {
+    if (!id || !tpl) return;
+    const patch = {};
+    for (const k of ['color', 'width', ...TEMPLATE_FIELDS]) if (tpl[k] !== undefined && tpl[k] !== null) patch[k] = tpl[k];
+    updateDrawing(id, patch);
+    if (tpl.color) setDrawColor(tpl.color);
+    if (tpl.width) setDrawWidth(tpl.width);
+    setStylePop(null);
   }
   function pickWidth(w) {
     setDrawWidth(w);
     if (selectedId) applyStyleToSelected({ width: w });
   }
+  function toggleToolFavorite(id) {
+    setToolFavorites((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id].slice(0, 24)));
+  }
+  function pickEmoji(glyph) {
+    setEmojiGlyph(glyph);
+    setRecentEmojis((prev) => [glyph, ...prev.filter((v) => v !== glyph)].slice(0, 16));
+    setDrawTool('emoji');
+    setRailOpen(null);
+  }
+  function saveTemplate() { saveTemplateFor(drawings.find((v) => v.id === selectedId)); }
+  function applyTemplate(tpl) { applyTemplateTo(selectedId, tpl); }
   function zoomBy(factor) {
     const ts = chartRef.current?.timeScale();
     const r = ts?.getVisibleLogicalRange();
@@ -1517,7 +1844,7 @@ export default function ScanrChart({
     if (!chart) return;
     try {
       const canvas = chart.takeScreenshot();
-      canvas.toBlob((blob) => {
+      const finish = () => canvas.toBlob((blob) => {
         if (!blob) return;
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -1528,6 +1855,23 @@ export default function ScanrChart({
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 2000);
       }, 'image/png');
+      // Composite the SVG drawing overlay so screenshots include drawings.
+      const svg = svgRef.current;
+      if (svg && drawingCount > 0) {
+        try {
+          const xml = new XMLSerializer().serializeToString(svg);
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const ctx2 = canvas.getContext('2d');
+              ctx2.drawImage(img, 0, 0, canvas.width, canvas.height);
+            } catch { /* overlay composite unavailable */ }
+            finish();
+          };
+          img.onerror = finish;
+          img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
+        } catch { finish(); }
+      } else finish();
     } catch { /* screenshot unavailable */ }
   }
   function jumpToDate() {
@@ -1599,38 +1943,27 @@ export default function ScanrChart({
       : syncState === 'saved' ? `Drawings saved · ${drawingCount} on ${displaySymbol} ${timeframe}`
         : `${drawingCount} drawing${drawingCount === 1 ? '' : 's'} on ${displaySymbol} ${timeframe} · saved automatically`;
   const selectedDrawing = drawings.find((d) => d.id === selectedId) || null;
-  const showSelToolbar = !!selectedDrawing && !drawingsLocked && !drawingsHidden;
+  const showSelToolbar = !!selectedDrawing && !selectedDrawing.hidden && !drawingsLocked && !drawingsHidden;
   const curColor = selectedDrawing?.color || drawColor;
   const curWidth = Math.max(1, Math.min(4, Number(selectedDrawing?.width) || 1));
   const curLineStyle = selectedDrawing?.lineStyle || 'solid';
-  const curTextColor = selectedDrawing?.textColor || '#f4f4f5';
-  const curFont = Math.max(9, Math.min(32, Math.round(Number(selectedDrawing?.fontSize) || 14)));
-  const TEXT_COLORS = ['#f4f4f5', '#fdc700', '#fb64b6', '#05df72', '#51a2ff', '#ff637e'];
+  const curTextColor = selectedDrawing?.textColor || TEXT_DEFAULT_COLOR;
+  const curFont = Math.max(8, Math.min(48, Math.round(Number(selectedDrawing?.fontSize) || 14)));
+  const selCaps = selectedDrawing ? toolCapabilities(selectedDrawing.type) : null;
+  const settingsDrawing = drawings.find((d) => d.id === settingsId) || null;
   const hasLegendRows = legendRows.length > 0 || customRows.length > 0;
 
-  // Style picker shown at the bottom of every drawing-group flyout.
+  // Style picker shown at the bottom of every drawing-group flyout: shared
+  // colour picker (10x8 grid, recent, custom) + line widths 1-4.
   const stylePicker = (
     <div className="sc-style-picker">
       <span className="sc-palette-label">{selectedId ? 'Selected drawing' : 'Drawing colour'}</span>
-      <div className="sc-palette-colors">
-        {DRAW_COLORS.map((c) => (
-          <button
-            key={c}
-            type="button"
-            className={`sc-swatch${drawColor.toLowerCase() === c.toLowerCase() ? ' active' : ''}`}
-            style={{ background: c }}
-            title={c}
-            aria-label={`Colour ${c}`}
-            aria-pressed={drawColor.toLowerCase() === c.toLowerCase()}
-            onClick={() => pickColor(c)}
-          />
-        ))}
-      </div>
+      <ColorPicker value={drawColor} onChange={pickColor} recent={recentColors} onRecent={pushRecentColor} label="Drawing colour" />
       <span className="sc-palette-label">Line width</span>
       <div className="sc-palette-widths">
-        {[1, 2, 3].map((w) => (
+        {LINE_WIDTHS.map((w) => (
           <button key={w} type="button" className={`sc-width-btn${drawWidth === w ? ' active' : ''}`} aria-label={`Line width ${w}`} aria-pressed={drawWidth === w} onClick={() => pickWidth(w)}>
-            <span style={{ height: w === 1 ? 1.5 : w === 2 ? 2.5 : 3.5 }} />
+            <span style={{ height: w }} />
           </button>
         ))}
       </div>
@@ -1668,9 +2001,6 @@ export default function ScanrChart({
           </button>
           <button type="button" className="sc-tb-symbol" title={`${displaySymbol} · ${venueLine}`} tabIndex={-1} aria-label={`Symbol ${displaySymbol}`}>
             {displaySymbol}
-          </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Compare or Add Symbol" title="Compare or Add Symbol — use the Terminal market selector to switch symbol" disabled>
-            <AdcIcon name="compare" />
           </button>
           <span className="sc-top-div" aria-hidden="true" />
           <div className="sc-tfs term-chart-tfs" role="group" aria-label="Timeframe">
@@ -1796,6 +2126,7 @@ export default function ScanrChart({
             onClick={toggleIndicatorsMenu}
           >
             <AdcIcon name="indicator" />
+            <span className="sc-tb-label">Indicators</span>
           </button>
           <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Custom formula" title="Custom indicators (Indicator Builder)" onClick={() => { setIndicatorsOpen(true); setIndicatorQuery(''); setRailOpen(null); }}>
             <AdcIcon name="customFormula" />
@@ -1806,19 +2137,17 @@ export default function ScanrChart({
           <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Redo" title={canRedo ? 'Redo drawing (Ctrl+Shift+Z)' : 'Redo'} disabled={!canRedo} onClick={redo}>
             <AdcIcon name="redo" />
           </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Indicator templates" title="Indicator templates — not available in Scanr yet" disabled>
-            <AdcIcon name="templates" />
-          </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Pick replay start-time" title="Replay — not available in Scanr yet" disabled>
-            <AdcIcon name="replay" />
-          </button>
         </div>
         <div className="sc-topbar-right">
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Chart layout" title="Chart layout — not available in Scanr yet" disabled>
-            <AdcIcon name="chartLayout" />
-          </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Layout menu" title="Chart layout menu — not available in Scanr yet" disabled>
-            <AdcIcon name="layoutMenu" />
+          <button
+            type="button"
+            className={`sc-tb-btn sc-tb-icon${chartSettingsOpen ? ' active' : ''}`}
+            aria-label="Chart settings"
+            title="Chart settings"
+            aria-expanded={chartSettingsOpen}
+            onClick={() => setChartSettingsOpen((v) => !v)}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>
           </button>
           <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Full Screen" title={fullscreen ? 'Exit full screen' : 'Full Screen'} onClick={toggleFullscreen}>
             <AdcIcon name="fullscreen" />
@@ -1921,11 +2250,11 @@ export default function ScanrChart({
                       data-group={g.id}
                       data-face-tool={faceTool}
                       aria-label={g.label}
-                      title={`${g.label} · ${(TOOL_SPECS[faceTool] || {}).label || faceTool}`}
+                      title={`${g.label} · ${(TOOL_SPECS[faceTool] || {}).label || faceTool}${TOOL_SPECS[faceTool]?.shortcut ? ` (${TOOL_SPECS[faceTool].shortcut})` : ''}`}
                       aria-pressed={groupActive}
                       onClick={() => { setDrawTool(faceTool); setRailOpen(null); }}
                     >
-                      {g.id === 'emoji' ? <AdcIcon name="emoji" /> : <ToolIcon id={faceTool} />}
+                      {g.id === 'emoji' ? <span className="sc-rail-face-emoji" aria-hidden="true">{emojiGlyph}</span> : <ToolIcon id={faceTool} />}
                     </button>
                     <button
                       type="button"
@@ -1938,64 +2267,115 @@ export default function ScanrChart({
                     >
                       <AdcIcon name="caret" />
                     </button>
-                    {isOpen && (
-                      <div className="sc-rail-menu" role="menu" aria-label={`${g.label} tools`} data-rail-menu={g.id} style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
-                        {g.id === 'cursor' ? (
-                          g.sections[0].tools.map((tl) => {
-                            const on = drawTool === tl.id;
-                            return (
-                              <button
-                                key={tl.id}
-                                type="button"
-                                role="menuitemradio"
-                                aria-checked={on}
-                                data-rail-tool={tl.id}
-                                className={`sc-rail-item${on ? ' active' : ''}`}
-                                onClick={() => { setDrawTool(tl.id); setRailOpen(null); }}
-                              >
-                                <AdcIcon name="cursor" className="sc-rail-item-ico" />
-                                <span>{tl.label}</span>
-                                {on && <ChartIcon name="check" size={14} />}
-                              </button>
-                            );
-                          })
-                        ) : (
+                    {isOpen && g.id === 'emoji' && (
+                      <div className="sc-rail-menu sc-emoji-picker" role="menu" aria-label="Emoji picker" data-rail-menu="emoji" style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
+                        <input
+                          className="sc-emoji-search"
+                          type="search"
+                          placeholder="Search emoji"
+                          aria-label="Search emoji"
+                          value={emojiQuery}
+                          onChange={(e) => setEmojiQuery(e.target.value)}
+                        />
+                        {recentEmojis.length > 0 && !emojiQuery && (
                           <>
-                            {g.sections.map((sec) => (
-                              <div key={sec.title} className="sc-rail-sec">
-                                {sec.title ? <div className="sc-rail-sec-title">{sec.title}</div> : null}
-                                {sec.tools.map((tl) => {
-                                  const on = drawTool === tl.id;
-                                  return (
-                                    <button
-                                      key={tl.id}
-                                      type="button"
-                                      role="menuitemradio"
-                                      aria-checked={on}
-                                      data-rail-tool={tl.id}
-                                      className={`sc-rail-item${on ? ' active' : ''}`}
-                                      title={(TOOL_SPECS[tl.id] || {}).hint || tl.label}
-                                      onClick={() => { setDrawTool(tl.id); setRailOpen(null); }}
-                                    >
-                                      {g.id === 'emoji' ? (
-                                        <span className="sc-rail-emoji" aria-hidden="true">{(TOOL_SPECS[tl.id] || {}).glyph}</span>
-                                      ) : (
-                                        <ToolIcon id={tl.id} className="sc-rail-item-ico" />
-                                      )}
-                                      <span>{tl.label}</span>
-                                      {on && <ChartIcon name="check" size={14} />}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            ))}
+                            <div className="sc-rail-sec-title">Recently used</div>
+                            <div className="sc-emoji-grid">
+                              {recentEmojis.map((glyph) => (
+                                <button key={glyph} type="button" className="sc-emoji-cell" aria-label={`Emoji ${glyph}`} onClick={() => pickEmoji(glyph)}>{glyph}</button>
+                              ))}
+                            </div>
                           </>
                         )}
+                        {EMOJI_CATEGORIES.map((cat) => {
+                          const glyphs = emojiQuery
+                            ? cat.glyphs.filter((glyph) => cat.label.toLowerCase().includes(emojiQuery.toLowerCase()) || glyph.includes(emojiQuery))
+                            : cat.glyphs;
+                          if (!glyphs.length) return null;
+                          return (
+                            <div key={cat.id}>
+                              <div className="sc-rail-sec-title">{cat.label}</div>
+                              <div className="sc-emoji-grid">
+                                {glyphs.map((glyph) => (
+                                  <button
+                                    key={glyph}
+                                    type="button"
+                                    className={`sc-emoji-cell${emojiGlyph === glyph ? ' active' : ''}`}
+                                    aria-label={`Emoji ${glyph}`}
+                                    aria-pressed={emojiGlyph === glyph}
+                                    onClick={() => pickEmoji(glyph)}
+                                  >{glyph}</button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {isOpen && g.id !== 'emoji' && (
+                      <div className="sc-rail-menu" role="menu" aria-label={`${g.label} tools`} data-rail-menu={g.id} style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
+                        {g.sections.map((sec) => (
+                          <div key={sec.title || g.id} className="sc-rail-sec">
+                            {sec.title ? <div className="sc-rail-sec-title">{sec.title}</div> : null}
+                            {sec.tools.map((tl) => {
+                              const on = drawTool === tl.id;
+                              const spec = TOOL_SPECS[tl.id] || {};
+                              const fav = toolFavorites.includes(tl.id);
+                              return (
+                                <div
+                                  key={tl.id}
+                                  role="menuitemradio"
+                                  aria-checked={on}
+                                  data-rail-tool={tl.id}
+                                  className={`sc-rail-item${on ? ' active' : ''}`}
+                                  title={spec.hint || tl.label}
+                                  onClick={() => { setDrawTool(tl.id); setRailOpen(null); }}
+                                >
+                                  <ToolIcon id={tl.id} className="sc-rail-item-ico" />
+                                  <span className="sc-rail-item-label">{tl.label}</span>
+                                  {spec.shortcut && <span className="sc-rail-shortcut">{spec.shortcut}</span>}
+                                  <button
+                                    type="button"
+                                    className={`sc-rail-star${fav ? ' on' : ''}`}
+                                    aria-label={`${fav ? 'Remove' : 'Add'} ${tl.label} ${fav ? 'from' : 'to'} favourites`}
+                                    aria-pressed={fav}
+                                    title={fav ? 'Remove from favourites' : 'Add to favourites'}
+                                    onClick={(e) => { e.stopPropagation(); toggleToolFavorite(tl.id); }}
+                                  >
+                                    <StarGlyph filled={fav} />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ))}
+                        {g.id !== 'cursor' && stylePicker}
                       </div>
                     )}
                   </div>
                 );
               })}
+
+              {favBarVisible && toolFavorites.length > 0 && (
+                <>
+                  <div className="sc-rail-div" aria-hidden="true" />
+                  {toolFavorites.map((id) => (
+                    <div className="sc-tool-row" key={`fav-${id}`}>
+                      <button
+                        type="button"
+                        className={`sc-rail-btn${drawTool === id ? ' active' : ''}`}
+                        data-fav-tool={id}
+                        aria-label={TOOL_SPECS[id]?.label || id}
+                        title={`${TOOL_SPECS[id]?.label || id}${TOOL_SPECS[id]?.shortcut ? ` (${TOOL_SPECS[id].shortcut})` : ''}`}
+                        aria-pressed={drawTool === id}
+                        onClick={() => { setDrawTool(id); setRailOpen(null); }}
+                      >
+                        <ToolIcon id={id} />
+                      </button>
+                    </div>
+                  ))}
+                </>
+              )}
 
               <div className="sc-rail-div" aria-hidden="true" />
 
@@ -2023,11 +2403,11 @@ export default function ScanrChart({
               <div className={`sc-tool-row${railOpen === 'magnet' ? ' is-open' : ''}`}>
                 <button
                   type="button"
-                  className={`sc-rail-btn${magnet ? ' active' : ''}`}
+                  className={`sc-rail-btn${magnetMode !== 'off' ? ' active' : ''}`}
                   aria-label="Magnet"
-                  title="Magnet — snap to OHLC prices"
-                  aria-pressed={magnet}
-                  onClick={() => setMagnet((v) => !v)}
+                  title={magnetMode === 'off' ? 'Magnet off — snap drawings to OHLC' : `${magnetMode === 'strong' ? 'Strong' : 'Weak'} Magnet on`}
+                  aria-pressed={magnetMode !== 'off'}
+                  onClick={() => setMagnetMode((v) => (v === 'off' ? 'weak' : 'off'))}
                 >
                   <AdcIcon name="magnet" />
                 </button>
@@ -2044,18 +2424,21 @@ export default function ScanrChart({
                 </button>
                 {railOpen === 'magnet' && (
                   <div className="sc-rail-menu sc-rail-menu-sm" role="menu" aria-label="Magnet tools" data-rail-menu="magnet" style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
-                    {['Weak Magnet', 'Strong Magnet'].map((label) => (
+                    {[['weak', 'Weak Magnet'], ['strong', 'Strong Magnet']].map(([mode, label]) => (
                       <button
-                        key={label}
+                        key={mode}
                         type="button"
                         role="menuitemradio"
-                        aria-checked={magnet}
-                        className={`sc-rail-item${magnet ? ' active' : ''}`}
-                        onClick={() => { setMagnet(true); setRailOpen(null); }}
+                        aria-checked={magnetMode === mode}
+                        className={`sc-rail-item${magnetMode === mode ? ' active' : ''}`}
+                        onClick={() => { setMagnetMode(mode); setRailOpen(null); }}
                       >
-                        <AdcIcon name="magnet" className="sc-rail-item-ico" />
-                        <span>{label}</span>
-                        {magnet && <ChartIcon name="check" size={14} />}
+                        <span className="sc-magnet-ico" aria-hidden="true">
+                          <AdcIcon name="magnet" className="sc-rail-item-ico" />
+                          {mode === 'strong' && <span className="sc-magnet-spark">✦</span>}
+                        </span>
+                        <span className="sc-rail-item-label">{label}</span>
+                        {magnetMode === mode && <ChartIcon name="check" size={14} />}
                       </button>
                     ))}
                   </div>
@@ -2063,7 +2446,14 @@ export default function ScanrChart({
               </div>
 
               <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Stay in Drawing Mode: Off" title="Stay in Drawing Mode — not available in Scanr yet" disabled>
+                <button
+                  type="button"
+                  className={`sc-rail-btn${stayInDrawing ? ' active' : ''}`}
+                  aria-label={`Stay in Drawing Mode: ${stayInDrawing ? 'On' : 'Off'}`}
+                  title="Stay in Drawing Mode — keep the tool active after placing a drawing"
+                  aria-pressed={stayInDrawing}
+                  onClick={() => setStayInDrawing((v) => !v)}
+                >
                   <AdcIcon name="stayDrawing" />
                 </button>
               </div>
@@ -2084,7 +2474,7 @@ export default function ScanrChart({
               <div className={`sc-tool-row${railOpen === 'hideAll' ? ' is-open is-low' : ''}`}>
                 <button
                   type="button"
-                  className={`sc-rail-btn${drawingsHidden ? ' active' : ''}`}
+                  className={`sc-rail-btn${drawingsHidden || indicatorsHidden ? ' active' : ''}`}
                   aria-label="Hide all"
                   title={drawingsHidden ? 'Show all drawings' : 'Hide all drawings'}
                   aria-pressed={drawingsHidden}
@@ -2105,26 +2495,24 @@ export default function ScanrChart({
                 </button>
                 {railOpen === 'hideAll' && (
                   <div className="sc-rail-menu sc-rail-menu-sm" role="menu" aria-label="Hide tools" data-rail-menu="hideAll" style={{ top: railMenuPos.top, left: railMenuPos.left, maxHeight: railMenuPos.maxH }}>
-                    <button
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={drawingsHidden}
-                      className={`sc-rail-item${drawingsHidden ? ' active' : ''}`}
-                      onClick={() => { setDrawingsHidden(true); select(null); setRailOpen(null); }}
-                    >
-                      <span>Hide drawings</span>
-                      {drawingsHidden && <ChartIcon name="check" size={14} />}
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={!drawingsHidden}
-                      className={`sc-rail-item${!drawingsHidden ? ' active' : ''}`}
-                      onClick={() => { setDrawingsHidden(false); setRailOpen(null); }}
-                    >
-                      <span>Show drawings</span>
-                      {!drawingsHidden && <ChartIcon name="check" size={14} />}
-                    </button>
+                    {[
+                      ['Hide drawings', drawingsHidden, () => { setDrawingsHidden(true); select(null); }],
+                      ['Hide indicators', indicatorsHidden, () => setIndicatorsHidden(true)],
+                      ['Hide all', drawingsHidden && indicatorsHidden, () => { setDrawingsHidden(true); setIndicatorsHidden(true); select(null); }],
+                      ['Show all', !drawingsHidden && !indicatorsHidden, () => { setDrawingsHidden(false); setIndicatorsHidden(false); }],
+                    ].map(([label, on, fn]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={on}
+                        className={`sc-rail-item${on ? ' active' : ''}`}
+                        onClick={() => { fn(); setRailOpen(null); }}
+                      >
+                        <span className="sc-rail-item-label">{label}</span>
+                        {on && <ChartIcon name="check" size={14} />}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
@@ -2139,10 +2527,23 @@ export default function ScanrChart({
                   aria-label="Delete All Drawings"
                   title="Delete all drawings on this symbol & timeframe"
                   disabled={!drawingCount}
-                  onClick={clearAll}
+                  onClick={(e) => { toggleRailMenu('deleteAll', e); setConfirmDeleteAll(true); }}
                 >
                   <AdcIcon name="deleteAll" />
                 </button>
+                {railOpen === 'deleteAll' && confirmDeleteAll && (
+                  <div className="sc-rail-menu sc-rail-menu-sm sc-confirm" role="alertdialog" aria-label="Delete all drawings" style={{ top: railMenuPos.top, left: railMenuPos.left }}>
+                    <div className="sc-confirm-text">Delete all {drawingCount} drawing{drawingCount === 1 ? '' : 's'} on {displaySymbol} {timeframe}?</div>
+                    <div className="sc-confirm-actions">
+                      <button type="button" className="sc-confirm-cancel" onClick={() => { setConfirmDeleteAll(false); setRailOpen(null); }}>Cancel</button>
+                      <button
+                        type="button"
+                        className="sc-confirm-delete"
+                        onClick={() => { clearAll(); setConfirmDeleteAll(false); setRailOpen(null); }}
+                      >Delete all</button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="sc-rail-spacer" />
@@ -2150,17 +2551,26 @@ export default function ScanrChart({
               <div className="sc-rail-div" aria-hidden="true" />
 
               <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Hide favourites bar" title="Favourites bar — not available in Scanr yet" disabled>
+                <button
+                  type="button"
+                  className={`sc-rail-btn${favBarVisible ? ' active' : ''}`}
+                  aria-label={favBarVisible ? 'Hide favourites bar' : 'Show favourites bar'}
+                  title={favBarVisible ? 'Hide favourites bar' : 'Show favourites bar'}
+                  aria-pressed={favBarVisible}
+                  onClick={() => setFavBarVisible((v) => !v)}
+                >
                   <AdcIcon name="favBar" />
                 </button>
               </div>
               <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Flywheel (`)" title="Flywheel — not available in Scanr yet" disabled>
-                  <AdcIcon name="flywheel" />
-                </button>
-              </div>
-              <div className="sc-tool-row">
-                <button type="button" className="sc-rail-btn" aria-label="Object tree" title="Object tree — not available in Scanr yet" disabled>
+                <button
+                  type="button"
+                  className={`sc-rail-btn${objectTreeOpen ? ' active' : ''}`}
+                  aria-label="Object tree"
+                  title="Object tree — list, hide, lock and delete drawings"
+                  aria-pressed={objectTreeOpen}
+                  onClick={() => setObjectTreeOpen((v) => !v)}
+                >
                   <AdcIcon name="objectTree" />
                 </button>
               </div>
@@ -2170,7 +2580,21 @@ export default function ScanrChart({
 
         {/* ── chart plot + bottom range bar ── */}
         <div className="sc-plot-wrap">
-          <div ref={stageRef} className={`sc-stage term-chart-stage${drawTool !== 'cursor' ? ' draw-mode' : ''}`} data-tool={drawTool} data-cursor={activeCursorMode}>
+          <div
+            ref={stageRef}
+            className={`sc-stage term-chart-stage${drawTool !== 'cursor' ? ' draw-mode' : ''}`}
+            data-tool={drawTool}
+            data-cursor={activeCursorMode}
+            style={{ background: chartSettings.canvasBg }}
+            onContextMenu={(e) => {
+              const rect = stageRef.current?.getBoundingClientRect();
+              if (!rect) return;
+              const hit = hitTestAt(e.clientX - rect.left, e.clientY - rect.top);
+              e.preventDefault();
+              if (hit) select(hit.id);
+              setContextMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top, id: hit ? hit.id : null });
+            }}
+          >
             <div ref={containerRef} className="sc-canvas term-chart-canvas" />
             <svg ref={svgRef} className="sc-draw-svg" aria-hidden="true" />
             {textEditor && (
@@ -2195,14 +2619,16 @@ export default function ScanrChart({
             <div className="sc-legend ds-root" aria-live="off">
               <div className="sc-legend-col">
                 <div className="sc-legend-top">
-                  <div className="sc-legend-head">
-                    <span className="sc-legend-sym">{displaySymbol}</span>
-                    <span className="sc-legend-dot">•</span>
-                    <span className="sc-legend-tf">{timeframe}</span>
-                    <span className="sc-legend-dot">•</span>
-                    <span className="sc-legend-venue">{venueLine}</span>
-                  </div>
-                  {legendCandle && (
+                  {chartSettings.statusSymbol && (
+                    <div className="sc-legend-head">
+                      <span className="sc-legend-sym">{displaySymbol}</span>
+                      <span className="sc-legend-dot">•</span>
+                      <span className="sc-legend-tf">{timeframe}</span>
+                      <span className="sc-legend-dot">•</span>
+                      <span className="sc-legend-venue">{venueLine}</span>
+                    </div>
+                  )}
+                  {chartSettings.statusOhlc && legendCandle && (
                     <div className={`sc-legend-ohlc ${legendUp ? 'is-up' : 'is-down'}`}>
                       <div className="sc-legend-ohlc-group">
                         <span><i>o</i><b>{fmtSmartPrice(legendCandle.open, isForex, fxPrecision)}</b></span>
@@ -2218,7 +2644,7 @@ export default function ScanrChart({
                     </div>
                   )}
                 </div>
-                {!legendCollapsed && hasLegendRows && (
+                {chartSettings.statusIndicators && !legendCollapsed && hasLegendRows && (
                   <div className="sc-legend-rows">
                     {legendRows.map((row) => (
                       <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
@@ -2238,7 +2664,7 @@ export default function ScanrChart({
                     ))}
                   </div>
                 )}
-                {hasLegendRows && (
+                {chartSettings.statusIndicators && hasLegendRows && (
                   <button
                     type="button"
                     className="sc-legend-collapse"
@@ -2253,68 +2679,315 @@ export default function ScanrChart({
               </div>
             </div>
 
-            {/* Altrady floating drawing options bar (shown when a drawing is selected) */}
-            {showSelToolbar && (
-              <div className="sc-sel-toolbar" role="toolbar" aria-label="Drawing options" onPointerDown={(e) => e.stopPropagation()}>
+            {/* Floating style toolbar: per-type capability map — only controls
+                the renderer honours for this drawing type. */}
+            {showSelToolbar && selCaps && (
+              <div ref={selToolbarRef} className="sc-sel-toolbar" role="toolbar" aria-label="Drawing options" onPointerDown={(e) => e.stopPropagation()}>
                 <span className="sc-sel-grip" title="Drag the drawing on the chart to move it" aria-hidden="true">
                   <svg width="14" height="16" viewBox="0 0 14 16" fill="currentColor"><circle cx="3" cy="3" r="1.4" /><circle cx="7" cy="3" r="1.4" /><circle cx="11" cy="3" r="1.4" /><circle cx="3" cy="8" r="1.4" /><circle cx="7" cy="8" r="1.4" /><circle cx="11" cy="8" r="1.4" /><circle cx="3" cy="13" r="1.4" /><circle cx="7" cy="13" r="1.4" /><circle cx="11" cy="13" r="1.4" /></svg>
                 </span>
-                <button type="button" className="sc-sel-btn" title="Bring to front" aria-label="Bring to front" onClick={() => bringToFront(selectedDrawing.id)}>
-                  <AdcIcon name="templates" />
-                </button>
-                <span className="sc-sel-wrap">
-                  <button type="button" className={`sc-sel-btn sc-sel-under${stylePop === 'color' ? ' active' : ''}`} title="Line colour" aria-label="Line colour" aria-expanded={stylePop === 'color'} onClick={() => setStylePop((s) => (s === 'color' ? null : 'color'))}>
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z" /><path d="M13.5 7.5l3 3" /></svg>
-                    <i style={{ background: curColor }} />
+                {selCaps.templates && (
+                  <span className="sc-sel-wrap">
+                    <button type="button" className={`sc-sel-btn${stylePop === 'templates' ? ' active' : ''}`} title="Templates" aria-label="Templates" aria-expanded={stylePop === 'templates'} onClick={() => setStylePop((v) => (v === 'templates' ? null : 'templates'))}>
+                      <AdcIcon name="templates" />
+                    </button>
+                    {stylePop === 'templates' && (
+                      <div className="sc-sel-pop sc-sel-pop-list" role="dialog" aria-label="Drawing templates">
+                        <button type="button" className="sc-sel-pop-item" onClick={saveTemplate}>Save as template</button>
+                        {templates.map((tpl, i) => (
+                          <button key={i} type="button" className="sc-sel-pop-item" onClick={() => applyTemplate(tpl)}>
+                            <span className="sc-tpl-dot" style={{ background: tpl.color || DRAWING_DEFAULT_COLOR }} />{tpl.name}
+                          </button>
+                        ))}
+                        {templates.length === 0 && <div className="sc-sel-pop-empty">No templates yet</div>}
+                      </div>
+                    )}
+                  </span>
+                )}
+                {selCaps.bringFront && (
+                  <button type="button" className="sc-sel-btn" title="Bring to front" aria-label="Bring to front" onClick={() => bringToFront(selectedDrawing.id)}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5z" strokeLinejoin="round" /><path d="M3 13l9 5 9-5" strokeLinejoin="round" /></svg>
                   </button>
-                  {stylePop === 'color' && (
-                    <div className="sc-sel-pop" role="dialog" aria-label="Line colour">
-                      {DRAW_COLORS.map((c) => (
-                        <button key={c} type="button" className={`sc-swatch${curColor.toLowerCase() === c.toLowerCase() ? ' active' : ''}`} style={{ background: c }} title={c} aria-label={`Colour ${c}`} onClick={() => { applyStyleToSelected({ color: c }); setDrawColor(c); setStylePop(null); }} />
-                      ))}
-                    </div>
-                  )}
-                </span>
-                <span className="sc-sel-wrap">
-                  <button type="button" className={`sc-sel-btn sc-sel-under${stylePop === 'text' ? ' active' : ''}`} title="Text colour" aria-label="Text colour" aria-expanded={stylePop === 'text'} onClick={() => setStylePop((s) => (s === 'text' ? null : 'text'))}>
-                    <span className="sc-sel-A">A</span>
-                    <i style={{ background: curTextColor }} />
+                )}
+                {[
+                  selCaps.line && ['color', 'Line colour', curColor, (c) => { applyStyleToSelected({ color: c }); setDrawColor(c); }, selectedDrawing.opacity ?? 1, (v) => applyStyleToSelected({ opacity: v })],
+                  selCaps.fill && ['fill', 'Fill colour', selectedDrawing.fillColor || curColor, (c) => applyStyleToSelected({ fillColor: c }), selectedDrawing.fillOpacity ?? 1, (v) => applyStyleToSelected({ fillOpacity: v })],
+                  selCaps.text && ['text', 'Text colour', curTextColor, (c) => applyStyleToSelected({ textColor: c }), selectedDrawing.textOpacity ?? 1, (v) => applyStyleToSelected({ textOpacity: v })],
+                ].filter(Boolean).map(([key, label, value, apply, opa, applyOpa]) => (
+                  <span className="sc-sel-wrap" key={key}>
+                    <button
+                      type="button"
+                      className={`sc-sel-btn sc-sel-under${stylePop === key ? ' active' : ''}`}
+                      title={label} aria-label={label} aria-expanded={stylePop === key}
+                      onClick={() => setStylePop((v) => (v === key ? null : key))}
+                    >
+                      {key === 'text' ? <span className="sc-sel-A">A</span> : key === 'fill'
+                        ? <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2" fill="currentColor" fillOpacity="0.35" /></svg>
+                        : <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z" /><path d="M13.5 7.5l3 3" /></svg>}
+                      <i style={{ background: value }} />
+                    </button>
+                    {stylePop === key && (
+                      <div className="sc-sel-pop sc-sel-pop-colour">
+                        <ColorPicker value={value} onChange={apply} opacity={opa} onOpacity={applyOpa}
+                          recent={recentColors} onRecent={pushRecentColor} label={label} />
+                      </div>
+                    )}
+                  </span>
+                ))}
+                {selCaps.font && (
+                  <span className="sc-sel-wrap">
+                    <button type="button" className={`sc-sel-btn sc-sel-font${stylePop === 'font' ? ' active' : ''}`} title="Font size" aria-label="Font size" aria-expanded={stylePop === 'font'} onClick={() => setStylePop((v) => (v === 'font' ? null : 'font'))}>{curFont}</button>
+                    {stylePop === 'font' && (
+                      <div className="sc-sel-pop sc-sel-pop-list sc-sel-pop-scroll" role="dialog" aria-label="Font size">
+                        {TEXT_SIZES.map((n) => (
+                          <button key={n} type="button" className={`sc-sel-pop-item${curFont === n ? ' active' : ''}`} onClick={() => { applyStyleToSelected({ fontSize: n }); setStylePop(null); }}>{n}</button>
+                        ))}
+                      </div>
+                    )}
+                  </span>
+                )}
+                {selCaps.bold && (
+                  <button type="button" className={`sc-sel-btn sc-sel-bold${selectedDrawing.bold ? ' active' : ''}`} title="Bold" aria-label="Bold text" aria-pressed={!!selectedDrawing.bold}
+                    onClick={() => applyStyleToSelected({ bold: !selectedDrawing.bold })}>B</button>
+                )}
+                {selCaps.width && (
+                  <span className="sc-sel-wrap">
+                    <button type="button" className={`sc-sel-btn${stylePop === 'width' ? ' active' : ''}`} title={`Line width ${curWidth}px`} aria-label="Line width" aria-expanded={stylePop === 'width'} onClick={() => setStylePop((v) => (v === 'width' ? null : 'width'))}>
+                      <span className="sc-sel-line" style={{ height: Math.max(1, curWidth) }} />
+                    </button>
+                    {stylePop === 'width' && (
+                      <div className="sc-sel-pop sc-sel-pop-list" role="dialog" aria-label="Line width">
+                        {LINE_WIDTHS.map((n) => (
+                          <button key={n} type="button" className={`sc-sel-pop-item${curWidth === n ? ' active' : ''}`} onClick={() => { applyStyleToSelected({ width: n }); setDrawWidth(n); setStylePop(null); }}>
+                            <span className="sc-sel-line" style={{ height: n, width: 36 }} />{n}px
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </span>
+                )}
+                {selCaps.style && (
+                  <span className="sc-sel-wrap">
+                    <button type="button" className={`sc-sel-btn${stylePop === 'style' ? ' active' : ''}`} title={`Line style: ${curLineStyle}`} aria-label="Line style" aria-expanded={stylePop === 'style'} onClick={() => setStylePop((v) => (v === 'style' ? null : 'style'))}>
+                      <span className={`sc-sel-dash ${curLineStyle}`} />
+                    </button>
+                    {stylePop === 'style' && (
+                      <div className="sc-sel-pop sc-sel-pop-list" role="dialog" aria-label="Line style">
+                        {['solid', 'dashed', 'dotted'].map((st) => (
+                          <button key={st} type="button" className={`sc-sel-pop-item${curLineStyle === st ? ' active' : ''}`} onClick={() => { applyStyleToSelected({ lineStyle: st }); setStylePop(null); }}>
+                            <span className={`sc-sel-dash ${st}`} />{st}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </span>
+                )}
+                {selCaps.addText && TOOL_SPECS[selectedDrawing.type]?.editable && (
+                  <button type="button" className="sc-sel-btn sc-sel-addtext" title="Add text" aria-label="Add text" onClick={() => openTextEditor(selectedDrawing.id)}>+ Add text</button>
+                )}
+                {selCaps.alert && (
+                  <button
+                    type="button"
+                    className={`sc-sel-btn${selectedDrawing.alert ? ' active' : ''}`}
+                    title={selectedDrawing.alert ? 'Alert on drawing: on (stored; no trigger engine yet)' : 'Add alert on drawing'}
+                    aria-label="Add alert on drawing"
+                    aria-pressed={!!selectedDrawing.alert}
+                    onClick={() => (selectedDrawing.alert ? updateDrawing(selectedDrawing.id, { alert: false }) : addAlertFor(selectedDrawing.id))}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><circle cx="11.5" cy="13" r="7" /><path d="M11.5 9.5v3.5l2.2 1.6M19.5 4v5M17 6.5h5" /></svg>
                   </button>
-                  {stylePop === 'text' && (
-                    <div className="sc-sel-pop" role="dialog" aria-label="Text colour">
-                      {TEXT_COLORS.map((c) => (
-                        <button key={c} type="button" className={`sc-swatch${curTextColor.toLowerCase() === c.toLowerCase() ? ' active' : ''}`} style={{ background: c }} title={c} aria-label={`Text colour ${c}`} onClick={() => { applyStyleToSelected({ textColor: c }); setStylePop(null); }} />
-                      ))}
-                    </div>
-                  )}
-                </span>
-                <button type="button" className="sc-sel-btn sc-sel-font" title="Font size (click to change)" aria-label="Font size" onClick={() => { const sizes = [11, 13, 14, 16, 18, 24]; const i = sizes.indexOf(curFont); applyStyleToSelected({ fontSize: sizes[(i + 1) % sizes.length] }); }}>{curFont}</button>
-                <button type="button" className="sc-sel-btn" title={`Line width ${curWidth}px (click to change)`} aria-label="Line width" onClick={() => applyStyleToSelected({ width: curWidth >= 4 ? 1 : curWidth + 1 })}>
-                  <span className="sc-sel-line" style={{ height: Math.max(1, curWidth) }} />
-                </button>
-                <button type="button" className="sc-sel-btn" title={`Line style: ${curLineStyle} (click to change)`} aria-label="Line style" onClick={() => applyStyleToSelected({ lineStyle: curLineStyle === 'solid' ? 'dashed' : curLineStyle === 'dashed' ? 'dotted' : 'solid' })}>
-                  <span className={`sc-sel-dash ${curLineStyle}`} />
-                </button>
-                <button type="button" className="sc-sel-btn" title="Alert on drawing — coming soon" aria-label="Add alert on drawing" disabled>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><circle cx="11.5" cy="13" r="7" /><path d="M11.5 9.5v3.5l2.2 1.6M19.5 4v5M17 6.5h5" /></svg>
-                </button>
-                <button type="button" className="sc-sel-btn" title="Reset drawing style" aria-label="Reset drawing style" onClick={() => { applyStyleToSelected({ color: '#155dfc', width: 1, reset: true }); setDrawColor('#155dfc'); }}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" aria-hidden="true"><path d="M12 2.8l8 4.6v9.2l-8 4.6-8-4.6V7.4z" /><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" /></svg>
-                </button>
-                <button type="button" className="sc-sel-btn" title="Lock drawings" aria-label="Lock drawings" onClick={() => { setDrawingsLocked(true); select(null); setStylePop(null); }}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2" /><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" strokeLinecap="round" /></svg>
-                </button>
-                <button type="button" className="sc-sel-btn sc-sel-del" title="Delete drawing (Del)" aria-label="Delete drawing" onClick={() => { deleteSelected(); setStylePop(null); }}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4.5 7h15M9.5 7V4.6h5V7M6.5 7l.8 12.2h9.4L17.5 7M10 11v5M14 11v5" /></svg>
-                </button>
+                )}
+                {selCaps.settings && (
+                  <button type="button" className="sc-sel-btn" title="Settings" aria-label="Drawing settings" onClick={() => { setSettingsTab('style'); setSettingsId(selectedDrawing.id); setStylePop(null); }}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>
+                  </button>
+                )}
+                {selCaps.clone && (
+                  <button type="button" className="sc-sel-btn" title="Clone" aria-label="Clone drawing" onClick={() => cloneDrawing(selectedDrawing.id)}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M4 16V6a2 2 0 0 1 2-2h10" strokeLinecap="round" /></svg>
+                  </button>
+                )}
+                {selCaps.lock && (
+                  <button
+                    type="button"
+                    className={`sc-sel-btn${selectedDrawing.locked ? ' active' : ''}`}
+                    title={selectedDrawing.locked ? 'Unlock drawing' : 'Lock drawing'}
+                    aria-label={selectedDrawing.locked ? 'Unlock drawing' : 'Lock drawing'}
+                    aria-pressed={!!selectedDrawing.locked}
+                    onClick={() => { updateDrawing(selectedDrawing.id, { locked: !selectedDrawing.locked }); select(null); setStylePop(null); }}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2" /><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" strokeLinecap="round" /></svg>
+                  </button>
+                )}
+                {selCaps.remove && (
+                  <button type="button" className="sc-sel-btn sc-sel-del" title="Delete drawing (Del)" aria-label="Delete drawing" onClick={() => { deleteSelected(); setStylePop(null); }}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4.5 7h15M9.5 7V4.6h5V7M6.5 7l.8 12.2h9.4L17.5 7M10 11v5M14 11v5" /></svg>
+                  </button>
+                )}
               </div>
+            )}
+
+            {/* Context menus (right-click): drawing menu + chart background
+                quick actions. */}
+            {contextMenu && (() => {
+              const ctxDrawing = contextMenu.id ? drawings.find((d) => d.id === contextMenu.id) : null;
+              const close = () => setContextMenu(null);
+              const item = (label, fn, key = label) => (
+                <button key={key} type="button" role="menuitem" className="sc-context-item"
+                  onClick={() => { fn(); close(); }}>{label}</button>
+              );
+              return (
+                <div
+                  className="sc-context-menu" role="menu"
+                  aria-label={ctxDrawing ? 'Drawing menu' : 'Chart menu'}
+                  style={{ left: contextMenu.x, top: contextMenu.y }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  {ctxDrawing ? (
+                    <>
+                      <div className="sc-context-sub-wrap">
+                        <button type="button" role="menuitem" className="sc-context-item" aria-haspopup="menu"
+                          aria-expanded={!!contextMenu.sub}
+                          onMouseEnter={() => setContextMenu((m) => (m ? { ...m, sub: true } : m))}
+                          onClick={() => setContextMenu((m) => (m ? { ...m, sub: !m.sub } : m))}>
+                          Template <span aria-hidden="true">›</span>
+                        </button>
+                        {contextMenu.sub && (
+                          <div className="sc-context-sub" role="menu" aria-label="Templates">
+                            {templates.map((tpl, i) => item(tpl.name, () => applyTemplateTo(ctxDrawing.id, tpl), `tpl-${i}`))}
+                            {templates.length === 0 && <div className="sc-sel-pop-empty">No templates yet</div>}
+                            {item('Save as template…', () => saveTemplateFor(ctxDrawing), 'tpl-save')}
+                          </div>
+                        )}
+                      </div>
+                      {item('Settings…', () => { setSettingsTab('style'); setSettingsId(ctxDrawing.id); })}
+                      {item('Clone', () => cloneDrawing(ctxDrawing.id))}
+                      {item('Copy', () => copyDrawing(ctxDrawing.id))}
+                      {item(ctxDrawing.locked ? 'Unlock' : 'Lock', () => updateDrawing(ctxDrawing.id, { locked: !ctxDrawing.locked }))}
+                      {item(ctxDrawing.hidden ? 'Show' : 'Hide', () => updateDrawing(ctxDrawing.id, { hidden: !ctxDrawing.hidden }))}
+                      {item('Remove', () => deleteDrawing(ctxDrawing.id))}
+                      {item(ctxDrawing.alert ? 'Remove alert' : 'Add alert…', () => (ctxDrawing.alert
+                        ? updateDrawing(ctxDrawing.id, { alert: false }) : addAlertFor(ctxDrawing.id)))}
+                    </>
+                  ) : (
+                    <>
+                      {item('Add alert…', () => {
+                        if (selectedId) addAlertFor(selectedId);
+                        else { setDrawTool('hline'); showToast('Click a price level to place the alert line, then right-click it to add the alert'); }
+                      })}
+                      {item('Indicators…', () => { setIndicatorsOpen(true); setIndicatorQuery(''); })}
+                      {item('Object tree', () => setObjectTreeOpen(true))}
+                      {item(drawingsHidden ? 'Show drawings' : 'Hide drawings', () => { setDrawingsHidden((v) => !v); if (!drawingsHidden) select(null); })}
+                      {item(indicatorsHidden ? 'Show indicators' : 'Hide indicators', () => setIndicatorsHidden((v) => !v))}
+                      {item('Delete all drawings…', () => { setConfirmDeleteAll(true); setRailOpen('deleteAll'); })}
+                      {item('Chart settings…', () => setChartSettingsOpen(true))}
+                      {item('Reset view', () => resetZoom())}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Object tree: drawing groups, drawings, active indicators. */}
+            {objectTreeOpen && (() => {
+              const eyeBtn = (hidden, onClick, label) => (
+                <button type="button" aria-label={hidden ? `Show ${label}` : `Hide ${label}`} title={hidden ? 'Show' : 'Hide'} aria-pressed={!!hidden} onClick={onClick}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" /><circle cx="12" cy="12" r="3" />{hidden && <path d="M4 20L20 4" strokeLinecap="round" />}</svg>
+                </button>
+              );
+              const lockBtn = (locked, onClick, label) => (
+                <button type="button" aria-label={locked ? `Unlock ${label}` : `Lock ${label}`} title={locked ? 'Unlock' : 'Lock'} aria-pressed={!!locked} onClick={onClick}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2" />{locked
+                    ? <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" strokeLinecap="round" />
+                    : <path d="M8 10.5V8a4 4 0 0 1 7.8-1.2" strokeLinecap="round" />}</svg>
+                </button>
+              );
+              const gearBtn = (onClick, label) => (
+                <button type="button" aria-label={`${label} settings`} title="Settings" onClick={onClick}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>
+                </button>
+              );
+              const newGroup = () => {
+                const id = `g_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+                setDrawingGroups((prev) => [...prev, { id, name: `Group ${prev.length + 1}` }].slice(0, 24));
+                if (selectedId) updateDrawing(selectedId, { groupId: id });
+                showToast(selectedId ? 'Group created with the selected drawing' : 'Group created — assign drawings with the group selector');
+              };
+              const indicatorLabel = (id) => (id === 'volume' ? 'Volume'
+                : id.startsWith('custom:')
+                  ? (customIndicators.find((c) => `custom:${c._id}` === id)?.name || id)
+                  : (CHART_INDICATORS.find((i) => i.id === id)?.label || id));
+              const drawingRow = (d) => (
+                <div key={d.id} className={`sc-object-row${d.id === selectedId ? ' active' : ''}`}>
+                  <button type="button" className="sc-object-name" onClick={() => select(d.id)} title={TOOL_SPECS[d.type]?.label || d.type}>
+                    <span className="sc-tpl-dot" style={{ background: d.color || DRAWING_DEFAULT_COLOR }} />
+                    {d.name || TOOL_SPECS[d.type]?.label || d.type}
+                  </button>
+                  <select className="sc-object-group-sel" aria-label="Drawing group" title="Group"
+                    value={d.groupId || ''} onChange={(e) => updateDrawing(d.id, { groupId: e.target.value || null })}>
+                    <option value="">No group</option>
+                    {drawingGroups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                  </select>
+                  {eyeBtn(d.hidden, () => updateDrawing(d.id, { hidden: !d.hidden }), 'drawing')}
+                  {lockBtn(d.locked, () => updateDrawing(d.id, { locked: !d.locked }), 'drawing')}
+                  {gearBtn(() => { setSettingsTab('style'); setSettingsId(d.id); }, 'Drawing')}
+                  <button type="button" aria-label="Delete drawing" title="Delete" onClick={() => deleteDrawing(d.id)}>✕</button>
+                </div>
+              );
+              const ungrouped = [...drawings].reverse().filter((d) => !d.groupId || !drawingGroups.some((g) => g.id === d.groupId));
+              return (
+                <div className="sc-object-tree" role="dialog" aria-label="Object tree" onPointerDown={(e) => e.stopPropagation()}>
+                  <div className="sc-object-head">
+                    <span>Object tree</span>
+                    <span className="sc-object-head-actions">
+                      <button type="button" onClick={newGroup}>New group</button>
+                      <button type="button" disabled={!drawings.length}
+                        onClick={() => { clearAll(); setDrawingGroups([]); }}>Remove all</button>
+                      <button type="button" aria-label="Close object tree" onClick={() => setObjectTreeOpen(false)}>✕</button>
+                    </span>
+                  </div>
+                  <div className="sc-object-scroll">
+                    {drawingGroups.map((g) => {
+                      const members = [...drawings].reverse().filter((d) => d.groupId === g.id);
+                      const allHidden = members.length > 0 && members.every((d) => d.hidden);
+                      const allLocked = members.length > 0 && members.every((d) => d.locked);
+                      return (
+                        <div key={g.id} className="sc-object-group">
+                          <div className="sc-object-row sc-object-group-row">
+                            <span className="sc-object-name sc-object-group-name" title={g.name}>▾ {g.name} ({members.length})</span>
+                            {eyeBtn(allHidden, () => bulkUpdateDrawings(members.map((d) => d.id), { hidden: !allHidden }), 'group')}
+                            {lockBtn(allLocked, () => bulkUpdateDrawings(members.map((d) => d.id), { locked: !allLocked }), 'group')}
+                            <button type="button" aria-label="Delete group and its drawings" title="Delete group"
+                              onClick={() => { deleteManyDrawings(members.map((d) => d.id)); setDrawingGroups((prev) => prev.filter((v) => v.id !== g.id)); }}>✕</button>
+                          </div>
+                          {members.map(drawingRow)}
+                          {members.length === 0 && <div className="sc-object-empty">Empty group</div>}
+                        </div>
+                      );
+                    })}
+                    {drawings.length === 0 && <div className="sc-object-empty">No drawings on {displaySymbol} {timeframe}</div>}
+                    {ungrouped.map(drawingRow)}
+                    {activeIndicators.length > 0 && <div className="sc-object-sec">Indicators</div>}
+                    {activeIndicators.map((id) => (
+                      <div key={id} className="sc-object-row">
+                        <span className="sc-object-name" title={indicatorLabel(id)}>{indicatorLabel(id)}</span>
+                        {eyeBtn(hiddenIndicators.includes(id), () => setHiddenIndicators((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id])), 'indicator')}
+                        {gearBtn(() => { setIndicatorsOpen(true); setIndicatorQuery(''); }, 'Indicator')}
+                        <button type="button" aria-label="Remove indicator" title="Remove" onClick={() => toggleIndicator(id)}>✕</button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Active tool hint */}
+            {drawTool !== 'cursor' && !isCursorTool(drawTool) && activeTool.hint && (
+              <div className="sc-tool-hint" role="status">{activeTool.hint} · Esc to cancel</div>
             )}
 
             {/* Altrady pane controls (top-right of plot) */}
             <div className="sc-pane-controls" role="group" aria-label="Pane controls" style={{ right: axisW + 4 }}>
-              <button type="button" title="Move pane down — not available in Scanr yet" aria-label="Move pane down" disabled>
-                <AdcIcon name="paneDown" />
-              </button>
               <button type="button" title="Collapse pane" aria-label="Collapse pane" aria-pressed={panesCollapsed} className={panesCollapsed ? 'active' : ''} onClick={() => setPanesCollapsed(true)}>
                 <AdcIcon name="chevronUp" />
               </button>
@@ -2420,11 +3093,460 @@ export default function ScanrChart({
               </div>
             )}
 
+            {chartSettings.watermark && (
+              <div className="sc-watermark" aria-hidden="true">{displaySymbol} · {timeframe}</div>
+            )}
+            {toast && <div className="sc-toast" role="status">{toast}</div>}
             {loading && <div className="sc-loading"><i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Loading {displaySymbol} {timeframe}…</div>}
             {chartError && !loading && <div className="sc-error term-chart-error"><i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {chartError}</div>}
           </div>
 
           {/* Altrady bottom bar: range presets, go-to-date, price scale settings, UTC clock */}
+
+            {/* Per-drawing settings dialog: Style | Text | Coordinates |
+                Visibility (+ Inputs for position / VWAP / VP), fields hidden
+                when the type does not honour them. */}
+            {settingsDrawing && (() => {
+              const d = settingsDrawing;
+              const caps = toolCapabilities(d.type);
+              const isPosition = d.type === 'longPosition' || d.type === 'shortPosition';
+              const isVwap = d.type === 'anchoredVwap';
+              const isVp = d.type === 'fixedRangeVolumeProfile';
+              const hasInputs = isPosition || isVwap || isVp;
+              const hasText = caps.text || caps.font || TOOL_SPECS[d.type]?.editable;
+              const tabs = [
+                ['style', 'Style'],
+                ...(hasInputs ? [['inputs', 'Inputs']] : []),
+                ...(hasText ? [['text', 'Text']] : []),
+                ['coords', 'Coordinates'],
+                ['visibility', 'Visibility'],
+              ];
+              const tab = tabs.some(([k]) => k === settingsTab) ? settingsTab : 'style';
+              const upd = (patch) => updateDrawing(d.id, patch);
+              const check = (label, value, onChange) => (
+                <label className="sc-dialog-row sc-dialog-check" key={label}><span>{label}</span>
+                  <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} />
+                </label>
+              );
+              const numRow = (label, value, onCommit, attrs = {}) => (
+                <label className="sc-dialog-row" key={label}><span>{label}</span>
+                  <input type="number" step="any" key={`${d.id}-${label}-${value ?? ''}`}
+                    defaultValue={value ?? ''} aria-label={label} {...attrs}
+                    onBlur={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) onCommit(v); }} />
+                </label>
+              );
+              const colourRow = (label, value, onChange, opacity = null, onOpacity = null) => {
+                const key = `set-${label}`;
+                return (
+                  <div className="sc-dialog-colour" key={label}>
+                    <div className="sc-dialog-row"><span>{label}</span>
+                      <button type="button" className="sc-colour-btn" aria-label={`${label} picker`} aria-expanded={stylePop === key}
+                        onClick={() => setStylePop((v) => (v === key ? null : key))}>
+                        <i style={{ background: value }} />{value}
+                      </button>
+                    </div>
+                    {stylePop === key && (
+                      <ColorPicker value={value} onChange={onChange} opacity={opacity} onOpacity={onOpacity}
+                        recent={recentColors} onRecent={pushRecentColor} label={label} />
+                    )}
+                  </div>
+                );
+              };
+              const fibLevels = normalizeFibLevels(d.fibLevels) || normalizeFibLevels(d.levels) || defaultFibLevels({ extensions: true });
+              const setFibLevel = (i, patch) => upd({ fibLevels: fibLevels.map((l, j) => (j === i ? { ...l, ...patch } : l)) });
+              const sizing = isPosition ? positionSizing({
+                entry: d.points[0]?.price, stop: d.points[2]?.price, qty: d.qty,
+                accountSize: d.accountSize, riskPct: d.riskPct, riskAmount: d.riskAmount, leverage: d.leverage || 1,
+              }) : null;
+              const rr = isPosition && Math.abs(d.points[0].price - d.points[2].price) > 0
+                ? Math.abs(d.points[1].price - d.points[0].price) / Math.abs(d.points[0].price - d.points[2].price) : 0;
+              const setPointPrice = (i, price) => upd({ points: d.points.map((q, j) => (j === i ? { ...q, price } : q)) });
+              return (
+                <div className="sc-dialog-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) setSettingsId(null); }}>
+                  <div className="sc-dialog sc-dialog-wide" role="dialog" aria-label={`${TOOL_SPECS[d.type]?.label || d.type} settings`}>
+                    <div className="sc-dialog-head">
+                      <span>{TOOL_SPECS[d.type]?.label || d.type}</span>
+                      <button type="button" aria-label="Close settings" onClick={() => setSettingsId(null)}>✕</button>
+                    </div>
+                    <div className="sc-dialog-tabs" role="tablist" aria-label="Drawing settings tabs">
+                      {tabs.map(([k, label]) => (
+                        <button key={k} type="button" role="tab" aria-selected={tab === k}
+                          className={tab === k ? 'active' : ''} onClick={() => setSettingsTab(k)}>{label}</button>
+                      ))}
+                    </div>
+                    <div className="sc-dialog-body">
+                      {tab === 'style' && (
+                        <>
+                          <label className="sc-dialog-row"><span>Name</span>
+                            <input type="text" key={`${d.id}-name`} defaultValue={d.name || ''} aria-label="Drawing name"
+                              placeholder={TOOL_SPECS[d.type]?.label || d.type}
+                              onBlur={(e) => upd({ name: e.target.value })} />
+                          </label>
+                          {caps.line && colourRow('Line colour', d.color || DRAWING_DEFAULT_COLOR,
+                            (c) => { upd({ color: c }); setDrawColor(c); }, d.opacity ?? 1, (v) => upd({ opacity: v }))}
+                          {caps.fill && colourRow('Fill colour', d.fillColor || d.color || DRAWING_DEFAULT_COLOR,
+                            (c) => upd({ fillColor: c }), d.fillOpacity ?? 1, (v) => upd({ fillOpacity: v }))}
+                          {caps.width && (
+                            <label className="sc-dialog-row"><span>Line width</span>
+                              <select value={d.width || 1} aria-label="Line width" onChange={(e) => upd({ width: Number(e.target.value) })}>
+                                {LINE_WIDTHS.map((n) => <option key={n} value={n}>{n}px</option>)}
+                              </select>
+                            </label>
+                          )}
+                          {caps.style && (
+                            <label className="sc-dialog-row"><span>Line style</span>
+                              <select value={d.lineStyle || 'solid'} aria-label="Line style" onChange={(e) => upd({ lineStyle: e.target.value })}>
+                                <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                              </select>
+                            </label>
+                          )}
+                          {(d.type === 'trend' || d.type === 'ray' || d.type === 'extendedLine') && (
+                            <>
+                              {check('Extend left', d.extendLeft, (v) => upd({ extendLeft: v }))}
+                              {check('Extend right', d.extendRight, (v) => upd({ extendRight: v }))}
+                            </>
+                          )}
+                          {d.type === 'trend' && (
+                            <>
+                              {check('Middle point', d.middlePoint, (v) => upd({ middlePoint: v }))}
+                              {check('Middle line', d.middleLine, (v) => upd({ middleLine: v }))}
+                              {check('Price labels', d.priceLabels, (v) => upd({ priceLabels: v }))}
+                              <label className="sc-dialog-row"><span>Price label alignment</span>
+                                <select value={d.priceLabelAlign || 'right'} aria-label="Price label alignment"
+                                  onChange={(e) => upd({ priceLabelAlign: e.target.value })}>
+                                  <option value="left">Left</option><option value="right">Right</option>
+                                </select>
+                              </label>
+                              {check('Show stats', d.showStats, (v) => upd({ showStats: v }))}
+                            </>
+                          )}
+                          {isFibType(d.type) && d.type === 'fib' && (
+                            <>
+                              <div className="sc-dialog-sec">Levels</div>
+                              {fibLevels.map((lv, i) => (
+                                <div className="sc-fib-row" key={i}>
+                                  <input type="checkbox" checked={lv.visible !== false} aria-label={`Level ${lv.ratio} visible`}
+                                    onChange={(e) => setFibLevel(i, { visible: e.target.checked })} />
+                                  <input type="number" step="any" defaultValue={lv.ratio} key={`${d.id}-fib-${i}-${lv.ratio}`}
+                                    aria-label="Level ratio"
+                                    onBlur={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) setFibLevel(i, { ratio: v }); }} />
+                                  <input type="color" value={lv.color} aria-label={`Level ${lv.ratio} colour`}
+                                    onChange={(e) => setFibLevel(i, { color: e.target.value })} />
+                                  <select value={lv.width} aria-label="Level width" onChange={(e) => setFibLevel(i, { width: Number(e.target.value) })}>
+                                    {LINE_WIDTHS.map((n) => <option key={n} value={n}>{n}px</option>)}
+                                  </select>
+                                  <select value={lv.style} aria-label="Level style" onChange={(e) => setFibLevel(i, { style: e.target.value })}>
+                                    <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                                  </select>
+                                </div>
+                              ))}
+                              {check('Extend lines', d.fibExtend, (v) => upd({ fibExtend: v }))}
+                              {check('Reverse', d.fibReverse, (v) => upd({ fibReverse: v }))}
+                              {check('Show prices', d.showPrices !== false, (v) => upd({ showPrices: v }))}
+                              {check('Show levels', d.showLevels !== false, (v) => upd({ showLevels: v }))}
+                              <label className="sc-dialog-row"><span>Labels position</span>
+                                <select value={d.labelsPosition || 'left'} aria-label="Labels position"
+                                  onChange={(e) => upd({ labelsPosition: e.target.value })}>
+                                  <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+                                </select>
+                              </label>
+                              {check('Background bands', d.showBandBg !== false, (v) => upd({ showBandBg: v }))}
+                              {check('Trend line', d.showTrendLine !== false, (v) => upd({ showTrendLine: v }))}
+                            </>
+                          )}
+                          {isFibType(d.type) && d.type !== 'fib' && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
+                          {!isFibType(d.type) && !isChannelType(d.type) && caps.text && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
+                        </>
+                      )}
+                      {tab === 'inputs' && isPosition && (
+                        <>
+                          {numRow('Account size', d.accountSize, (v) => upd({ accountSize: v }), { min: 0, placeholder: 'e.g. 10000' })}
+                          {numRow('Risk %', d.riskPct, (v) => upd({ riskPct: v }), { min: 0, placeholder: 'e.g. 1' })}
+                          {numRow('Risk amount', d.riskAmount, (v) => upd({ riskAmount: v }), { min: 0 })}
+                          {numRow('Quantity', d.qty ?? 1, (v) => upd({ qty: v }), { min: 0 })}
+                          {numRow('Leverage', d.leverage ?? 1, (v) => upd({ leverage: Math.max(1, v) }), { min: 1 })}
+                          {numRow('Entry price', d.points[0]?.price, (v) => setPointPrice(0, v))}
+                          {numRow('Profit price', d.points[1]?.price, (v) => setPointPrice(1, v))}
+                          {numRow('Stop price', d.points[2]?.price, (v) => setPointPrice(2, v))}
+                          <div className="sc-dialog-row"><span>Risk / reward</span><b>1 : {rr.toFixed(2)}</b></div>
+                          <div className="sc-dialog-row"><span>Sized quantity</span><b>{Number(sizing.qty.toFixed(6))}</b></div>
+                          <div className="sc-dialog-row"><span>Risk amount (sized)</span><b>{fmtLevel(sizing.riskAmount)}</b></div>
+                          <div className="sc-dialog-row"><span>Margin required</span><b>{fmtLevel(sizing.margin)}</b></div>
+                        </>
+                      )}
+                      {tab === 'inputs' && isVwap && (
+                        <>
+                          <label className="sc-dialog-row"><span>Source</span>
+                            <select value={d.vwapSource || 'hlc3'} aria-label="VWAP source" onChange={(e) => upd({ vwapSource: e.target.value })}>
+                              {VWAP_SOURCES.map((src) => <option key={src} value={src}>{src}</option>)}
+                            </select>
+                          </label>
+                          {(d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 }))).map((band, i) => (
+                            <div className="sc-dialog-row" key={i}>
+                              <span>Band {i + 1} (SD)</span>
+                              <span className="sc-dialog-coords">
+                                <input type="checkbox" checked={band.visible !== false} aria-label={`Band ${i + 1} visible`}
+                                  onChange={(e) => {
+                                    const bands = (d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 })))
+                                      .map((b, j) => (j === i ? { ...b, visible: e.target.checked } : b));
+                                    upd({ vwapBands: bands });
+                                  }} />
+                                <input type="number" step="any" min="0.1" defaultValue={band.mult} key={`${d.id}-band-${i}-${band.mult}`}
+                                  aria-label={`Band ${i + 1} SD multiplier`}
+                                  onBlur={(e) => {
+                                    const v = Number(e.target.value);
+                                    if (!(v > 0)) return;
+                                    const bands = (d.vwapBands?.length ? d.vwapBands : [1, 2, 3].map((mult) => ({ mult, visible: mult < 3 })))
+                                      .map((b, j) => (j === i ? { ...b, mult: v } : b));
+                                    upd({ vwapBands: bands });
+                                  }} />
+                              </span>
+                            </div>
+                          ))}
+                          {numRow('Offset (bars)', d.vwapOffset ?? 0, (v) => upd({ vwapOffset: Math.round(v) }))}
+                        </>
+                      )}
+                      {tab === 'inputs' && isVp && (
+                        <>
+                          {numRow('Rows', d.vpRows ?? 24, (v) => upd({ vpRows: Math.max(1, Math.min(200, Math.round(v))) }), { min: 1, max: 200 })}
+                          <label className="sc-dialog-row"><span>Layout / placement</span>
+                            <select value={d.vpLayout || 'right'} aria-label="Volume profile placement" onChange={(e) => upd({ vpLayout: e.target.value })}>
+                              <option value="left">Left</option><option value="right">Right</option>
+                            </select>
+                          </label>
+                          {numRow('Value area %', d.vpValueArea ?? 70, (v) => upd({ vpValueArea: Math.max(1, Math.min(100, v)) }), { min: 1, max: 100 })}
+                          {check('Show POC', d.showPoc !== false, (v) => upd({ showPoc: v }))}
+                          {check('Extend POC', d.vpExtendPoc, (v) => upd({ vpExtendPoc: v }))}
+                          {check('Show value area', d.showVa !== false, (v) => upd({ showVa: v }))}
+                          {check('Extend value area', d.vpExtendVa, (v) => upd({ vpExtendVa: v }))}
+                        </>
+                      )}
+                      {tab === 'text' && (
+                        <>
+                          <label className="sc-dialog-row sc-dialog-textarea"><span>Text</span>
+                            <textarea key={`${d.id}-text`} defaultValue={d.text || ''} aria-label="Drawing text" rows={3}
+                              onBlur={(e) => upd({ text: e.target.value })} />
+                          </label>
+                          {caps.text && colourRow('Text colour', d.textColor || TEXT_DEFAULT_COLOR,
+                            (c) => upd({ textColor: c }), d.textOpacity ?? 1, (v) => upd({ textOpacity: v }))}
+                          {caps.font && (
+                            <label className="sc-dialog-row"><span>Font size</span>
+                              <select value={d.fontSize || 14} aria-label="Font size" onChange={(e) => upd({ fontSize: Number(e.target.value) })}>
+                                {TEXT_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
+                              </select>
+                            </label>
+                          )}
+                          {caps.bold && check('Bold', d.bold, (v) => upd({ bold: v }))}
+                          {caps.bold && check('Italic', d.italic, (v) => upd({ italic: v }))}
+                          {isTextType(d.type) && (
+                            <>
+                              <label className="sc-dialog-row"><span>Alignment</span>
+                                <select value={d.textAlign || 'left'} aria-label="Text alignment" onChange={(e) => upd({ textAlign: e.target.value })}>
+                                  <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+                                </select>
+                              </label>
+                              {check('Word wrap', d.wordWrap, (v) => upd({ wordWrap: v }))}
+                              {check('Background', d.showTextBg, (v) => upd({ showTextBg: v }))}
+                              {d.showTextBg && colourRow('Background colour', d.textBgColor || '#1e222d', (c) => upd({ textBgColor: c }))}
+                              {check('Border', d.showTextBorder, (v) => upd({ showTextBorder: v }))}
+                              {d.showTextBorder && colourRow('Border colour', d.textBorderColor || TEXT_DEFAULT_COLOR, (c) => upd({ textBorderColor: c }))}
+                            </>
+                          )}
+                        </>
+                      )}
+                      {tab === 'coords' && d.points.map((pt, i) => (
+                        <div className="sc-dialog-row" key={i}>
+                          <span>Point {i + 1}</span>
+                          <span className="sc-dialog-coords">
+                            <input
+                              type="text" key={`${d.id}-t-${i}-${pt.time}`}
+                              defaultValue={new Date(pt.time * 1000).toISOString().slice(0, 16)}
+                              aria-label={`Point ${i + 1} time (UTC)`} title="Time (UTC, YYYY-MM-DDTHH:MM)"
+                              onBlur={(e) => {
+                                const t = Date.parse(`${e.target.value}:00Z`);
+                                if (Number.isFinite(t)) upd({ points: d.points.map((q, j) => (j === i ? { ...q, time: Math.floor(t / 1000) } : q)) });
+                              }}
+                            />
+                            <input
+                              type="number" step="any" key={`${d.id}-p-${i}-${pt.price}`}
+                              defaultValue={pt.price} aria-label={`Point ${i + 1} price`} title="Price"
+                              onBlur={(e) => { const price = Number(e.target.value); if (Number.isFinite(price)) setPointPrice(i, price); }}
+                            />
+                          </span>
+                        </div>
+                      ))}
+                      {tab === 'visibility' && (
+                        <>
+                          {check('Visible', !d.hidden, (v) => upd({ hidden: !v }))}
+                          {check('Locked', d.locked, (v) => upd({ locked: v }))}
+                          {caps.alert && check('Alert on drawing (stored; no trigger engine yet)', d.alert, (v) => (v ? addAlertFor(d.id) : upd({ alert: false })))}
+                          {check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
+                        </>
+                      )}
+                    </div>
+                    <div className="sc-dialog-foot">
+                      <button type="button" onClick={() => upd({ reset: true })}>Reset style</button>
+                      <button type="button" className="sc-confirm-delete" onClick={() => { deleteDrawing(d.id); setSettingsId(null); }}>Delete</button>
+                      <button type="button" className="sc-dialog-done" onClick={() => setSettingsId(null)}>Done</button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Chart settings dialog: Symbol | Status Line | Scales | Canvas */}
+            {chartSettingsOpen && (() => {
+              const cs = chartSettings;
+              const set = (k, v) => setChartSettings((prev) => ({ ...prev, [k]: v }));
+              const check = (label, value, onChange) => (
+                <label className="sc-dialog-row sc-dialog-check" key={label}><span>{label}</span>
+                  <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} />
+                </label>
+              );
+              const colourRow = (label, k) => {
+                const key = `cs-${k}`;
+                return (
+                  <div className="sc-dialog-colour" key={k}>
+                    <div className="sc-dialog-row"><span>{label}</span>
+                      <button type="button" className="sc-colour-btn" aria-label={`${label} picker`} aria-expanded={stylePop === key}
+                        onClick={() => setStylePop((v) => (v === key ? null : key))}>
+                        <i style={{ background: cs[k] }} />{cs[k]}
+                      </button>
+                    </div>
+                    {stylePop === key && (
+                      <ColorPicker value={cs[k]} onChange={(c) => set(k, c)}
+                        recent={recentColors} onRecent={pushRecentColor} label={label} />
+                    )}
+                  </div>
+                );
+              };
+              const tabs = [['symbol', 'Symbol'], ['status', 'Status Line'], ['scales', 'Scales'], ['canvas', 'Canvas']];
+              return (
+                <div className="sc-dialog-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) setChartSettingsOpen(false); }}>
+                  <div className="sc-dialog sc-dialog-wide" role="dialog" aria-label="Chart settings">
+                    <div className="sc-dialog-head">
+                      <span>Chart settings</span>
+                      <button type="button" aria-label="Close chart settings" onClick={() => setChartSettingsOpen(false)}>✕</button>
+                    </div>
+                    <div className="sc-dialog-tabs" role="tablist" aria-label="Chart settings tabs">
+                      {tabs.map(([k, label]) => (
+                        <button key={k} type="button" role="tab" aria-selected={chartSettingsTab === k}
+                          className={chartSettingsTab === k ? 'active' : ''} onClick={() => setChartSettingsTab(k)}>{label}</button>
+                      ))}
+                    </div>
+                    <div className="sc-dialog-body">
+                      {chartSettingsTab === 'symbol' && (
+                        <>
+                          {colourRow('Candle up colour', 'upColor')}
+                          {colourRow('Candle down colour', 'downColor')}
+                          {colourRow('Border up colour', 'borderUpColor')}
+                          {colourRow('Border down colour', 'borderDownColor')}
+                          {colourRow('Wick up colour', 'wickUpColor')}
+                          {colourRow('Wick down colour', 'wickDownColor')}
+                          <label className="sc-dialog-row"><span>Precision</span>
+                            <select value={cs.precision} aria-label="Price precision" onChange={(e) => set('precision', e.target.value)}>
+                              <option value="auto">Auto</option>
+                              {[0, 1, 2, 3, 4, 5, 6, 8].map((n) => <option key={n} value={n}>{n} decimals</option>)}
+                            </select>
+                          </label>
+                          <label className="sc-dialog-row"><span>Timezone</span>
+                            <select value={tzMode} aria-label="Timezone" onChange={(e) => { setTzMode(e.target.value); set('timezone', e.target.value); }}>
+                              <option value="utc">UTC</option><option value="local">Local time</option>
+                            </select>
+                          </label>
+                          <label className="sc-dialog-row"><span>Session</span>
+                            <select value={cs.session} aria-label="Session" onChange={(e) => set('session', e.target.value)}>
+                              <option value="regular">Regular trading hours</option>
+                              <option value="extended">Extended hours</option>
+                            </select>
+                          </label>
+                          <div className="sc-dialog-note">Session is stored with chart preferences; the candle feed does not yet split regular/extended hours.</div>
+                        </>
+                      )}
+                      {chartSettingsTab === 'status' && (
+                        <>
+                          {check('Symbol / interval / exchange', cs.statusSymbol, (v) => set('statusSymbol', v))}
+                          {check('OHLC values', cs.statusOhlc, (v) => set('statusOhlc', v))}
+                          {check('Indicator values', cs.statusIndicators, (v) => set('statusIndicators', v))}
+                        </>
+                      )}
+                      {chartSettingsTab === 'scales' && (
+                        <>
+                          <label className="sc-dialog-row"><span>Scale placement</span>
+                            <select value={cs.scalePlacement} aria-label="Scale placement" onChange={(e) => set('scalePlacement', e.target.value)}>
+                              <option value="right">Right</option><option value="left">Left</option>
+                            </select>
+                          </label>
+                          {check('Auto scale (fit data)', autoScaleOn, (v) => setAutoScaleOn(v))}
+                          {check('Logarithmic scale', logScale, (v) => { setLogScale(v); if (v) { setAutoScaleOn(true); set('scalePercent', false); } })}
+                          {check('Percent scale', cs.scalePercent, (v) => { set('scalePercent', v); if (v) setLogScale(false); })}
+                          {check('Invert scale', cs.scaleInvert, (v) => set('scaleInvert', v))}
+                          {check('Scale borders', cs.scaleBorders, (v) => set('scaleBorders', v))}
+                          <label className="sc-dialog-row"><span>Date format</span>
+                            <select value={cs.dateFormat} aria-label="Date format" onChange={(e) => set('dateFormat', e.target.value)}>
+                              <option value="yyyy-MM-dd">yyyy-MM-dd</option>
+                              <option value="dd MMM yyyy">dd MMM yyyy</option>
+                              <option value="MM/dd/yyyy">MM/dd/yyyy</option>
+                            </select>
+                          </label>
+                          <label className="sc-dialog-row"><span>Time format</span>
+                            <select value={cs.timeFormat} aria-label="Time format" onChange={(e) => set('timeFormat', e.target.value)}>
+                              <option value="HH:mm">HH:mm (24h)</option>
+                              <option value="HH:mm:ss">HH:mm:ss</option>
+                              <option value="hh:mm A">hh:mm AM/PM</option>
+                            </select>
+                          </label>
+                        </>
+                      )}
+                      {chartSettingsTab === 'canvas' && (
+                        <>
+                          {colourRow('Background', 'canvasBg')}
+                          {check('Grid lines', cs.grid, (v) => set('grid', v))}
+                          {colourRow('Grid colour', 'gridColor')}
+                          <label className="sc-dialog-row"><span>Grid style</span>
+                            <select value={cs.gridStyle} aria-label="Grid style" onChange={(e) => set('gridStyle', e.target.value)}>
+                              <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                            </select>
+                          </label>
+                          {colourRow('Crosshair colour', 'crosshairColor')}
+                          <label className="sc-dialog-row"><span>Crosshair style</span>
+                            <select value={cs.crosshairStyle} aria-label="Crosshair style" onChange={(e) => set('crosshairStyle', e.target.value)}>
+                              <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                            </select>
+                          </label>
+                          {check('Crosshair labels', cs.crosshairLabels, (v) => set('crosshairLabels', v))}
+                          {colourRow('Axis text colour', 'textColor')}
+                          <label className="sc-dialog-row"><span>Axis text size</span>
+                            <input type="number" min="8" max="24" value={cs.textSize} aria-label="Axis text size"
+                              onChange={(e) => set('textSize', clampNum(Number(e.target.value) || 12, 8, 24))} />
+                          </label>
+                          {check('Watermark', cs.watermark, (v) => set('watermark', v))}
+                          <label className="sc-dialog-row"><span>Top margin %</span>
+                            <input type="number" min="0" max="60" value={cs.marginTop} aria-label="Top margin percent"
+                              onChange={(e) => set('marginTop', clampNum(Number(e.target.value) || 0, 0, 60))} />
+                          </label>
+                          <label className="sc-dialog-row"><span>Bottom margin %</span>
+                            <input type="number" min="0" max="80" value={cs.marginBottom} aria-label="Bottom margin percent"
+                              onChange={(e) => set('marginBottom', clampNum(Number(e.target.value) || 0, 0, 80))} />
+                          </label>
+                          <label className="sc-dialog-row sc-dialog-check"><span>Magnet</span>
+                            <select value={magnetMode} onChange={(e) => setMagnetMode(e.target.value)} aria-label="Magnet mode">
+                              <option value="off">Off</option><option value="weak">Weak</option><option value="strong">Strong</option>
+                            </select>
+                          </label>
+                          {check('Stay in drawing mode', stayInDrawing, (v) => setStayInDrawing(v))}
+                        </>
+                      )}
+                    </div>
+                    <div className="sc-dialog-foot">
+                      <button type="button" onClick={() => { setChartSettings(normalizeChartSettings(null)); setAutoScaleOn(true); setLogScale(false); }}>Reset</button>
+                      <button type="button" className="sc-dialog-done" onClick={() => setChartSettingsOpen(false)}>Done</button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
           <div className="sc-bottombar ds-root">
             <div className="sc-ranges sc-bottom-bar-presets" role="group" aria-label="Chart range">
               {CHART_RANGES.map((r) => (
