@@ -18,7 +18,9 @@ import {
   ghostSeed, seededRandom, DRAWING_DEFAULT_COLOR, TEXT_DEFAULT_COLOR,
   TEXT_DEFAULT_SIZE, RECT_DEFAULT_COLOR, fibLevelColor, defaultFibLevels,
   normalizeFibLevels, normalizeAnchors, wrapTextLines, positionSizing, fibLabelPlacement, defaultLevelsFor,
+  gannSquareFixedGeometry,
 } from './drawingGeometry.js';
+import { pillLayout, positionLayout } from './overlayPosition.js';
 export { DRAWING_DEFAULT_COLOR, TEXT_DEFAULT_COLOR, RECT_DEFAULT_COLOR };
 
 export { TV_BLUE };
@@ -375,15 +377,21 @@ function renderOne(g, d, ctx) {
   };
   const tag = (x, y, s, { col = color, align = 'right', bg = 'rgba(24,24,27,0.92)', size = 9.5, textCol = null } = {}) => {
     if (!s) return;
-    addLabel(g, x, y, String(s), { color: textCol || col, bg, align, size });
+    addLabel(g, x, y, String(s), { color: textCol || col, bg, align, size, pw, ph });
   };
   // Plain coloured text at the geometry (TradingView labels are not boxed).
   const fillRgba = (alpha) => hexToRgba(d.fillColor || color, alpha * (d.fillOpacity ?? 1));
   const plain = (x, y, s, { col = color, align = 'left', size = null, weight = 600 } = {}) => {
     if (preview || d.showLabels === false || s == null || s === '') return;
     const fs = d.fontSize ? Math.max(8, Math.min(48, Number(d.fontSize))) : (size || 11);
+    // Keep labels inside the pane even when their anchor is off-screen.
+    const estW = String(s).length * fs * 0.6;
+    const cx = align === 'center' ? Math.max(estW / 2 + 2, Math.min(x, pw - estW / 2 - 2))
+      : align === 'right' ? Math.max(estW + 2, Math.min(x, pw - 2))
+        : Math.max(2, Math.min(x, pw - estW - 2));
+    const cy = Math.max(fs, Math.min(y, ph - 2));
     const tx = mk('text', {
-      x, y, fill: d.textColor || col, 'font-size': fs, 'font-family': ctx.font, 'font-weight': d.bold ? 700 : weight, opacity: d.textOpacity ?? 1,
+      x: cx, y: cy, fill: d.textColor || col, 'font-size': fs, 'font-family': ctx.font, 'font-weight': d.bold ? 700 : weight, opacity: d.textOpacity ?? 1,
       'text-anchor': align === 'right' ? 'end' : align === 'center' ? 'middle' : 'start',
       'paint-order': 'stroke', stroke: 'rgba(19,23,34,0.85)', 'stroke-width': 3, 'stroke-linejoin': 'round',
     });
@@ -407,10 +415,11 @@ function renderOne(g, d, ctx) {
     return { diff, pct, bars, text: `${sign}${fmt(Math.abs(diff))} (${sign}${Math.abs(pct).toFixed(2)}%) · ${bars} bar${bars === 1 ? '' : 's'}` };
   };
   const badge = (cx, cy, label, { col = color, bg = col, textCol = '#fff', size = 10, minW = 0 } = {}) => {
-    const w = Math.max(minW, String(label).length * (size * 0.62) + 12); const h = size + 8;
-    const x = Math.max(2, Math.min(cx - w / 2, pw - w - 2)); const y = cy - h / 2;
+    const w = Math.min(Math.max(0, pw - 4), Math.max(minW, String(label).length * (size * 0.62) + 12)); const h = size + 8;
+    const x = Math.max(2, Math.min(cx - w / 2, pw - w - 2));
+    const y = Math.max(2, Math.min(cy - h / 2, ph - h - 2));
     rect(x, y, w, h, { fill: bg, stroke: col, sw: 1, rx: 2, opa: 1 });
-    const tx = mk('text', { x: x + w / 2, y: cy + size * 0.36, fill: textCol, 'font-size': size, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' });
+    const tx = mk('text', { x: x + w / 2, y: y + h / 2 + size * 0.36, fill: textCol, 'font-size': size, 'font-family': ctx.font, 'font-weight': 600, 'text-anchor': 'middle' });
     tx.textContent = String(label); g.appendChild(tx);
     return { x, y, w, h };
   };
@@ -420,13 +429,18 @@ function renderOne(g, d, ctx) {
     }
     const arr = (Array.isArray(lines) ? lines : [lines]).map(String).filter((s) => s !== '');
     const tw = Math.max(10, ...arr.map((l) => l.length)) * size * 0.585;
-    const w = tw + padX * 2; const h = arr.length * size * lh + padY * 2;
-    const bx = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
-    const by = valign === 'middle' ? y - h / 2 : valign === 'bottom' ? y - h : y;
+    // Clamp the pill fully inside the pane (TV keeps labels visible at the
+    // pane edge); on a pane narrower than the pill the text is squeezed to
+    // fit via textLength instead of spilling outside the chart.
+    const lay = pillLayout({ x, y, width: tw + padX * 2, height: arr.length * size * lh + padY * 2, align, valign, pw, ph, padX });
+    const { bx, by, w, h } = lay;
     if (!preview) {
       g.appendChild(mk('rect', { x: bx, y: by, width: w, height: h, rx: 3, fill: bg, stroke: border || bg, 'stroke-width': border ? 1 : 0 }));
       arr.forEach((l, i) => {
-        const tx = mk('text', { x: bx + w / 2, y: by + padY + size * lh * (i + 0.5) + size * 0.35, fill: col, 'font-size': size, 'font-family': ctx.font, 'font-weight': weight, 'text-anchor': 'middle' });
+        const tx = mk('text', {
+          x: bx + w / 2, y: by + padY + size * lh * (i + 0.5) + size * 0.35, fill: col, 'font-size': size, 'font-family': ctx.font, 'font-weight': weight, 'text-anchor': 'middle',
+          ...(lay.squeezed ? { textLength: lay.textWidth, lengthAdjust: 'spacingAndGlyphs' } : {}),
+        });
         tx.textContent = l; g.appendChild(tx);
       });
     }
@@ -438,7 +452,8 @@ function renderOne(g, d, ctx) {
     const tw = Math.min(maxW, Math.max(34, ...lines.map((l) => l.length)) * (size * 0.58) + (fold ? 24 : 16));
     const lh = size + 4; const th = lines.length * lh + 12;
     const w = fixedW || tw; const h = fixedH || th;
-    const bx = align === 'right' ? x - w : x; const by = y - h / 2;
+    const bx = Math.max(2, Math.min(align === 'right' ? x - w : x, pw - w - 2));
+    const by = Math.max(2, Math.min(y - h / 2, ph - h - 2));
     g.appendChild(mk('rect', { x: bx, y: by, width: w, height: h, rx: 4, fill: bg, stroke: col, 'stroke-width': 1, opacity: preview ? 0.85 : 1 }));
     touchRec(rec, 'boxes', [bx, by, w, h]);
     if (fold) g.appendChild(mk('path', { d: `M${bx + w - 12} ${by} L${bx + w} ${by + 12} L${bx + w} ${by} Z`, fill: col, opacity: 0.55 }));
@@ -1149,23 +1164,98 @@ function renderOne(g, d, ctx) {
       plain(x1 + w * r, y1 - 5, txt, { col, size: 10.5, align: 'center' });
       plain(x1 + w * r, y2 + 14, txt, { col, size: 10.5, align: 'center' });
     });
-  } else if (type === 'gannSquare' || type === 'gannSquareFixed') {
-    // Gann Square vs Square Fixed are distinct tools:
-    //  - Square: freely resizable rectangle, handles at opposite corners,
-    //    arcs/fan/grid from the first-clicked corner.
-    //  - Square Fixed: aspect locked square (side = top-edge width),
-    //    both handles on the top edge, arcs fan from the top-left corner.
+  } else if (type === 'gannSquareFixed') {
+    // Gann Square Fixed (catalog): P1 anchor corner, P2 inside controls
+    // scale at the fixed 1/3 ratio, square far larger than the drag box
+    // and mirrored into the drag quadrant. Brown anchor-side / teal
+    // far-side fill, H/V level lines + ratio labels, orange centre cross
+    // and concentric arcs concave to the anchor, fan diagonals from the
+    // anchor. Level rows / reverse / background come from settings.
+    if (!ok(A[0]) || !ok(A[1])) return;
+    const geo = gannSquareFixedGeometry(A[0], A[1], { reverse: !!d.fibReverse });
+    if (geo.side < 3) return;
+    const { anchor, far, xL, xR, yT, yB, sx, sy } = geo;
+    const bgAlpha = preview ? 0.08 : 0.2;
+    if (d.showBandBg !== false) {
+      const tri = (pts, fill) => {
+        g.appendChild(mk('polygon', {
+          points: pts.map((q) => q.x.toFixed(1) + ',' + q.y.toFixed(1)).join(' '), fill,
+        }));
+        touchRec(rec, 'boxes', [xL, yT, geo.side, geo.side]);
+      };
+      tri(geo.fillAnchor, hexToRgba(d.fillColor || '#795548', bgAlpha * (d.fillOpacity != null ? Math.min(1, (d.fillOpacity || 0.2) / 0.2) : 1)));
+      tri(geo.fillFar, hexToRgba('#089981', preview ? 0.05 : 0.12));
+    }
+    rect(xL, yT, geo.side, geo.side, { fill: 'none', stroke: '#787b86', sw: 1.2 });
+    const cid = 'gsf-' + String(d.id || 'x').replace(/[^a-z0-9]/gi, '') + '-' + Math.round(xL) + '-' + Math.round(yT);
+    const cp = mk('clipPath', { id: cid }); cp.appendChild(mk('rect', { x: xL, y: yT, width: geo.side, height: geo.side })); g.appendChild(cp);
+    const cg = mk('g', { 'clip-path': `url(#${cid})` }); g.appendChild(cg);
+    const clipLine = (x1, y1, x2, y2, col, w, opacity = 0.9, dashArr = '') => {
+      cg.appendChild(mk('line', {
+        x1, y1, x2, y2, stroke: col, 'stroke-width': w, opacity,
+        ...(dashArr ? { 'stroke-dasharray': dashArr } : {}),
+      }));
+      touchRec(rec, 'segments', [x1, y1, x2, y2]);
+    };
+    // Fan diagonals from the anchor (cyan/green/teal/red/yellow cycle).
+    const fanCols = ['#00bcd4', '#4caf50', '#089981', '#F23645', '#fdc700'];
+    geo.fans.forEach((ray, i) => {
+      clipLine(anchor.x, anchor.y, ray.end.x, ray.end.y, fanCols[i % fanCols.length],
+        ray.ratio === 1 ? Math.max(1.6, sw) : Math.max(1, sw), 0.85);
+    });
+    // Concentric orange arcs centred on the anchor (concave to it).
+    geo.arcs.forEach((arc) => {
+      const pts = [];
+      for (let k = 0; k <= 24; k += 1) {
+        const ang = (Math.PI / 2) * (k / 24);
+        pts.push({ x: anchor.x + sx * arc.radius * Math.cos(ang), y: anchor.y + sy * arc.radius * Math.sin(ang) });
+      }
+      cg.appendChild(mk('path', {
+        d: pts.map((q, k) => `${k === 0 ? 'M' : 'L'}${q.x.toFixed(1)} ${q.y.toFixed(1)}`).join(' '),
+        fill: 'none', stroke: '#ff9800', 'stroke-width': Math.max(1.2, sw), opacity: 0.95,
+      }));
+      touchRec(rec, 'segments', [arc.start.x, arc.start.y, arc.end.x, arc.end.y]);
+    });
+    // H/V level lines + ratio labels; extension levels (>1) run beyond
+    // the far edge across the pane when enabled in settings.
+    const levelRows = normalizeFibLevels(d.fibLevels) || normalizeFibLevels(d.levels) || defaultLevelsFor(type);
+    const dashFor = (style) => (style === 'dashed' ? '7 5' : style === 'dotted' ? '2 4' : '');
+    for (const lv of levelRows) {
+      if (lv.visible === false) continue;
+      const r = lv.ratio;
+      const lx = anchor.x + sx * geo.side * r;
+      const ly = anchor.y + sy * geo.side * r;
+      const centre = r === 0.5;
+      const col = centre ? '#ff9800' : lv.color;
+      const w = centre ? Math.max(1.6, sw) : Math.max(1, lv.width || 1);
+      if (r <= 1) {
+        clipLine(lx, yT, lx, yB, col, w, 0.9, dashFor(lv.style));
+        clipLine(xL, ly, xR, ly, col, w, 0.9, dashFor(lv.style));
+      } else {
+        seg(lx, Math.min(anchor.y, ly), lx, Math.max(anchor.y, ly), col, w, { dash: dashFor(lv.style) });
+        seg(Math.min(anchor.x, lx), ly, Math.max(anchor.x, lx), ly, col, w, { dash: dashFor(lv.style) });
+      }
+      if (lv.labelMode !== 'none') {
+        plain(lx, anchor.y - sy * 6, ratioTxt(r), { col, size: 10.5, align: 'center' });
+        plain(anchor.x - sx * 6, ly + 4, ratioTxt(r), { col, size: 10.5, align: sx > 0 ? 'right' : 'left' });
+      }
+    }
+    // Orange centre cross (also the 0.5 level, drawn last so it reads).
+    clipLine(geo.centre.x, yT, geo.centre.x, yB, '#ff9800', Math.max(1.6, sw), 0.95);
+    clipLine(xL, geo.centre.y, xR, geo.centre.y, '#ff9800', Math.max(1.6, sw), 0.95);
+    void far;
+  } else if (type === 'gannSquare') {
+    // Gann Square (non-fixed): freely resizable rectangle, handles at
+    // opposite corners, arcs/fan/grid from the first-clicked corner.
+    // Distinct from Square Fixed above (fixed ratio, P2 inside).
     if (!ok(A[0]) || !ok(A[1])) return;
     const a = A[0]; const b = A[1];
-    const fixed = type === 'gannSquareFixed';
     const xL = Math.min(a.x, b.x); const xR = Math.max(a.x, b.x);
-    let yT; let yB;
-    if (fixed) { yT = Math.min(a.y, b.y); yB = yT + (xR - xL); }
-    else { yT = Math.min(a.y, b.y); yB = Math.max(a.y, b.y); }
+    const yT = Math.min(a.y, b.y); const yB = Math.max(a.y, b.y);
     const w = xR - xL; const h = yB - yT;
     if (w < 3 || h < 3) return;
-    const ox = fixed ? xL : a.x;
-    const oy = fixed ? yT : a.y;
+    const ox = a.x;
+    const oy = a.y;
     const sx = ox === xL ? 1 : -1;
     const sy = oy === yT ? 1 : -1;
     rect(xL, yT, w, h, { fill: fillRgba( preview ? 0.03 : 0.05), stroke: '#787b86', sw: 1.2 });
@@ -1402,26 +1492,28 @@ function renderOne(g, d, ctx) {
     const entry = Number(p[0].price); const target = Number(p[1].price); const stop = Number(p[2].price);
     if (![entry, target, stop].every(Number.isFinite)) return;
     const yT = b.y; const yS = c.y; const yE = a.y;
-    const xL = Math.min(a.x, b.x, c.x);
-    const xR = Math.max(b.x, c.x, xL + 80);
-    const w = xR - xL;
-    rect(xL, Math.min(yE, yT), w, Math.abs(yT - yE), { fill: hexToRgba(TV_UP, preview ? 0.08 : 0.16), stroke: 'none', sw: 0, dashArr: '' });
-    rect(xL, Math.min(yE, yS), w, Math.abs(yS - yE), { fill: hexToRgba(TV_DOWN, preview ? 0.08 : 0.16), stroke: 'none', sw: 0, dashArr: '' });
-    seg(xL, yT, xR, yT, TV_UP, Math.max(1.2, sw), { dash: '' });
-    seg(xL, yS, xR, yS, TV_DOWN, Math.max(1.2, sw), { dash: '' });
-    seg(xL, yE, xR, yE, '#d1d4dc', Math.max(1.2, sw), { dash: '' });
-    touchRec(rec, 'points', [xR, yT]); touchRec(rec, 'points', [xR, yS]);
+    // Clip zones/lines to the pane and clamp pills/handles inside it:
+    // extreme target/stop distances put levels far off-screen, but the
+    // zone must stop at the pane edge and the labels stay visible there.
+    const lay = positionLayout({ a, b, c, pw, ph });
+    if (!lay.visible) return;
+    if (lay.profitZone) rect(lay.profitZone.x, lay.profitZone.y, lay.profitZone.width, lay.profitZone.height, { fill: hexToRgba(TV_UP, preview ? 0.08 : 0.16), stroke: 'none', sw: 0, dashArr: '' });
+    if (lay.riskZone) rect(lay.riskZone.x, lay.riskZone.y, lay.riskZone.width, lay.riskZone.height, { fill: hexToRgba(TV_DOWN, preview ? 0.08 : 0.16), stroke: 'none', sw: 0, dashArr: '' });
+    if (lay.lines.target) seg(lay.lines.target.x1, yT, lay.lines.target.x2, yT, TV_UP, Math.max(1.2, sw), { dash: '' });
+    if (lay.lines.stop) seg(lay.lines.stop.x1, yS, lay.lines.stop.x2, yS, TV_DOWN, Math.max(1.2, sw), { dash: '' });
+    if (lay.lines.entry) seg(lay.lines.entry.x1, yE, lay.lines.entry.x2, yE, '#d1d4dc', Math.max(1.2, sw), { dash: '' });
+    lay.handles.forEach((hd) => touchRec(rec, 'points', [hd.x, hd.y]));
     if (!preview) {
       const dec = Math.max(0, Math.min(8, (String(fmt(entry)).split('.')[1] || '').replace(/[^0-9]/g, '').length));
       const sizing = positionSizing({ entry, stop, qty: d.qty, accountSize: d.accountSize, riskPct: d.riskPct, riskAmount: d.riskAmount, leverage: d.leverage || 1 });
       const m = positionMaths({ entry, target, stop, qty: sizing.qty, tickSize: 10 ** (-dec) });
       const signed = (v) => (v >= 0 ? '+' : '-') + fmt(Math.abs(v));
       const pctTxt = (v) => (v >= 0 ? '+' : '-') + Math.abs(v).toFixed(2) + '%';
-      pill(xL + 4, yT, [`Target | ${signed(m.targetDiff)} (${pctTxt(m.targetPct)}) ${m.targetTicks} | Amount ${fmt(m.targetAmount)}`],
+      pill(lay.pillAnchors.target.x, lay.pillAnchors.target.y, [`Target | ${signed(m.targetDiff)} (${pctTxt(m.targetPct)}) ${m.targetTicks} | Amount ${fmt(m.targetAmount)}`],
         { bg: TV_UP, col: '#ffffff', align: 'left', size: 11.5, padX: 7, padY: 3, valign: yT <= yE ? 'bottom' : 'top' });
-      pill(xL + 4, yE, [`${long ? 'LONG' : 'SHORT'} ${Number(m.qty.toFixed(4))} @ ${fmt(entry)} | R:R ${m.rr.toFixed(2)} | PnL ${m.pnl.toFixed(2)}`],
+      pill(lay.pillAnchors.entry.x, lay.pillAnchors.entry.y, [`${long ? 'LONG' : 'SHORT'} ${Number(m.qty.toFixed(4))} @ ${fmt(entry)} | R:R ${m.rr.toFixed(2)} | PnL ${m.pnl.toFixed(2)}`],
         { bg: long ? TV_UP : TV_DOWN, col: '#ffffff', align: 'left', size: 11.5, padX: 7, padY: 3, valign: 'middle' });
-      pill(xL + 4, yS, [`Stop | ${signed(m.stopDiff)} (${pctTxt(m.stopPct)}) ${m.stopTicks} | Amount ${fmt(m.stopAmount)}`],
+      pill(lay.pillAnchors.stop.x, lay.pillAnchors.stop.y, [`Stop | ${signed(m.stopDiff)} (${pctTxt(m.stopPct)}) ${m.stopTicks} | Amount ${fmt(m.stopAmount)}`],
         { bg: TV_DOWN, col: '#ffffff', align: 'left', size: 11.5, padX: 7, padY: 3, valign: yS >= yE ? 'top' : 'bottom' });
     }
   } else if (type === 'barsPattern') {
@@ -1728,7 +1820,7 @@ export function defaultTextFor(tool) {
 //  arcEnd       -> angle-only handle on an arc (wedge/projection)
 //  flatLevel    -> flat top/bottom level (price only)
 //  vwapAnchor   -> anchored VWAP anchor bar (time only, on the VWAP line)
-//  gannFixed    -> top-edge corners of the fixed square
+//  gannFixed    -> P1 anchor corner + P2 control inside the fixed square
 //  rotated      -> rotated-rectangle corners / short-side midpoints
 //  rectCorner   -> rectangle/ellipse bounding-box corners
 export function handlePointsFor(d, ctx) {
@@ -1779,13 +1871,10 @@ export function handlePointsFor(d, ctx) {
   }
   if (type === 'longPosition' || type === 'shortPosition') {
     if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return anchors();
-    const xL = Math.min(A[0].x, A[1].x, A[2].x);
-    const xR = Math.max(A[1].x, A[2].x, xL + 80);
-    return [
-      { x: xL, y: A[0].y, kind: 'position', index: 0 },
-      { x: xR, y: A[1].y, kind: 'position', index: 1 },
-      { x: xR, y: A[2].y, kind: 'position', index: 2 },
-    ];
+    // Handles clamp to the pane edge when a level is off-screen so they
+    // stay visible/reachable; the drag itself is delta-based (see
+    // useDrawingLayer) so grabbing a clamped handle does not jump the level.
+    return positionLayout({ a: A[0], b: A[1], c: A[2], pw: ctx.pw, ph: ctx.ph }).handles;
   }
   if (type === 'horizontalSegment') {
     if (!ok(A[0]) || !ok(A[1])) return anchors();
@@ -1830,13 +1919,9 @@ export function handlePointsFor(d, ctx) {
     return ok(q) ? [{ x: q.x, y: q.y, kind: 'vwapAnchor', index: 0 }] : anchors();
   }
   if (type === 'gannSquareFixed') {
+    // Exactly two handles: P1 anchor corner + P2 control inside.
     if (!ok(A[0]) || !ok(A[1])) return anchors();
-    const xL = Math.min(A[0].x, A[1].x); const xR = Math.max(A[0].x, A[1].x);
-    const yT = Math.min(A[0].y, A[1].y);
-    return [
-      { x: xL, y: yT, kind: 'gannFixed', corner: 'tl' },
-      { x: xR, y: yT, kind: 'gannFixed', corner: 'tr' },
-    ];
+    return gannSquareFixedGeometry(A[0], A[1], { reverse: !!d.fibReverse }).handles;
   }
   if (type === 'rotatedRectangle') {
     if (!ok(A[0]) || !ok(A[1]) || !ok(A[2])) return anchors();

@@ -22,6 +22,18 @@
   --sc-font: Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
   color-scheme: dark;
   color: var(--sc-text);
+  /* Stacking scale (dialogs > confirm > context menus > menus/flyouts >
+     object tree > floating toolbar > toast > legend > chart). Parents that
+     contain overlays either carry the overlay's level or none at all, so a
+     child z-index is never trapped below another overlay. */
+  --sc-z-legend: 20;
+  --sc-z-hint: 30;
+  --sc-z-toolbar: 80;
+  --sc-z-object-tree: 85;
+  --sc-z-menu: 90;
+  --sc-z-context: 100;
+  --sc-z-confirm: 115;
+  --sc-z-dialog: 120;
 }
 
 /* Desktop terminal: keep the whole chart card (incl. bottom bar) inside the
@@ -77,8 +89,10 @@
   background: var(--sc-bg);
   border-bottom: 1px solid var(--sc-border);
   position: relative;
-  z-index: 30;
+  z-index: var(--sc-z-menu);
   user-select: none;
+  container-type: inline-size;
+  container-name: sc-chart;
 }
 .sc-topbar-left { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; height: 32px; }
 .sc-topbar-right { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; height: 32px; }
@@ -99,6 +113,7 @@
 }
 .sc-chart .sc-tb-symbol {
   display: inline-flex; align-items: center; height: 29px; padding: 4px 8px;
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   border: 0; border-radius: 8px; background: transparent;
   color: var(--sc-text); font: 400 14px/20px var(--sc-font);
   white-space: nowrap; cursor: default; letter-spacing: 0;
@@ -106,7 +121,8 @@
 .sc-chart .sc-top-div { width: 1px; height: 24px; background: var(--sc-border); flex: 0 0 1px; display: inline-block; }
 
 /* timeframes */
-.sc-chart .sc-tfs { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.sc-chart .sc-tfs { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.sc-chart .sc-tfs::-webkit-scrollbar { display: none; }
 .sc-chart .sc-tfs .sc-tf-btn {
   display: inline-flex; align-items: center; justify-content: center;
   height: 32px; min-width: 0; padding: 0 5px; margin: 0;
@@ -235,48 +251,7 @@
   .sc-chart .sc-tf-wrap .sc-tf-menu.sc-tf-sheet { left: 50%; transform: translateX(-50%); }
 }
 
-/* Indicators dropdown (Altrady elevated panel) */
-.sc-chart .sc-ind-menu {
-  position: absolute; top: calc(100% + 6px); left: 372px; right: auto; z-index: 95;
-  width: 304px; max-height: min(480px, 70vh); padding: 0; margin: 0;
-  display: flex; flex-direction: column; overflow: hidden;
-  background: var(--sc-elevated); border: 1px solid var(--sc-border); border-radius: 8px;
-  box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .52);
-  color: var(--sc-text); font-family: var(--sc-font); font-size: 13px;
-}
-.sc-chart .sc-ind-search-wrap {
-  display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
-  padding: 10px 12px; border-bottom: 1px solid var(--sc-border2); color: var(--sc-disabled);
-}
-.sc-chart .sc-ind-search {
-  flex: 1; min-width: 0; height: 22px; padding: 0; margin: 0; border: 0; outline: none; background: transparent;
-  color: var(--sc-text); font: 400 13px var(--sc-font);
-}
-.sc-chart .sc-ind-search::placeholder { color: var(--sc-disabled); }
-.sc-chart .sc-ind-scroll { overflow-y: auto; padding: 4px; scrollbar-width: thin; scrollbar-color: var(--sc-border) transparent; }
-.sc-chart .sc-ind-group-title {
-  padding: 8px 8px 4px; font-size: 10px; font-weight: 700; letter-spacing: .06em;
-  text-transform: uppercase; color: var(--sc-disabled);
-}
-.sc-chart .sc-ind-group-title.sc-ind-subhead { border-top: 1px solid var(--sc-border2); margin-top: 4px; padding-top: 9px; }
-.sc-chart .sc-ind-menu .sc-ind-group > button {
-  display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px;
-  border: 0; border-radius: 6px; background: transparent; color: var(--sc-text2);
-  font: 500 13px var(--sc-font); text-align: left; cursor: pointer;
-}
-.sc-chart .sc-ind-menu .sc-ind-group > button:hover { background: var(--sc-hover); color: var(--sc-text); }
-.sc-chart .sc-ind-menu .sc-ind-group > button.active { color: var(--sc-text); }
-.sc-chart .sc-ind-menu .sc-ind-group > button .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
-.sc-chart .sc-ind-menu .sc-ind-group > button .sc-ind-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sc-chart .sc-ind-menu .sc-ind-group > button .sc-ico { color: var(--sc-brand); flex: 0 0 auto; }
-.sc-chart .sc-ind-foot { flex: 0 0 auto; display: flex; justify-content: flex-end; padding: 6px 8px; border-top: 1px solid var(--sc-border2); }
-.sc-chart .sc-ind-foot button {
-  height: 24px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent;
-  color: var(--sc-disabled); font: 500 11.5px var(--sc-font); cursor: pointer;
-}
-.sc-chart .sc-ind-foot button:hover { color: var(--sc-negative); background: rgba(255, 99, 126, .1); }
-.sc-chart .sc-ind-none { padding: 16px 8px; font-size: 12px; color: var(--sc-disabled); text-align: center; }
-
+/* Indicators modal styles live in the part-2 section at the end. */
 /* ── body ────────────────────────────────────────────────────────────────── */
 .sc-chart .sc-body { display: flex; flex: 1 1 auto; min-height: 0; position: relative; background: var(--sc-bg); }
 .sc-chart .sc-body.is-dragging .sc-stage { cursor: grabbing !important; }
@@ -285,7 +260,7 @@
 /* ── Altrady drawing rail (49px, 8px left padding, 32px buttons + 12px carets) ── */
 .sc-side {
   flex: 0 0 49px; width: 49px;
-  position: relative; z-index: 25;
+  position: relative; /* no stacking level: flyouts/confirm must not be trapped */
   display: flex; flex-direction: column;
   padding: 8px 0 8px 8px;
   box-sizing: border-box;
@@ -327,9 +302,9 @@
 
 /* drawing group flyout (Altrady dropdown panel) */
 .sc-rail-menu {
-  position: fixed; left: 0; top: 0; z-index: 130;
-  min-width: 236px; max-width: 280px; padding: 4px;
-  max-height: calc(100vh - 16px); overflow-y: auto; overscroll-behavior: contain;
+  position: fixed; left: 0; top: 0; z-index: var(--sc-z-menu);
+  min-width: 236px; max-width: min(280px, calc(100vw - 8px)); padding: 4px;
+  max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: var(--sc-border) transparent;
   background: var(--sc-elevated); border: 1px solid var(--sc-border); border-radius: 8px;
   box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .52);
@@ -391,7 +366,7 @@
 .sc-stage[data-cursor="cross"], .sc-stage[data-cursor="cross"] .sc-canvas { cursor: crosshair; }
 .sc-draw-svg { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; overflow: hidden; }
 .sc-text-editor {
-  position: absolute; z-index: 12; width: 150px; height: 28px; padding: 0 7px;
+  position: absolute; z-index: var(--sc-z-hint); width: 150px; max-width: calc(100% - 12px); box-sizing: border-box; height: 28px; padding: 0 7px;
   background: var(--sc-elevated); border: 1px solid var(--sc-brand); border-radius: 6px;
   color: var(--sc-text); font: 600 13px var(--sc-font); outline: none;
   box-shadow: 0 4px 14px rgba(0, 0, 0, .45);
@@ -399,8 +374,8 @@
 
 /* ── Altrady legend (top-left, 8px inset) ────────────────────────────────── */
 .sc-chart .sc-legend {
-  position: absolute; top: 8px; left: 8px; z-index: 20;
-  max-width: calc(100% - 84px); pointer-events: none;
+  position: absolute; top: 8px; left: 8px; z-index: var(--sc-z-legend);
+  max-width: calc(100% - 84px); max-height: calc(100% - 16px); overflow: hidden; pointer-events: none;
   font-family: var(--sc-font); user-select: none; color: var(--sc-text);
 }
 .sc-legend-col { display: inline-flex; max-width: 100%; flex-direction: column; align-items: flex-start; gap: 4px; }
@@ -478,6 +453,7 @@
 /* position chip (only while a position is open) */
 .sc-chart .sc-position-chip.term-chart-position {
   left: auto; right: 78px; top: 44px; z-index: 6;
+  max-width: calc(100% - 90px); overflow: hidden;
   background: rgba(24, 24, 27, .92); border: 1px solid var(--sc-border); border-radius: 8px;
   color: var(--sc-text); font-family: var(--sc-font);
 }
@@ -507,7 +483,7 @@
   flex: 0 0 38px; height: 38px; min-height: 38px; box-sizing: border-box;
   display: flex; flex-direction: row; align-items: center;
   padding: 0 8px; background: var(--sc-bg); border-top: 1px solid var(--sc-border);
-  color: var(--sc-text); position: relative; z-index: 8; font-family: var(--sc-font); user-select: none;
+  color: var(--sc-text); position: relative; z-index: var(--sc-z-menu); font-family: var(--sc-font); user-select: none;
 }
 .sc-chart .sc-ranges { display: flex; align-items: center; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; flex: 0 1 auto; }
 .sc-chart .sc-ranges::-webkit-scrollbar { display: none; }
@@ -570,8 +546,9 @@
 
 /* floating drawing options bar (shown on a selected drawing, Altrady-style) */
 .sc-sel-toolbar {
-  position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 24;
-  display: inline-flex; align-items: center; gap: 2px; height: 42px; padding: 0 8px;
+  position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: var(--sc-z-toolbar);
+  display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 2px;
+  min-height: 42px; max-width: calc(100% - 12px); box-sizing: border-box; padding: 4px 8px;
   background: #1e222d; border: 1px solid #2a2e39; border-radius: 8px;
   box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .6); font-family: var(--sc-font); user-select: none;
 }
@@ -598,7 +575,8 @@
 .sc-sel-dash.dotted { border-top-style: dotted; border-top-width: 3px; }
 .sc-sel-wrap { position: relative; display: inline-flex; }
 .sc-sel-pop {
-  position: absolute; top: calc(100% + 10px); left: 50%; transform: translateX(-50%); z-index: 30;
+  position: absolute; top: calc(100% + 10px); left: 50%; transform: translateX(-50%); z-index: 85;
+  max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto;
   display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 10px;
   background: #1e222d; border: 1px solid #2a2e39; border-radius: 8px; box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .6);
 }
@@ -619,7 +597,6 @@
   .sc-chart .sc-tb-symbol { font-size: 13px; padding: 4px 4px; }
   .sc-ctype-group .sc-tb-caret { display: none; }
   .sc-side { flex: 0 0 45px; width: 45px; padding-left: 6px; }
-  .sc-chart .sc-ind-menu { left: 6px; right: 6px; width: auto; max-height: 62vh; }
   .sc-chart .sc-legend { left: 8px; top: 8px; max-width: calc(100% - 64px); }
   .sc-legend-head { font-size: 13px; line-height: 18px; gap: 4px; }
   .sc-legend-ohlc { font-size: 11px; column-gap: 6px; }
@@ -700,7 +677,8 @@
 .sc-magnet-spark { position: absolute; right: -5px; top: -7px; font-size: 10px; color: #fdc700; }
 .sc-palette-custom { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 2px 2px 8px; color: var(--sc-text2); font-size: 12px; }
 .sc-palette-custom input[type="color"] { width: 40px; height: 24px; padding: 0; border: 1px solid var(--sc-border); border-radius: 5px; background: transparent; cursor: pointer; }
-.sc-tb-label { font-size: 13px; margin-left: 2px; }
+.sc-tb-label { font-size: 13px; margin-left: 2px; white-space: nowrap; }
+.sc-topbar .sc-tb-btn.sc-tb-labelled { width: auto; min-width: 32px; padding: 0 8px; gap: 2px; flex: 0 0 auto; }
 @media (max-width: 1100px) { .sc-tb-label { display: none; } }
 
 /* ── emoji picker ── */
@@ -720,7 +698,7 @@
 .sc-emoji-cell.active { background: rgba(41, 98, 255, .25); }
 
 /* ── delete-all confirm ── */
-.sc-confirm { padding: 10px; min-width: 220px; }
+.sc-confirm { padding: 10px; min-width: 220px; z-index: var(--sc-z-confirm); }
 .sc-confirm-text { font-size: 13px; line-height: 1.45; color: var(--sc-text); margin-bottom: 10px; white-space: normal; }
 .sc-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .sc-confirm-cancel, .sc-confirm-delete {
@@ -748,7 +726,8 @@
 
 /* ── context menu / object tree / hint ── */
 .sc-context-menu {
-  position: absolute; z-index: 40; min-width: 170px; padding: 4px;
+  position: absolute; z-index: var(--sc-z-context); min-width: 170px; max-width: calc(100% - 8px);
+  max-height: calc(100% - 8px); overflow-y: auto; padding: 4px; box-sizing: border-box;
   background: var(--sc-elevated); border: 1px solid var(--sc-border); border-radius: 8px;
   box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .6); font-family: var(--sc-font);
 }
@@ -759,7 +738,7 @@
 }
 .sc-context-item:hover { background: var(--sc-hover); color: var(--sc-text); }
 .sc-object-tree {
-  position: absolute; top: 8px; right: 8px; z-index: 35; width: 252px; max-height: calc(100% - 16px);
+  position: absolute; top: 8px; right: 8px; z-index: var(--sc-z-object-tree); width: min(252px, calc(100% - 16px)); max-height: calc(100% - 16px);
   overflow-y: auto; padding: 6px; background: var(--sc-elevated); border: 1px solid var(--sc-border);
   border-radius: 8px; box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .6); font-family: var(--sc-font);
 }
@@ -779,7 +758,8 @@
 }
 .sc-object-name:hover { color: var(--sc-text); }
 .sc-tool-hint {
-  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 22;
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: var(--sc-z-hint);
+  max-width: calc(100% - 16px); overflow: hidden; text-overflow: ellipsis;
   padding: 6px 12px; border-radius: 6px; background: rgba(30, 34, 45, .94);
   border: 1px solid var(--sc-border); color: var(--sc-text2);
   font: 500 12.5px var(--sc-font); pointer-events: none; white-space: nowrap;
@@ -787,28 +767,31 @@
 
 /* ── settings dialogs ── */
 .sc-dialog-backdrop {
-  position: absolute; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center;
+  position: absolute; inset: 0; z-index: var(--sc-z-dialog); display: flex; align-items: center; justify-content: center;
+  padding: 8px; box-sizing: border-box;
   background: rgba(0, 0, 0, .45);
 }
 .sc-dialog {
-  width: 340px; max-width: calc(100% - 24px); max-height: calc(100% - 24px); overflow-y: auto;
+  width: 340px; max-width: 100%; max-height: 100%;
+  display: flex; flex-direction: column; overflow: hidden;
   background: var(--sc-elevated); border: 1px solid var(--sc-border); border-radius: 10px;
   box-shadow: 0 18px 40px -8px rgba(0, 0, 0, .65); font-family: var(--sc-font); color: var(--sc-text);
 }
 .sc-dialog-sm { width: 300px; }
 .sc-dialog-head {
+  flex: 0 0 auto;
   display: flex; align-items: center; justify-content: space-between; padding: 13px 16px 10px;
   font: 600 15px var(--sc-font); border-bottom: 1px solid var(--sc-border);
 }
 .sc-dialog-head button { border: 0; background: transparent; color: var(--sc-text2); cursor: pointer; font-size: 14px; width: 28px; height: 28px; border-radius: 6px; }
 .sc-dialog-head button:hover { background: var(--sc-hover); color: var(--sc-text); }
-.sc-dialog-body { padding: 8px 16px 12px; }
+.sc-dialog-body { padding: 8px 16px 12px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .sc-dialog-sec {
   margin: 12px 0 6px; font-size: 10px; font-weight: 700; letter-spacing: .08em;
   text-transform: uppercase; color: var(--sc-disabled);
 }
 .sc-dialog-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
   min-height: 36px; color: var(--sc-text2); font-size: 13px;
 }
 .sc-dialog-row input[type="color"] { width: 44px; height: 26px; padding: 0; border: 1px solid var(--sc-border); border-radius: 5px; background: transparent; cursor: pointer; }
@@ -824,7 +807,8 @@
 .sc-dialog-coords input { width: 128px; }
 .sc-dialog-coords input[type="number"] { width: 92px; }
 .sc-dialog-foot {
-  display: flex; justify-content: flex-end; gap: 8px; padding: 11px 16px 14px;
+  flex: 0 0 auto; position: relative;
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 11px 16px 14px;
   border-top: 1px solid var(--sc-border);
 }
 .sc-dialog-foot button {
@@ -872,9 +856,9 @@
 .sc-sel-bold { font-weight: 800; }
 
 /* ── settings dialogs: tabs, fib rows, colour rows ── */
-.sc-dialog-wide { width: min(440px, calc(100vw - 24px)); max-height: calc(100vh - 40px); display: flex; flex-direction: column; }
+.sc-dialog-wide { width: min(440px, 100%); }
 .sc-dialog-wide .sc-dialog-body { overflow-y: auto; }
-.sc-dialog-tabs { display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--sc-border2); flex-wrap: wrap; }
+.sc-dialog-tabs { flex: 0 0 auto; display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--sc-border2); flex-wrap: wrap; }
 .sc-dialog-tabs button {
   border: 0; background: transparent; color: var(--sc-text2); font: 500 13px var(--sc-font);
   padding: 8px 10px; cursor: pointer; border-bottom: 2px solid transparent;
@@ -910,7 +894,7 @@
 .sc-context-sub-wrap { position: relative; }
 .sc-context-sub-wrap .sc-context-item { width: 100%; display: flex; justify-content: space-between; }
 .sc-context-sub {
-  position: absolute; left: calc(100% + 4px); top: 0; z-index: 41; min-width: 190px; padding: 5px;
+  position: absolute; left: calc(100% + 4px); top: 0; z-index: calc(var(--sc-z-context) + 1); min-width: 190px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; padding: 5px;
   background: #1e222d; border: 1px solid #2a2e39; border-radius: 8px; box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .6);
   display: flex; flex-direction: column;
 }
@@ -931,7 +915,7 @@
   background: var(--sc-bg); color: var(--sc-text2); font: 400 11px var(--sc-font); outline: none;
 }
 .sc-toast {
-  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 45;
+  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 70;
   max-width: min(520px, calc(100% - 32px)); padding: 9px 14px; border-radius: 8px;
   background: #1e222d; border: 1px solid #2a2e39; color: var(--sc-text);
   font: 500 12.5px var(--sc-font); box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .6); pointer-events: none;
@@ -946,7 +930,187 @@
 .sc-dialog-foot-main { justify-content: flex-start; }
 .sc-dialog-foot-spacer { flex: 1; }
 .sc-dialog-foot .sc-dialog-save { background: #2962FF; border-color: #2962FF; color: #fff; font-weight: 600; }
-.sc-dialog-template-pop { bottom: calc(100% + 6px); top: auto; left: 0; }
+.sc-dialog-template-pop { bottom: calc(100% + 6px); top: auto; left: 0; transform: none; z-index: calc(var(--sc-z-dialog) + 10); max-height: 240px; overflow-y: auto; }
 .sc-dialog-inline-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 .sc-dialog-inline-check input[type="checkbox"] { width: 16px; height: 16px; accent-color: #2962FF; cursor: pointer; }
 .sc-fib-row select { min-width: 76px; }
+
+/* ── top bar: respond to the CHART width, not the viewport ──
+   The terminal column can be narrow on a wide screen; viewport media
+   queries alone left controls overlapping there. */
+@container sc-chart (max-width: 1080px) {
+  .sc-tb-optional { display: none !important; }
+  .sc-tb-label { display: none; }
+  .sc-topbar .sc-tb-btn.sc-tb-labelled { width: 32px; padding: 0; }
+}
+@container sc-chart (max-width: 860px) {
+  .sc-chart .sc-ctype-group .sc-ctype-pin:not(.active) { display: none; }
+  .sc-chart .sc-top-div { display: none; }
+}
+@container sc-chart (max-width: 760px) {
+  .sc-chart .sc-topbar { padding: 4px 6px; gap: 2px; }
+  .sc-topbar-left { gap: 2px; }
+  .sc-chart .sc-tfs { display: none; }
+  .sc-chart .sc-tf-more { width: auto; padding: 0 6px; gap: 2px; }
+  .sc-tf-compact-label { display: inline; font: 400 14px/16px var(--sc-font); color: var(--sc-text); }
+  .sc-chart .sc-tb-symbol { font-size: 13px; padding: 4px 4px; }
+  .sc-ctype-group .sc-tb-caret { display: none; }
+  .sc-chart .sc-ct-menu { left: 50%; transform: translateX(-50%); }
+  .sc-chart .sc-tf-wrap .sc-tf-menu.sc-tf-sheet { left: 50%; transform: translateX(-50%); }
+}
+@container sc-chart (max-width: 480px) {
+  .sc-chart .sc-tb-symbol { max-width: 84px; }
+}
+
+/* ── Indicator modal + Settings modal (Altrady/TV, part 2) ──
+   Centered dialogs on the dialog stacking level; the backdrop is the
+   chart window itself and overlayRef clamps/caps them inside it, so
+   they are never clipped on small charts. Internal panes scroll. */
+.sc-ind-modal {
+  width: min(800px, 100%); height: min(560px, 100%);
+}
+.sc-settings-modal {
+  width: min(800px, 100%); height: min(760px, 100%);
+}
+.sc-ind-head { padding-bottom: 10px; }
+.sc-ind-head-actions { display: inline-flex; align-items: center; gap: 14px; }
+.sc-ind-head-link {
+  color: var(--sc-text2); font: 500 13px var(--sc-font); text-decoration: none;
+}
+.sc-ind-head-link:hover { color: var(--sc-text); }
+.sc-ind-modal .sc-ind-search-wrap,
+.sc-settings-search {
+  margin: 12px 16px 0; padding: 0 12px; height: 38px; box-sizing: border-box;
+  display: flex; align-items: center; gap: 8px;
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 6px;
+  color: var(--sc-disabled);
+}
+.sc-ind-modal .sc-ind-search,
+.sc-settings-search .sc-ind-search {
+  flex: 1; min-width: 0; height: 100%; border: 0; outline: none; background: transparent;
+  color: var(--sc-text); font: 400 14px var(--sc-font);
+}
+.sc-ind-modal-body, .sc-settings-body {
+  flex: 1 1 auto; min-height: 0; display: flex; margin-top: 12px;
+  border-top: 1px solid var(--sc-border2);
+}
+.sc-ind-nav, .sc-settings-nav {
+  flex: 0 0 190px; min-height: 0; overflow-y: auto; padding: 8px;
+  border-right: 1px solid var(--sc-border2);
+  display: flex; flex-direction: column; gap: 1px;
+  scrollbar-width: thin; scrollbar-color: var(--sc-border) transparent;
+}
+.sc-ind-nav button, .sc-settings-nav button {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; min-height: 32px; padding: 5px 10px; box-sizing: border-box;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--sc-text2); font: 400 13px var(--sc-font); text-align: left; cursor: pointer;
+}
+.sc-ind-nav button:hover, .sc-settings-nav button:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-ind-nav button.active, .sc-settings-nav button.active { background: var(--sc-active); color: var(--sc-text); }
+.sc-ind-nav-count { color: var(--sc-disabled); font-size: 11px; font-variant-numeric: tabular-nums; }
+.sc-ind-nav-sep { height: 1px; margin: 7px 4px; background: var(--sc-border); }
+.sc-ind-rows { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 6px 8px; }
+.sc-ind-row {
+  display: flex; align-items: center; gap: 10px; min-height: 52px;
+  padding: 6px 8px; border-radius: 6px; box-sizing: border-box;
+}
+.sc-ind-row:hover { background: var(--sc-hover); }
+.sc-ind-row .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
+.sc-ind-star {
+  flex: 0 0 auto; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--sc-disabled); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  opacity: 0; transition: opacity .12s ease, color .12s ease;
+}
+.sc-ind-row:hover .sc-ind-star, .sc-ind-star:focus-visible, .sc-ind-star.on { opacity: 1; }
+.sc-ind-star.on { color: #fdc700; }
+.sc-ind-row-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sc-ind-row .sc-ind-label {
+  color: var(--sc-text); font: 500 13.5px var(--sc-font);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sc-ind-desc {
+  color: var(--sc-text3); font: 400 12px var(--sc-font);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sc-ind-info {
+  flex: 0 0 auto; width: 18px; height: 18px; border: 1px solid var(--sc-border);
+  border-radius: 50%; color: var(--sc-text3); font: italic 600 11px var(--sc-font);
+  display: inline-flex; align-items: center; justify-content: center; cursor: help;
+  opacity: 0; transition: opacity .12s ease;
+}
+.sc-ind-row:hover .sc-ind-info { opacity: 1; }
+.sc-ind-add {
+  flex: 0 0 auto; min-width: 74px; height: 28px; padding: 0 12px;
+  border: 1px solid var(--sc-border); border-radius: 6px; background: transparent;
+  color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer;
+  opacity: 0; transition: opacity .12s ease, background .12s ease;
+}
+.sc-ind-row:hover .sc-ind-add, .sc-ind-add:focus-visible, .sc-ind-add.added { opacity: 1; }
+.sc-ind-add:hover { background: var(--sc-active); }
+.sc-ind-add.added { color: var(--sc-brand); border-color: var(--sc-brand); }
+.sc-ind-modal .sc-ind-foot {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 16px; border-top: 1px solid var(--sc-border2);
+}
+.sc-ind-foot-count { color: var(--sc-disabled); font-size: 12px; }
+.sc-settings-nav-sec {
+  padding: 10px 10px 4px; font-size: 10px; font-weight: 700;
+  letter-spacing: .07em; text-transform: uppercase; color: var(--sc-disabled);
+}
+.sc-settings-nav-sec:first-child { padding-top: 2px; }
+.sc-settings-page { flex: 1 1 auto; min-width: 0; padding: 8px 20px 16px; }
+.sc-settings-foot { justify-content: flex-start; }
+.sc-swatch-pair { display: inline-flex; align-items: center; gap: 8px; }
+.sc-swatch-btn {
+  width: 30px; height: 22px; padding: 0; border: 1px solid var(--sc-border);
+  border-radius: 5px; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .3);
+}
+.sc-swatch-hex { color: var(--sc-text3); font: 400 12px var(--sc-font); text-transform: uppercase; }
+.sc-swatch-reset {
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--sc-text3); cursor: pointer; font-size: 14px;
+}
+.sc-swatch-reset:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-theme-btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px;
+  border: 1px solid var(--sc-border); border-radius: 6px; background: transparent;
+  color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer;
+}
+.sc-theme-btn i { width: 16px; height: 16px; border-radius: 4px; border: 1px solid var(--sc-border); }
+.sc-theme-btn:hover { background: var(--sc-hover); }
+.sc-template-wrap { position: relative; }
+.sc-template-pop {
+  position: absolute; left: 0; bottom: calc(100% + 8px); z-index: calc(var(--sc-z-dialog) + 10);
+  min-width: 240px; max-width: calc(100vw - 16px); max-height: 300px; overflow-y: auto;
+  padding: 8px; display: flex; flex-direction: column; gap: 2px;
+  background: var(--sc-elevated); border: 1px solid var(--sc-border); border-radius: 8px;
+  box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .55);
+}
+.sc-template-save { display: flex; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--sc-border2); margin-bottom: 6px; }
+.sc-template-save input {
+  flex: 1; min-width: 0; height: 30px; padding: 0 8px; box-sizing: border-box;
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 6px;
+  color: var(--sc-text); font: 400 12.5px var(--sc-font); outline: none;
+}
+.sc-template-save button, .sc-template-item {
+  height: 30px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--sc-text2); font: 500 12.5px var(--sc-font); cursor: pointer; text-align: left;
+  white-space: nowrap;
+}
+.sc-template-save button { background: var(--sc-brand); color: #fff; }
+.sc-template-item:hover { background: var(--sc-hover); color: var(--sc-text); }
+
+/* Small chart windows: nav becomes a top strip, rows stay readable. */
+@container sc-chart (max-width: 640px) {
+  .sc-ind-nav, .sc-settings-nav { flex-basis: 132px; }
+  .sc-ind-desc { white-space: normal; }
+}
+@media (max-width: 640px) {
+  .sc-ind-nav, .sc-settings-nav { flex-basis: 132px; }
+  .sc-ind-modal-body, .sc-settings-body { margin-top: 8px; }
+  .sc-ind-add { min-width: 62px; padding: 0 8px; opacity: 1; }
+  .sc-ind-star { opacity: 1; }
+}
+.sc-ind-none { padding: 20px 12px; font-size: 12.5px; color: var(--sc-disabled); text-align: center; }

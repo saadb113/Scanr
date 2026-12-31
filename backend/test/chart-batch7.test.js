@@ -51,8 +51,8 @@ test('CHART-08 series recreation re-attaches lines; create-before-remove', () =>
   const removeIdx = chart.indexOf('chart.removeSeries(old)');
   assert.ok(createIdx > 0 && removeIdx > createIdx, 'new series created before old removed');
   assert.match(chart, /Could not switch chart type — keeping the previous chart/);
-  assert.match(chart, /levels\.sl, levels\.tp, seriesVersion\]/, 'ENTRY/SL/TP lines re-attach');
-  assert.match(chart, /\[gridOverlayKey, seriesVersion\]/, 'grid lines re-attach');
+  assert.match(chart, /levels\.sl, levels\.tp, seriesVersion,/, 'ENTRY/SL/TP lines re-attach (plus trading-settings deps)');
+  assert.match(chart, /\[gridOverlayKey, seriesVersion, chartSettings\.tradingClosedOrders\]/, 'grid lines re-attach');
   assert.match(chart, /setSeriesVersion\(seriesVersionRef\.current\)/);
 });
 

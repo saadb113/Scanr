@@ -554,12 +554,13 @@ export default function useDrawingLayer({
 
   // ── painting ────────────────────────────────────────────────────────────────
 
-  const addLabel = (g, x, y, text, { color = '#d1d4dc', bg = 'rgba(19,23,34,0.9)', align = 'right', size = 10 } = {}) => {
+  const addLabel = (g, x, y, text, { color = '#d1d4dc', bg = 'rgba(19,23,34,0.9)', align = 'right', size = 10, pw = Infinity, ph = Infinity } = {}) => {
     if (!text) return;
-    const w = Math.max(24, String(text).length * (size * 0.62) + 10);
+    const w = Math.min(Math.max(0, pw - 4), Math.max(24, String(text).length * (size * 0.62) + 10));
     const h = size + 8;
-    let bx = align === 'right' ? x - w : x;
-    const by = y - h / 2;
+    // Clamp inside the pane so labels never spill past the chart edge.
+    const bx = Math.max(2, Math.min(align === 'right' ? x - w : x, pw - w - 2));
+    const by = Math.max(2, Math.min(y - h / 2, ph - h - 2));
     const grp = mkEl('g');
     grp.appendChild(mkEl('rect', { x: bx, y: by, width: w, height: h, rx: 3, fill: bg, stroke: color, 'stroke-opacity': 0.45, 'stroke-width': 1 }));
     const t = mkEl('text', { x: bx + w / 2, y: by + h / 2 + size * 0.35, fill: color, 'font-size': size, 'font-family': 'Inter, system-ui, sans-serif', 'font-weight': 600, 'text-anchor': 'middle' });
@@ -672,7 +673,7 @@ export default function useDrawingLayer({
         const bars = Math.max(1, Math.round(Math.abs(m.b.time - m.a.time) / barSec()));
         const sign = diff >= 0 ? '+' : '-';
         const txt = `${sign}${fmt(Math.abs(diff))} (${sign}${Math.abs(pct).toFixed(2)}%)  ·  ${bars} bar${bars === 1 ? '' : 's'}`;
-        addLabel(g, Math.min(pw - 8, Math.max(90, (a.x + b.x) / 2 + 80)), Math.max(18, Math.min(a.y, b.y) - 14), txt, { color: col, bg: 'rgba(24,24,27,0.94)', align: 'right', size: 10.5 });
+        addLabel(g, Math.min(pw - 8, Math.max(90, (a.x + b.x) / 2 + 80)), Math.max(18, Math.min(a.y, b.y) - 14), txt, { color: col, bg: 'rgba(24,24,27,0.94)', align: 'right', size: 10.5, pw, ph });
         root.appendChild(g);
       }
     }
@@ -753,6 +754,7 @@ export default function useDrawingLayer({
           return hx == null || hy == null ? null : { x: hx, y: hy };
         },
         candles: candlesRef.current || [], xForTime, yForPrice,
+        pw: chartRef.current?.paneSize(0)?.width, ph: chartRef.current?.paneSize(0)?.height,
       };
       const handles = handlePointsFor(sel, ctx);
       for (const h of handles) {
@@ -1184,9 +1186,13 @@ export default function useDrawingLayer({
         const candle = candleAtTime(candlesRef.current || [], snapped.time);
         pts[h.index] = { time: candle ? candle.time : snapped.time, price: orig[h.index].price };
       } else if (h.kind === 'position') {
+        // Delta-based: a handle clamped to the pane edge (level off-screen)
+        // must move the level by the drag delta, not snap it to the edge.
+        const dT = drag.startAnchor ? snapped.time - drag.startAnchor.time : 0;
+        const dP = drag.startAnchor ? snapped.price - drag.startAnchor.price : 0;
         pts[h.index] = h.index === 0
-          ? snapped
-          : { time: Math.max(orig[0].time, snapped.time), price: snapped.price };
+          ? { time: Math.round(orig[0].time + dT), price: orig[0].price + dP }
+          : { time: Math.max(orig[0].time, Math.round(orig[h.index].time + dT)), price: orig[h.index].price + dP };
       } else if (h.kind === 'arcEnd') {
         pts[2] = snapped; // angle only; radius comes from the second anchor
       } else if (h.kind === 'vwapAnchor') {
@@ -1202,12 +1208,11 @@ export default function useDrawingLayer({
         if (A.every(Boolean)) {
           const dxPx = x - drag.startX; const dyPx = y - drag.startY;
           if (h.kind === 'gannFixed') {
-            const xL = Math.min(A[0].x, A[1].x); const xR = Math.max(A[0].x, A[1].x);
-            const yT = Math.min(A[0].y, A[1].y);
-            const tl = h.corner === 'tl' ? { x: xL + dxPx, y: yT + dyPx } : { x: xL, y: yT + dyPx };
-            const tr = h.corner === 'tr' ? { x: xR + dxPx, y: yT + dyPx } : { x: xR, y: yT + dyPx };
-            const pa = pixelToAnchor(tl.x, tl.y); const pb = pixelToAnchor(tr.x, tr.y);
-            if (pa && pb) { pts[0] = pa; pts[1] = pb; }
+            // P1/P2 handles sit exactly on their anchors: dragging P2
+            // reshapes (scale/orientation), dragging P1 moves the anchor
+            // corner. Body drag moves both rigidly (move mode below).
+            const i = h.index === 1 ? 1 : 0;
+            pts[i] = snapped;
           } else if (h.kind === 'rectCorner') {
             let x1 = Math.min(A[0].x, A[1].x); let x2 = Math.max(A[0].x, A[1].x);
             let y1 = Math.min(A[0].y, A[1].y); let y2 = Math.max(A[0].y, A[1].y);

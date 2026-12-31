@@ -9,7 +9,7 @@ import { ChartTypeIcon } from './ChartIcons';
 // bar so every entry (including Heikin Ashi and Volume footprint) is visible
 // without scrolling whenever the chart is tall enough; on very short windows a
 // visible scrollbar + bottom fade signal more rows.
-export default function ChartTypeMenu({ value, favorites, onSelect, onToggleFavorite }) {
+export default function ChartTypeMenu({ value, favorites, onSelect, onToggleFavorite, overlayRef = null }) {
   const menuRef = useRef(null);
   const scrollRef = useRef(null);
   const [maxH, setMaxH] = useState(null);
@@ -47,7 +47,7 @@ export default function ChartTypeMenu({ value, favorites, onSelect, onToggleFavo
   }, [maxH]);
 
   return (
-    <div className="sc-ct-menu" role="menu" aria-label="Chart type" ref={menuRef}>
+    <div className="sc-ct-menu" role="menu" aria-label="Chart type" ref={(el) => { menuRef.current = el; return overlayRef ? overlayRef(el) : undefined; }}>
       <div className="sc-ct-scroll" ref={scrollRef} style={maxH != null ? { maxHeight: Math.max(80, maxH - 6) } : undefined}>
         {ALT_CHART_TYPES.map((t, i) => {
           const active = t.value === value;

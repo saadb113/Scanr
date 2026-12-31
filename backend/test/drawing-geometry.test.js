@@ -444,7 +444,10 @@ test('handles sit on the geometry', () => {
   };
   const fixedHandles = T.handlePointsFor(fixed, ctx);
   assert.equal(fixedHandles.length, 2);
-  assert.equal(fixedHandles[0].y, fixedHandles[1].y); // both on the top edge
+  // Catalog: exactly P1 anchor corner + P2 control inside the square.
+  assert.deepEqual(fixedHandles.map((h) => [h.kind, h.index]), [['gannFixed', 0], ['gannFixed', 1]]);
+  assert.deepEqual([fixedHandles[0].x, fixedHandles[0].y], [20, 160]); // P1 px
+  assert.deepEqual([fixedHandles[1].x, fixedHandles[1].y], [220, 200]); // P2 px
   const rot = {
     id: 'rr', type: 'rotatedRectangle',
     points: [{ time: 600, price: 100 }, { time: 6600, price: 120 }, { time: 3600, price: 90 }],

@@ -141,6 +141,73 @@ export function gannFanRays(a, b) {
   });
 }
 
+// Gann Square Fixed (Altrady/TV, live catalog): press-drag-release where
+// P1 is the anchor CORNER of the rendered square and P2 sits INSIDE the
+// figure controlling scale/orientation at a fixed ratio — the square is far
+// larger than the drag box and extends beyond the release point. The tool
+// icon pins P2 at 1/3 of the side from the anchor on both axes, so
+// side = 3 * unit with unit = max(|dx|, |dy|) (max keeps P2 inside the
+// square for non-diagonal drags; the dominant axis sits exactly at 1/3).
+// The square mirrors into the drag quadrant: down-right -> anchor is the
+// top-left corner, up-right -> bottom-left, down-left -> top-right,
+// up-left -> bottom-right. `reverse` mirrors it to the opposite quadrant
+// of the anchor. Levels run 0, .25, .382, .5, .618, .75, 1 inside the
+// square with 1.25..5 extension levels beyond the far edge (settings rows,
+// unchecked by default). Fans radiate from the anchor at Gann ratios and
+// arcs are concentric quarter-circles centred on the anchor (concave to
+// it). Exactly two handles: P1 (anchor) and P2 (control).
+export const GANN_FIXED_SCALE = 3;
+export const GANN_FIXED_LEVELS = [
+  0, 0.25, 0.382, 0.5, 0.618, 0.75, 1,
+  1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5, 3.75, 4, 4.25, 4.5, 4.75, 5,
+];
+export const GANN_FIXED_ARC_RATIOS = [0.25, 0.5, 0.75, 1];
+export function gannSquareFixedGeometry(a, b, { reverse = false } = {}) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  let sx = dx < 0 ? -1 : 1;
+  let sy = dy < 0 ? -1 : 1;
+  if (reverse) { sx = -sx; sy = -sy; }
+  const unit = Math.max(Math.abs(dx), Math.abs(dy));
+  const side = unit * GANN_FIXED_SCALE;
+  const far = { x: a.x + sx * side, y: a.y + sy * side };
+  const xL = Math.min(a.x, far.x); const xR = Math.max(a.x, far.x);
+  const yT = Math.min(a.y, far.y); const yB = Math.max(a.y, far.y);
+  const quadrant = `${dy < 0 ? 'up' : 'down'}-${dx < 0 ? 'left' : 'right'}`;
+  const anchorCorner = quadrant === 'down-right' ? 'tl'
+    : quadrant === 'up-right' ? 'bl'
+      : quadrant === 'down-left' ? 'tr' : 'br';
+  const levels = GANN_FIXED_LEVELS.map((ratio) => ({
+    ratio,
+    x: a.x + sx * side * ratio,
+    y: a.y + sy * side * ratio,
+    inside: ratio <= 1,
+  }));
+  const fans = gannFanRays(a, far);
+  const arcs = GANN_FIXED_ARC_RATIOS.map((ratio) => ({
+    ratio,
+    radius: side * ratio,
+    start: { x: a.x + sx * side * ratio, y: a.y },
+    end: { x: a.x, y: a.y + sy * side * ratio },
+  }));
+  // Fill split by the anti-diagonal: brown triangle on the anchor side,
+  // teal triangle on the far side.
+  const cornerX = { x: far.x, y: a.y };
+  const cornerY = { x: a.x, y: far.y };
+  return {
+    anchor: { x: a.x, y: a.y }, control: { x: b.x, y: b.y },
+    sx, sy, unit, side, far, xL, xR, yT, yB,
+    centre: { x: a.x + (sx * side) / 2, y: a.y + (sy * side) / 2 },
+    quadrant, anchorCorner, levels, fans, arcs,
+    fillAnchor: [{ x: a.x, y: a.y }, cornerX, cornerY],
+    fillFar: [far, cornerX, cornerY],
+    handles: [
+      { x: a.x, y: a.y, kind: 'gannFixed', index: 0 },
+      { x: b.x, y: b.y, kind: 'gannFixed', index: 1 },
+    ],
+  };
+}
+
 // Harmonic pattern leg ratios from anchor prices.
 // XABCD: B retraces XA, C retraces AB, D retraces BC, D measured vs XA.
 // Cypher: B retraces XA, C extends XA, D retraces XC.
@@ -518,6 +585,13 @@ export function defaultFibLevels({ extensions = true } = {}) {
 export const FIB_LABEL_MODES = ['text', 'price', 'ratio', 'none'];
 // Default level objects for fib-family tools with editable levels.
 export function defaultLevelsFor(type) {
+  if (type === 'gannSquareFixed') {
+    // Catalog level rows 0..1 visible, 1.25..5 extensions unchecked.
+    return GANN_FIXED_LEVELS.map((ratio) => ({
+      ratio, color: ratio <= 1 ? fibLevelColor(ratio) : '#787b86',
+      width: 1, style: 'solid', visible: ratio <= 1, labelMode: 'text',
+    }));
+  }
   const ratios = type === 'fibonacciExtension' ? FIB_EXTENSION
     : type === 'fibonacciLine' ? FIB_CHANNEL : null;
   if (!ratios) return defaultFibLevels();
@@ -589,6 +663,14 @@ export function toolDefaults(type, base = {}) {
   };
   if (FAMILY_COLORS[type] && !base.color) out.color = FAMILY_COLORS[type];
   if (type === 'fib' || type.startsWith('fib') || type === 'pitchfan') out.fontSize = 11;
+  if (type === 'gannSquareFixed') {
+    // Catalog: brown background at 20%, editable level rows, reverse off.
+    out.fibLevels = defaultLevelsFor(type);
+    out.fillColor = '#795548';
+    out.fillOpacity = 0.2;
+    out.fibReverse = false;
+    out.showBandBg = true;
+  }
   if (type === 'longPosition' || type === 'shortPosition') out.accountSize = 10000;
   if (type === 'anchoredVwap') {
     out.vwapSource = 'hlc3';

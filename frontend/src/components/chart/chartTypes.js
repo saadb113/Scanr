@@ -77,8 +77,25 @@ export function heikinAshi(candles) {
   return out;
 }
 
-// Series data for a chart type. Non-candle chart types plot the candle close.
-export function buildSeriesData(type, candles) {
+// Price source for value chart types (Settings > Symbol > Price source).
+export function priceSourceValue(candle, source = 'close') {
+  if (!candle) return NaN;
+  const o = Number(candle.open); const h = Number(candle.high);
+  const l = Number(candle.low); const c = Number(candle.close);
+  switch (source) {
+    case 'open': return o;
+    case 'high': return h;
+    case 'low': return l;
+    case 'hl2': return (h + l) / 2;
+    case 'hlc3': return (h + l + c) / 3;
+    case 'ohlc4': return (o + h + l + c) / 4;
+    default: return c;
+  }
+}
+
+// Series data for a chart type. Non-candle chart types plot the selected
+// price source (close by default); candle/bar types always plot OHLC.
+export function buildSeriesData(type, candles, priceSource = 'close') {
   const list = Array.isArray(candles) ? candles : [];
   const ohlc = (c) => ({ time: c.time, open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close) });
   const withPrev = (c, i) => {
@@ -96,15 +113,15 @@ export function buildSeriesData(type, candles) {
     case 'high_low':
       return list.map((c, i) => ({ ...ohlc(c), pc: withPrev(c, i) }));
     case 'column':
-      return list.map((c, i) => ({ time: c.time, value: Number(c.close), pc: withPrev(c, i) }));
+      return list.map((c, i) => ({ time: c.time, value: priceSourceValue(c, priceSource), pc: withPrev(c, i) }));
     case 'baseline':
-      return list.map((c) => ({ time: c.time, value: Number(c.close) }));
+      return list.map((c) => ({ time: c.time, value: priceSourceValue(c, priceSource) }));
     case 'line':
     case 'line_markers':
     case 'step_line':
     case 'area':
     default:
-      return list.map((c) => ({ time: c.time, value: Number(c.close) }));
+      return list.map((c) => ({ time: c.time, value: priceSourceValue(c, priceSource) }));
   }
 }
 
