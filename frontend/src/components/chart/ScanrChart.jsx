@@ -332,7 +332,14 @@ export default function ScanrChart({
     let lastSig = '';
     const apply = (force = false) => {
       if (applying || !el.isConnected) return;
-      const bounds = overlayBounds();
+      // Bounds must match the clipping ancestor: overlays inside the
+      // stage are clipped by its overflow:hidden, so clamping them to
+      // the whole chart root (top/bottom bars included) still let them
+      // hang below the stage edge and get cut off.
+      const stage = el.closest ? el.closest('.sc-stage') : null;
+      const bounds = stage
+        ? intersectBounds(stage.getBoundingClientRect(), { left: 0, top: 0, width: window.innerWidth || 0, height: window.innerHeight || 0 })
+        : overlayBounds();
       // Scroll/resize only matter when the chart window actually moved;
       // skipping no-ops avoids disturbing the overlay's own scroll position.
       const sig = [bounds.left, bounds.top, bounds.width, bounds.height].join('|');
@@ -2733,10 +2740,16 @@ export default function ScanrChart({
               // Flip up/left when clicked low/right, then clamp inside the
               // chart window (estimated menu size; overlayRef re-clamps with
               // the measured size once rendered).
+              const itemCount = hit ? 9 : 8;
               const placed = placeOverlay({
                 anchor: { left: e.clientX, top: e.clientY, width: 0, height: 0 },
-                size: { width: 212, height: 8 * 30 + 10 },
-                bounds: overlayBounds(), placement: 'point', margin: 4,
+                size: { width: 220, height: itemCount * 30 + 10 },
+                // Stage bounds, not chart-root bounds: the menu lives
+                // inside the stage (overflow:hidden), so flipping must
+                // trigger at the stage bottom. overlayRef then re-clamps
+                // with the measured height.
+                bounds: intersectBounds(rect, { left: 0, top: 0, width: window.innerWidth || 0, height: window.innerHeight || 0 }),
+                placement: 'point', margin: 4,
               });
               setContextMenu({ x: placed.left - rect.left, y: placed.top - rect.top, id: hit ? hit.id : null });
             }}
@@ -4064,7 +4077,7 @@ export default function ScanrChart({
           onPointerDown={(e) => { if (e.target === e.currentTarget) setIndicatorsOpen(false); }}
         >
           <div
-            className="sc-dialog sc-ind-modal sc-ind-menu term-chart-ind-menu"
+            className="sc-dialog sc-ind-modal"
             role="dialog" aria-modal="true" aria-label="Indicator"
             ref={overlayRef}
           >

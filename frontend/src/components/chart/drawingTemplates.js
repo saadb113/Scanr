@@ -20,7 +20,7 @@ import {
   normalizeFibLevels, normalizeAnchors, wrapTextLines, positionSizing, fibLabelPlacement, defaultLevelsFor,
   gannSquareFixedGeometry,
 } from './drawingGeometry.js';
-import { pillLayout, positionLayout } from './overlayPosition.js';
+import { pillLayout, positionLayout, positionDefaultPrices } from './overlayPosition.js';
 export { DRAWING_DEFAULT_COLOR, TEXT_DEFAULT_COLOR, RECT_DEFAULT_COLOR };
 
 export { TV_BLUE };
@@ -1954,7 +1954,7 @@ export function handlePointsFor(d, ctx) {
 // Expand a just-placed draft to its stored anchor count:
 //  - disjointAngle: 3 clicks -> 4 anchors (second line starts parallel)
 //  - long/short position: 1 click (entry) -> entry/target/stop defaults
-export function expandPlacement(type, points, barSec = 300) {
+export function expandPlacement(type, points, barSec = 300, opts = {}) {
   const pts = normalizeAnchors(type, points || []);
   if (type === 'disjointAngle' && pts.length === 3) {
     const [a, b, c] = pts;
@@ -1962,10 +1962,15 @@ export function expandPlacement(type, points, barSec = 300) {
   }
   if ((type === 'longPosition' || type === 'shortPosition') && pts.length === 1) {
     const entry = pts[0];
-    const span = Math.max(1, Math.abs(entry.price) * 0.02);
     const dir = type === 'longPosition' ? 1 : -1;
-    pts.push({ time: entry.time + barSec * 20, price: entry.price + dir * span });
-    pts.push({ time: entry.time + barSec * 20, price: entry.price - dir * span * 0.6 });
+    // Size from the visible price range so the whole drawing fits inside
+    // the chart window (opts.visibleTop/visibleBottom from the pane).
+    const { target, stop } = positionDefaultPrices({
+      entry: entry.price, dir,
+      visibleTop: opts.visibleTop, visibleBottom: opts.visibleBottom,
+    });
+    pts.push({ time: entry.time + barSec * 20, price: target });
+    pts.push({ time: entry.time + barSec * 20, price: stop });
   }
   return pts;
 }

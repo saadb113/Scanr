@@ -251,3 +251,49 @@ export function positionLayout({ a, b, c, pw, ph } = {}) {
     handles: [handle(xL0, a.y, 0), handle(xR0, b.y, 1), handle(xR0, c.y, 2)],
   };
 }
+
+// Indicator modal layout inside the chart window: width caps at 800px and
+// always leaves a 16px gutter; the category nav shrinks on narrow charts
+// but the indicator list pane always keeps the remaining width (it must
+// never collapse to zero — that was the round-3 owner screenshot bug).
+export function indicatorModalLayout(chartWidth, chartHeight) {
+  const cw = Math.max(0, finite(chartWidth));
+  const ch = Math.max(0, finite(chartHeight));
+  const width = Math.min(800, Math.max(0, cw - 16));
+  const height = Math.min(560, Math.max(0, ch - 16));
+  const navWidth = width >= 640 ? 190 : width >= 420 ? 150 : Math.min(118, Math.max(0, width - 140));
+  return { width, height, navWidth, listWidth: Math.max(0, width - navWidth) };
+}
+
+// Default target/stop prices for a 1-click long/short position placement.
+// Sized from the VISIBLE price range (not an absolute/percentage-of-price
+// span — the old max(1, 2% of price) put EUR/USD target a full 1.0 away,
+// far off-chart). Reward = 18% of the visible range, risk = reward/1.5
+// (RR 1.5), both clamped so target and stop stay inside the visible
+// range with a 2% margin even when entry is clicked near an edge; if the
+// reward side is squeezed by the edge, risk shrinks to keep RR.
+export function positionDefaultPrices({ entry, dir = 1, visibleTop, visibleBottom } = {}) {
+  const e = finite(entry);
+  const d = dir < 0 ? -1 : 1;
+  const top = finite(visibleTop, NaN);
+  const bottom = finite(visibleBottom, NaN);
+  const range = Number.isFinite(top) && Number.isFinite(bottom) ? Math.abs(top - bottom) : 0;
+  if (!(range > 0)) {
+    const span = Math.max(Math.abs(e) * 0.02, 1e-8);
+    return { target: e + d * span, stop: e - d * (span / 1.5), reward: span, risk: span / 1.5 };
+  }
+  const hi = Math.max(top, bottom);
+  const lo = Math.min(top, bottom);
+  const margin = range * 0.02;
+  const roomReward = Math.max(0, d > 0 ? hi - margin - e : e - (lo + margin));
+  const roomRisk = Math.max(0, d > 0 ? e - (lo + margin) : hi - margin - e);
+  let reward = Math.min(range * 0.18, roomReward);
+  let risk = Math.min(reward / 1.5, roomRisk);
+  reward = Math.min(reward, risk * 1.5);
+  // Entry hard against an edge: keep a minimal visible drawing rather
+  // than a zero-height one (still inside the range).
+  const minStep = range * 0.01;
+  if (reward < minStep) reward = Math.min(minStep, roomReward || minStep);
+  if (risk < minStep / 1.5) risk = Math.min(minStep / 1.5, roomRisk || minStep / 1.5);
+  return { target: e + d * reward, stop: e - d * risk, reward, risk };
+}

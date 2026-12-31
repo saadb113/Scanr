@@ -514,6 +514,21 @@ export default function useDrawingLayer({
     return series.priceToCoordinate(price);
   }, [seriesRef]);
 
+  // Visible price range of the main pane, for sizing 1-click position
+  // drawings to fit inside the chart window.
+  const visiblePriceRange = useCallback(() => {
+    const series = seriesRef.current;
+    if (!series) return {};
+    let h = 0;
+    try { h = chartRef.current?.paneSize?.(0)?.height || 0; } catch { h = 0; }
+    if (!(h > 0)) h = stageRef.current?.clientHeight || 0;
+    if (!(h > 0)) return {};
+    const top = series.coordinateToPrice(0);
+    const bottom = series.coordinateToPrice(h);
+    if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom) return {};
+    return { visibleTop: top, visibleBottom: bottom };
+  }, [chartRef, seriesRef, stageRef]);
+
   const pixelToAnchor = useCallback((x, y) => {
     const series = seriesRef.current;
     const time = timeForX(x);
@@ -849,7 +864,7 @@ export default function useDrawingLayer({
       if (pts.length < need) { bump(); return; }
       pts = pts.slice(0, need);
     }
-    pts = expandPlacement(dr.type, pts, barSec());
+    pts = expandPlacement(dr.type, pts, barSec(), visiblePriceRange());
     if (isDegenerateDrawing(dr.type, pts)) { bump(); return; } // zero-length segment rejected
     let extra;
     if (spec.editable) {
@@ -865,7 +880,7 @@ export default function useDrawingLayer({
       if (sx != null && sy != null) setTextEditor({ id: d.id, x: sx, y: sy, value: (extra && extra.text) || '' });
     }
     bump();
-  }, [barSec, bump, createDrawing, setTextEditor, setTool, xForTime, yForPrice]);
+  }, [barSec, bump, createDrawing, setTextEditor, setTool, visiblePriceRange, xForTime, yForPrice]);
 
   const openTextAt = useCallback((tool, x, y, anchor) => {
     const d = createDrawing(tool, [anchor], { text: defaultTextFor(tool) });
@@ -1051,7 +1066,7 @@ export default function useDrawingLayer({
         openTextAt(currentTool, local.x, local.y, snapped);
       } else {
         const glyph = currentTool === 'emoji' ? (toolbarRef.current.emojiGlyph || spec.defaultText) : spec.defaultText;
-        createDrawing(currentTool, expandPlacement(currentTool, [snapped], barSec()),
+        createDrawing(currentTool, expandPlacement(currentTool, [snapped], barSec(), visiblePriceRange()),
           glyph ? { text: glyph } : {});
         if (!toolbarRef.current.stayInDrawing) setTool('cursor');
       }
@@ -1075,7 +1090,7 @@ export default function useDrawingLayer({
       dragRef.current = { mode: 'draft', startX: local.x, startY: local.y, moved: false };
       bump();
     }
-  }, [barSec, bump, chartRef, commit, createDrawing, finishDraft, hitTest, localXY, openTextAt, pixelToAnchor, select, seriesRef, setTool, snapAnchor, xForTime, yForPrice]);
+  }, [barSec, bump, chartRef, commit, createDrawing, finishDraft, hitTest, localXY, openTextAt, pixelToAnchor, select, seriesRef, setTool, snapAnchor, visiblePriceRange, xForTime, yForPrice]);
 
   const onMove = useCallback((event) => {
     const drag = dragRef.current;

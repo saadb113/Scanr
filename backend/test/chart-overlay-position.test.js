@@ -307,7 +307,7 @@ test('ScanrChart: every overlay carries the shared clamp ref', () => {
   const count = (src.match(/overlayRef/g) || []).length;
   assert.ok(count >= 18, `overlayRef mentions: ${count}`);
   for (const marker of [
-    'sc-tf-menu sc-tf-sheet', 'sc-ind-menu', 'sc-rail-menu', 'sc-sel-pop',
+    'sc-tf-menu sc-tf-sheet', 'sc-ind-modal', 'sc-rail-menu', 'sc-sel-pop',
     'sc-context-sub"', 'sc-object-tree', 'sc-dialog-template-pop', 'sc-bb-pop', 'sc-confirm" role',
   ]) {
     const idx = src.indexOf(marker);

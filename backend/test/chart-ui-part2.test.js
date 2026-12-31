@@ -395,7 +395,7 @@ test('ScanrChart: indicator modal + settings modal wiring', () => {
     'toggleIndicator(row.id)', 'toggleIndicatorFavorite(row.id)',
   ]) assert.ok(src.includes(marker), marker);
   assert.ok(src.includes("if (indicatorsOpen) { setIndicatorsOpen(false); return; }"), 'Esc closes indicators');
-  assert.ok(css.includes('width: min(800px, 100%); height: min(560px, 100%)'), 'indicator modal 800x560 capped');
+  assert.ok(css.includes('width: min(800px, calc(100% - 16px)); height: min(560px, calc(100% - 16px))'), 'indicator modal 800x560 capped');
   // Settings modal: nav, search, footer order Template/Restore/Cancel/Apply.
   for (const marker of [
     'sc-settings-modal', 'aria-label="Settings"', 'placeholder="Search settings"',
@@ -408,7 +408,7 @@ test('ScanrChart: indicator modal + settings modal wiring', () => {
   assert.ok(foot.indexOf('Template ▾') < foot.indexOf('Restore Defaults'));
   assert.ok(foot.indexOf('Restore Defaults') < foot.indexOf('>Cancel<'));
   assert.ok(foot.indexOf('>Cancel<') < foot.indexOf('>Apply<'));
-  assert.ok(css.includes('width: min(800px, 100%); height: min(760px, 100%)'), 'settings modal 800x760 capped');
+  assert.ok(css.includes('width: min(800px, calc(100% - 16px)); height: min(760px, calc(100% - 16px))'), 'settings modal 800x760 capped');
   // Trading toggles wired to overlays; alerts honestly noted.
   for (const marker of [
     'chartSettings.tradingPositions', 'chartSettings.tradingOpenOrders',
