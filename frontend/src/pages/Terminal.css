@@ -132,8 +132,8 @@
    Alerts dock sits below the fold and is revealed by scrolling. */
 .term-chart-col {
   flex: 0 0 auto;
-  height: calc(100vh - 150px);
-  min-height: 440px;
+  height: calc(100dvh - 118px);
+  min-height: 480px;
 }
 .term-market-strip {
   grid-column: 1 / -1;
@@ -254,8 +254,8 @@
   /* Fill the rest of the viewport below the market strip; the dock tabs
      (Positions, Orders, Price Alerts…) sit below the fold. */
   flex: 0 0 auto;
-  height: calc(100vh - 150px);
-  min-height: 440px;
+  height: calc(100dvh - 118px);
+  min-height: 480px;
   display: flex;
   flex-direction: column;
 }
@@ -527,7 +527,7 @@
   .term-market-strip { grid-column: 1; grid-row: 1; flex-wrap: wrap; gap: 10px 18px; padding: 8px 12px; }
   .term-top-layout { grid-column: 1; grid-row: 2; min-height: 0; border-right: none; }
   .term-order-sidebar { grid-column: 1; grid-row: 3; border-left: none; border-top: 1px solid var(--border-dim); overflow: visible; }
-  .term-chart-col { height: calc(100vh - 170px); min-height: 420px; }
+  .term-chart-col { height: calc(100dvh - 138px); min-height: 460px; }
 }
 
 .terminal-page .trd-cat-toggle.single { display: none; }
@@ -643,7 +643,7 @@
   .tms-ident { min-width: 0; flex: 0 1 auto; }
   .tms-stat { min-width: 0; flex: 1 1 64px; }
   .tms-right { margin-left: auto; gap: 8px; }
-  .term-chart-col { height: clamp(360px, 58vh, 560px); min-height: 360px; }
+  .term-chart-col { height: clamp(420px, 66dvh, 640px); min-height: 420px; }
   .term-chart-modebar { flex: 0 0 30px; padding: 0 8px; }
   .term-chart-toolbar { gap: 8px; padding: 0 8px; }
   .term-chart-tool { padding: 0 6px; }

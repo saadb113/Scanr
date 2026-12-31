@@ -24,7 +24,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createChart, CandlestickSeries, HistogramSeries, LineSeries,
-  ColorType, CrosshairMode, LineStyle, PriceScaleMode,
+  ColorType, CrosshairMode, LineStyle, PriceScaleMode, TrackingModeExitMode,
 } from 'lightweight-charts';
 import { api } from '../../api/client';
 import {
@@ -68,6 +68,7 @@ import {
   createSettingsDraft, restoreDefaultsDraft, applySettingsDraft,
   loadSettingsTemplates, saveSettingsTemplate, draftFromTemplate, PRECISION_OPTIONS,
 } from './chartSettings.js';
+import { valueAtTime, legendRowsAtTime, formatAxisLevel, clampLabelTop } from './crosshairLegend.js';
 import './ScanrChart.css';
 
 const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
@@ -482,6 +483,11 @@ export default function ScanrChart({
   const [candlesRev, setCandlesRev] = useState(0);
   const [historyStats, setHistoryStats] = useState({ count: 0, oldest: null, newest: null });
   const [hoverCandle, setHoverCandle] = useState(null);
+  // TradingView crosshair: level label on the hovered oscillator pane's
+  // right axis + legend values at the hovered bar.
+  const [hoverAxis, setHoverAxis] = useState(null);
+  const legendDataRef = useRef(new Map());
+  const customLegendDataRef = useRef(new Map());
   const [levels, setLevels] = useState({ sl: 0, tp: 0 });
   const [savingProtection, setSavingProtection] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -655,6 +661,9 @@ export default function ScanrChart({
         rightOffset: 7, barSpacing: 7, minBarSpacing: 0.35,
       },
       handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+      // Touch: long-press enters crosshair tracking (TV), drag moves it,
+      // next tap exits — legend/axis readouts follow via subscribeCrosshairMove.
+      trackingMode: { exitMode: TrackingModeExitMode.OnNextTap },
       handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
     });
 
@@ -680,9 +689,34 @@ export default function ScanrChart({
 
     chart.subscribeCrosshairMove((param) => {
       const series = candlesSeriesRef.current;
-      if (!param?.time || !series || !param.seriesData) { setHoverCandle(null); return; }
+      if (!param?.time || !series || !param.seriesData || !param.point) { setHoverCandle(null); setHoverAxis(null); return; }
+      // Oscillator pane level label (TV): value at mouse height on the
+      // hovered pane's own scale, shown on its right axis.
+      try {
+        const paneIndex = param.paneIndex ?? 0;
+        if (paneIndex > 0) {
+          let paneSeries = null;
+          for (const entry of builtinSeriesRef.current.values()) {
+            if (entry.pane && entry.series[0]?.getPane?.().paneIndex() === paneIndex) { paneSeries = entry.series[0]; break; }
+          }
+          if (!paneSeries) for (const entry of customSeriesRef.current.values()) {
+            if (entry.series?.[0]?.getPane?.().paneIndex() === paneIndex) { paneSeries = entry.series[0]; break; }
+          }
+          if (paneSeries) {
+            const panes = chart.panes();
+            let paneTop = 0;
+            for (let i = 0; i < paneIndex && i < panes.length; i += 1) paneTop += panes[i].getHeight() + 1;
+            const level = paneSeries.coordinateToPrice(param.point.y - paneTop);
+            const text = formatAxisLevel(level);
+            if (text) {
+              const next = { top: clampLabelTop(param.point.y, element.clientHeight), text };
+              setHoverAxis((prev) => (prev && prev.text === next.text && Math.abs(prev.top - next.top) < 1 ? prev : next));
+            } else setHoverAxis(null);
+          } else setHoverAxis(null);
+        } else setHoverAxis(null);
+      } catch { setHoverAxis(null); }
       const t = timeToUnix(param.time);
-      if (t == null) { setHoverCandle(null); return; }
+      if (t == null) { setHoverCandle(null); setHoverAxis(null); return; }
       const list = candlesDataRef.current;
       const near = findNearestIndex(list, t);
       const full = near >= 0 && list[near] && list[near].time === t ? list[near] : null;
@@ -691,12 +725,12 @@ export default function ScanrChart({
       const d = param.seriesData.get(series);
       const hasOhlc = d && [d.open, d.high, d.low, d.close].every((v) => Number.isFinite(Number(v)));
       const src = hasOhlc ? d : full;
-      if (!src) { setHoverCandle(null); return; }
+      if (!src) { setHoverCandle(null); setHoverAxis(null); return; }
       const next = {
         time: t, open: Number(src.open), high: Number(src.high), low: Number(src.low), close: Number(src.close),
         volume: full ? Number(full.volume) || 0 : null,
       };
-      if (![next.open, next.high, next.low, next.close].every(Number.isFinite)) { setHoverCandle(null); return; }
+      if (![next.open, next.high, next.low, next.close].every(Number.isFinite)) { setHoverCandle(null); setHoverAxis(null); return; }
       setHoverCandle((prev) => (prev && prev.time === next.time && prev.close === next.close && prev.high === next.high && prev.low === next.low && prev.volume === next.volume ? prev : next));
     });
 
@@ -1140,6 +1174,7 @@ export default function ScanrChart({
       if (wanted.includes(id)) continue;
       entry.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
       builtinSeriesRef.current.delete(id);
+      legendDataRef.current.delete(id);
     }
     const readout = {};
     for (const id of wanted) {
@@ -1200,9 +1235,14 @@ export default function ScanrChart({
         return { color: s.options?.color || reg?.color || ADC.brand, text: fmtIndValue(val) };
       });
       readout[id] = { id, name: parts.name, params: parts.params, values, title: reg?.label || id };
+      legendDataRef.current.set(id, spec.series.map((x) => x.data));
     }
     const nextRows = [];
     if (activeIndicators.includes('volume')) {
+      legendDataRef.current.set('volume', [
+        candles.map((c) => ({ time: c.time, value: Number(c.volume) || 0 })),
+        volumeMaPoints(candles),
+      ]);
       const lastC = candles[candles.length - 1];
       const up = lastC.close >= lastC.open;
       nextRows.push({
@@ -1245,6 +1285,7 @@ export default function ScanrChart({
       }
       old.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
       customSeriesRef.current.delete(id);
+      customLegendDataRef.current.delete(`custom:${id}`);
       setCustomRows((prev) => prev.filter((r) => r.id !== `custom:${id}`));
       balancePanes();
     };
@@ -1269,7 +1310,8 @@ export default function ScanrChart({
       const lineStyle = LW_LINE_STYLE[meta.lineStyle] || LineStyle.Solid;
       const style = result.style || 'line';
       const rowName = ind.output?.label || ind.name || 'Custom';
-      const pushRow = (valueText, vColor) => {
+      const pushRow = (valueText, vColor, dataPoints = null) => {
+        if (dataPoints) customLegendDataRef.current.set(`custom:${id}`, [dataPoints]);
         setCustomRows((prev) => {
           const rest = prev.filter((r) => r.id !== `custom:${id}`);
           return [...rest, { id: `custom:${id}`, name: rowName, params: '', title: ind.name || rowName, values: [{ color: vColor || color, text: valueText }] }];
@@ -1317,7 +1359,7 @@ export default function ScanrChart({
           series.push(s);
         }
         customSeriesRef.current.set(id, { series, style, meta });
-        pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color);
+        pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color, mainPoints.length ? mainPoints : upperPoints);
         return;
       }
 
@@ -1350,7 +1392,7 @@ export default function ScanrChart({
       try { series[0].priceScale().applyOptions({ autoScale: true, mode: PriceScaleMode.Normal, scaleMargins: { top: 0.16, bottom: 0.1 } }); } catch { /* ignore */ }
       balancePanes();
       customSeriesRef.current.set(id, { series, style, meta, pane: pane.paneIndex() });
-      pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color);
+      pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color, mainPoints.length ? mainPoints : upperPoints);
     };
 
     (async () => {
@@ -2277,6 +2319,16 @@ export default function ScanrChart({
     return favs.includes(chartType) ? favs : [...favs, chartType];
   })();
   const legendCandle = hoverCandle || lastCandle;
+  // TV crosshair: legend indicator values follow the hovered bar (all
+  // indicators, price + oscillator panes), reverting to last on leave.
+  const hoverTime = hoverCandle?.time ?? null;
+  const displayLegendRows = hoverTime == null ? legendRows
+    : legendRowsAtTime(legendRows, legendDataRef.current, hoverTime,
+      (v) => fmtIndValue(v)).map((row) => (row.id === 'volume'
+      ? { ...row, values: row.values.map((v, i) => ({ ...v, text: fmtCompactVol(valueAtTime(legendDataRef.current.get('volume')?.[i], hoverTime)) })) }
+      : row));
+  const displayCustomRows = hoverTime == null ? customRows
+    : legendRowsAtTime(customRows, customLegendDataRef.current, hoverTime, (v) => fmtIndValue(v));
   // Altrady colours OHLC + change by the candle's own direction, and shows
   // change = close - open.
   const legendDiff = legendCandle ? legendCandle.close - legendCandle.open : 0;
@@ -2898,6 +2950,9 @@ export default function ScanrChart({
             }}
           >
             <div ref={containerRef} className="sc-canvas term-chart-canvas" />
+            {hoverAxis && chartSettings.crosshairLabels && (
+              <div className="sc-crosshair-axis-label" style={{ top: hoverAxis.top }} aria-hidden="true">{hoverAxis.text}</div>
+            )}
             <svg ref={svgRef} className="sc-draw-svg" aria-hidden="true" />
             {textEditor && (
               <input
@@ -2963,7 +3018,7 @@ export default function ScanrChart({
                 </div>
                 {chartSettings.statusIndicators && !legendCollapsed && hasLegendRows && (
                   <div className="sc-legend-rows">
-                    {legendRows.map((row) => (
+                    {displayLegendRows.map((row) => (
                       <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
                         {chartSettings.statusIndicatorTitles && (
                           <span className="sc-legend-name">
@@ -2977,7 +3032,7 @@ export default function ScanrChart({
                         {legendActions(row)}
                       </div>
                     ))}
-                    {customRows.map((row) => (
+                    {displayCustomRows.map((row) => (
                       <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
                         {chartSettings.statusIndicatorTitles && <span className="sc-legend-name">{row.name}</span>}
                         <span className="sc-legend-vals">

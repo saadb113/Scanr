@@ -40,8 +40,9 @@
    terminal's visible window instead of overflowing the page scroller. */
 @media (min-width: 1101px) {
   .term-chart-col.sc-host {
-    height: calc(100dvh - 174px);
-    min-height: 400px;
+    /* Taller chart like Altrady: use more of the viewport height. */
+    height: calc(100dvh - 118px);
+    min-height: 480px;
   }
 }
 
@@ -352,6 +353,13 @@
   overflow: hidden; background: var(--sc-bg); touch-action: none;
 }
 .sc-chart .sc-canvas.term-chart-canvas { position: absolute; inset: 0; z-index: 0; }
+/* TV crosshair level label on the hovered oscillator pane's right axis. */
+.sc-crosshair-axis-label {
+  position: absolute; right: 0; z-index: 15; pointer-events: none;
+  height: 20px; line-height: 20px; padding: 0 6px; min-width: 44px;
+  background: #363c4e; color: #d1d4dc; font-size: 11px; text-align: center;
+  border-radius: 2px 0 0 2px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
 .sc-stage[data-tool="trend"], .sc-stage[data-tool="ray"], .sc-stage[data-tool="hline"],
 .sc-stage[data-tool="vline"], .sc-stage[data-tool="brush"], .sc-stage[data-tool="rect"],
 .sc-stage[data-tool="fib"], .sc-stage[data-tool="text"], .sc-stage[data-tool="measure"] { cursor: crosshair; }
