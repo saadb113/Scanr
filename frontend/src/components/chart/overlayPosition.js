@@ -297,3 +297,40 @@ export function positionDefaultPrices({ entry, dir = 1, visibleTop, visibleBotto
   if (risk < minStep / 1.5) risk = Math.min(minStep / 1.5, roomRisk || minStep / 1.5);
   return { target: e + d * reward, stop: e - d * risk, reward, risk };
 }
+
+// Oscillator pane allocation. Each extra pane (RSI/MACD/…) gets ~22-25%
+// of the chart height (min ~96px when the chart is tall enough), the
+// price pane keeps at least ~45% no matter how many panes stack, and
+// collapsed panes shrink to a sliver. Returns stretch factors for
+// lightweight-charts panes plus target pixel heights when chartHeight
+// is known (pane.setHeight). Previously main=4/osc=1 with the volume
+// overlay eating the main pane bottom left RSI squashed/flat-looking.
+export function paneAllocation(extraPanes, { collapsed = false, chartHeight = 0 } = {}) {
+  const extra = Math.max(0, Math.floor(finite(extraPanes)));
+  if (!extra) return { main: 1, each: 0, mainShare: 1, eachShare: 0, mainHeight: chartHeight || 0, eachHeight: 0 };
+  if (collapsed) {
+    const eachShare = 0.03;
+    return {
+      main: 14, each: 0.32, mainShare: 1 - eachShare * extra, eachShare,
+      mainHeight: chartHeight ? Math.round(chartHeight * (1 - eachShare * extra)) : 0,
+      eachHeight: chartHeight ? Math.max(18, Math.round(chartHeight * eachShare)) : 0,
+    };
+  }
+  // 1 pane -> 25%, 2 -> 20% each, 3+ -> share capped so main >= 45%.
+  let eachShare = extra === 1 ? 0.25 : extra === 2 ? 0.2 : Math.min(0.18, 0.55 / extra);
+  if (chartHeight > 0) {
+    // Honour a readable minimum pane height without starving the price pane.
+    const minShare = Math.min(0.3, 96 / chartHeight);
+    eachShare = Math.max(eachShare, Math.min(minShare, 0.55 / extra));
+  }
+  const mainShare = Math.max(0.45, 1 - eachShare * extra);
+  eachShare = (1 - mainShare) / extra;
+  return {
+    main: mainShare / eachShare,
+    each: 1,
+    mainShare,
+    eachShare,
+    mainHeight: chartHeight ? Math.round(chartHeight * mainShare) : 0,
+    eachHeight: chartHeight ? Math.round(chartHeight * eachShare) : 0,
+  };
+}

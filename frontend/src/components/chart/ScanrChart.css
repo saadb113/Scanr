@@ -1165,3 +1165,78 @@
   .sc-rail-btn { min-width: 36px; min-height: 36px; }
   .sc-pane-btn, .sc-scale-btn { min-width: 32px; min-height: 32px; }
 }
+
+/* ── Fix round: legend menu / object tree / mobile popups / panes ── */
+/* Legend container clips (overflow:hidden) — when the "..." menu is open
+   it must escape; overlayRef clamps the menu inside the stage. */
+.sc-legend.sc-legend-menu-open { overflow: visible; z-index: var(--sc-z-menu); }
+.sc-legend-more {
+  z-index: var(--sc-z-menu); min-width: 196px; width: max-content;
+  max-width: min(240px, calc(100vw - 24px));
+  max-height: min(320px, calc(100dvh - 24px)); overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sc-legend-more button { white-space: nowrap; min-height: 34px; }
+/* Mobile/coarse: compact legend actions so rows don't cover the chart. */
+@media (hover: none), (pointer: coarse) {
+  .sc-legend-actions { margin-left: 4px; padding: 0 2px; gap: 0; }
+  .sc-legend-actions button { min-width: 32px; min-height: 32px; padding: 2px; }
+  .sc-legend-row { gap: 6px; max-width: 100%; }
+  .sc-legend-name { max-width: 34vw; }
+  .sc-legend-vals { gap: 6px; }
+}
+@media (max-width: 640px) {
+  .sc-legend { max-width: calc(100% - 52px); }
+  .sc-legend-more { min-width: 180px; }
+  .sc-legend-more button { min-height: 40px; font-size: 13.5px; }
+}
+/* Object tree: header actions never overlap title/close; names ellipsis. */
+.sc-object-tree { width: min(320px, calc(100% - 16px)); }
+.sc-object-head { gap: 8px; flex-wrap: wrap; }
+.sc-object-title { flex: 1 1 auto; min-width: 0; white-space: nowrap; }
+.sc-object-head-actions { flex: 0 0 auto; flex-wrap: nowrap; margin-left: auto; }
+.sc-object-head-actions > button { width: auto; height: 28px; white-space: nowrap; }
+.sc-object-head-actions > button.sc-object-close { width: 28px; padding: 0; }
+.sc-object-name { min-width: 0; }
+.sc-object-name-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-object-row > button { flex: 0 0 auto; }
+.sc-object-group-sel { flex: 0 1 92px; min-width: 0; max-width: 92px; }
+@media (max-width: 640px) {
+  .sc-object-tree { width: calc(100% - 16px); }
+  .sc-object-row > button, .sc-object-head-actions > button { min-height: 36px; }
+  .sc-object-head-actions > button.sc-object-close { width: 36px; }
+}
+/* Indicators popup footer / Remove all (mobile included). */
+.sc-ind-foot-count { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-ind-modal .sc-ind-foot button {
+  height: 32px; padding: 0 14px; border: 1px solid var(--sc-border); border-radius: 6px;
+  background: var(--sc-hover); color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer;
+}
+@media (max-width: 640px) {
+  .sc-ind-modal .sc-ind-foot { padding: 8px 12px; gap: 8px; }
+  .sc-ind-modal .sc-ind-foot button { min-height: 38px; padding: 0 12px; }
+}
+/* Timeframe sheet: never taller than the visible chart/viewport; scrolls. */
+.sc-chart .sc-tf-menu.sc-tf-sheet {
+  max-height: min(480px, calc(100dvh - 150px));
+  overscroll-behavior: contain;
+}
+@media (max-width: 640px) {
+  .sc-chart .sc-tf-menu.sc-tf-sheet {
+    width: min(264px, calc(100vw - 16px));
+    max-height: min(420px, calc(100dvh - 170px));
+  }
+  .sc-chart .sc-tf-row { min-height: 42px; }
+  .sc-chart .sc-tf-menu .sc-tf-pick { height: 42px; }
+  .sc-chart .sc-tf-menu .sc-ct-star { opacity: 1; width: 36px; height: 36px; }
+}
+/* Timezone searchable picker in Settings > Localization. */
+.sc-tz-picker { display: inline-flex; flex-direction: column; gap: 6px; min-width: min(240px, 56vw); }
+.sc-tz-picker input, .sc-tz-picker select {
+  height: 32px; padding: 0 8px; box-sizing: border-box; width: 100%;
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 6px;
+  color: var(--sc-text); font: 400 12.5px var(--sc-font); outline: none;
+}
+@media (pointer: coarse) {
+  .sc-tz-picker input, .sc-tz-picker select { min-height: 40px; font-size: 16px; }
+}

@@ -7,6 +7,8 @@
 // modal and wires the committed settings to lightweight-charts / legend /
 // trading overlays.
 
+import { normalizeTimezone, normalizeTimeFormat } from './chartTime.js';
+
 const HEX_RE = /^#[0-9a-f]{6}$/i;
 const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -75,9 +77,9 @@ export function normalizeChartSettings(raw) {
   if (!['solid', 'dashed', 'dotted'].includes(out.crosshairStyle)) out.crosshairStyle = 'dashed';
   if (!['right', 'left'].includes(out.scalePlacement)) out.scalePlacement = 'right';
   if (!['regular', 'extended'].includes(out.session)) out.session = 'regular';
-  if (!['utc', 'local'].includes(out.timezone)) out.timezone = 'utc';
+  out.timezone = normalizeTimezone(out.timezone);
   if (typeof out.dateFormat !== 'string' || !out.dateFormat) out.dateFormat = 'yyyy-MM-dd';
-  if (!['HH:mm', 'HH:mm:ss', 'hh:mm A'].includes(out.timeFormat)) out.timeFormat = 'HH:mm';
+  out.timeFormat = normalizeTimeFormat(out.timeFormat);
   out.textSize = clampNum(Math.round(Number(out.textSize) || 12), 8, 24);
   out.statusFontSize = clampNum(Math.round(Number(out.statusFontSize) || 12), 8, 24);
   out.marginTop = clampNum(Number(out.marginTop) || 0, 0, 60);

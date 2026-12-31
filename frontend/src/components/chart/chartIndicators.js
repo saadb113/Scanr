@@ -340,7 +340,7 @@ export function buildChartIndicator(id, candles, settings, ctx = {}) {
     ? { minValue: result.range[0], maxValue: result.range[1] } : (result.range || null);
   return {
     pane: !!def.pane, series, guides: guides.length ? guides : null,
-    range, margins: result.margins || { top: 0.12, bottom: 0.12 },
+    range, margins: result.margins || (range ? { top: 0.06, bottom: 0.06 } : { top: 0.12, bottom: 0.12 }),
     inputs: cfg.inputs,
   };
 }

@@ -48,7 +48,11 @@ import {
 } from './drawingGeometry.js';
 import ChartIcon, { AdcIcon, ToolIcon, ChartTypeIcon } from './ChartIcons';
 import ChartTypeMenu from './ChartTypeMenu';
-import { intersectBounds, shiftIntoBounds, placeOverlay } from './overlayPosition.js';
+import { intersectBounds, shiftIntoBounds, placeOverlay, paneAllocation } from './overlayPosition.js';
+import {
+  normalizeTimezone, timezoneLabel, timezoneShortLabel, timezoneOptions,
+  formatChartTime, formatChartDateTime, formatTickMark,
+} from './chartTime.js';
 import {
   buildSeriesData, createMainSeries, lastDisplayCandle, ALT_CHART_TYPES,
   isChartType, DEFAULT_CHART_TYPE, DEFAULT_CHART_FAVORITES,
@@ -517,9 +521,9 @@ export default function ScanrChart({
   const [fullscreen, setFullscreen] = useState(false);
   const [activeRange, setActiveRange] = useState(null);
   const [olderBusy, setOlderBusy] = useState(false);
-  const [clockUtc, setClockUtc] = useState(() => new Date().toISOString().slice(11, 19));
-  const [clockLocal, setClockLocal] = useState(() => new Date().toLocaleTimeString('en-GB', { hour12: false }));
-  const [tzMode, setTzMode] = useState(() => (localPrefs.chartSettings?.timezone === 'local' ? 'local' : 'utc'));
+  const [clockTick, setClockTick] = useState(() => Math.floor(Date.now() / 1000));
+  const [tzMode, setTzMode] = useState(() => normalizeTimezone(localPrefs.chartSettings?.timezone));
+  const [tzQuery, setTzQuery] = useState('');
   const [axisW, setAxisW] = useState(56);
   const [autoScaleOn, setAutoScaleOn] = useState(() => localPrefs.chartSettings?.scaleAuto !== false);
   const [logScale, setLogScale] = useState(() => localPrefs.chartSettings?.scaleLog === true);
@@ -542,7 +546,7 @@ export default function ScanrChart({
     : /^(XAU_)/.test(String(symbol || '').toUpperCase()) ? 2
       : /^(XAG_)/.test(String(symbol || '').toUpperCase()) ? 3 : 5;
   const timeframeMinutes = timeframeSpec(timeframe).minutes;
-  const clock = tzMode === 'utc' ? clockUtc : clockLocal;
+  const clock = formatChartTime(clockTick, { timezone: tzMode, timeFormat: chartSettings.timeFormat === 'HH:mm' ? 'HH:mm:ss' : chartSettings.timeFormat === 'hh:mm A' ? 'hh:mm:ss A' : chartSettings.timeFormat });
   // Header quick timeframes = starred favourites ∪ the active timeframe, in the
   // standard Altrady order (1m 5m 15m 30m 1h 4h 1d).
   // CHART-10: a forced timeframe is authoritative — prefs and clicks
@@ -595,9 +599,17 @@ export default function ScanrChart({
       const panes = chart.panes();
       const extra = panes.length - 1;
       if (extra <= 0) return;
-      const collapsed = panesCollapsedRef.current;
-      panes[0].setStretchFactor(collapsed ? 14 : Math.max(4, 2.6 + 0.55 * extra));
-      for (let i = 1; i < panes.length; i += 1) panes[i].setStretchFactor(collapsed ? 0.32 : 1);
+      const alloc = paneAllocation(extra, {
+        collapsed: panesCollapsedRef.current,
+        chartHeight: containerRef.current?.clientHeight || stageRef.current?.clientHeight || 0,
+      });
+      panes[0].setStretchFactor(alloc.main);
+      for (let i = 1; i < panes.length; i += 1) {
+        panes[i].setStretchFactor(alloc.each);
+        // Explicit height too (LW v5): stretch alone left RSI squashed
+        // when the volume overlay + margins ate the main pane.
+        if (alloc.eachHeight > 0) { try { panes[i].setHeight(alloc.eachHeight); } catch { /* older LW */ } }
+      }
     } catch { /* panes unavailable */ }
   }, []);
 
@@ -799,7 +811,7 @@ export default function ScanrChart({
         setChartSettings(normalizeChartSettings(p.chartSettings));
         if (typeof p.chartSettings.scaleAuto === 'boolean') setAutoScaleOn(p.chartSettings.scaleAuto);
         if (typeof p.chartSettings.scaleLog === 'boolean') setLogScale(p.chartSettings.scaleLog);
-        if (p.chartSettings.timezone) setTzMode(p.chartSettings.timezone === 'local' ? 'local' : 'utc');
+        if (p.chartSettings.timezone) setTzMode(normalizeTimezone(p.chartSettings.timezone));
       }
     };
     try { applyPrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* ignore */ }
@@ -884,16 +896,20 @@ export default function ScanrChart({
           invertScale: !!cs.scaleInvert,
           scaleMargins: { top: cs.marginTop / 100, bottom: cs.marginBottom / 100 },
         },
-        timeScale: { borderVisible: cs.scaleBorders },
+        timeScale: {
+          borderVisible: cs.scaleBorders,
+          tickMarkFormatter: (t, tickMarkType) => formatTickMark(
+            typeof t === 'number' ? t : timeToUnix(t) || 0,
+            tickMarkType,
+            { timezone: tzMode, timeFormat: cs.timeFormat },
+          ),
+        },
         localization: {
           dateFormat: cs.dateFormat || 'yyyy-MM-dd',
-          timeFormatter: (t) => {
-            const d = new Date((typeof t === 'number' ? t : timeToUnix(t) || 0) * 1000);
-            const tz = tzMode === 'local' ? undefined : 'UTC';
-            const date = d.toLocaleDateString('en-CA', { timeZone: tz });
-            const time = d.toLocaleTimeString('en-GB', { timeZone: tz, hour12: cs.timeFormat === 'hh:mm A', hour: '2-digit', minute: '2-digit', ...(cs.timeFormat === 'HH:mm:ss' ? { second: '2-digit' } : {}) });
-            return `${date} ${time}`;
-          },
+          timeFormatter: (t) => formatChartDateTime(
+            typeof t === 'number' ? t : timeToUnix(t) || 0,
+            { timezone: tzMode, timeFormat: cs.timeFormat },
+          ),
         },
       });
     } catch { /* chart not ready */ }
@@ -1018,9 +1034,7 @@ export default function ScanrChart({
 
   useEffect(() => {
     const id = setInterval(() => {
-      const now = new Date();
-      setClockUtc(now.toISOString().slice(11, 19));
-      setClockLocal(now.toLocaleTimeString('en-GB', { hour12: false }));
+      setClockTick(Math.floor(Date.now() / 1000));
     }, 1000);
     return () => clearInterval(id);
   }, []);
@@ -1033,6 +1047,7 @@ export default function ScanrChart({
       if (ctypeRef.current && !ctypeRef.current.contains(t)) setCtypeOpen(false);
       if (sideRef.current && !sideRef.current.contains(t) && !(t && typeof t.closest === 'function' && t.closest('.sc-confirm'))) { setRailOpen(null); setConfirmDeleteAll(false); }
       if (gotoRef.current && !gotoRef.current.contains(t)) setGotoOpen(false);
+      if (!(t && typeof t.closest === 'function' && t.closest('.sc-legend-more-wrap'))) setLegendMoreId(null);
       if (scaleRef.current && !scaleRef.current.contains(t)) setScaleSettingsOpen(false);
       // Colour-picker popovers also live in dialogs; closing on mousedown
       // would unmount them before the swatch click fires.
@@ -1121,7 +1136,7 @@ export default function ScanrChart({
         const series = [];
         for (const s of spec.series) {
           const kind = s.kind === 'hist' ? HistogramSeries : LineSeries;
-          const opts = { priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, ...s.options };
+          const opts = { priceLineVisible: false, lastValueVisible: !!spec.pane, crosshairMarkerVisible: false, ...s.options };
           let ser;
           try { ser = paneApi ? paneApi.addSeries(kind, opts) : chart.addSeries(kind, opts); } catch { continue; }
           if (s.data) { try { ser.setData(s.data); } catch { /* skip malformed series */ } }
@@ -1143,6 +1158,8 @@ export default function ScanrChart({
         spec.series.forEach((s, i) => {
           try { prev.series[i]?.setData(s.data); prev.series[i]?.applyOptions(s.options); } catch { /* ignore */ }
         });
+        if (spec.range && prev.series[0]) { try { prev.series[0].applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
+        if (spec.margins && prev.series[0]) { try { prev.series[0].priceScale().applyOptions({ scaleMargins: spec.margins }); } catch { /* ignore */ } }
       }
       // Legend readout: last finite value of each series, coloured like the line.
       const reg = CHART_INDICATORS.find((i) => i.id === id);
@@ -1929,7 +1946,7 @@ export default function ScanrChart({
           <button type="button" title="More" aria-label={`More options for ${row.name}`} aria-expanded={legendMoreId === id}
             onClick={() => setLegendMoreId((v) => (v === id ? null : id))}><ChartIcon name="more" size={15} /></button>
           {legendMoreId === id && (
-            <span className="sc-legend-more" role="menu">
+            <span className="sc-legend-more" role="menu" ref={overlayRef}>
               {!isCustom && <button type="button" onClick={() => openIndicatorSettings(id)}>Settings…</button>}
               <button type="button" onClick={() => { toggleHiddenIndicator(id); setLegendMoreId(null); }}>{hidden ? 'Show' : 'Hide'}</button>
               <button type="button" onClick={() => { toggleIndicatorFavorite(id); setLegendMoreId(null); }}>
@@ -1976,7 +1993,7 @@ export default function ScanrChart({
   }
   // Settings modal draft lifecycle: open snapshots applied state, Apply
   // commits it live, Cancel/Esc/backdrop discard it untouched.
-  function openChartSettings() {
+  function openChartSettings(page = 'symbol') {
     setSettingsDraft(createSettingsDraft(
       { ...chartSettings, scaleAuto: autoScaleOn, scaleLog: logScale, timezone: tzMode },
       {
@@ -1984,8 +2001,9 @@ export default function ScanrChart({
         magnetMode, stayInDrawing,
       },
     ));
-    setSettingsPage('symbol');
+    setSettingsPage(page);
     setSettingsQuery('');
+    setTzQuery('');
     setTemplateMenuOpen(false);
     setTemplateName('');
     setChartSettingsOpen(true);
@@ -2002,7 +2020,7 @@ export default function ScanrChart({
     setChartSettings(committed.settings);
     setAutoScaleOn(committed.settings.scaleAuto);
     setLogScale(committed.settings.scaleLog);
-    setTzMode(committed.settings.timezone);
+    setTzMode(normalizeTimezone(committed.settings.timezone));
     if (isChartType(committed.chartType)) setChartType(committed.chartType);
     setActiveIndicators((cur) => {
       const has = cur.includes('volume');
@@ -2869,7 +2887,7 @@ export default function ScanrChart({
 
             {/* Altrady legend / status line (Settings > Status Line) */}
             <div
-              className="sc-legend ds-root" aria-live="off"
+              className={`sc-legend ds-root${legendMoreId ? ' sc-legend-menu-open' : ''}`} aria-live="off"
               style={{
                 fontSize: chartSettings.statusFontSize,
                 color: chartSettings.statusTextColor,
@@ -3187,7 +3205,7 @@ export default function ScanrChart({
                 <div key={d.id} className={`sc-object-row${d.id === selectedId ? ' active' : ''}`}>
                   <button type="button" className="sc-object-name" onClick={() => select(d.id)} title={TOOL_SPECS[d.type]?.label || d.type}>
                     <span className="sc-tpl-dot" style={{ background: d.color || DRAWING_DEFAULT_COLOR }} />
-                    {d.name || TOOL_SPECS[d.type]?.label || d.type}
+                    <span className="sc-object-name-text">{d.name || TOOL_SPECS[d.type]?.label || d.type}</span>
                   </button>
                   <select className="sc-object-group-sel" aria-label="Drawing group" title="Group"
                     value={d.groupId || ''} onChange={(e) => updateDrawing(d.id, { groupId: e.target.value || null })}>
@@ -3204,12 +3222,12 @@ export default function ScanrChart({
               return (
                 <div className="sc-object-tree" role="dialog" aria-label="Object tree" ref={overlayRef} onPointerDown={(e) => e.stopPropagation()}>
                   <div className="sc-object-head">
-                    <span>Object tree</span>
+                    <span className="sc-object-title">Object tree</span>
                     <span className="sc-object-head-actions">
                       <button type="button" onClick={newGroup}>New group</button>
                       <button type="button" disabled={!drawings.length}
                         onClick={() => { clearAll(); setDrawingGroups([]); }}>Remove all</button>
-                      <button type="button" aria-label="Close object tree" onClick={() => setObjectTreeOpen(false)}>✕</button>
+                      <button type="button" className="sc-object-close" aria-label="Close object tree" onClick={() => setObjectTreeOpen(false)}>✕</button>
                     </span>
                   </div>
                   <div className="sc-object-scroll">
@@ -3236,7 +3254,7 @@ export default function ScanrChart({
                     {activeIndicators.length > 0 && <div className="sc-object-sec">Indicators</div>}
                     {activeIndicators.map((id) => (
                       <div key={id} className="sc-object-row">
-                        <span className="sc-object-name" title={indicatorLabel(id)}>{indicatorLabel(id)}</span>
+                        <span className="sc-object-name" title={indicatorLabel(id)}><span className="sc-object-name-text">{indicatorLabel(id)}</span></span>
                         {eyeBtn(hiddenIndicators.includes(id), () => setHiddenIndicators((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id])), 'indicator')}
                         {gearBtn(() => openIndicators(), 'Indicator')}
                         <button type="button" aria-label="Remove indicator" title="Remove" onClick={() => toggleIndicator(id)}>✕</button>
@@ -3816,13 +3834,13 @@ export default function ScanrChart({
               <button
                 type="button"
                 className="sc-tz-launcher"
-                aria-label={`Timezone: ${tzMode === 'utc' ? 'UTC' : 'Local time'}`}
-                title={`Timezone: ${tzMode === 'utc' ? 'UTC' : 'Local time'} — click to switch`}
-                onClick={() => setTzMode((m) => (m === 'utc' ? 'local' : 'utc'))}
+                aria-label={`Timezone: ${timezoneLabel(tzMode)}`}
+                title={`Timezone: ${timezoneLabel(tzMode)} — click to change`}
+                onClick={() => openChartSettings('localization')}
               >
                 <span className="sc-tz-inner">
                   <span className="sc-tz-clock">{clock}</span>
-                  {tzMode === 'utc' ? 'UTC' : 'Local'}
+                  {timezoneShortLabel(tzMode)}
                 </span>
               </button>
             </div>
@@ -4015,7 +4033,7 @@ export default function ScanrChart({
                       {selectRow('Date format', cs.dateFormat, (v) => set('dateFormat', v),
                         [['yyyy-MM-dd', 'yyyy-MM-dd'], ['dd MMM yyyy', 'dd MMM yyyy'], ['MM/dd/yyyy', 'MM/dd/yyyy']])}
                       {selectRow('Time format', cs.timeFormat, (v) => set('timeFormat', v),
-                        [['HH:mm', 'HH:mm (24h)'], ['HH:mm:ss', 'HH:mm:ss'], ['hh:mm A', 'hh:mm AM/PM']])}
+                        [['HH:mm', 'HH:mm (24h)'], ['HH:mm:ss', 'HH:mm:ss (24h)'], ['hh:mm A', 'hh:mm AM/PM (12h)'], ['hh:mm:ss A', 'hh:mm:ss AM/PM (12h)']])}
                     </>
                   )}
                   {page === 'canvas' && (
@@ -4078,12 +4096,33 @@ export default function ScanrChart({
                   )}
                   {page === 'localization' && (
                     <>
-                      {selectRow('Timezone', cs.timezone, (v) => set('timezone', v),
-                        [['utc', 'UTC'], ['local', 'Local time']])}
+                      {visible('Timezone') && (
+                        <div className="sc-dialog-row sc-tz-row" key="timezone">
+                          <span>Timezone</span>
+                          <span className="sc-tz-picker">
+                            <input
+                              type="search" value={tzQuery} placeholder="Search timezone…"
+                              aria-label="Search timezone"
+                              onChange={(e) => setTzQuery(e.target.value)}
+                            />
+                            <select
+                              aria-label="Timezone" value={cs.timezone}
+                              onChange={(e) => set('timezone', e.target.value)}
+                            >
+                              {timezoneOptions(tzQuery).slice(0, 400).map((o) => (
+                                <option key={o.value} value={o.value}>{o.label}</option>
+                              ))}
+                              {!timezoneOptions(tzQuery).some((o) => o.value === cs.timezone) && (
+                                <option value={cs.timezone}>{timezoneLabel(cs.timezone)}</option>
+                              )}
+                            </select>
+                          </span>
+                        </div>
+                      )}
                       {selectRow('Date format', cs.dateFormat, (v) => set('dateFormat', v),
                         [['yyyy-MM-dd', 'yyyy-MM-dd'], ['dd MMM yyyy', 'dd MMM yyyy'], ['MM/dd/yyyy', 'MM/dd/yyyy']])}
                       {selectRow('Time format', cs.timeFormat, (v) => set('timeFormat', v),
-                        [['HH:mm', 'HH:mm (24h)'], ['HH:mm:ss', 'HH:mm:ss'], ['hh:mm A', 'hh:mm AM/PM']])}
+                        [['HH:mm', 'HH:mm (24h)'], ['HH:mm:ss', 'HH:mm:ss (24h)'], ['hh:mm A', 'hh:mm AM/PM (12h)'], ['hh:mm:ss A', 'hh:mm:ss AM/PM (12h)']])}
                     </>
                   )}
                   {page === 'themes' && visible('Theme') && (
