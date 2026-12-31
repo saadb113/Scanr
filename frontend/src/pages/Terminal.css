@@ -797,3 +797,162 @@
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
 }
+
+/* -- Phones: market strip keeps only the pair + 3-dots button; stats,
+      account picker and the below-chart tabs move into the full-screen
+      details popup (Altrady-style market info cards + widgets). ---------- */
+.tms-more-btn { display: none; }
+@media (max-width: 760px) {
+  .term-market-strip { flex-wrap: nowrap; justify-content: space-between; }
+  .term-market-strip .tms-stat,
+  .term-market-strip .tms-right { display: none; }
+  .tms-more-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 40px;
+    width: 40px;
+    height: 40px;
+    margin-left: auto;
+    border: 1px solid var(--border-default);
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+    font-size: 16px;
+    cursor: pointer;
+  }
+  [data-theme="light"] .tms-more-btn { background: rgba(15, 23, 42, 0.05); }
+
+  .term-mobile-details {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 14px 14px 28px;
+    background: var(--bg-base);
+  }
+  .tmd-head {
+    position: sticky;
+    top: -14px;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: -14px -14px 6px;
+    padding: 14px;
+    background: var(--bg-base);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .tmd-head-pair { display: inline-flex; align-items: center; gap: 9px; min-width: 0; }
+  .tmd-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 38px;
+    width: 38px;
+    height: 38px;
+    border: 1px solid var(--border-default);
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+    font-size: 15px;
+    cursor: pointer;
+  }
+  [data-theme="light"] .tmd-close { background: rgba(15, 23, 42, 0.05); }
+  .tmd-title {
+    margin: 16px 2px 10px;
+    font: 700 15px var(--font-display, var(--font-ui));
+    color: var(--text-primary);
+  }
+  .tmd-cards {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .tmd-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+    padding: 13px 14px;
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+    background: var(--bg-surface);
+  }
+  .tmd-card span {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tmd-card b {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tmd-card b.up { color: var(--accent-bull); }
+  .tmd-card b.down { color: var(--accent-red); }
+  .tmd-account-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 10px;
+    padding: 10px 14px;
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+    background: var(--bg-surface);
+  }
+  .tmd-account-row .tms-account { flex: 1; min-width: 0; }
+  .tmd-widgets {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .tmd-widgets button {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 76px;
+    padding: 12px 6px;
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font: 600 11.5px var(--font-ui, sans-serif);
+    cursor: pointer;
+  }
+  .tmd-widgets button i { font-size: 17px; color: var(--text-secondary); }
+  .tmd-widgets button.active {
+    border-color: var(--accent-green);
+    color: var(--accent-green);
+  }
+  .tmd-widgets button.active i { color: var(--accent-green); }
+  .tmd-badge {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    min-width: 18px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font: 700 9.5px var(--font-mono);
+    text-align: center;
+  }
+  /* The below-chart dock, reused inside the popup: widget buttons replace
+     its tab row, and its table scrolls with the popup. */
+  .term-bottom-section.in-mobile-popup .trd-tabs { display: none; }
+  .term-bottom-section.in-mobile-popup .term-bottom-body .trd-page { padding: 10px; }
+}
