@@ -131,6 +131,18 @@ const TF_SECTIONS = [
   { id: 'hours', title: 'Hours', labels: ['1h', '4h'] },
   { id: 'days', title: 'Days', labels: ['1d'] },
 ];
+// Volume MA(20) points for the volume overlay (Altrady shows MA20 line).
+function volumeMaPoints(list) {
+  const out = [];
+  let sum = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    sum += Number(list[i].volume) || 0;
+    if (i >= 20) sum -= Number(list[i - 20].volume) || 0;
+    if (i >= 19) out.push({ time: list[i].time, value: sum / 20 });
+  }
+  return out;
+}
+
 function normalizeTfFavorites(list) {
   const allowed = new Set(CHART_TIMEFRAMES.map((t) => t.label));
   return [...new Set((Array.isArray(list) ? list : []).filter((l) => allowed.has(l)))].slice(0, 12);
@@ -387,6 +399,7 @@ export default function ScanrChart({
   const mainTypeRef = useRef(DEFAULT_CHART_TYPE);
   const ctypeRef = useRef(null);
   const volumeRef = useRef(null);
+  const volumeMaRef = useRef(null);
   const lastPriceLineRef = useRef(null);
   const gridHandleRefs = useRef({});
   const gridDragRef = useRef(null);
@@ -657,6 +670,11 @@ export default function ScanrChart({
       crosshairMarkerVisible: false,
     });
     volumeRef.current.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+    volumeMaRef.current = chart.addSeries(LineSeries, {
+      color: '#2962ff', lineWidth: 1, priceFormat: { type: 'volume' },
+      priceScaleId: 'volume', lastValueVisible: false, priceLineVisible: false,
+      crosshairMarkerVisible: false,
+    });
 
     chartRef.current = chart;
 
@@ -708,6 +726,7 @@ export default function ScanrChart({
       chartRef.current = null;
       candlesSeriesRef.current = null;
       volumeRef.current = null;
+      volumeMaRef.current = null;
       lastPriceLineRef.current = null;
       builtinSeriesRef.current = new Map();
       customSeriesRef.current = new Map();
@@ -952,6 +971,7 @@ export default function ScanrChart({
           time: c.time, value: Number(c.volume) || 0,
           color: withAlpha(c.close >= c.open ? cs.volumeUpColor : cs.volumeDownColor, 0.32),
         })));
+        volumeMaRef.current?.setData(volumeMaPoints(list));
       }
     } catch { /* volume colours are best-effort */ }
   }, [chartSettings, candlesRev, tzMode, seriesVersion]);
@@ -1136,7 +1156,12 @@ export default function ScanrChart({
         const series = [];
         for (const s of spec.series) {
           const kind = s.kind === 'hist' ? HistogramSeries : LineSeries;
-          const opts = { priceLineVisible: false, lastValueVisible: !!spec.pane, crosshairMarkerVisible: false, ...s.options };
+          // Pane indicators get their OWN price scale (unique id): sharing
+          // the default 'right' scale let main-pane scale mode/margins and
+          // other panes corrupt oscillator scaling (Stoch axis 0-400).
+          const opts = { priceLineVisible: false, lastValueVisible: !!spec.pane, crosshairMarkerVisible: false, ...s.options,
+            ...(spec.pane ? { priceScaleId: `ind-${id}` } : {}),
+            ...(s.kind === 'hist' ? { base: 0 } : {}) };
           let ser;
           try { ser = paneApi ? paneApi.addSeries(kind, opts) : chart.addSeries(kind, opts); } catch { continue; }
           if (s.data) { try { ser.setData(s.data); } catch { /* skip malformed series */ } }
@@ -1150,16 +1175,18 @@ export default function ScanrChart({
             } catch { /* ignore guide */ }
           }
         }
-        if (spec.range) { try { series[0].applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
-        if (spec.margins) { try { series[0].priceScale().applyOptions({ scaleMargins: spec.margins }); } catch { /* ignore */ } }
+        // Range provider on EVERY series: LW merges autoscale across the
+        // pane, so provider-only-on-first let %D/signal rescale the pane.
+        if (spec.range) for (const ser of series) { try { ser.applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
+        if (spec.pane) { try { series[0].priceScale().applyOptions({ autoScale: true, mode: PriceScaleMode.Normal, scaleMargins: spec.margins || { top: 0.12, bottom: 0.12 } }); } catch { /* ignore */ } }
         builtinSeriesRef.current.set(id, { series, pane: !!spec.pane, sig, seriesVisible: spec.series.map((x) => x.visible !== false) });
       } else {
         prev.seriesVisible = spec.series.map((x) => x.visible !== false);
         spec.series.forEach((s, i) => {
           try { prev.series[i]?.setData(s.data); prev.series[i]?.applyOptions(s.options); } catch { /* ignore */ }
         });
-        if (spec.range && prev.series[0]) { try { prev.series[0].applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
-        if (spec.margins && prev.series[0]) { try { prev.series[0].priceScale().applyOptions({ scaleMargins: spec.margins }); } catch { /* ignore */ } }
+        if (spec.range) for (const ser of prev.series) { try { ser.applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
+        if (spec.pane && prev.series[0]) { try { prev.series[0].priceScale().applyOptions({ autoScale: true, mode: PriceScaleMode.Normal, scaleMargins: spec.margins || { top: 0.12, bottom: 0.12 } }); } catch { /* ignore */ } }
       }
       // Legend readout: last finite value of each series, coloured like the line.
       const reg = CHART_INDICATORS.find((i) => i.id === id);
@@ -1180,7 +1207,10 @@ export default function ScanrChart({
       const up = lastC.close >= lastC.open;
       nextRows.push({
         id: 'volume', name: 'Volume', params: '', title: 'Volume',
-        values: [{ color: up ? 'rgba(8,153,129,0.5)' : 'rgba(242,54,69,0.5)', text: fmtCompactVol(lastC.volume) }],
+        values: [
+          { color: up ? 'rgba(8,153,129,0.5)' : 'rgba(242,54,69,0.5)', text: fmtCompactVol(lastC.volume) },
+          { color: '#2962ff', text: fmtCompactVol(candles.slice(-20).reduce((a, c) => a + (Number(c.volume) || 0), 0) / Math.min(20, candles.length)) },
+        ],
       });
     }
     for (const id of activeIndicators) {
@@ -1197,6 +1227,7 @@ export default function ScanrChart({
   // Volume visibility (kept as its own bottom histogram overlay)
   useEffect(() => {
     volumeRef.current?.applyOptions({ visible: activeIndicators.includes('volume') });
+    volumeMaRef.current?.applyOptions({ visible: activeIndicators.includes('volume') });
   }, [activeIndicators]);
 
   // ── custom indicators (Indicator Builder) ────────────────────────────────────
@@ -1291,10 +1322,10 @@ export default function ScanrChart({
       }
 
       const pane = chart.addPane();
-      const paneOpts = { ...baseOpts, lastValueVisible: style !== 'histogram' };
+      const paneOpts = { ...baseOpts, lastValueVisible: style !== 'histogram', priceScaleId: `custom-${id}` };
       if (style === 'histogram') {
         const barColor = withAlpha(color, 0.85);
-        const s = pane.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, base: 0 });
+        const s = pane.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, base: 0, priceScaleId: `custom-${id}` });
         s.setData(mainPoints.map((p) => ({ time: p.time, value: p.value, color: barColor })));
         series.push(s);
       } else if (style === 'band') {
@@ -1316,7 +1347,7 @@ export default function ScanrChart({
         }
         series.push(s);
       }
-      try { series[0].priceScale().applyOptions({ scaleMargins: { top: 0.16, bottom: 0.1 } }); } catch { /* ignore */ }
+      try { series[0].priceScale().applyOptions({ autoScale: true, mode: PriceScaleMode.Normal, scaleMargins: { top: 0.16, bottom: 0.1 } }); } catch { /* ignore */ }
       balancePanes();
       customSeriesRef.current.set(id, { series, style, meta, pane: pane.paneIndex() });
       pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color);
@@ -1382,6 +1413,7 @@ export default function ScanrChart({
       time: c.time, value: Number(c.volume) || 0,
       color: withAlpha(c.close >= c.open ? csVol.volumeUpColor : csVol.volumeDownColor, 0.32),
     })));
+    volumeMaRef.current?.setData(volumeMaPoints(nextCandles));
     // Amber dashed last-price line + axis tag (Altrady-style).
     if (lastPriceLineRef.current) {
       try { candlesSeriesRef.current.removePriceLine(lastPriceLineRef.current); } catch { /* already gone */ }
@@ -1424,7 +1456,7 @@ export default function ScanrChart({
     customCandlesRef.current = [];
     setHoverCandle(null);
     try { candlesSeriesRef.current?.setData([]); } catch { /* series not ready */ }
-    try { volumeRef.current?.setData([]); } catch { /* ignore */ }
+    try { volumeRef.current?.setData([]); volumeMaRef.current?.setData([]); } catch { /* ignore */ }
     // Old-symbol indicator series must not linger under the new label.
     for (const entry of [...builtinSeriesRef.current.values(), ...customSeriesRef.current.values()]) {
       const seriesList = Array.isArray(entry?.series) ? entry.series : [entry?.series || entry];

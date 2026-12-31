@@ -40,7 +40,7 @@
 
 import {
   N, clamp, sma, ema, wma, rma, stdev, highest, lowest, sumSeries,
-  sourceSeries, trueRange, atr, map1, map2, inp, S,
+  sourceSeries, trueRange, atr, correlation, map1, map2, inp, S,
 } from './indicatorCore.js';
 
 const BLUE = '#2962FF';
@@ -99,7 +99,7 @@ function regressionParts(values, period) {
     basis[i] = a + b * (p - 1);
     slope[i] = b;
     se[i] = p > 2 ? Math.sqrt(sse / (p - 2)) : 0;
-    residSd[i] = Math.sqrt(sse / p);
+    residSd[i] = Math.sqrt(sse / (p - 1));
   }
   return { basis, slope, se, residSd };
 }
@@ -222,7 +222,7 @@ export const INDICATORS_STD2 = {
 
   mcginley: {
     label: 'McGinley Dynamic', short: 'McGinley', category: 'Moving Average',
-    description: 'McGinley Dynamic (14): MD += (price - MD) / (0.6 * length * (price/MD)^4), SMA-seeded',
+    description: 'McGinley Dynamic (14): MD += (price - MD) / (length * (price/MD)^4), SMA-seeded',
     pane: false,
     inputs: [inp.length(14), inp.source()],
     compute(candles, inputs) {
@@ -237,7 +237,7 @@ export const INDICATORS_STD2 = {
           prev = seed[i];
         } else {
           const ratio = prev > 0 && src[i] > 0 ? (src[i] / prev) ** 4 : 1;
-          prev += (src[i] - prev) / (0.6 * length * ratio);
+          prev += (src[i] - prev) / (length * ratio);
         }
         data[i] = prev;
       }
@@ -283,23 +283,21 @@ export const INDICATORS_STD2 = {
 
   maChannel: {
     label: 'MA Channel', short: 'MA Channel', category: 'Moving Average',
-    description: 'Moving average (20) with percent channel bands above / below (default 2%)',
+    description: 'Channel of MA(20) of highs and MA(20) of lows',
     pane: false,
     inputs: [
-      inp.length(20), maTypeInput(),
-      inp.num('percent', 'Percent', 2, { min: 0, max: 100, step: 0.1 }),
-      inp.source(),
+      inp.num('highLength', 'High Length', 20, { min: 1, max: 1000 }),
+      inp.num('lowLength', 'Low Length', 20, { min: 1, max: 1000 }),
+      maTypeInput(),
     ],
     compute(candles, inputs) {
       const type = maTypeOf(inputs);
-      const length = len(inputs, 'length', 20);
-      const pct = Math.abs(numIn(inputs, 'percent', 2)) / 100;
-      const mid = maByType(sourceSeries(candles, iv(inputs, 'source', 'close')), length, type);
+      const highLength = len(inputs, 'highLength', 20);
+      const lowLength = len(inputs, 'lowLength', 20);
       return {
         series: [
-          line('upper', 'Upper', TEAL, map1(mid, (v) => v + Math.abs(v) * pct), { width: 1 }),
-          line('basis', `${type} ${length}`, BLUE, mid),
-          line('lower', 'Lower', RED, map1(mid, (v) => v - Math.abs(v) * pct), { width: 1 }),
+          line('upper', `Upper ${type} ${highLength}`, TEAL, maByType(candles.map((c) => c.high), highLength, type), { width: 1 }),
+          line('lower', `Lower ${type} ${lowLength}`, RED, maByType(candles.map((c) => c.low), lowLength, type), { width: 1 }),
         ],
         guides: [], range: null,
       };
@@ -308,18 +306,18 @@ export const INDICATORS_STD2 = {
 
   maDouble: {
     label: 'Moving Average Double', short: 'MA Double', category: 'Moving Average',
-    description: 'Two moving averages (9 / 26) of selectable type',
+    description: 'Two moving averages (14 / 21) of selectable type',
     pane: false,
     inputs: [
-      inp.num('length1', 'Length 1', 9, { min: 1, max: 1000 }),
-      inp.num('length2', 'Length 2', 26, { min: 1, max: 1000 }),
+      inp.num('length1', 'Length 1', 14, { min: 1, max: 1000 }),
+      inp.num('length2', 'Length 2', 21, { min: 1, max: 1000 }),
       maTypeInput(), inp.source(),
     ],
     compute(candles, inputs) {
       const type = maTypeOf(inputs);
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
-      const length1 = len(inputs, 'length1', 9);
-      const length2 = len(inputs, 'length2', 26);
+      const length1 = len(inputs, 'length1', 14);
+      const length2 = len(inputs, 'length2', 21);
       return {
         series: [
           line('ma1', `${type} ${length1}`, ORANGE, maByType(src, length1, type)),
@@ -332,11 +330,11 @@ export const INDICATORS_STD2 = {
 
   maHamming: {
     label: 'Hamming Moving Average', short: 'Hamming MA', category: 'Moving Average',
-    description: 'Moving average (20) weighted by a Hamming window 0.54 - 0.46*cos(2*pi*j/(length-1))',
+    description: 'Moving average (10) weighted by a Hamming window 0.54 - 0.46*cos(2*pi*j/(length-1))',
     pane: false,
-    inputs: [inp.length(20), inp.source()],
+    inputs: [inp.length(10), inp.source()],
     compute(candles, inputs) {
-      const length = len(inputs, 'length', 20);
+      const length = len(inputs, 'length', 10);
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
       const weights = length === 1
         ? [1]
@@ -358,21 +356,22 @@ export const INDICATORS_STD2 = {
 
   maMultiple: {
     label: 'Multiple Moving Averages', short: 'MA Multiple', category: 'Moving Average',
-    description: 'Five moving averages (10 / 20 / 50 / 100 / 200) of selectable type',
+    description: 'Six moving averages (14 / 21 / 35 / 50 / 100 / 200) of selectable type',
     pane: false,
     inputs: [
-      inp.num('length1', 'Length 1', 10, { min: 1, max: 1000 }),
-      inp.num('length2', 'Length 2', 20, { min: 1, max: 1000 }),
-      inp.num('length3', 'Length 3', 50, { min: 1, max: 1000 }),
-      inp.num('length4', 'Length 4', 100, { min: 1, max: 1000 }),
-      inp.num('length5', 'Length 5', 200, { min: 1, max: 1000 }),
+      inp.num('length1', 'Length 1', 14, { min: 1, max: 1000 }),
+      inp.num('length2', 'Length 2', 21, { min: 1, max: 1000 }),
+      inp.num('length3', 'Length 3', 35, { min: 1, max: 1000 }),
+      inp.num('length4', 'Length 4', 50, { min: 1, max: 1000 }),
+      inp.num('length5', 'Length 5', 100, { min: 1, max: 1000 }),
+      inp.num('length6', 'Length 6', 200, { min: 1, max: 1000 }),
       maTypeInput(), inp.source(),
     ],
     compute(candles, inputs) {
       const type = maTypeOf(inputs);
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
-      const colors = [ORANGE, TEAL, BLUE, PURPLE, PINK];
-      const defaults = [10, 20, 50, 100, 200];
+      const colors = [ORANGE, TEAL, BLUE, PURPLE, PINK, YELLOW];
+      const defaults = [14, 21, 35, 50, 100, 200];
       const series = defaults.map((def, idx) => {
         const length = len(inputs, `length${idx + 1}`, def);
         return line(`ma${idx + 1}`, `${type} ${length}`, colors[idx], maByType(src, length, type), { width: 1 });
@@ -383,19 +382,19 @@ export const INDICATORS_STD2 = {
 
   maTriple: {
     label: 'Moving Average Triple', short: 'MA Triple', category: 'Moving Average',
-    description: 'Three moving averages (10 / 20 / 50) of selectable type',
+    description: 'Three moving averages (14 / 21 / 35) of selectable type',
     pane: false,
     inputs: [
-      inp.num('length1', 'Length 1', 10, { min: 1, max: 1000 }),
-      inp.num('length2', 'Length 2', 20, { min: 1, max: 1000 }),
-      inp.num('length3', 'Length 3', 50, { min: 1, max: 1000 }),
+      inp.num('length1', 'Length 1', 14, { min: 1, max: 1000 }),
+      inp.num('length2', 'Length 2', 21, { min: 1, max: 1000 }),
+      inp.num('length3', 'Length 3', 35, { min: 1, max: 1000 }),
       maTypeInput(), inp.source(),
     ],
     compute(candles, inputs) {
       const type = maTypeOf(inputs);
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
       const colors = [ORANGE, TEAL, PURPLE];
-      const defaults = [10, 20, 50];
+      const defaults = [14, 21, 35];
       const series = defaults.map((def, idx) => {
         const length = len(inputs, `length${idx + 1}`, def);
         return line(`ma${idx + 1}`, `${type} ${length}`, colors[idx], maByType(src, length, type));
@@ -460,11 +459,11 @@ export const INDICATORS_STD2 = {
 
   rankCorrelation: {
     label: 'Rank Correlation Index', short: 'Rank Corr', category: 'Trend & Momentum',
-    description: 'Spearman rank correlation of source vs bar index over 14 bars (+1 monotonic up, -1 down, 0 flat)',
+    description: 'Spearman rank correlation index of source vs bar index over 10 bars (-100..100)',
     pane: true,
-    inputs: [inp.length(14), inp.source()],
+    inputs: [inp.length(10), inp.source()],
     compute(candles, inputs) {
-      const length = Math.max(2, len(inputs, 'length', 14));
+      const length = Math.max(2, len(inputs, 'length', 10));
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
       const data = new Array(candles.length).fill(null);
       const meanRank = (length + 1) / 2;
@@ -487,32 +486,58 @@ export const INDICATORS_STD2 = {
           denR += (ranks[j] - meanRank) ** 2;
           denT += (j + 1 - meanRank) ** 2;
         }
-        data[i] = denR === 0 || denT === 0 ? 0 : clamp(num / Math.sqrt(denR * denT), -1, 1);
+        data[i] = denR === 0 || denT === 0 ? null : 100 * clamp(num / Math.sqrt(denR * denT), -1, 1);
       }
       return {
         series: [line('rankCorrelation', 'Rank Correlation', PURPLE, data)],
-        guides: [0], range: { minValue: -1, maxValue: 1 },
+        guides: [-80, 0, 80], range: { minValue: -100, maxValue: 100 },
       };
     },
   },
 
   regressionTrendInd: {
     label: 'Regression Trend', short: 'Regression Trend', category: 'Volatility & Bands',
-    description: 'Linear regression channel (100): regression endpoint +/- deviation (2) * residual stdev',
+    description: 'Linear regression fitted over the latest 100 bars, drawn as a straight segment with deviation bands',
     pane: false,
     inputs: [
       inp.length(100), inp.source(),
-      inp.num('deviation', 'Deviation', 2, { min: 0, max: 100, step: 0.1 }),
+      inp.num('upperDeviation', 'Upper Deviation', 2, { min: -100, max: 100, step: 0.1 }),
+      inp.num('lowerDeviation', 'Lower Deviation', -2, { min: -100, max: 100, step: 0.1 }),
     ],
     compute(candles, inputs) {
       const length = Math.max(2, len(inputs, 'length', 100));
-      const deviation = numIn(inputs, 'deviation', 2);
-      const { basis, residSd } = regressionParts(sourceSeries(candles, iv(inputs, 'source', 'close')), length);
+      const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
+      const n = src.length;
+      const basis = new Array(n).fill(null);
+      const upper = new Array(n).fill(null);
+      const lower = new Array(n).fill(null);
+      if (n >= length) {
+        const start = n - length;
+        const win = src.slice(start);
+        if (win.every((v) => v != null && Number.isFinite(v))) {
+          const sx = (length * (length - 1)) / 2;
+          const sxx = ((length - 1) * length * (2 * length - 1)) / 6;
+          const sy = win.reduce((a, b) => a + b, 0);
+          const sxy = win.reduce((a, v, j) => a + j * v, 0);
+          const slope = (length * sxy - sx * sy) / (length * sxx - sx * sx);
+          const intercept = (sy - slope * sx) / length;
+          let sse = 0;
+          win.forEach((v, j) => { sse += (v - (intercept + slope * j)) ** 2; });
+          const spread = Math.sqrt(sse / (length - 1));
+          const upDev = numIn(inputs, 'upperDeviation', 2);
+          const loDev = numIn(inputs, 'lowerDeviation', -2);
+          for (let j = 0; j < length; j += 1) {
+            basis[start + j] = intercept + slope * j;
+            upper[start + j] = basis[start + j] + upDev * spread;
+            lower[start + j] = basis[start + j] + loDev * spread;
+          }
+        }
+      }
       return {
         series: [
-          line('upper', 'Upper', TEAL, map2(basis, residSd, (b, sd) => b + deviation * sd), { width: 1 }),
+          line('upper', 'Upper', TEAL, upper, { width: 1 }),
           line('basis', 'Regression Trend', BLUE, basis),
-          line('lower', 'Lower', RED, map2(basis, residSd, (b, sd) => b - deviation * sd), { width: 1 }),
+          line('lower', 'Lower', RED, lower, { width: 1 }),
         ],
         guides: [], range: null,
       };
@@ -520,38 +545,51 @@ export const INDICATORS_STD2 = {
   },
 
   trendStrength: {
-    label: 'Trend Strength', short: 'Trend Strength', category: 'Trend & Momentum',
-    description: 'Wilder ADX (14) trend strength 0-100 with +DI / -DI (ADX is the bounded trend-strength measure)',
+    label: 'Trend Strength Index', short: 'Trend Strength', category: 'Trend & Momentum',
+    description: 'Pearson correlation of source vs time over 14 bars (-1..1)',
     pane: true,
-    inputs: [inp.length(14)],
+    inputs: [inp.length(14), inp.source()],
     compute(candles, inputs) {
-      const { adx, plusDI, minusDI } = adxParts(candles, len(inputs, 'length', 14));
+      const length = Math.max(2, len(inputs, 'length', 14));
+      const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
+      const index = candles.map((_, i) => i);
+      const data = correlation(src, index, length);
       return {
-        series: [
-          line('trendStrength', 'Trend Strength (ADX)', YELLOW, adx),
-          line('plusDI', '+DI', TEAL, plusDI, { width: 1 }),
-          line('minusDI', '-DI', RED, minusDI, { width: 1 }),
-        ],
-        guides: [20, 25], range: { minValue: 0, maxValue: 100 },
+        series: [line('trendStrength', 'Trend Strength', YELLOW, data)],
+        guides: [0], range: { minValue: -1, maxValue: 1 },
       };
     },
   },
 
   volatilityIndex: {
-    label: 'Volatility Index (Williams VIX Fix)', short: 'VIX Fix', category: 'Volatility',
-    description: 'Williams VIX Fix (22): 100 * (highest close - low) / highest close',
-    pane: true,
-    inputs: [inp.length(22)],
+    label: 'Volatility Index', short: 'Volatility Index', category: 'Volatility',
+    description: "Wilder volatility stop: best close since flip -/+ ATR multiplier * ATR",
+    pane: false,
+    inputs: [
+      inp.num('periods', 'Periods', 10, { min: 1, max: 1000 }),
+      inp.num('atrMult', 'ATR Multiplier', 3, { min: 0, max: 100, step: 0.1 }),
+      inp.select('method', 'Method', 'Wilder', ['Wilder', 'SMA']),
+    ],
     compute(candles, inputs) {
-      const length = len(inputs, 'length', 22);
-      const hh = highest(candles.map((c) => c.close), length);
-      const data = candles.map((c, i) => {
-        if (hh[i] == null) return null;
-        if (hh[i] === 0) return 0;
-        if (hh[i] < 0) return null;
-        return (100 * (hh[i] - c.low)) / hh[i];
-      });
-      return { series: [line('vixFix', 'VIX Fix', PURPLE, data)], guides: [], range: null };
+      const periods = len(inputs, 'periods', 10);
+      const mult = numIn(inputs, 'atrMult', 3);
+      const tr = trueRange(candles);
+      const atrLine = iv(inputs, 'method', 'Wilder') === 'SMA' ? sma(tr, periods) : rma(tr, periods);
+      const data = new Array(candles.length).fill(null);
+      const colors = new Array(candles.length).fill(null);
+      let up = true;
+      let best = candles.length ? candles[0].close : 0;
+      for (let i = 1; i < candles.length; i += 1) {
+        const dist = atrLine[i - 1] != null ? mult * atrLine[i - 1] : tr[i - 1];
+        let stop = up ? best - dist : best + dist;
+        const close = candles[i].close;
+        if (up && close < stop) { up = false; best = close; stop = best + dist; }
+        else if (!up && close > stop) { up = true; best = close; stop = best - dist; }
+        else best = up ? Math.max(best, close) : Math.min(best, close);
+        data[i] = up ? Math.min(stop, best - dist) : Math.max(stop, best + dist);
+        colors[i] = up ? TEAL : RED;
+      }
+      return { series: [line('volatilityIndex', 'Volatility Index', TEAL, data, { colors })], guides: [], range: null };
     },
   },
 
@@ -577,30 +615,35 @@ export const INDICATORS_STD2 = {
 
   ppo: {
     label: 'Percentage Price Oscillator', short: 'PPO', category: 'Oscillators',
-    description: 'PPO (12, 26, 9): 100 * (EMA fast - EMA slow) / EMA slow, EMA signal and histogram, in percent',
+    description: 'PPO (10, 21, 9): 100 * (MA fast - MA slow) / MA slow, signal and histogram, in percent',
     pane: true,
     inputs: [
-      inp.num('fastLength', 'Fast Length', 12, { min: 1, max: 1000 }),
-      inp.num('slowLength', 'Slow Length', 26, { min: 1, max: 1000 }),
+      inp.num('fastLength', 'Fast Length', 10, { min: 1, max: 1000 }),
+      inp.num('slowLength', 'Slow Length', 21, { min: 1, max: 1000 }),
       inp.num('signalLength', 'Signal Length', 9, { min: 1, max: 1000 }),
-      inp.source(),
+      maTypeInput(), inp.source(),
     ],
     compute(candles, inputs) {
+      const type = maTypeOf(inputs);
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
-      const fast = ema(src, len(inputs, 'fastLength', 12));
-      const slow = ema(src, len(inputs, 'slowLength', 26));
+      const fast = maByType(src, len(inputs, 'fastLength', 10), type);
+      const slow = maByType(src, len(inputs, 'slowLength', 21), type);
       const data = fast.map((f, i) => {
         if (f == null || slow[i] == null) return null;
         if (slow[i] === 0) return f === 0 ? 0 : null;
         return (100 * (f - slow[i])) / slow[i];
       });
-      const signal = ema(data, len(inputs, 'signalLength', 9));
+      const signal = maByType(data, len(inputs, 'signalLength', 9), type);
       const histogram = map2(data, signal, (a, b) => a - b);
       return {
         series: [
           line('ppo', 'PPO', BLUE, data),
           line('signal', 'Signal', ORANGE, signal, { width: 1 }),
-          hist('histogram', 'Histogram', GRAY, histogram, { colors: signColors(histogram) }),
+          hist('histogram', 'Histogram', GRAY, histogram, { colors: histogram.map((v, k) => {
+            if (v == null) return null;
+            const rising = k === 0 || histogram[k - 1] == null || v >= histogram[k - 1];
+            return v >= 0 ? (rising ? '#089981' : 'rgba(8,153,129,0.45)') : (rising ? 'rgba(242,54,69,0.45)' : '#F23645');
+          }) }),
         ],
         guides: [0], range: null,
       };
@@ -689,22 +732,22 @@ export const INDICATORS_STD2 = {
   // ── Volume ───────────────────────────────────────────────────────────────
   advanceDecline: {
     label: 'Advance / Decline', short: 'A/D', category: 'Volume',
-    description: 'Approximation (no breadth data): (up-bar volume - down-bar volume) / total volume over 14 bars, -1..1',
+    description: 'Advancing bars / declining bars (close vs open) over 10 bars',
     pane: true,
-    inputs: [inp.length(14)],
+    inputs: [inp.length(10)],
     compute(candles, inputs) {
-      const length = len(inputs, 'length', 14);
-      const upVol = candles.map((c, i) => (i > 0 && c.close > candles[i - 1].close ? volOf(c) : 0));
-      const downVol = candles.map((c, i) => (i > 0 && c.close < candles[i - 1].close ? volOf(c) : 0));
-      const upSum = sumSeries(upVol, length);
-      const downSum = sumSeries(downVol, length);
-      const data = upSum.map((u, i) => {
-        if (u == null || downSum[i] == null) return null;
-        return u + downSum[i] === 0 ? 0 : (u - downSum[i]) / (u + downSum[i]);
+      const length = len(inputs, 'length', 10);
+      const adv = candles.map((c) => (c.close > c.open ? 1 : 0));
+      const dec = candles.map((c) => (c.close < c.open ? 1 : 0));
+      const advSum = sumSeries(adv, length);
+      const decSum = sumSeries(dec, length);
+      const data = advSum.map((a, i) => {
+        if (a == null || decSum[i] == null) return null;
+        return decSum[i] === 0 ? a : a / decSum[i];
       });
       return {
         series: [line('advanceDecline', 'Advance/Decline', TEAL, data)],
-        guides: [0], range: { minValue: -1, maxValue: 1 },
+        guides: [1], range: null,
       };
     },
   },
@@ -735,7 +778,7 @@ export const INDICATORS_STD2 = {
     inputs: [],
     compute(candles) {
       const data = candles.map((c, i) => {
-        if (i === 0) return null;
+        if (i === 0) return 0;
         if (c.close > candles[i - 1].close) return volOf(c);
         if (c.close < candles[i - 1].close) return -volOf(c);
         return 0;
@@ -828,7 +871,7 @@ export const INDICATORS_STD2 = {
   },
 
   volumeDelta: {
-    label: 'Volume Delta', short: 'Vol Delta', category: 'Volume & Order Flow',
+    label: 'Volume Delta (estimated)', short: 'Vol Delta (est.)', category: 'Volume & Order Flow',
     description: 'Approximate intrabar delta (no tick data): volume * ((close-low) - (high-close)) / (high-low)',
     pane: true,
     inputs: [],
@@ -847,11 +890,11 @@ export const INDICATORS_STD2 = {
   // ── Volatility ───────────────────────────────────────────────────────────
   massIndex: {
     label: 'Mass Index', short: 'Mass Index', category: 'Volatility',
-    description: 'Mass Index (9, 25): sum of EMA(high-low) / EMA(EMA(high-low)); ratio is 1 on flat bars',
+    description: 'Mass Index (9, 10): sum of EMA(high-low) / EMA(EMA(high-low)); ratio is 1 on flat bars',
     pane: true,
     inputs: [
       inp.num('emaLength', 'EMA Length', 9, { min: 1, max: 1000 }),
-      inp.num('sumLength', 'Sum Length', 25, { min: 1, max: 1000 }),
+      inp.num('sumLength', 'Sum Length', 10, { min: 1, max: 1000 }),
     ],
     compute(candles, inputs) {
       const emaLength = len(inputs, 'emaLength', 9);
@@ -861,14 +904,14 @@ export const INDICATORS_STD2 = {
         if (v == null || double[i] == null) return null;
         return double[i] === 0 ? 1 : v / double[i];
       });
-      const data = sumSeries(ratio, len(inputs, 'sumLength', 25));
-      return { series: [line('massIndex', 'Mass Index', ORANGE, data)], guides: [26.5, 27], range: null };
+      const data = sumSeries(ratio, len(inputs, 'sumLength', 10));
+      return { series: [line('massIndex', 'Mass Index', ORANGE, data)], guides: [], range: null };
     },
   },
 
   rviVolatility: {
     label: 'Relative Volatility Index', short: 'RVI Vol', category: 'Volatility',
-    description: 'Dorsey Relative Volatility Index (14): Wilder-smoothed 10-bar stdev on up vs down closes, 0-100 (50 flat)',
+    description: 'Dorsey Relative Volatility Index: EMA(14) of 10-bar stdev on up vs down closes, 0-100 (50 flat)',
     pane: true,
     inputs: [
       inp.length(14, 'Smoothing Length'),
@@ -878,28 +921,28 @@ export const INDICATORS_STD2 = {
       const closes = candles.map((c) => c.close);
       const sd = stdev(closes, len(inputs, 'stdevLength', 10));
       const up = sd.map((v, i) => (v == null || i === 0 ? null : closes[i] > closes[i - 1] ? v : 0));
-      const down = sd.map((v, i) => (v == null || i === 0 ? null : closes[i] < closes[i - 1] ? v : 0));
+      const down = sd.map((v, i) => (v == null || i === 0 ? null : closes[i] <= closes[i - 1] ? v : 0));
       const length = len(inputs, 'length', 14);
-      const smoothedUp = rma(up, length);
-      const smoothedDown = rma(down, length);
+      const smoothedUp = ema(up, length);
+      const smoothedDown = ema(down, length);
       const data = smoothedUp.map((u, i) => {
         if (u == null || smoothedDown[i] == null) return null;
         return u + smoothedDown[i] === 0 ? 50 : (100 * u) / (u + smoothedDown[i]);
       });
       return {
         series: [line('rviVolatility', 'RVI (Volatility)', PINK, data)],
-        guides: [30, 50, 70], range: { minValue: 0, maxValue: 100 },
+        guides: [20, 50, 80], range: { minValue: 0, maxValue: 100 },
       };
     },
   },
 
   stdError: {
     label: 'Standard Error', short: 'Std Error', category: 'Volatility',
-    description: 'Standard error of the 21-bar linear regression: sqrt(sum of squared residuals / (length - 2))',
+    description: 'Standard error of the 14-bar linear regression: sqrt(sum of squared residuals / (length - 2))',
     pane: true,
-    inputs: [inp.length(21), inp.source()],
+    inputs: [inp.length(14), inp.source()],
     compute(candles, inputs) {
-      const length = Math.max(3, len(inputs, 'length', 21));
+      const length = Math.max(3, len(inputs, 'length', 14));
       const { se } = regressionParts(sourceSeries(candles, iv(inputs, 'source', 'close')), length);
       return { series: [line('stdError', 'Standard Error', PURPLE, se)], guides: [], range: null };
     },
@@ -935,15 +978,15 @@ export const INDICATORS_STD2 = {
 
   volCloseClose: {
     label: 'Volatility (Close-to-Close)', short: 'Vol C-C', category: 'Volatility',
-    description: 'Close-to-close volatility: stdev of log returns (20), annualised in percent',
+    description: 'Close-to-close volatility: stdev of log returns (10), annualised percent',
     pane: true,
     inputs: [
-      inp.length(20),
+      inp.length(10),
       inp.num('periodsPerYear', 'Periods Per Year', 252, { min: 1, max: 100000 }),
     ],
     compute(candles, inputs) {
       const periods = Math.max(1, numIn(inputs, 'periodsPerYear', 252));
-      const data = map1(stdev(logReturns(candles), len(inputs, 'length', 20)),
+      const data = map1(stdev(logReturns(candles), len(inputs, 'length', 10)),
         (v) => v * Math.sqrt(periods) * 100);
       return { series: [line('volCloseClose', 'Volatility (Close-Close)', PURPLE, data)], guides: [], range: null };
     },
@@ -951,35 +994,35 @@ export const INDICATORS_STD2 = {
 
   volOHLC: {
     label: 'Volatility (OHLC)', short: 'Vol OHLC', category: 'Volatility',
-    description: 'Garman-Klass OHLC volatility (20): mean of 0.5*ln(H/L)^2 - (2ln2-1)*ln(C/O)^2, annualised in percent',
+    description: 'Garman-Klass OHLC volatility (10): mean of 0.5*ln(H/L)^2 - (2ln2-1)*ln(C/O)^2, annualised in percent (6048 periods)',
     pane: true,
     inputs: [
-      inp.length(20),
-      inp.num('periodsPerYear', 'Periods Per Year', 252, { min: 1, max: 100000 }),
+      inp.length(10),
+      inp.num('periodsPerYear', 'Periods Per Year', 6048, { min: 1, max: 100000 }),
     ],
     compute(candles, inputs) {
-      const periods = Math.max(1, numIn(inputs, 'periodsPerYear', 252));
+      const periods = Math.max(1, numIn(inputs, 'periodsPerYear', 6048));
       const variance = candles.map((c) => {
         if (!(c.open > 0) || !(c.high > 0) || !(c.low > 0) || !(c.close > 0)) return null;
         return 0.5 * Math.log(c.high / c.low) ** 2 - (2 * Math.log(2) - 1) * Math.log(c.close / c.open) ** 2;
       });
-      const meanVariance = map1(sumSeries(variance, len(inputs, 'length', 20)),
-        (v) => v / len(inputs, 'length', 20));
-      const data = map1(meanVariance, (v) => Math.sqrt(Math.max(0, v)) * Math.sqrt(periods) * 100);
+      const meanVariance = map1(sumSeries(variance, len(inputs, 'length', 10)),
+        (v) => v / len(inputs, 'length', 10));
+      const data = meanVariance.map((v) => (v == null || v < 0 ? null : Math.sqrt(v) * Math.sqrt(periods) * 100));
       return { series: [line('volOHLC', 'Volatility (OHLC)', CYAN, data)], guides: [], range: null };
     },
   },
 
   volZeroTrend: {
     label: 'Volatility (Zero Trend)', short: 'Vol Zero Trend', category: 'Volatility',
-    description: 'Zero-trend close-to-close volatility (20): RMS log return (zero drift assumed), annualised in percent',
+    description: 'Zero-trend close-to-close volatility (10): RMS log return (zero drift assumed), annualised percent',
     pane: true,
     inputs: [
-      inp.length(20),
+      inp.length(10),
       inp.num('periodsPerYear', 'Periods Per Year', 252, { min: 1, max: 100000 }),
     ],
     compute(candles, inputs) {
-      const length = len(inputs, 'length', 20);
+      const length = len(inputs, 'length', 10);
       const periods = Math.max(1, numIn(inputs, 'periodsPerYear', 252));
       const squared = logReturns(candles).map((v) => (v == null ? null : v * v));
       const data = map1(sumSeries(squared, length),
@@ -991,15 +1034,35 @@ export const INDICATORS_STD2 = {
   // ── Levels / sessions / channels (overlay) ───────────────────────────────
   highLow52w: {
     label: '52-Week High / Low', short: '52W H/L', category: 'Support & Resistance',
-    description: 'Highest high and lowest low over the last 252 bars (length is in bars, set per timeframe)',
+    description: 'Highest high / lowest low over the last 364 days, with midpoint basis',
     pane: false,
-    inputs: [inp.length(252)],
+    inputs: [inp.num('days', 'Window (days)', 364, { min: 1, max: 3650 })],
     compute(candles, inputs) {
-      const length = len(inputs, 'length', 252);
+      const span = len(inputs, 'days', 364) * 86400;
+      const n = candles.length;
+      const high = new Array(n).fill(null);
+      const low = new Array(n).fill(null);
+      const basis = new Array(n).fill(null);
+      let start = 0;
+      for (let i = 0; i < n; i += 1) {
+        const t = candles[i].time > 1e11 ? candles[i].time / 1000 : candles[i].time;
+        while (start < i && (candles[start].time > 1e11 ? candles[start].time / 1000 : candles[start].time) < t - span) start += 1;
+        let hi = -Infinity; let lo = Infinity;
+        for (let j = start; j <= i; j += 1) {
+          hi = Math.max(hi, candles[j].high);
+          lo = Math.min(lo, candles[j].low);
+        }
+        // Only plot once the window actually spans ~a year of data.
+        const firstT = candles[start].time > 1e11 ? candles[start].time / 1000 : candles[start].time;
+        if (t - firstT >= span * 0.95) {
+          high[i] = hi; low[i] = lo; basis[i] = (hi + lo) / 2;
+        }
+      }
       return {
         series: [
-          line('high52w', '52-Week High', TEAL, highest(candles.map((c) => c.high), length), { width: 1, style: 'dashed' }),
-          line('low52w', '52-Week Low', RED, lowest(candles.map((c) => c.low), length), { width: 1, style: 'dashed' }),
+          line('high52w', '52-Week High', TEAL, high, { width: 1, style: 'dashed' }),
+          line('basis52w', 'Basis', BLUE, basis, { width: 1 }),
+          line('low52w', '52-Week Low', RED, low, { width: 1, style: 'dashed' }),
         ],
         guides: [], range: null,
       };

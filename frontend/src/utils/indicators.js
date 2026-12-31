@@ -267,27 +267,30 @@ function midpoint(candles, period, endIndex) {
     return (high + low) / 2;
 }
 
-export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod = 52) {
+export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod = 52, displacement = kijunPeriod) {
     const n = candles.length;
     const tenkan = new Array(n).fill(null);
     const kijun = new Array(n).fill(null);
     const senkouA = new Array(n).fill(null);
     const senkouB = new Array(n).fill(null);
+    const chikou = new Array(n).fill(null);
     for (let i = 0; i < n; i += 1) {
         const t = midpoint(candles, tenkanPeriod, i);
         const k = midpoint(candles, kijunPeriod, i);
         tenkan[i] = t;
         kijun[i] = k;
-        // IND-08: spans displaced kijun bars ahead.
-        const j = i - kijunPeriod;
+        // TV/Altrady: displacement 26 plots spans 25 bars ahead (offset semantics).
+        const j = i - Math.max(0, displacement - 1);
         if (j >= 0) {
             const tj = midpoint(candles, tenkanPeriod, j);
             const kj = midpoint(candles, kijunPeriod, j);
             senkouA[i] = tj != null && kj != null ? (tj + kj) / 2 : null;
             senkouB[i] = midpoint(candles, senkouBPeriod, j);
         }
+        const cj = i + Math.max(0, displacement - 1);
+        if (cj < n) chikou[i] = candles[cj].close;
     }
-    return { tenkan, kijun, senkouA, senkouB };
+    return { tenkan, kijun, senkouA, senkouB, chikou };
 }
 
 export function vwapSeries(candles, period = 20) {
@@ -380,7 +383,7 @@ export function obvSeries(candles, emaPeriod = 20) {
     return { obv, ema: emaSeededSeries(obv, emaPeriod) };
 }
 
-export function psarSeries(candles, step = 0.02, max = 0.2) {
+export function psarSeries(candles, step = 0.02, max = 0.2, increment = step) {
     const n = candles.length;
     const sar = new Array(n).fill(null);
     const trendUp = new Array(n).fill(true);
@@ -404,8 +407,8 @@ export function psarSeries(candles, step = 0.02, max = 0.2) {
             up = !up;
             extreme = up ? curr.high : curr.low;
         } else if (up) {
-            if (curr.high > extreme) { extreme = curr.high; accel = Math.min(accel + step, max); }
-        } else if (curr.low < extreme) { extreme = curr.low; accel = Math.min(accel + step, max); }
+            if (curr.high > extreme) { extreme = curr.high; accel = Math.min(accel + increment, max); }
+        } else if (curr.low < extreme) { extreme = curr.low; accel = Math.min(accel + increment, max); }
         sar[i] = value;
         trendUp[i] = up;
     }

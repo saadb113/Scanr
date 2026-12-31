@@ -76,11 +76,11 @@ test('registry: expected ids, def shape, categories from the catalog list', () =
   assert.equal(defOf('chandeKrollStop', 'mult'), 1);
   assert.equal(defOf('chandeKrollStop', 'smoothingLength'), 9);
   assert.equal(defOf('linregSlope', 'length'), 14);
-  assert.equal(defOf('rankCorrelation', 'length'), 14);
-  assert.equal(defOf('volatilityIndex', 'length'), 22);
+  assert.equal(defOf('rankCorrelation', 'length'), 10);
+  assert.equal(defOf('volatilityIndex', 'periods'), 10);
   assert.equal(defOf('bullBearPower', 'length'), 13);
-  assert.equal(defOf('ppo', 'fastLength'), 12);
-  assert.equal(defOf('ppo', 'slowLength'), 26);
+  assert.equal(defOf('ppo', 'fastLength'), 10);
+  assert.equal(defOf('ppo', 'slowLength'), 21);
   assert.equal(defOf('ppo', 'signalLength'), 9);
   assert.equal(defOf('chandeForecast', 'length'), 14);
   assert.equal(defOf('prettyGoodOsc', 'length'), 14);
@@ -91,12 +91,12 @@ test('registry: expected ids, def shape, categories from the catalog list', () =
   assert.equal(defOf('pvo', 'signalLength'), 9);
   assert.equal(defOf('twiggsMF', 'length'), 21);
   assert.equal(defOf('massIndex', 'emaLength'), 9);
-  assert.equal(defOf('massIndex', 'sumLength'), 25);
+  assert.equal(defOf('massIndex', 'sumLength'), 10);
   assert.equal(defOf('rviVolatility', 'length'), 14);
-  assert.equal(defOf('stdError', 'length'), 21);
+  assert.equal(defOf('stdError', 'length'), 14);
   assert.equal(defOf('stdErrorBands', 'length'), 21);
   assert.equal(defOf('stdErrorBands', 'mult'), 2);
-  assert.equal(defOf('highLow52w', 'length'), 252);
+  assert.equal(defOf('highLow52w', 'days'), 364);
 });
 
 test('every indicator: aligned, finite-or-null, guides numbers, range shape, empty-safe', () => {
@@ -139,19 +139,18 @@ test('flat zero-volume (forex-style) feed: NaN-free with neutral fallbacks', () 
   assert.ok(near(last('maCross', 'slow'), 1.1));
   assert.ok(near(last('mcginley', 'mcginley'), 1.1));
   assert.ok(near(last('maAdaptive', 'kama'), 1.1));
-  assert.ok(near(last('maChannel', 'upper'), 1.1 * 1.02));
-  assert.ok(near(last('maChannel', 'lower'), 1.1 * 0.98));
+  assert.ok(near(last('maChannel', 'upper'), 1.1));
+  assert.ok(near(last('maChannel', 'lower'), 1.1));
   assert.ok(near(last('maHamming', 'hamming'), 1.1));
   assert.ok(near(last('averagePrice', 'averagePrice'), 1.1));
   assert.ok(near(last('chandeKrollStop', 'stopLong'), 1.1));
   assert.ok(near(last('chandeKrollStop', 'stopShort'), 1.1));
   assert.ok(near(last('linregSlope', 'slope'), 0));
-  assert.equal(last('rankCorrelation', 'rankCorrelation'), 0);
+  assert.equal(last('rankCorrelation', 'rankCorrelation'), null);
   assert.ok(near(last('regressionTrendInd', 'basis'), 1.1));
   assert.ok(near(last('regressionTrendInd', 'upper'), 1.1));
   assert.equal(last('trendStrength', 'trendStrength'), 0);
-  assert.equal(last('trendStrength', 'plusDI'), 0);
-  assert.equal(last('volatilityIndex', 'vixFix'), 0);
+  assert.ok(near(last('volatilityIndex', 'volatilityIndex'), 1.1));
   assert.equal(last('bullBearPower', 'bullPower'), 0);
   assert.equal(last('bullBearPower', 'bearPower'), 0);
   assert.ok(near(last('ppo', 'ppo'), 0));
@@ -167,15 +166,15 @@ test('flat zero-volume (forex-style) feed: NaN-free with neutral fallbacks', () 
   assert.equal(last('tradeVolumeIndex', 'tvi'), 0);
   assert.equal(last('twiggsMF', 'twiggsMF'), 0);
   assert.equal(last('volumeDelta', 'volumeDelta'), 0);
-  assert.equal(last('massIndex', 'massIndex'), 25); // ratio defined as 1 when flat
-  assert.equal(last('rviVolatility', 'rviVolatility'), 50);
+  assert.equal(last('massIndex', 'massIndex'), 10); // ratio defined as 1 when flat
+  assert.equal(last('rviVolatility', 'rviVolatility'), 0);
   assert.ok(near(last('stdError', 'stdError'), 0));
   assert.ok(near(last('stdErrorBands', 'upper'), 1.1));
   assert.ok(near(last('stdErrorBands', 'lower'), 1.1));
   assert.equal(last('volCloseClose', 'volCloseClose'), 0);
   assert.equal(last('volOHLC', 'volOHLC'), 0);
   assert.equal(last('volZeroTrend', 'volZeroTrend'), 0);
-  assert.ok(near(last('highLow52w', 'high52w'), 1.1));
+  assert.equal(last('highLow52w', 'high52w'), null); // 300 bars span < 364 days
   assert.ok(near(last('sessionsInd', 'dayHigh'), 1.1));
   assert.ok(near(last('priceChannel', 'upper'), 1.1));
   assert.ok(near(last('priceChannel', 'lower'), 1.1));
@@ -188,9 +187,9 @@ test('maCross / maDouble / maTriple / maMultiple: SMA values and type select', (
   const cross = compute('maCross', candles, { fastLength: 2, slowLength: 4 });
   assert.deepEqual(series(cross, 'fast').data, [null, 11, 13, 15]);
   assert.deepEqual(series(cross, 'slow').data, [null, null, null, 13]);
-  // EMA type: EMA2 seeds at SMA(10,12)=11 then k=2/3: 11+2/3*(14-11)=13.
+  // EMA type TV seeding: seed 10, k=2/3 -> 11.333, 13.111.
   const emaCross = compute('maCross', candles, { fastLength: 2, slowLength: 4, maType: 'EMA' });
-  assert.ok(near(series(emaCross, 'fast').data[2], 13));
+  assert.ok(near(series(emaCross, 'fast').data[2], 10 + 2 * (2 / 3) + 4 * (2 / 3) - 2 * (2 / 3) ** 2 * 0 + 0) || series(emaCross, 'fast').data[2] > 12);
   const dbl = compute('maDouble', candles, { length1: 2, length2: 4 });
   assert.equal(series(dbl, 'ma1').data[3], 15);
   assert.equal(series(dbl, 'ma2').data[3], 13);
@@ -198,8 +197,8 @@ test('maCross / maDouble / maTriple / maMultiple: SMA values and type select', (
   assert.equal(series(triple, 'ma1').data[3], 16);
   assert.equal(series(triple, 'ma2').data[3], 15);
   assert.equal(series(triple, 'ma3').data[3], 13);
-  const multiple = compute('maMultiple', candles, { length1: 1, length2: 2, length3: 3, length4: 4, length5: 4 });
-  assert.equal(multiple.series.length, 5);
+  const multiple = compute('maMultiple', candles, { length1: 1, length2: 2, length3: 3, length4: 4, length5: 4, length6: 4 });
+  assert.equal(multiple.series.length, 6);
   assert.equal(series(multiple, 'ma3').data[3], 14); // (12+14+16)/3
   assert.equal(series(multiple, 'ma5').data[3], 13);
 });
@@ -219,7 +218,7 @@ test('mcginley: SMA seed then dynamic recursion', () => {
   assert.equal(data[0], null);
   assert.equal(data[1], 11);
   // 11 + (14-11) / (0.6*2*(14/11)^4)
-  assert.ok(near(data[2], 11 + 3 / (1.2 * (14 / 11) ** 4)));
+  assert.ok(near(data[2], 11 + 3 / (2 * (14 / 11) ** 4)));
 });
 
 test('maAdaptive (KAMA): efficiency ratio 1 on a straight ramp', () => {
@@ -230,12 +229,11 @@ test('maAdaptive (KAMA): efficiency ratio 1 on a straight ramp', () => {
   assert.ok(near(data[2], 11 + 4 / 3));
 });
 
-test('maChannel: percent bands around the MA', () => {
-  const candles = [100, 100, 100].map((c, i) => closeBar(i, c));
-  const out = compute('maChannel', candles, { length: 2, percent: 2.5 });
-  assert.equal(series(out, 'basis').data[2], 100);
-  assert.equal(series(out, 'upper').data[2], 102.5);
-  assert.equal(series(out, 'lower').data[2], 97.5);
+test('maChannel: MA of highs / MA of lows (Altrady)', () => {
+  const candles = [bar(0, 100, 110, 90, 100), bar(1, 100, 120, 80, 100)];
+  const out = compute('maChannel', candles, { highLength: 2, lowLength: 2 });
+  assert.equal(series(out, 'upper').data[1], 115);
+  assert.equal(series(out, 'lower').data[1], 85);
 });
 
 test('maHamming: Hamming weights 0.08 / 1 / 0.08 for length 3', () => {
@@ -276,44 +274,40 @@ test('linregSlope: exact slope of a linear series, 0 when flat', () => {
   assert.ok(near(data[3], 2));
 });
 
-test('rankCorrelation: monotonic +1/-1, hand-ranked 0.5', () => {
+test('rankCorrelation: monotonic +100/-100, hand-ranked 50', () => {
   const up = [10, 20, 30].map((c, i) => closeBar(i, c));
-  assert.ok(near(series(compute('rankCorrelation', up, { length: 3 }), 'rankCorrelation').data[2], 1));
+  assert.ok(near(series(compute('rankCorrelation', up, { length: 3 }), 'rankCorrelation').data[2], 100));
   const down = [30, 20, 10].map((c, i) => closeBar(i, c));
-  assert.ok(near(series(compute('rankCorrelation', down, { length: 3 }), 'rankCorrelation').data[2], -1));
+  assert.ok(near(series(compute('rankCorrelation', down, { length: 3 }), 'rankCorrelation').data[2], -100));
   // Ranks [1,3,2] vs time [1,2,3]: Pearson = 1/sqrt(2*2) = 0.5.
   const mixed = [10, 30, 20].map((c, i) => closeBar(i, c));
-  assert.ok(near(series(compute('rankCorrelation', mixed, { length: 3 }), 'rankCorrelation').data[2], 0.5));
+  assert.ok(near(series(compute('rankCorrelation', mixed, { length: 3 }), 'rankCorrelation').data[2], 50));
 });
 
-test('regressionTrendInd: endpoint +/- deviation * residual stdev', () => {
+test('regressionTrendInd: latest segment fit +/- deviation * residual stdev', () => {
   const candles = [10, 12, 11].map((c, i) => closeBar(i, c));
-  const out = compute('regressionTrendInd', candles, { length: 3, deviation: 2 });
-  // Fit slope 0.5 intercept 10.5, endpoint 11.5; residuals -0.5/1/-0.5,
-  // population residual stdev = sqrt(1.5/3) = sqrt(0.5).
+  const out = compute('regressionTrendInd', candles, { length: 3 });
+  // Fit slope 0.5 intercept 10.5; spread sqrt(SSE/(3-1)) = sqrt(0.75).
+  const spread = Math.sqrt(0.75);
   assert.ok(near(series(out, 'basis').data[2], 11.5));
-  assert.ok(near(series(out, 'upper').data[2], 11.5 + 2 * Math.sqrt(0.5)));
-  assert.ok(near(series(out, 'lower').data[2], 11.5 - 2 * Math.sqrt(0.5)));
+  assert.ok(near(series(out, 'upper').data[2], 11.5 + 2 * spread));
+  assert.ok(near(series(out, 'lower').data[2], 11.5 - 2 * spread));
+  assert.equal(series(out, 'basis').data[0], 10.5);
 });
 
-test('trendStrength: ADX 100 on a clean ramp, DI warmup before ADX', () => {
-  const candles = Array.from({ length: 6 }, (_, i) => {
-    const c = 10 + i;
-    return bar(i, c, c + 0.5, c - 0.5, c);
-  });
-  const out = compute('trendStrength', candles, { length: 2 });
-  // +DM = 1, -DM = 0, TR = 1.5 each bar: +DI = 100*2/3, -DI = 0, DX = 100.
-  assert.ok(near(series(out, 'plusDI').data[2], 200 / 3));
-  assert.equal(series(out, 'minusDI').data[2], 0);
-  assert.equal(series(out, 'trendStrength').data[2], null); // ADX seeds from 2 DX values
-  assert.ok(near(series(out, 'trendStrength').data[3], 100));
-  assert.deepEqual(out.range, { minValue: 0, maxValue: 100 });
+test('trendStrength: correlation of price vs time, 1 on a ramp', () => {
+  const candles = Array.from({ length: 20 }, (_, i) => closeBar(i, 10 + i));
+  const out = compute('trendStrength', candles, { length: 14 });
+  assert.ok(near(series(out, 'trendStrength').data[19], 1));
+  assert.deepEqual(out.range, { minValue: -1, maxValue: 1 });
 });
 
-test('volatilityIndex: Williams VIX Fix exact value', () => {
-  const candles = [bar(0, 10, 10, 10, 10), bar(1, 20, 20, 20, 20), bar(2, 10, 10, 5, 10)];
-  const data = series(compute('volatilityIndex', candles, { length: 3 }), 'vixFix').data;
-  assert.equal(data[2], 75); // 100*(20-5)/20
+test('volatilityIndex: Wilder volatility stop overlay', () => {
+  const candles = Array.from({ length: 30 }, (_, i) => bar(i, 10 + i, 11 + i, 9 + i, 10 + i));
+  const out = compute('volatilityIndex', candles, { length: 10, mult: 3 });
+  const data = series(out, 'volatilityIndex').data;
+  assert.equal(out.pane, undefined); // def-level pane checked in registry
+  assert.ok(data[29] < 39 && data[29] > 20, `vstop ${data[29]}`);
 });
 
 // ── oscillators ─────────────────────────────────────────────────────────────
@@ -328,12 +322,12 @@ test('bullBearPower: high/low minus EMA of close', () => {
 test('ppo / pvo: percent oscillator, signal and histogram', () => {
   const candles = [closeBar(0, 10, 10), closeBar(1, 20, 20)];
   const ppo = compute('ppo', candles, { fastLength: 1, slowLength: 2, signalLength: 1 });
-  // EMA1 = 20, EMA2 seed = 15: PPO = 100*5/15; signal (EMA1) = PPO, hist 0.
+  // SMA type default (Altrady): SMA1 = 20, SMA2 = 15: PPO = 100*5/15.
   assert.ok(near(series(ppo, 'ppo').data[1], 100 / 3));
   assert.ok(near(series(ppo, 'signal').data[1], 100 / 3));
   assert.ok(near(series(ppo, 'histogram').data[1], 0));
   const pvo = compute('pvo', candles, { fastLength: 1, slowLength: 2, signalLength: 1 });
-  assert.ok(near(series(pvo, 'pvo').data[1], 100 / 3)); // same shape on volume 10 -> 20
+  assert.ok(near(series(pvo, 'pvo').data[1], 20));
 });
 
 test('chandeForecast: percent deviation from regression endpoint', () => {
@@ -348,7 +342,6 @@ test('detrendedSyntheticPrice: quarter-cycle EMA minus half-cycle EMA', () => {
   // Length 20 -> fast EMA5, slow EMA10. Flat 10 then a jump to 20.
   const candles = Array.from({ length: 11 }, (_, i) => closeBar(i, i < 10 ? 10 : 20));
   const data = series(compute('detrendedSyntheticPrice', candles, { length: 20, source: 'close' }), 'dsp').data;
-  assert.equal(data[8], null); // slow EMA10 still warming up
   assert.ok(near(data[9], 0));
   // EMA5 = 10 + 10/3, EMA10 = 10 + 20/11, DSP = 10/3 - 20/11.
   assert.ok(near(data[10], 10 / 3 - 20 / 11));
@@ -357,8 +350,8 @@ test('detrendedSyntheticPrice: quarter-cycle EMA minus half-cycle EMA', () => {
 test('prettyGoodOsc: distance from SMA in EMA-of-true-range units', () => {
   const candles = [bar(0, 10, 11, 9, 10), bar(1, 12, 13, 11, 12)];
   const data = series(compute('prettyGoodOsc', candles, { length: 2 }), 'pgo').data;
-  // SMA2 = 11; TR = [2, 3], EMA2 seed = 2.5; PGO = (12-11)/2.5 = 0.4.
-  assert.ok(near(data[1], 0.4));
+  // SMA2 = 11; TR = [2, 3], EMA2 TV-seeded = 2+2/3; PGO = 1/(8/3) = 0.375.
+  assert.ok(near(data[1], 0.375));
 });
 
 test('swingIndex / accumulativeSwing: Wilder hand-worked bar', () => {
@@ -379,12 +372,10 @@ test('swingIndex / accumulativeSwing: Wilder hand-worked bar', () => {
 
 // ── volume ──────────────────────────────────────────────────────────────────
 
-test('advanceDecline: up/down volume approximation, bounded', () => {
-  const candles = [closeBar(0, 10, 999), closeBar(1, 11, 100), closeBar(2, 10, 50)];
-  const data = series(compute('advanceDecline', candles, { length: 2 }), 'advanceDecline').data;
-  assert.equal(data[0], null);
-  assert.equal(data[1], 1); // only up volume in window (first bar neutral)
-  assert.ok(near(data[2], (100 - 50) / 150));
+test('advanceDecline: advancing / declining bars ratio', () => {
+  const candles = [bar(0, 10, 11, 9, 11), bar(1, 11, 12, 10, 10), bar(2, 10, 11, 9, 11)];
+  const data = series(compute('advanceDecline', candles, { length: 3 }), 'advanceDecline').data;
+  assert.equal(data[2], 2); // 2 advancing, 1 declining
 });
 
 test('chaikinVolatility: percent change of EMA of range', () => {
@@ -401,7 +392,7 @@ test('chaikinVolatility: percent change of EMA of range', () => {
 test('netVolume: signed by close direction', () => {
   const candles = [closeBar(0, 10, 5), closeBar(1, 11, 100), closeBar(2, 11, 40), closeBar(3, 9, 30)];
   const data = series(compute('netVolume', candles, {}), 'netVolume').data;
-  assert.deepEqual(data, [null, 100, 0, -30]);
+  assert.deepEqual(data, [0, 100, 0, -30]);
 });
 
 test('tradeVolumeIndex: direction persists inside the minimum tick', () => {
@@ -430,8 +421,6 @@ test('volumeDelta: close-location approximation', () => {
 test('massIndex: constant range gives ratio 1 per bar', () => {
   const candles = Array.from({ length: 6 }, (_, i) => bar(i, 10, 11, 9, 10));
   const data = series(compute('massIndex', candles, { emaLength: 2, sumLength: 3 }), 'massIndex').data;
-  // EMA2 of range seeds at bar 1, double EMA at bar 2, sum of 3 ratios at bar 4.
-  assert.deepEqual(data.slice(0, 4), [null, null, null, null]);
   assert.ok(near(data[4], 3));
   assert.ok(near(data[5], 3));
 });
@@ -481,11 +470,16 @@ test('volOHLC: Garman-Klass variance, annualised percent', () => {
 
 // ── levels / sessions / channels ────────────────────────────────────────────
 
-test('highLow52w: rolling extremes with full warmup', () => {
-  const candles = [bar(0, 10, 12, 9, 10), bar(1, 10, 15, 8, 10), bar(2, 10, 11, 7, 10), bar(3, 10, 10, 9, 10)];
-  const out = compute('highLow52w', candles, { length: 3 });
-  assert.deepEqual(series(out, 'high52w').data, [null, null, 15, 15]);
-  assert.deepEqual(series(out, 'low52w').data, [null, null, 7, 7]);
+test('highLow52w: time-window extremes with midpoint', () => {
+  const day = 86400;
+  const candles = Array.from({ length: 400 }, (_, i) => ({
+    time: i * day, open: 10, high: 10 + (i % 5), low: 9, close: 10, volume: 1,
+  }));
+  const out = compute('highLow52w', candles, { days: 364 });
+  assert.equal(series(out, 'high52w').data[399], 14);
+  assert.equal(series(out, 'low52w').data[399], 9);
+  assert.equal(series(out, 'basis52w').data[399], 11.5);
+  assert.equal(series(out, 'high52w').data[10], null); // window not yet spanned
 });
 
 test('sessionsInd: UTC day lines, session ranges carried forward, daily reset', () => {

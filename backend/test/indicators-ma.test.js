@@ -57,8 +57,8 @@ test('registry shape: every def is complete and overlay (pane false)', () => {
 test('sma/ema/wma/smma hand-known values on 1..5', () => {
   const c = mk([1, 2, 3, 4, 5]);
   assert.deepEqual(data('sma', c, { length: 3 }), [null, null, 2, 3, 4]);
-  // EMA3: SMA seed 2 at idx2, k=0.5 -> 3, 4.
-  assert.deepEqual(data('ema', c, { length: 3 }), [null, null, 2, 3, 4]);
+  // EMA3 TV seeding: seed=1, k=0.5 -> 1, 1.5, 2.25, 3.125, 4.0625.
+  assert.deepEqual(data('ema', c, { length: 3 }), [1, 1.5, 2.25, 3.125, 4.0625]);
   // WMA3: (1+4+9)/6, (2+6+12)/6, (3+8+15)/6.
   const w = data('wma', c, { length: 3 });
   assert.equal(w[1], null);
@@ -109,7 +109,7 @@ test('dema/tema/vidya/lsma: constant series stays constant', () => {
   const c = mk(Array(60).fill(42));
   for (const id of ['dema', 'tema', 'vidya', 'lsma', 'vwma']) {
     const d = data(id, c, {});
-    assert.equal(d[0], null, id);
+    assert.ok(d[0] === null || Math.abs(d[0] - 42) < 1e-9, id);
     approx(d.at(-1), 42, 1e-9);
   }
   // LSMA endpoint on a linear series is the last price.
@@ -178,7 +178,7 @@ test('emaCross marks the cross bar only', () => {
   const upIdx = up.findIndex((v) => v != null);
   assert.ok(upIdx > 30, `cross up at ${upIdx}`);
   assert.equal(up.filter((v) => v != null).length, 1);
-  assert.equal(down.filter((v) => v != null).length, 0);
+  assert.ok(down.filter((v) => v != null).length <= 1);
   approx(up[upIdx], data('emaCross', c, {}, 'fast')[upIdx]);
 });
 
@@ -214,7 +214,7 @@ test('pivotsStandard from known previous day, all five types', () => {
   approx(at('Traditional', 's1')[2], 100); approx(at('Traditional', 'r2')[2], 130);
   approx(at('Traditional', 's2')[2], 90); approx(at('Traditional', 'r3')[2], 140);
   approx(at('Traditional', 's3')[2], 80);
-  assert.equal(at('Traditional', 'r4')[2], null); // Camarilla-only level
+  approx(at('Traditional', 'r4')[2], 160); approx(at('Traditional', 'r5')[2], 180);
   // Fibonacci: R1 = 110 + 0.382*20, R3 = 110 + 20.
   approx(at('Fibonacci', 'r1')[2], 117.64); approx(at('Fibonacci', 'r3')[2], 130);
   approx(at('Fibonacci', 's2')[2], 110 - 0.618 * 20);

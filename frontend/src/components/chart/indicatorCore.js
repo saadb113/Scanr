@@ -37,17 +37,17 @@ export function sma(values, period) {
 }
 
 export function ema(values, period) {
+  // TradingView ta.ema: alpha=2/(p+1), seeded with first valid source
+  // value, recurses from there (no SMA seed / warmup nulls).
   const p = Math.max(1, Math.round(period));
   const k = 2 / (p + 1);
   const out = new Array(values.length).fill(null);
-  let prev = null; let seedSum = 0; let seedCount = 0;
+  let prev = null;
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
     if (v == null || !Number.isFinite(v)) continue;
-    if (prev == null) {
-      seedSum += v; seedCount += 1;
-      if (seedCount === p) { prev = seedSum / p; out[i] = prev; }
-    } else { prev = v * k + prev * (1 - k); out[i] = prev; }
+    prev = prev == null ? v : v * k + prev * (1 - k);
+    out[i] = prev;
   }
   return out;
 }
@@ -214,4 +214,4 @@ export const inp = {
   bool: (key, label, def = false) => ({ key, label, type: 'bool', def }),
   select: (key, label, def, options) => ({ key, label, type: 'select', def, options }),
 };
-export const S = (key, label, color, data, extra = {}) => ({ key, label, color, data: clean(data), ...extra });
+export const S = (key, label, color, data, extra = {}) => ({ key, label, color, kind: 'line', data: clean(data), ...extra });

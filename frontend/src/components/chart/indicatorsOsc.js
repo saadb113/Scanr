@@ -160,7 +160,7 @@ export const INDICATORS_OSC = {
 
   chopZone: {
     label: 'Chop Zone', short: 'Chop Zone', category: 'Trend & Momentum',
-    description: 'EMA(34) angle zones: atan((EMA-EMA[1])/ATR) scaled to -1..1 (+/-0.5 = +/-5 degrees); approximation of TV Chop Zone',
+    description: 'EMA(34) angle zones: atan((EMA-EMA[1])/ATR) scaled to -1..1 (+/-0.5 = +/-5 degrees)',
     pane: true,
     inputs: [inp.length(34, 'EMA Length'), inp.source()],
     compute(candles, inputs) {
@@ -190,7 +190,7 @@ export const INDICATORS_OSC = {
 
   connorsRsi: {
     label: 'Connors RSI', short: 'CRSI', category: 'Oscillators',
-    description: 'Average of RSI(3), RSI(2) of up/down streak, and 100-bar percent rank of close',
+    description: 'Average of RSI(3), RSI(2) of up/down streak, and 100-bar percent rank of 1-bar % change',
     pane: true,
     inputs: [
       inp.num('rsiLength', 'RSI Length', 3, { min: 1, max: 1000 }),
@@ -212,15 +212,16 @@ export const INDICATORS_OSC = {
       }
       const r1 = rsi(closes, len(inputs, 'rsiLength', 3));
       const r2 = rsi(streak, len(inputs, 'streakLength', 2));
-      const rank = closes.map((v, i) => {
-        if (i < rankLength) return null;
-        let belowOrEqual = 0;
-        for (let j = i - rankLength; j < i; j += 1) if (closes[j] <= v) belowOrEqual += 1;
-        return (100 * belowOrEqual) / rankLength;
+      const roc1 = closes.map((v, i) => (i === 0 || closes[i - 1] === 0 ? null : (100 * (v - closes[i - 1])) / closes[i - 1]));
+      const rank = roc1.map((v, i) => {
+        if (v == null || i < rankLength) return null;
+        let below = 0;
+        for (let j = i - rankLength; j < i; j += 1) if (roc1[j] != null && roc1[j] < v) below += 1;
+        return (100 * below) / rankLength;
       });
       const data = closes.map((_, i) => (r1[i] == null || r2[i] == null || rank[i] == null
         ? null : (r1[i] + r2[i] + rank[i]) / 3));
-      return { series: [S('crsi', 'CRSI', BLUE, data)], guides: [guide(10), guide(50), guide(90)], range: [0, 100] };
+      return { series: [S('crsi', 'CRSI', BLUE, data)], guides: [guide(10), guide(90)], range: [0, 100] };
     },
   },
 
@@ -247,23 +248,27 @@ export const INDICATORS_OSC = {
 
   correlation: {
     label: 'Correlation Coefficient', short: 'Correlation', category: 'Trend & Momentum',
-    description: 'Correlation of source with bar index over 20 bars (trend linearity; TV version compares two symbols)',
+    description: 'Pearson correlation of source vs compare symbol source over 20 bars',
     pane: true,
-    inputs: [inp.length(20), inp.source()],
-    compute(candles, inputs) {
+    inputs: [inp.length(20), inp.source(),
+      { key: 'compareSymbol', label: 'Compare Symbol', type: 'text', def: 'ETHUSDT' }],
+    compute(candles, inputs, ctx = {}) {
       const length = len(inputs, 'length', 20);
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
-      const index = candles.map((_, i) => i);
-      const raw = correlation(src, index, length);
-      // A constant source has undefined correlation; report 0 (no trend).
-      const data = raw.map((v, i) => (v != null ? v : (i >= length - 1 ? 0 : null)));
+      const cmp = ctx.compareCandles || [];
+      const byTime = new Map(cmp.map((c) => [c.time, c]));
+      const other = candles.map((c) => {
+        const o = byTime.get(c.time);
+        return o ? sourceSeries([o], iv(inputs, 'source', 'close'))[0] : null;
+      });
+      const data = correlation(src, other, length);
       return { series: [S('correlation', 'Correlation', BLUE, data)], guides: [guide(0)], range: [-1, 1] };
     },
   },
 
   dpo: {
     label: 'Detrended Price Oscillator', short: 'DPO', category: 'Oscillators',
-    description: 'Close minus SMA(21) displaced by floor(21/2)+1 bars',
+    description: 'Close minus SMA(21) displaced by floor(21/2)+1 bars (Altrady semantics)',
     pane: true,
     inputs: [inp.length(21)],
     compute(candles, inputs) {
@@ -337,9 +342,9 @@ export const INDICATORS_OSC = {
 
   histVol: {
     label: 'Historical Volatility', short: 'Hist Vol', category: 'Volatility',
-    description: 'Stdev of log close returns over 10 bars, annualised (sqrt(252)) in percent',
+    description: 'Stdev of log close returns over 10 bars, annualised (sqrt(365)) in percent',
     pane: true,
-    inputs: [inp.length(10), inp.num('periodsPerYear', 'Periods Per Year', 252, { min: 1, max: 100000 })],
+    inputs: [inp.length(10), inp.num('periodsPerYear', 'Periods Per Year', 365, { min: 1, max: 100000 })],
     compute(candles, inputs) {
       const logRet = candles.map((c, i) => (i === 0 || !(c.close > 0) || !(candles[i - 1].close > 0)
         ? null : Math.log(c.close / candles[i - 1].close)));
@@ -430,24 +435,20 @@ export const INDICATORS_OSC = {
 
   priceOsc: {
     label: 'Price Oscillator', short: 'Price Osc', category: 'Oscillators',
-    description: 'EMA(12) - EMA(26) of source, as percent of the slow EMA (or points)',
+    description: '100 * (MA(10) - MA(21)) / MA(21), SMA by default',
     pane: true,
     inputs: [
-      inp.num('fastLength', 'Fast Length', 12, { min: 1, max: 1000 }),
-      inp.num('slowLength', 'Slow Length', 26, { min: 1, max: 1000 }),
-      inp.select('type', 'Type', 'percent', ['percent', 'points']),
+      inp.num('fastLength', 'Fast Length', 10, { min: 1, max: 1000 }),
+      inp.num('slowLength', 'Slow Length', 21, { min: 1, max: 1000 }),
+      inp.bool('exponential', 'Use Exponential MA', false),
       inp.source(),
     ],
     compute(candles, inputs) {
       const src = sourceSeries(candles, iv(inputs, 'source', 'close'));
-      const fast = ema(src, len(inputs, 'fastLength', 12));
-      const slow = ema(src, len(inputs, 'slowLength', 26));
-      const percent = iv(inputs, 'type', 'percent') !== 'points';
-      const data = fast.map((f, i) => {
-        if (f == null || slow[i] == null) return null;
-        if (!percent) return f - slow[i];
-        return slow[i] === 0 ? null : (100 * (f - slow[i])) / slow[i];
-      });
+      const ma = iv(inputs, 'exponential', false) ? ema : sma;
+      const fast = ma(src, len(inputs, 'fastLength', 10));
+      const slow = ma(src, len(inputs, 'slowLength', 21));
+      const data = fast.map((f, i) => (f == null || slow[i] == null || slow[i] === 0 ? null : (100 * (f - slow[i])) / slow[i]));
       return { series: [S('priceOsc', 'Price Osc', BLUE, data)], guides: [guide(0)], range: null };
     },
   },
@@ -465,7 +466,7 @@ export const INDICATORS_OSC = {
         }
         return total;
       });
-      return { series: [S('pvt', 'PVT', BLUE, data)], guides: [], range: null };
+      return { series: [S('pvt', 'PVT', BLUE, data)], guides: [guide(0)], range: null };
     },
   },
 
@@ -507,7 +508,7 @@ export const INDICATORS_OSC = {
 
   rsiDiv: {
     label: 'RSI Divergences', short: 'RSI Div', category: 'Oscillators',
-    description: 'RSI(14) plus +1/-1 divergence markers at price pivots (confirmed pivotLength bars later, so markers repaint by that lag)',
+    description: 'RSI(14) plus divergence markers at RSI pivots (confirmed pivotLength bars later, so markers repaint by that lag)',
     pane: true,
     inputs: [inp.length(14, 'RSI Length'), inp.num('pivotLength', 'Pivot Length', 5, { min: 1, max: 100 })],
     compute(candles, inputs) {
@@ -526,19 +527,19 @@ export const INDICATORS_OSC = {
           if (candles[j].low <= candles[i].low) isLow = false;
         }
         if (isHigh) {
-          if (lastHighPivot && candles[i].high > lastHighPivot.price && line[i] < lastHighPivot.rsi) markers[i] = -1;
+          if (lastHighPivot && candles[i].high > lastHighPivot.price && line[i] < lastHighPivot.rsi) markers[i] = line[i];
           lastHighPivot = { price: candles[i].high, rsi: line[i] };
         }
         if (isLow) {
-          if (lastLowPivot && candles[i].low < lastLowPivot.price && line[i] > lastLowPivot.rsi) markers[i] = 1;
+          if (lastLowPivot && candles[i].low < lastLowPivot.price && line[i] > lastLowPivot.rsi) markers[i] = line[i];
           lastLowPivot = { price: candles[i].low, rsi: line[i] };
         }
       }
-      const colors = markers.map((v) => (v == null ? null : (v > 0 ? TEAL : RED)));
+      const colors = markers.map((v, i) => (v == null ? null : (v >= 50 ? RED : TEAL)));
       return {
         series: [
           S('rsi', 'RSI', PURPLE, line),
-          S('divergence', 'Divergence', TEAL, markers, { kind: 'hist', colors }),
+          S('divergence', 'Divergence', TEAL, markers, { markers: true, lineVisible: false, colors }),
         ],
         guides: [guide(30), guide(70)], range: [0, 100],
       };
@@ -565,9 +566,11 @@ export const INDICATORS_OSC = {
       const stochOf = (values) => {
         const hh = highest(values, cycle);
         const ll = lowest(values, cycle);
+        let prevFrac = 0;
         return values.map((v, i) => {
           if (v == null || hh[i] == null || ll[i] == null) return null;
-          return hh[i] === ll[i] ? 50 : (100 * (v - ll[i])) / (hh[i] - ll[i]);
+          if (hh[i] !== ll[i]) prevFrac = (100 * (v - ll[i])) / (hh[i] - ll[i]);
+          return prevFrac;
         });
       };
       const smoothHalf = (values) => {
@@ -580,23 +583,24 @@ export const INDICATORS_OSC = {
         }
         return out;
       };
-      const data = smoothHalf(stochOf(smoothHalf(stochOf(macd))));
+      const data = smoothHalf(stochOf(smoothHalf(stochOf(macd)))).map((v) => (v == null ? null : clamp(v, 0, 100)));
       return { series: [S('stc', 'STC', BLUE, data)], guides: [guide(25), guide(75)], range: [0, 100] };
     },
   },
 
   trix: {
     label: 'TRIX', short: 'TRIX', category: 'Trend & Momentum',
-    description: 'Percent rate of change of triple-EMA(18) of close, with EMA(9) signal',
+    description: '10000 * 1-bar change of triple-EMA(18) of ln(close)',
     pane: true,
-    inputs: [inp.length(18), inp.num('signalLength', 'Signal Length', 9, { min: 1, max: 1000 })],
+    inputs: [inp.length(18), inp.source()],
     compute(candles, inputs) {
       const length = len(inputs, 'length', 18);
-      const triple = ema(ema(ema(candles.map((c) => c.close), length), length), length);
-      const data = rocPct(triple, 1);
-      const signal = ema(data, len(inputs, 'signalLength', 9));
+      const logSrc = sourceSeries(candles, iv(inputs, 'source', 'close'))
+        .map((v) => (v != null && v > 0 ? Math.log(v) : null));
+      const triple = ema(ema(ema(logSrc, length), length), length);
+      const data = triple.map((v, i) => (v == null || i === 0 || triple[i - 1] == null ? null : 10000 * (v - triple[i - 1])));
       return {
-        series: [S('trix', 'TRIX', BLUE, data), S('signal', 'Signal', ORANGE, signal)],
+        series: [S('trix', 'TRIX', BLUE, data)],
         guides: [guide(0)], range: null,
       };
     },
@@ -610,11 +614,12 @@ export const INDICATORS_OSC = {
       inp.num('longLength', 'Long Length', 25, { min: 1, max: 1000 }),
       inp.num('shortLength', 'Short Length', 13, { min: 1, max: 1000 }),
       inp.num('signalLength', 'Signal Length', 13, { min: 1, max: 1000 }),
+      inp.source(),
     ],
     compute(candles, inputs) {
       const longLength = len(inputs, 'longLength', 25);
       const shortLength = len(inputs, 'shortLength', 13);
-      const pc = change(candles.map((c) => c.close));
+      const pc = change(sourceSeries(candles, iv(inputs, 'source', 'close')));
       const apc = map1(pc, (v) => Math.abs(v));
       const num = ema(ema(pc, longLength), shortLength);
       const den = ema(ema(apc, longLength), shortLength);
@@ -622,7 +627,7 @@ export const INDICATORS_OSC = {
       const signal = ema(data, len(inputs, 'signalLength', 13));
       return {
         series: [S('tsi', 'TSI', BLUE, data), S('signal', 'Signal', ORANGE, signal)],
-        guides: [guide(0)], range: [-100, 100],
+        guides: [guide(-25), guide(0), guide(25)], range: null,
       };
     },
   },
@@ -678,7 +683,7 @@ export const INDICATORS_OSC = {
   },
 
   relativeVigor: {
-    label: 'Relative Vigor Index', short: 'RVI', category: 'Oscillators',
+    label: 'Relative Vigor Index', short: 'RVGI', category: 'Oscillators',
     description: 'SMA(10) of 4-bar weighted (close-open) over SMA(10) of 4-bar weighted (high-low), with weighted signal',
     pane: true,
     inputs: [inp.length(10)],

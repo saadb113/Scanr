@@ -47,7 +47,7 @@ function run(id, candles, overrides = {}) {
   assert.ok(def, `missing indicator ${id}`);
   const inputs = {};
   for (const input of def.inputs) inputs[input.key] = input.def;
-  return def.compute(candles, { ...inputs, ...overrides });
+  return def.compute(candles, { ...inputs, ...overrides }, { compareCandles: candles });
 }
 const series = (id, candles, overrides, key) => {
   const out = run(id, candles, overrides);
@@ -128,7 +128,7 @@ test('chande: strictly rising = 100, flat = 0', () => {
   approx(last(series('chande', flat(50)).data), 0, 1e-12, 'cmo flat');
 });
 
-test('chopZone: strong linear trend saturates positive, flat = 0, bounded', () => {
+test('chopZone: strong linear trend positive degrees, flat = 0', () => {
   const up = series('chopZone', line(200, (i) => 100 + i));
   assert.ok(last(up.data) > 0.5, `chopZone up ${last(up.data)}`);
   approx(last(series('chopZone', flat(200)).data), 0, 1e-12, 'chopZone flat');
@@ -137,11 +137,11 @@ test('chopZone: strong linear trend saturates positive, flat = 0, bounded', () =
   }
 });
 
-test('connorsRsi: bounded 0..100, flat = (50+50+100)/3', () => {
+test('connorsRsi: bounded 0..100, flat = (50+50+0)/3', () => {
   for (const v of series('connorsRsi', walk(300)).data) {
     if (v != null) assert.ok(v >= 0 && v <= 100, `crsi bound ${v}`);
   }
-  approx(last(series('connorsRsi', flat(200)).data), 200 / 3, 1e-9, 'crsi flat');
+  approx(last(series('connorsRsi', flat(200)).data), 100 / 3, 1e-9, 'crsi flat');
 });
 
 test('coppock: sign follows trend', () => {
@@ -150,10 +150,13 @@ test('coppock: sign follows trend', () => {
   approx(last(series('coppock', flat(100)).data), 0, 1e-12, 'coppock flat');
 });
 
-test('correlation: linear up = 1, down = -1, flat = 0', () => {
-  approx(last(series('correlation', line(100, (i) => 100 + i)).data), 1, 1e-12, 'corr up');
-  approx(last(series('correlation', line(100, (i) => 300 - i)).data), -1, 1e-12, 'corr down');
-  approx(last(series('correlation', flat(100)).data), 0, 1e-12, 'corr flat');
+test('correlation: vs compare symbol, same = 1, inverse = -1, flat = null', () => {
+  const up = line(100, (i) => 100 + i);
+  const down = line(100, (i) => 300 - i);
+  const corr = (a, b) => IND.correlation.compute(a, { length: 20, source: 'close' }, { compareCandles: b }).series[0].data;
+  approx(last(corr(up, up)), 1, 1e-12, 'corr same');
+  approx(last(corr(up, down)), -1, 1e-12, 'corr inverse');
+  assert.equal(last(corr(flat(100), up)), undefined, 'corr flat null');
 });
 
 test('dpo: linear slope 1, length 21 -> 21, warmup until bar 31', () => {
@@ -238,7 +241,7 @@ test('rsiMa: every MA type produces a bounded RSI and MA', () => {
   }
 });
 
-test('rsiDiv: markers are only -1/1/null and bearish divergence is detected', () => {
+test('rsiDiv: markers at RSI value and bearish divergence is detected', () => {
   const closes = [100];
   for (let i = 0; i < 15; i += 1) closes.push(closes[closes.length - 1] + 2); // to 130, RSI 100
   for (let i = 0; i < 10; i += 1) closes.push(closes[closes.length - 1] - 2); // to 110
@@ -249,8 +252,8 @@ test('rsiDiv: markers are only -1/1/null and bearish divergence is detected', ()
   for (let i = 0; i < 10; i += 1) closes.push(closes[closes.length - 1] - 2);
   const candles = closes.map((c, i) => candle(i, c, c + 0.5, c - 0.5, c));
   const markers = series('rsiDiv', candles, {}, 'divergence');
-  for (const v of markers.data) assert.ok(v === null || v === 1 || v === -1, `marker ${v}`);
-  assert.ok(markers.data.includes(-1), 'expected a bearish divergence marker');
+  for (const v of markers.data) assert.ok(v === null || (v >= 0 && v <= 100), `marker ${v}`);
+  assert.ok(markers.data.some((v) => v != null), 'expected a bearish divergence marker');
   const flatMarkers = series('rsiDiv', flat(200), {}, 'divergence');
   assert.ok(flatMarkers.data.every((v) => v === null), 'no markers on flat');
 });
@@ -259,7 +262,7 @@ test('schaff / priceOsc / klinger / kst / relativeVigor: sane on trend and flat'
   for (const v of series('schaff', walk(400)).data) {
     if (v != null) assert.ok(v >= 0 && v <= 100, `stc bound ${v}`);
   }
-  approx(last(series('schaff', flat(400)).data), 50, 1e-9, 'stc flat');
+  approx(last(series('schaff', flat(400)).data), 0, 1e-9, 'stc flat');
   assert.ok(last(series('priceOsc', line(200, (i) => 100 + i)).data) > 0);
   approx(last(series('priceOsc', flat(200)).data), 0, 1e-12, 'priceOsc flat');
   approx(last(series('klinger', flat(300)).data), 0, 1e-12, 'klinger flat');

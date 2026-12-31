@@ -158,7 +158,9 @@ function pivotLevels(prev, type) {
     return {
       p: P,
       r1: P + 0.382 * range, r2: P + 0.618 * range, r3: P + range,
+      r4: P + 1.618 * range, r5: P + 2.618 * range,
       s1: P - 0.382 * range, s2: P - 0.618 * range, s3: P - range,
+      s4: P - 1.618 * range, s5: P - 2.618 * range,
     };
   }
   if (type === 'Camarilla') {
@@ -166,8 +168,8 @@ function pivotLevels(prev, type) {
     const f = (k) => (range * 1.1) / k;
     return {
       p: P,
-      r1: C + f(12), r2: C + f(6), r3: C + f(4), r4: C + f(2),
-      s1: C - f(12), s2: C - f(6), s3: C - f(4), s4: C - f(2),
+      r1: C + f(12), r2: C + f(6), r3: C + f(4), r4: C + f(2), r5: C + f(1),
+      s1: C - f(12), s2: C - f(6), s3: C - f(4), s4: C - f(2), s5: C - f(1),
     };
   }
   if (type === 'Woodie') {
@@ -175,6 +177,8 @@ function pivotLevels(prev, type) {
     return {
       p: P, r1: 2 * P - L, s1: 2 * P - H, r2: P + range, s2: P - range,
       r3: H + 2 * (P - L), s3: L - 2 * (H - P),
+      r4: (H + 2 * (P - L)) + range, s4: (L - 2 * (H - P)) - range,
+      r5: (H + 2 * (P - L)) + 2 * range, s5: (L - 2 * (H - P)) - 2 * range,
     };
   }
   if (type === 'DM') {
@@ -186,6 +190,8 @@ function pivotLevels(prev, type) {
   return {
     p: P, r1: 2 * P - L, s1: 2 * P - H, r2: P + range, s2: P - range,
     r3: H + 2 * (P - L), s3: L - 2 * (H - P),
+    r4: (H + 2 * (P - L)) + range, s4: (L - 2 * (H - P)) - range,
+    r5: (H + 2 * (P - L)) + 2 * range, s5: (L - 2 * (H - P)) - 2 * range,
   };
 }
 
@@ -256,7 +262,7 @@ export const INDICATORS_MA = {
   }),
   ema: simpleMA({
     label: 'Moving Average Exponential', short: 'EMA', color: '#ff6d00',
-    description: 'Exponential moving average of source (SMA-seeded)', fn: (src, p) => ema(src, p),
+    description: 'Exponential moving average of source', fn: (src, p) => ema(src, p),
   }),
   wma: simpleMA({
     label: 'Moving Average Weighted', short: 'WMA', color: '#00acc1',
@@ -281,7 +287,7 @@ export const INDICATORS_MA = {
     },
   }),
   smma: simpleMA({
-    label: 'Smoothed Moving Average', short: 'SMMA', color: '#5e35b1',
+    label: 'Smoothed Moving Average', short: 'SMMA', color: '#5e35b1', defLength: 7,
     description: 'Smoothed moving average (Wilder RMA, alpha = 1/length)',
     fn: (src, p) => rma(src, p),
   }),
@@ -355,13 +361,13 @@ export const INDICATORS_MA = {
     description: 'Fast/slow EMA pair with crossover markers',
     inputs: [
       inp.num('fastLength', 'Fast Length', 9, { min: 1, max: 1000 }),
-      inp.num('slowLength', 'Slow Length', 21, { min: 1, max: 1000 }),
+      inp.num('slowLength', 'Slow Length', 26, { min: 1, max: 1000 }),
       inp.source(),
     ],
     compute: (candles, v) => {
       const src = sourceSeries(candles, v.source);
       const fast = ema(src, len(v.fastLength, 9));
-      const slow = ema(src, len(v.slowLength, 21));
+      const slow = ema(src, len(v.slowLength, 26));
       const crossUp = new Array(candles.length).fill(null);
       const crossDown = new Array(candles.length).fill(null);
       for (let i = 1; i < candles.length; i += 1) {
@@ -373,8 +379,8 @@ export const INDICATORS_MA = {
         series: [
           line('fast', `EMA ${len(v.fastLength, 9)}`, '#2962ff', fast),
           line('slow', `EMA ${len(v.slowLength, 21)}`, '#ff6d00', slow),
-          S('crossUp', 'Cross Up', '#26a69a', crossUp, { kind: 'hist', width: 2 }),
-          S('crossDown', 'Cross Down', '#ef5350', crossDown, { kind: 'hist', width: 2 }),
+          S('crossUp', 'Cross Up', '#26a69a', crossUp, { markers: true, lineVisible: false }),
+          S('crossDown', 'Cross Down', '#ef5350', crossDown, { markers: true, lineVisible: false }),
         ],
       };
     },
@@ -555,15 +561,15 @@ export const INDICATORS_MA = {
     description: 'Previous-day (UTC) pivot, resistance and support levels',
     inputs: [inp.select('type', 'Type', 'Traditional', ['Traditional', 'Fibonacci', 'Camarilla', 'Woodie', 'DM'])],
     compute: (candles, v) => {
-      const keys = ['p', 'r1', 'r2', 'r3', 'r4', 's1', 's2', 's3', 's4'];
+      const keys = ['p', 'r1', 'r2', 'r3', 'r4', 'r5', 's1', 's2', 's3', 's4', 's5'];
       const levels = dailyLevels(candles, keys, (gi, groups) => (
         gi === 0 ? null : pivotLevels(groups[gi - 1], v.type)
       ));
       const meta = {
         p: ['Pivot', '#ff9800', 'solid'], r1: ['R1', '#ef5350', 'dashed'], r2: ['R2', '#ef5350', 'dashed'],
-        r3: ['R3', '#ef5350', 'dashed'], r4: ['R4', '#ef5350', 'dotted'],
+        r3: ['R3', '#ef5350', 'dashed'], r4: ['R4', '#ef5350', 'dotted'], r5: ['R5', '#ef5350', 'dotted'],
         s1: ['S1', '#26a69a', 'dashed'], s2: ['S2', '#26a69a', 'dashed'],
-        s3: ['S3', '#26a69a', 'dashed'], s4: ['S4', '#26a69a', 'dotted'],
+        s3: ['S3', '#26a69a', 'dashed'], s4: ['S4', '#26a69a', 'dotted'], s5: ['S5', '#26a69a', 'dotted'],
       };
       return {
         series: keys.map((k) => line(k, meta[k][0], meta[k][1], levels[k], { style: meta[k][2], width: 1 })),

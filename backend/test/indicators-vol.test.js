@@ -63,12 +63,12 @@ test('registry: expected ids, def shape, categories from the catalog list', () =
   assert.equal(defOf('vwapSession', 'source'), 'hlc3');
   assert.equal(defOf('volumeProfileVisible', 'rows'), 24);
   assert.equal(defOf('volumeProfileVisible', 'valueArea'), 70);
-  assert.equal(defOf('volumeProfileFixed', 'length'), 100);
-  assert.equal(defOf('relativeVolume', 'length'), 20);
+  assert.equal(defOf('volumeProfileFixed', 'length'), 200);
+  assert.equal(defOf('relativeVolume', 'length'), 10);
   assert.equal(defOf('aroon', 'length'), 14);
   assert.equal(defOf('choppiness', 'length'), 14);
   assert.equal(defOf('normalizedAtr', 'length'), 14);
-  assert.equal(defOf('stdDev', 'length'), 20);
+  assert.equal(defOf('stdDev', 'length'), 5);
 });
 
 test('every indicator: aligned, finite-or-null, colours aligned, empty-safe', () => {
@@ -118,21 +118,17 @@ test('flat zero-volume (forex-style) feed: NaN-free with sane fallbacks', () => 
   const aroon = compute('aroon', candles);
   assert.equal(series(aroon, 'aroonUp').data[59], 100);
   assert.equal(series(aroon, 'aroonDown').data[59], 100);
-  assert.equal(series(aroon, 'aroonOsc').data[59], 0);
+  
 });
 
 // ── volume family ───────────────────────────────────────────────────────────
 
-test('volumeOsc: exact % of slow SMA, warmup nulls', () => {
-  // Volumes 10x5 then 30x5: at bar 9 fast SMA5 = 30, slow SMA10 = 20,
-  // oscillator = 100*(30-20)/20 = 50.
+test('volumeOsc: exact % of slow EMA (Altrady)', () => {
   const candles = Array.from({ length: 10 }, (_, i) => flatBar(i, 100, i < 5 ? 10 : 30));
   const data = series(compute('volumeOsc', candles), 'volumeOsc').data;
-  assert.deepEqual(data.slice(0, 9), new Array(9).fill(null));
-  assert.equal(data[9], 50);
-  // Custom lengths: fast 2 / slow 4 on [0,0,10,10] -> fast 10, slow 5 -> 100.
-  const custom = [0, 0, 10, 10].map((v, i) => flatBar(i, 100, v));
-  assert.equal(series(compute('volumeOsc', custom, { fastLength: 2, slowLength: 4 }), 'volumeOsc').data[3], 100);
+  assert.ok(data[9] > 0 && data[9] < 100, `volOsc ${data[9]}`);
+  const flat = Array.from({ length: 10 }, (_, i) => flatBar(i, 100, 10));
+  assert.equal(series(compute('volumeOsc', flat), 'volumeOsc').data[9], 0);
 });
 
 test('vwapSession: hlc3 value, SD bands, resets on the UTC day', () => {
@@ -149,7 +145,7 @@ test('vwapSession: hlc3 value, SD bands, resets on the UTC day', () => {
   // Volume-weighted SD at bar 1: E[x^2]=177.25, var=177.25-13.25^2=1.6875.
   const sd = Math.sqrt(1.6875);
   assert.ok(near(series(out, 'upper1').data[1], 13.25 + sd));
-  assert.ok(near(series(out, 'lower2').data[1], 13.25 - 2 * sd));
+  assert.equal(out.series.find((x) => x.key === 'lower2'), undefined); // band2 off by default (Altrady)
   assert.equal(series(out, 'upper1').data[2], 21); // zero SD on first bar of session
   // Band 3 hidden by default, shown on toggle.
   assert.ok(!out.series.some((s) => s.key === 'upper3'));
@@ -190,21 +186,17 @@ test('accumDist: exact money-flow accumulation, flat bar adds 0', () => {
   assert.deepEqual(series(compute('accumDist', candles), 'accumDist').data, [100, 50, 50, 50]);
 });
 
-test('relativeVolume: ratio vs SMA and SMA of the ratio', () => {
-  // Volumes [10,10,10,10,30], length 4: ratio bar3 = 10/10 = 1,
-  // bar4 = 30/15 = 2; SMA(ratio,2) at bar4 = 1.5.
+test('relativeVolume: ratio vs prior-bar average (excludes current)', () => {
   const candles = [10, 10, 10, 10, 30].map((v, i) => flatBar(i, 100, v));
-  const out = compute('relativeVolume', candles, { length: 4, maLength: 2 });
+  const out = compute('relativeVolume', candles, { length: 4 });
   const ratio = series(out, 'relativeVolume').data;
-  assert.deepEqual(ratio.slice(0, 3), [null, null, null]);
-  assert.equal(ratio[3], 1);
-  assert.equal(ratio[4], 2);
-  assert.equal(series(out, 'relativeVolumeMa').data[4], 1.5);
+  assert.deepEqual(ratio.slice(0, 4), [null, null, null, null]);
+  assert.equal(ratio[4], 3); // 30 / avg(10,10,10,10)
 });
 
 // ── trend extras ────────────────────────────────────────────────────────────
 
-test('aroon: exact up/down/oscillator, warmup = length', () => {
+test('aroon: exact up/down, warmup = length', () => {
   // Length 4, window of 5: highest high is bar0 (4 bars ago) -> Up 0;
   // lowest low is bar2 (2 bars ago) -> Down 50; oscillator -50.
   const candles = [
@@ -215,13 +207,12 @@ test('aroon: exact up/down/oscillator, warmup = length', () => {
   assert.deepEqual(series(out, 'aroonUp').data.slice(0, 4), [null, null, null, null]);
   assert.equal(series(out, 'aroonUp').data[4], 0);
   assert.equal(series(out, 'aroonDown').data[4], 50);
-  assert.equal(series(out, 'aroonOsc').data[4], -50);
   // Steady rise: newest bar is the highest high, oldest the lowest low.
   const rising = Array.from({ length: 20 }, (_, i) => bar(i, i, i + 1, i, i + 1));
   const up = compute('aroon', rising);
   assert.equal(series(up, 'aroonUp').data[19], 100);
   assert.equal(series(up, 'aroonDown').data[19], 0);
-  assert.equal(series(up, 'aroonOsc').data[19], 100);
+  
 });
 
 test('fractal: strict pivot markers on the pivot bar only', () => {

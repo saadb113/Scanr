@@ -33,7 +33,7 @@
 // volume delta / CVD (needs tick data), Anchored VWAP (drawing tool).
 
 import {
-  N, S, inp, sma, rma, stdev, highest, lowest, sumSeries, linreg,
+  N, S, inp, sma, ema, rma, stdev, highest, lowest, sumSeries, linreg,
   trueRange, atr, sourceSeries, offsetSeries,
 } from './indicatorCore.js';
 import { volumeProfile } from './drawingGeometry.js';
@@ -67,13 +67,13 @@ function volumeOscCompute(candles, inputs) {
   const fastLen = len(inputs, 'fastLength', 5);
   const slowLen = len(inputs, 'slowLength', 10);
   const v = vols(candles);
-  const fast = sma(v, fastLen);
-  const slow = sma(v, slowLen);
+  const fast = ema(v, fastLen);
+  const slow = ema(v, slowLen);
   const data = v.map((_, i) => (fast[i] == null || slow[i] == null || slow[i] === 0
     ? null
     : (100 * (fast[i] - slow[i])) / slow[i]));
   return {
-    series: [S('volumeOsc', 'Volume Oscillator', TEAL, data, { kind: 'hist', width: 1, style: 'solid', colors: signColors(data) })],
+    series: [S('volumeOsc', 'Volume Oscillator', BLUE, data, { kind: 'line', width: 1, style: 'solid' })],
     guides: [0],
     range: null,
   };
@@ -113,7 +113,7 @@ function vwapSessionCompute(candles, inputs) {
   const series = [S('vwap', 'VWAP', BLUE, vwap, { kind: 'line', width: 2, style: 'solid' })];
   const bandColors = ['#089981', '#f23645', '#ff9800'];
   [1, 2, 3].forEach((k, idx) => {
-    if (!bool(inputs, `band${k}`, k < 3)) return;
+    if (!bool(inputs, `band${k}`, k === 1)) return;
     const mult = num(inputs, `band${k}Mult`, k);
     series.push(S(`upper${k}`, `Upper Band ${k}`, bandColors[idx],
       vwap.map((v, i) => (v == null ? null : v + mult * sd[i])),
@@ -133,7 +133,7 @@ function vwapSessionCompute(candles, inputs) {
 function volumeProfileCompute(candles, inputs, fixed) {
   const rows = Math.max(1, Math.round(num(inputs, 'rows', 24)));
   const vaPct = Math.min(100, Math.max(1, num(inputs, 'valueArea', 70)));
-  const length = fixed ? len(inputs, 'length', 100) : candles.length;
+  const length = fixed ? len(inputs, 'length', 200) : candles.length;
   const start = Math.max(0, candles.length - length);
   const profile = volumeProfile(candles.slice(start), rows, vaPct);
   const line = (value) => candles.map((_, i) => (profile && i >= start ? value : null));
@@ -148,7 +148,7 @@ function volumeProfileCompute(candles, inputs, fixed) {
   };
 }
 const vpInputs = (fixed) => [
-  ...(fixed ? [inp.length(100)] : []),
+  ...(fixed ? [inp.length(200)] : []),
   inp.num('rows', 'Rows', 24, { min: 1, max: 200 }),
   inp.num('valueArea', 'Value Area (%)', 70, { min: 1, max: 100 }),
 ];
@@ -175,15 +175,14 @@ function accumDistCompute(candles) {
 // Volume / SMA(volume, length) (current bar included, as in TV's RVOL),
 // plus an SMA of the ratio itself. Null while the average volume is 0.
 function relativeVolumeCompute(candles, inputs) {
-  const length = len(inputs, 'length', 20);
-  const maLength = len(inputs, 'maLength', 20);
+  const length = len(inputs, 'length', 10);
   const v = vols(candles);
   const avg = sma(v, length);
-  const ratio = v.map((x, i) => (avg[i] == null || avg[i] === 0 ? null : x / avg[i]));
+  // Baseline excludes current bar: SMA of prior `length` bars.
+  const ratio = v.map((x, i) => (i === 0 || avg[i - 1] == null || avg[i - 1] === 0 ? null : x / avg[i - 1]));
   return {
     series: [
       S('relativeVolume', 'Relative Volume', BLUE, ratio, { kind: 'hist', width: 1, style: 'solid', colors: ratio.map((x) => (x == null ? null : x >= 1 ? TEAL : GREY)) }),
-      S('relativeVolumeMa', 'SMA', ORANGE, sma(ratio, maLength), { kind: 'line', width: 1, style: 'solid' }),
     ],
     guides: [1],
     range: null,
@@ -214,10 +213,9 @@ function aroonCompute(candles, inputs) {
     series: [
       S('aroonUp', 'Aroon Up', ORANGE, up, { kind: 'line', width: 1, style: 'solid' }),
       S('aroonDown', 'Aroon Down', BLUE, down, { kind: 'line', width: 1, style: 'solid' }),
-      S('aroonOsc', 'Aroon Oscillator', PURPLE, osc, { kind: 'line', width: 1, style: 'dashed' }),
     ],
-    guides: [70, 30, -70],
-    range: { minValue: -100, maxValue: 100 },
+    guides: [70, 30],
+    range: { minValue: 0, maxValue: 100 },
   };
 }
 
@@ -242,8 +240,8 @@ function fractalCompute(candles, inputs) {
   }
   return {
     series: [
-      S('fractalUp', 'Up Fractal', TEAL, up, { kind: 'hist', width: 1, style: 'solid' }),
-      S('fractalDown', 'Down Fractal', RED, down, { kind: 'hist', width: 1, style: 'solid' }),
+      S('fractalUp', 'Up Fractal', TEAL, up, { markers: true, lineVisible: false }),
+      S('fractalDown', 'Down Fractal', RED, down, { markers: true, lineVisible: false }),
     ],
     guides: [],
     range: null,
@@ -436,7 +434,7 @@ const priceLine = (key, label, color, source) => (candles) => ({
 export const INDICATORS_VOL = {
   volumeOsc: {
     label: 'Volume Oscillator', short: 'Vol Osc', category: 'Volume',
-    description: 'Fast vs slow volume SMA as a percentage of the slow average (5, 10)',
+    description: 'Fast vs slow volume EMA as a percentage of the slow average (5, 10)',
     pane: true,
     inputs: [inp.num('fastLength', 'Fast Length', 5, { min: 1, max: 1000 }), inp.num('slowLength', 'Slow Length', 10, { min: 1, max: 1000 })],
     compute: volumeOscCompute,
@@ -448,7 +446,7 @@ export const INDICATORS_VOL = {
     inputs: [
       inp.source('hlc3'),
       inp.bool('band1', 'Show Band #1', true), inp.num('band1Mult', 'Band #1 Multiplier', 1, { min: 0, max: 10, step: 0.1 }),
-      inp.bool('band2', 'Show Band #2', true), inp.num('band2Mult', 'Band #2 Multiplier', 2, { min: 0, max: 10, step: 0.1 }),
+      inp.bool('band2', 'Show Band #2', false), inp.num('band2Mult', 'Band #2 Multiplier', 2, { min: 0, max: 10, step: 0.1 }),
       inp.bool('band3', 'Show Band #3', false), inp.num('band3Mult', 'Band #3 Multiplier', 3, { min: 0, max: 10, step: 0.1 }),
     ],
     compute: vwapSessionCompute,
@@ -462,7 +460,7 @@ export const INDICATORS_VOL = {
   },
   volumeProfileFixed: {
     label: 'Volume Profile Fixed Range', short: 'VP Fixed', category: 'Volume & Order Flow',
-    description: 'POC and 70% value area (VAH/VAL) over the last 100 bars, 24 rows',
+    description: 'POC and 70% value area (VAH/VAL) over the last 200 bars, 24 rows',
     pane: false,
     inputs: vpInputs(true),
     compute: (candles, inputs) => volumeProfileCompute(candles, inputs, true),
@@ -476,14 +474,14 @@ export const INDICATORS_VOL = {
   },
   relativeVolume: {
     label: 'Relative Volume', short: 'Rel Vol', category: 'Volume',
-    description: 'Volume versus its 20-bar average, with an SMA of the ratio',
+    description: 'Volume versus average of prior 10 bars',
     pane: true,
-    inputs: [inp.length(20), inp.num('maLength', 'SMA Length', 20, { min: 1, max: 1000 })],
+    inputs: [inp.length(10)],
     compute: relativeVolumeCompute,
   },
   aroon: {
     label: 'Aroon', short: 'Aroon', category: 'Trend',
-    description: 'Bars since highest high / lowest low over 14 bars, plus oscillator',
+    description: 'Bars since highest high / lowest low over 14 bars',
     pane: true,
     inputs: [inp.length(14)],
     compute: aroonCompute,
@@ -557,9 +555,9 @@ export const INDICATORS_VOL = {
   },
   stdDev: {
     label: 'Standard Deviation', short: 'StdDev', category: 'Volatility',
-    description: 'Population standard deviation of close over 20 bars',
+    description: 'Population standard deviation of close over 5 bars',
     pane: true,
-    inputs: [inp.length(20), inp.source('close')],
+    inputs: [inp.length(5), inp.source('close')],
     compute: stdDevCompute,
   },
   medianPrice: {

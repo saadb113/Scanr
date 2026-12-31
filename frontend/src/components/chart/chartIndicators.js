@@ -11,7 +11,7 @@ import {
   stochRsiSeries, cciSeries, williamsRSeries, mfiSeries, obvSeries, psarSeries,
   volumeRatioSeries,
 } from '../../utils/indicators.js';
-import { inp, S, sourceSeries, offsetSeries, highest, lowest, map2, sma as coreSma, stdev as coreStdev } from './indicatorCore.js';
+import { inp, S, sourceSeries, offsetSeries, highest, lowest, map2, sma as coreSma, ema as coreEma, rma as coreRma, rsi as coreRsi, stdev as coreStdev } from './indicatorCore.js';
 import { INDICATORS_MA } from './indicatorsMA.js';
 import { INDICATORS_OSC } from './indicatorsOsc.js';
 import { INDICATORS_VOL } from './indicatorsVol.js';
@@ -27,6 +27,37 @@ const maDef = (label, short, color, len, fn) => ({
   inputs: [inp.length(len), inp.source(), inp.offset()],
   compute: (c, i) => ({ series: [S('ma', short, color, offsetSeries(fn(sourceSeries(c, i.source), i.length), i.offset))] }),
 });
+
+// Wilder DMI/ADX (TV ta.dmi): DI from RMA(DM)/RMA(TR), ADX = RMA(DX).
+function dmiCalc(candles, diLength = 14, adxSmoothing = 14) {
+  const n = candles.length;
+  const tr = [null]; const plusDM = [null]; const minusDM = [null];
+  for (let i = 1; i < n; i += 1) {
+    const up = candles[i].high - candles[i - 1].high;
+    const down = candles[i - 1].low - candles[i].low;
+    plusDM.push(up > down && up > 0 ? up : 0);
+    minusDM.push(down > up && down > 0 ? down : 0);
+    tr.push(Math.max(candles[i].high - candles[i].low,
+      Math.abs(candles[i].high - candles[i - 1].close),
+      Math.abs(candles[i].low - candles[i - 1].close)));
+  }
+  const atrR = coreRma(tr.slice(1), diLength);
+  const pR = coreRma(plusDM.slice(1), diLength);
+  const mR = coreRma(minusDM.slice(1), diLength);
+  const plusDI = new Array(n).fill(null); const minusDI = new Array(n).fill(null);
+  const dx = new Array(n).fill(null);
+  for (let i = 0; i < atrR.length; i += 1) {
+    if (atrR[i] == null || !(atrR[i] > 0)) continue;
+    plusDI[i + 1] = (100 * pR[i]) / atrR[i];
+    minusDI[i + 1] = (100 * mR[i]) / atrR[i];
+    const sum = plusDI[i + 1] + minusDI[i + 1];
+    dx[i + 1] = sum === 0 ? 0 : (100 * Math.abs(plusDI[i + 1] - minusDI[i + 1])) / sum;
+  }
+  const adxRaw = coreRma(dx.slice(1), adxSmoothing);
+  const adx = new Array(n).fill(null);
+  adxRaw.forEach((v, i) => { adx[i + 1] = v; });
+  return { adx, plusDI, minusDI };
+}
 
 export const LEGACY_INDICATORS = {
   ema20: maDef('Exponential Moving Average (20)', 'EMA', '#5598ff', 20, emaSeries),
@@ -63,7 +94,7 @@ export const LEGACY_INDICATORS = {
     },
   },
   vwap: {
-    label: 'VWAP (Rolling)', short: 'VWAP', category: 'Volume & Order Flow',
+    label: 'VWAP (Rolling)', short: 'Rolling VWAP', category: 'Volume & Order Flow',
     description: 'Rolling volume-weighted average price', pane: false,
     inputs: [inp.length(20)],
     compute: (c, i) => ({ series: [S('vwap', 'VWAP', '#f0b90b', vwapSeries(c, i.length))] }),
@@ -82,13 +113,15 @@ export const LEGACY_INDICATORS = {
     description: 'Tenkan, Kijun and Senkou spans', pane: false,
     inputs: [inp.num('tenkan', 'Conversion Line Length', 9, { min: 1, max: 200 }),
       inp.num('kijun', 'Base Line Length', 26, { min: 1, max: 300 }),
-      inp.num('senkou', 'Leading Span B Length', 52, { min: 1, max: 400 })],
+      inp.num('senkou', 'Leading Span B Length', 52, { min: 1, max: 400 }),
+      inp.num('displacement', 'Displacement', 26, { min: 1, max: 400 })],
     compute: (c, i) => {
-      const ic = ichimokuSeries(c, i.tenkan, i.kijun, i.senkou);
+      const ic = ichimokuSeries(c, i.tenkan, i.kijun, i.senkou, i.displacement);
       return { series: [
         S('tenkan', 'Conversion', G.blue, ic.tenkan), S('kijun', 'Base', G.red, ic.kijun),
         S('senkouA', 'Leading Span A', 'rgba(38,166,154,0.65)', ic.senkouA),
         S('senkouB', 'Leading Span B', 'rgba(239,83,80,0.65)', ic.senkouB),
+        S('chikou', 'Lagging Span', 'rgba(120,123,134,0.9)', ic.chikou),
       ] };
     },
   },
@@ -99,8 +132,8 @@ export const LEGACY_INDICATORS = {
       inp.num('increment', 'Increment', 0.02, { min: 0.001, max: 1, step: 0.01 }),
       inp.num('max', 'Maximum', 0.2, { min: 0.01, max: 2, step: 0.01 })],
     compute: (c, i) => {
-      const p = psarSeries(c, i.step, i.max);
-      return { series: [S('sar', 'SAR', G.teal, p.sar, { style: 'dotted', markers: true, colors: p.trendUp.map((u) => (u ? G.teal : G.red)) })] };
+      const p = psarSeries(c, i.step, i.max, i.increment);
+      return { series: [S('sar', 'SAR', G.teal, p.sar, { markers: true, lineVisible: false, colors: p.trendUp.map((u) => (u ? G.teal : G.red)) })] };
     },
   },
   rsi: {
@@ -126,23 +159,40 @@ export const LEGACY_INDICATORS = {
     label: 'MACD', short: 'MACD', category: 'Trend & Momentum',
     description: 'Moving Average Convergence Divergence', pane: true,
     inputs: [inp.num('fast', 'Fast Length', 12, { min: 1, max: 200 }), inp.num('slow', 'Slow Length', 26, { min: 1, max: 400 }),
-      inp.num('signal', 'Signal Smoothing', 9, { min: 1, max: 200 }), inp.source()],
+      inp.num('signal', 'Signal Smoothing', 9, { min: 1, max: 200 }), inp.source(),
+      inp.select('oscType', 'Oscillator MA Type', 'EMA', ['EMA', 'SMA']),
+      inp.select('signalType', 'Signal Line MA Type', 'EMA', ['EMA', 'SMA'])],
     compute: (c, i) => {
-      const m = macdSeries(sourceSeries(c, i.source), i.fast, i.slow, i.signal);
+      const src = sourceSeries(c, i.source);
+      const ma = i.oscType === 'SMA' ? coreSma : coreEma;
+      const macdLine = map2(ma(src, i.fast), ma(src, i.slow), (a, b) => a - b);
+      const signalLine = (i.signalType === 'SMA' ? coreSma : coreEma)(macdLine, i.signal);
+      const hist = map2(macdLine, signalLine, (a, b) => a - b);
+      // TV 4-colour histogram: sign + rising/falling.
+      const colors = hist.map((v, k) => {
+        if (v == null) return null;
+        const prev = k > 0 ? hist[k - 1] : null;
+        const rising = prev == null || v >= prev;
+        return v >= 0 ? (rising ? '#089981' : 'rgba(8,153,129,0.45)') : (rising ? 'rgba(242,54,69,0.45)' : '#F23645');
+      });
       return { guides: [0], series: [
-        S('hist', 'Histogram', G.teal, m.hist, { kind: 'hist', colors: m.hist.map((v) => (v == null ? null : v >= 0 ? 'rgba(38,166,154,0.7)' : 'rgba(239,83,80,0.7)')) }),
-        S('macd', 'MACD', G.blue, m.macd), S('signal', 'Signal', G.orange, m.signal),
+        S('hist', 'Histogram', G.teal, hist, { kind: 'hist', colors }),
+        S('macd', 'MACD', G.blue, macdLine), S('signal', 'Signal', G.orange, signalLine),
       ] };
     },
   },
   stoch: {
     label: 'Stochastic', short: 'Stoch', category: 'Oscillators',
     description: 'Stochastic %K / %D', pane: true,
-    inputs: [inp.num('k', '%K Length', 14, { min: 1, max: 200 }), inp.num('d', '%D Length', 3, { min: 1, max: 100 })],
+    inputs: [inp.num('k', '%K Length', 14, { min: 1, max: 200 }),
+      inp.num('kSmooth', '%K Smoothing', 1, { min: 1, max: 100 }),
+      inp.num('d', '%D Smoothing', 3, { min: 1, max: 100 })],
     compute: (c, i) => {
-      const s = stochasticSeries(c, i.k, i.d);
+      const raw = stochasticSeries(c, i.k, 1).k;
+      const kLine = coreSma(raw, i.kSmooth);
+      const dLine = coreSma(kLine, i.d);
       return { range: { minValue: 0, maxValue: 100 }, guides: [80, 20],
-        series: [S('k', '%K', G.blue, s.k), S('d', '%D', G.orange, s.d)] };
+        series: [S('k', '%K', G.blue, kLine), S('d', '%D', G.orange, dLine)] };
     },
   },
   stochrsi: {
@@ -151,27 +201,35 @@ export const LEGACY_INDICATORS = {
     inputs: [inp.num('rsiLength', 'RSI Length', 14, { min: 1, max: 200 }), inp.num('stochLength', 'Stochastic Length', 14, { min: 1, max: 200 }),
       inp.num('k', 'K Smoothing', 3, { min: 1, max: 100 }), inp.num('d', 'D Smoothing', 3, { min: 1, max: 100 }), inp.source()],
     compute: (c, i) => {
-      const s = stochRsiSeries(c, i.rsiLength, i.stochLength, i.k, i.d);
+      const r = coreRsi(sourceSeries(c, i.source), i.rsiLength);
+      const hh = highest(r, i.stochLength); const ll = lowest(r, i.stochLength);
+      const raw = r.map((v, k) => (v == null || hh[k] == null || hh[k] === ll[k] ? null : (100 * (v - ll[k])) / (hh[k] - ll[k])));
+      const kLine = coreSma(raw, i.k); const dLine = coreSma(kLine, i.d);
       return { range: { minValue: 0, maxValue: 100 }, guides: [80, 20],
-        series: [S('k', '%K', G.blue, s.k), S('d', '%D', G.orange, s.d)] };
+        series: [S('k', '%K', G.blue, kLine), S('d', '%D', G.orange, dLine)] };
     },
   },
   adx: {
     label: 'Average Directional Index', short: 'ADX', category: 'Trend & Momentum',
-    description: 'ADX with +DI / -DI', pane: true, inputs: [inp.length(14)],
+    description: 'Average Directional Index', pane: true,
+    inputs: [inp.num('diLength', 'DI Length', 14, { min: 1, max: 400 }),
+      inp.num('adxSmoothing', 'ADX Smoothing', 14, { min: 1, max: 400 })],
     compute: (c, i) => {
-      const a = adxSeries(c, i.length);
+      const a = dmiCalc(c, i.diLength, i.adxSmoothing);
       return { range: { minValue: 0, maxValue: 100 }, guides: [20], series: [
-        S('adx', 'ADX', '#f0f3fa', a.adx, { width: 2 }), S('plus', '+DI', G.teal, a.plusDI), S('minus', '-DI', G.red, a.minusDI)] };
+        S('adx', 'ADX', '#f0f3fa', a.adx, { width: 2 })] };
     },
   },
   dmi: {
     label: 'Directional Movement Index', short: 'DMI', category: 'Trend & Momentum',
-    description: '+DI / -DI directional movement', pane: true, inputs: [inp.length(14)],
+    description: 'ADX with +DI / -DI', pane: true,
+    inputs: [inp.num('diLength', 'DI Length', 14, { min: 1, max: 400 }),
+      inp.num('adxSmoothing', 'ADX Smoothing', 14, { min: 1, max: 400 })],
     compute: (c, i) => {
-      const a = adxSeries(c, i.length);
+      const a = dmiCalc(c, i.diLength, i.adxSmoothing);
       return { range: { minValue: 0, maxValue: 100 }, guides: [20], series: [
-        S('plus', '+DI', G.teal, a.plusDI, { width: 2 }), S('minus', '-DI', G.red, a.minusDI, { width: 2 })] };
+        S('adx', 'ADX', '#f0f3fa', a.adx, { width: 2 }),
+        S('plus', '+DI', G.teal, a.plusDI), S('minus', '-DI', G.red, a.minusDI)] };
     },
   },
   atr: {
@@ -198,11 +256,33 @@ export const LEGACY_INDICATORS = {
   },
   obv: {
     label: 'On Balance Volume', short: 'OBV', category: 'Volume & Order Flow',
-    description: 'On-Balance Volume with EMA', pane: true,
-    inputs: [inp.num('emaLength', 'EMA Length', 20, { min: 1, max: 400 })],
+    description: 'On-Balance Volume', pane: true,
+    inputs: [inp.select('smoothType', 'Smoothing Type', 'None', ['None', 'SMA', 'EMA', 'SMMA', 'WMA', 'VWMA']),
+      inp.num('smoothLength', 'Smoothing Length', 14, { min: 1, max: 400 })],
     compute: (c, i) => {
-      const o = obvSeries(c, i.emaLength);
-      return { series: [S('obv', 'OBV', G.teal, o.obv), S('ema', 'EMA', G.orange, o.ema)] };
+      const o = obvSeries(c, 14);
+      const series = [S('obv', 'OBV', G.teal, o.obv)];
+      if (i.smoothType && i.smoothType !== 'None') {
+        const len = i.smoothLength;
+        let sm;
+        if (i.smoothType === 'SMA') sm = coreSma(o.obv, len);
+        else if (i.smoothType === 'EMA') sm = coreEma(o.obv, len);
+        else if (i.smoothType === 'SMMA') sm = coreRma(o.obv, len);
+        else if (i.smoothType === 'VWMA') {
+          const pv = o.obv.map((v, k) => (v == null ? null : v * (c[k].volume || 0)));
+          const vol = c.map((x) => x.volume || 0);
+          sm = map2(coreSma(pv, len), coreSma(vol, len), (a, b) => (b ? a / b : null));
+        } else { // WMA
+          sm = o.obv.map((_, k) => {
+            if (k < len - 1) return null;
+            let sum = 0; let w = 0;
+            for (let j = 0; j < len; j += 1) { const v = o.obv[k - len + 1 + j]; if (v == null) return null; sum += v * (j + 1); w += j + 1; }
+            return sum / w;
+          });
+        }
+        series.push(S('smoothing', i.smoothType, G.orange, sm));
+      }
+      return { series };
     },
   },
   volratio: {
@@ -330,6 +410,7 @@ export function buildChartIndicator(id, candles, settings, ctx = {}) {
         color, lineWidth: st.width || s.width || 1,
         lineStyle: LINE_STYLE[st.style || s.style] ?? 0,
         ...(s.markers ? { pointMarkersVisible: true, pointMarkersRadius: 2.1 } : {}),
+        ...(s.lineVisible === false ? { lineVisible: false } : {}),
         visible: st.visible !== false && s.visible !== false,
       },
       data,
