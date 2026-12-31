@@ -1116,7 +1116,7 @@ function DashboardDetailsInner() {
                   ) : (
                     <>
                       <span className={`delta ${changeValue >= 0 ? 'up' : 'down'}`}>
-                        <i className={`fa-solid fa-arrow-${changeValue >= 0 ? 'up-right' : 'down-right'}`} />{fmtAcctPnl(changeValue)}
+                        {fmtAcctPnl(changeValue)}
                       </span>
                       <span className="pill accent">{fmtPct(changePct)}</span>
                       <span>{range === '1D' ? 'today' : range === '7D' ? '7 days' : range === '1Y' ? '1 year' : '30 days'}</span>

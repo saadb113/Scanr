@@ -76,6 +76,7 @@ import {
   paneStretchFactors, separatorIndexAtY, paneLabelTop, shouldApplyServerPrefs,
   scaleControlsAnchor, reconcilePaneBoxes,
 } from './paneLayout.js';
+import { alertDirection, alertCrossed, formatCopyPrice, suggestedBracketPrice, normalizeAlertSymbol } from './priceAlerts.js';
 import './ScanrChart.css';
 
 const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
@@ -526,7 +527,11 @@ export default function ScanrChart({
   const [emojiQuery, setEmojiQuery] = useState('');
   const [objectTreeOpen, setObjectTreeOpen] = useState(false);
   const [settingsId, setSettingsId] = useState(null);
-  const [contextMenu, setContextMenu] = useState(null); // {x, y, id}
+  const [contextMenu, setContextMenu] = useState(null); // {x, y, id, price}
+  const [priceAlerts, setPriceAlerts] = useState([]);
+  const [alertsPanelOpen, setAlertsPanelOpen] = useState(false);
+  const prevLivePriceRef = useRef(0);
+  const bracketBtnRef = useRef(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [confirmPos, setConfirmPos] = useState({ top: 48, left: 56 });
   const [indicatorsHidden, setIndicatorsHidden] = useState(false);
@@ -550,6 +555,75 @@ export default function ScanrChart({
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(''), 3600);
   }, []);
+  const livePriceNow = useCallback(() => {
+    const list = candlesDataRef.current || [];
+    return Number(list[list.length - 1]?.close) || Number(position?.markPrice) || 0;
+  }, [position?.markPrice]);
+  const alertSymbol = normalizeAlertSymbol(symbol, isForex);
+  const loadPriceAlerts = useCallback(async () => {
+    try {
+      const list = await api.get('/api/alerts/price');
+      setPriceAlerts((Array.isArray(list) ? list : []).filter((a) => normalizeAlertSymbol(a.symbol, String(a.symbol || '').includes('_')) === alertSymbol));
+    } catch { /* alerts are best-effort in the chart */ }
+  }, [alertSymbol]);
+  useEffect(() => { loadPriceAlerts(); }, [loadPriceAlerts]);
+  const beepAlert = useCallback(() => {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const osc = ctx.createOscillator(); const gain = ctx.createGain();
+      osc.frequency.value = 880; gain.gain.value = 0.08;
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime + 0.35);
+    } catch { /* sound is optional */ }
+  }, []);
+  // Local crossing detection (toast + sound); the backend poller also
+  // triggers + notifies via socket, this covers the open chart instantly.
+  useEffect(() => {
+    const price = livePriceNow();
+    if (!(price > 0) || !priceAlerts.length) { if (price > 0) prevLivePriceRef.current = price; return; }
+    const prev = prevLivePriceRef.current;
+    const hit = priceAlerts.filter((a) => alertCrossed(a, prev, price));
+    prevLivePriceRef.current = price;
+    if (!hit.length) return;
+    setPriceAlerts((cur) => cur.filter((a) => !hit.some((h) => h._id === a._id)));
+    for (const a of hit) {
+      showToast(`Price alert: ${displaySymbol} hit ${formatCopyPrice(a.targetPrice, isForex ? fxPrecision : precisionForPrice(a.targetPrice))}`);
+      beepAlert();
+      if (a._id) api.del(`/api/alerts/price/${a._id}`).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candlesRev]);
+  const createPriceAlert = useCallback(async (target) => {
+    const live = livePriceNow();
+    const dir = alertDirection(target, live);
+    if (!dir) { showToast('Alert price must differ from the current price'); return false; }
+    try {
+      const res = await api.post('/api/alerts/price', {
+        symbol: alertSymbol, targetPrice: Number(target), direction: dir, currentPriceWhenSet: live || 0,
+      });
+      showToast(`Alert set: ${displaySymbol} ${dir} ${formatCopyPrice(target, isForex ? fxPrecision : precisionForPrice(target))}`);
+      await loadPriceAlerts();
+      return !!(res?.ok ?? true);
+    } catch (e) {
+      showToast(e?.data?.error || e?.message || 'Could not create alert');
+      return false;
+    }
+  }, [alertSymbol, displaySymbol, fxPrecision, isForex, livePriceNow, loadPriceAlerts, showToast]);
+  const copyPriceAt = useCallback(async (price) => {
+    const text = formatCopyPrice(price, isForex ? fxPrecision : precisionForPrice(price));
+    if (!text) { showToast('No price to copy'); return; }
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+      else {
+        const ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        document.execCommand('copy'); ta.remove();
+      }
+      showToast(`Copied price ${text}`);
+    } catch { showToast(`Price ${text} (clipboard unavailable)`); }
+  }, [fxPrecision, isForex, showToast]);
   const pushRecentColor = useCallback((c) => {
     if (!HEX_RE.test(c || '')) return;
     setRecentColors((prev) => [c, ...prev.filter((v) => v.toLowerCase() !== c.toLowerCase())].slice(0, 10));
@@ -2126,6 +2200,18 @@ export default function ScanrChart({
         const cy = stageH ? Math.max(13, Math.min(y, stageH - 13)) : y;
         node.style.transform = `translateY(${Math.round(cy - node.offsetHeight / 2)}px)`;
       }
+      const btns = bracketBtnRef.current;
+      if (btns) {
+        const entryPrice = Number(position?.avgPrice ?? position?.entryPrice) || 0;
+        const ey = entryPrice > 0 ? series?.priceToCoordinate(entryPrice) : null;
+        if (ey == null) btns.style.display = 'none';
+        else {
+          const stageH = stageRef.current?.clientHeight || 0;
+          const cy = stageH ? Math.max(14, Math.min(ey, stageH - 14)) : ey;
+          btns.style.display = 'flex';
+          btns.style.transform = `translateY(${Math.round(cy - btns.offsetHeight / 2)}px)`;
+        }
+      }
       frame = window.requestAnimationFrame(place);
     };
     frame = window.requestAnimationFrame(place);
@@ -2192,6 +2278,55 @@ export default function ScanrChart({
     drag.node.classList.remove('dragging');
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
     setLevels({ sl: Number(position?.stopLoss ?? position?.sl) || 0, tp: Number(position?.takeProfit ?? position?.tp) || 0 });
+  }
+
+  // Press-and-drag TP/SL creation (manual-backtest pattern): pressing the
+  // +TP/+SL button creates the level at a suggested price, it follows the
+  // pointer, and releasing saves through the same amend path as dragging
+  // an existing level. Pointer-cancel reverts to unset; nothing is sent.
+  function startBracketDrag(type, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = stageRef.current?.getBoundingClientRect();
+    const series = candlesSeriesRef.current;
+    if (!rect || !series || !position || !onUpdateProtection) return;
+    const entry = Number(position.avgPrice ?? position.entryPrice) || 0;
+    const mark = Number(position.markPrice) || livePriceNow();
+    let price = suggestedBracketPrice({ type, side: position.side, entry, mark });
+    if (!(price > 0)) return;
+    setLevels((cur) => ({ ...cur, [type]: price }));
+    const onMove = (moveEvent) => {
+      const y = Math.max(0, Math.min(rect.height - 28, moveEvent.clientY - rect.top));
+      const raw = series.coordinateToPrice(y);
+      if (raw == null) return;
+      const clamped = clampDragLevel({
+        type, side: position.side, price: raw, entry, mark,
+        tick: Math.max(Math.abs(entry) * 0.000005, 0.000001),
+      });
+      price = clamped.price;
+      setLevels((cur) => ({ ...cur, [type]: price }));
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+    const onUp = async () => {
+      cleanup();
+      if (!(price > 0)) return;
+      setSavingProtection(true);
+      try {
+        await onUpdateProtection(type === 'sl' ? { sl: price } : { tp: price });
+        onProtectionNotice?.(`${type.toUpperCase()} set at ${formatCopyPrice(price, isForex ? fxPrecision : precisionForPrice(price))}`, false);
+      } catch (e) {
+        setLevels((cur) => ({ ...cur, [type]: 0 }));
+        onProtectionNotice?.(e?.message || `Could not set ${type.toUpperCase()} — nothing saved.`, true);
+      } finally { setSavingProtection(false); }
+    };
+    const onCancel = () => { cleanup(); setLevels((cur) => ({ ...cur, [type]: 0 })); };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   }
 
   // ── UI helpers ──────────────────────────────────────────────────────────────
@@ -2543,8 +2678,9 @@ export default function ScanrChart({
   function addAlertFor(id) {
     const d = drawings.find((v) => v.id === id);
     if (!d) return;
-    updateDrawing(id, { alert: true });
-    showToast(`Alert set on ${TOOL_SPECS[d.type]?.label || d.type} (stored on the drawing; no trigger engine yet)`);
+    const price = Number(d.points?.[0]?.price) || 0;
+    if (!(price > 0)) { showToast('This drawing has no price level for an alert'); return; }
+    createPriceAlert(price).then((ok) => { if (ok) updateDrawing(id, { alert: true }); });
   }
   function saveTemplateFor(d) {
     if (!d) return;
@@ -3362,7 +3498,9 @@ export default function ScanrChart({
               // Flip up/left when clicked low/right, then clamp inside the
               // chart window (estimated menu size; overlayRef re-clamps with
               // the measured size once rendered).
-              const itemCount = hit ? 9 : 8;
+              const itemCount = hit ? 10 : 9;
+              const pricePaneTop = paneBoxList[0]?.top || 0;
+              const menuPrice = candlesSeriesRef.current?.coordinateToPrice(e.clientY - rect.top - pricePaneTop);
               const placed = placeOverlay({
                 anchor: { left: e.clientX, top: e.clientY, width: 0, height: 0 },
                 size: { width: 220, height: itemCount * 30 + 10 },
@@ -3373,7 +3511,7 @@ export default function ScanrChart({
                 bounds: intersectBounds(rect, { left: 0, top: 0, width: window.innerWidth || 0, height: window.innerHeight || 0 }),
                 placement: 'point', margin: 4,
               });
-              setContextMenu({ x: placed.left - rect.left, y: placed.top - rect.top, id: hit ? hit.id : null });
+              setContextMenu({ x: placed.left - rect.left, y: placed.top - rect.top, id: hit ? hit.id : null, price: Number(menuPrice) > 0 ? Number(menuPrice) : null });
             }}
           >
             <div ref={containerRef} className="sc-canvas term-chart-canvas" />
@@ -3635,7 +3773,7 @@ export default function ScanrChart({
                   <button
                     type="button"
                     className={`sc-sel-btn${selectedDrawing.alert ? ' active' : ''}`}
-                    title={selectedDrawing.alert ? 'Alert on drawing: on (stored; no trigger engine yet)' : 'Add alert on drawing'}
+                    title={selectedDrawing.alert ? 'Alert on drawing: on' : 'Add alert on drawing'}
                     aria-label="Add alert on drawing"
                     aria-pressed={!!selectedDrawing.alert}
                     onClick={() => (selectedDrawing.alert ? updateDrawing(selectedDrawing.id, { alert: false }) : addAlertFor(selectedDrawing.id))}
@@ -3687,6 +3825,7 @@ export default function ScanrChart({
                   onPointerDown={(e) => e.stopPropagation()}
                 >
                   {item('Reset chart view', () => resetZoom())}
+                  {contextMenu.price > 0 && item(`Copy price ${formatCopyPrice(contextMenu.price, isForex ? fxPrecision : precisionForPrice(contextMenu.price))}`, () => copyPriceAt(contextMenu.price))}
                   {ctxDrawing ? (
                     <>
                       <div className="sc-context-sub-wrap">
@@ -3715,11 +3854,8 @@ export default function ScanrChart({
                     </>
                   ) : (
                     <>
-                      {item('Add alert…', () => {
-                        if (selectedId) addAlertFor(selectedId);
-                        else { setDrawTool('hline'); showToast('Click a price level to place the alert line, then right-click it to add the alert'); }
-                      })}
-                      {item('Indicators…', () => openIndicators())}
+                      {contextMenu.price > 0 && item(`Add alert at ${formatCopyPrice(contextMenu.price, isForex ? fxPrecision : precisionForPrice(contextMenu.price))}…`, () => createPriceAlert(contextMenu.price))}
+                      {item(`Price alerts${priceAlerts.length ? ` (${priceAlerts.length})` : ''}…`, () => { loadPriceAlerts(); setAlertsPanelOpen(true); })}
                       {item('Object tree', () => setObjectTreeOpen(true))}
                       {item(drawingsHidden ? 'Show drawings' : 'Hide drawings', () => { setDrawingsHidden((v) => !v); if (!drawingsHidden) select(null); })}
                       {item(indicatorsHidden ? 'Show indicators' : 'Hide indicators', () => setIndicatorsHidden((v) => !v))}
@@ -3924,22 +4060,35 @@ export default function ScanrChart({
                 <div className="term-level-pill tp"><span className="k">TP</span><b>{fmtLevel(levels.tp)}</b>{pnlAt(levels.tp) == null ? <small>—</small> : <small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small>}</div>
               </div>
             )}
-            {position && (
-              <div className="term-chart-position sc-position-chip">
-                <div className="term-chart-position-top">
-                  <span className={`term-chart-side ${isLong ? 'long' : 'short'}`}>{isLong ? 'LONG' : 'SHORT'} · {leverage}x</span>
-                  <strong>{symbol}</strong>
-                  <span className={`term-chart-pos-pnl ${pnl >= 0 ? 'up' : 'down'}`}>
-                    {pnl >= 0 ? '+' : '-'}${Math.abs(pnl).toFixed(2)}
-                    {roe != null && <small>{roe >= 0 ? '+' : ''}{roe.toFixed(2)}%</small>}
-                  </span>
+            {position && chartSettings.tradingPositions && (levels.sl <= 0 || levels.tp <= 0) && (
+              <div ref={bracketBtnRef} className="sc-bracket-btns" style={{ display: 'none' }}>
+                {levels.tp <= 0 && (
+                  <button type="button" className="sc-bracket-btn tp" title="Press and drag to place take profit"
+                    onPointerDown={(e) => startBracketDrag('tp', e)}>+ TP</button>
+                )}
+                {levels.sl <= 0 && (
+                  <button type="button" className="sc-bracket-btn sl" title="Press and drag to place stop loss"
+                    onPointerDown={(e) => startBracketDrag('sl', e)}>+ SL</button>
+                )}
+                {savingProtection && <span className="sc-bracket-saving">Saving…</span>}
+              </div>
+            )}
+            {alertsPanelOpen && (
+              <div className="sc-alerts-panel" role="dialog" aria-label="Price alerts" ref={overlayRef} onPointerDown={(e) => e.stopPropagation()}>
+                <div className="sc-alerts-head">
+                  <span>Price alerts · {displaySymbol}</span>
+                  <button type="button" aria-label="Close price alerts" onClick={() => setAlertsPanelOpen(false)}>✕</button>
                 </div>
-                <div className="term-chart-levels">
-                  <span className="entry">Entry <b>{fmtLevel(entry)}</b></span>
-                  {levels.sl > 0 && <span className="sl">SL <b>{fmtLevel(levels.sl)}</b></span>}
-                  {levels.tp > 0 && <span className="tp">TP <b>{fmtLevel(levels.tp)}</b></span>}
-                  <span className="term-chart-drag-hint">{savingProtection ? 'Saving…' : 'drag SL/TP on chart'}</span>
-                </div>
+                {priceAlerts.length === 0 && <div className="sc-alerts-empty">No active alerts. Right-click the chart at a price to add one.</div>}
+                {priceAlerts.map((a) => (
+                  <div key={a._id} className="sc-alerts-row">
+                    <span className={a.direction === 'above' ? 'up' : 'down'}>{a.direction === 'above' ? '▲' : '▼'}</span>
+                    <b>{formatCopyPrice(a.targetPrice, isForex ? fxPrecision : precisionForPrice(a.targetPrice))}</b>
+                    <span className="sc-alerts-dir">{a.direction}</span>
+                    <button type="button" aria-label="Delete alert" title="Delete alert"
+                      onClick={async () => { try { await api.del(`/api/alerts/price/${a._id}`); } catch { /* ignore */ } loadPriceAlerts(); }}>✕</button>
+                  </div>
+                ))}
               </div>
             )}
 
@@ -4292,7 +4441,7 @@ export default function ScanrChart({
                         <>
                           {check('Visible', !d.hidden, (v) => upd({ hidden: !v }))}
                           {check('Locked', d.locked, (v) => upd({ locked: v }))}
-                          {caps.alert && check('Alert on drawing (stored; no trigger engine yet)', d.alert, (v) => (v ? addAlertFor(d.id) : upd({ alert: false })))}
+                          {caps.alert && check('Alert on drawing', d.alert, (v) => (v ? addAlertFor(d.id) : upd({ alert: false })))}
                           {(caps.text || isFibType(d.type)) && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
                           <div className="sc-dialog-sec">Show on timeframes</div>
                           {[['minutes', 'Minutes'], ['hours', 'Hours'], ['days', 'Days'], ['weeks', 'Weeks and above']].map(([k, label]) => (

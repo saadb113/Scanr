@@ -1334,3 +1334,38 @@
   .sc-chart .sc-tb-symbol { max-width: 56px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sc-bar-countdown, .sc-tz-city { display: none; }
 }
+
+/* +TP/+SL creation buttons at the entry line (press-drag to place) */
+.sc-bracket-btns {
+  position: absolute; top: 0; right: 150px; z-index: 7;
+  display: flex; gap: 4px; align-items: center; pointer-events: auto;
+}
+.sc-chart .sc-bracket-btn {
+  height: 24px; padding: 0 9px; border-radius: 6px; cursor: ns-resize;
+  border: 1px dashed; background: rgba(15, 23, 42, .96);
+  font: 700 10px/1 var(--sc-font); touch-action: none; user-select: none;
+}
+.sc-chart .sc-bracket-btn.tp { color: #22c585; border-color: rgba(34, 197, 133, .72); }
+.sc-chart .sc-bracket-btn.sl { color: #f4495f; border-color: rgba(244, 73, 95, .72); }
+.sc-chart .sc-bracket-btn:hover { border-style: solid; }
+.sc-bracket-saving { font: 500 10px var(--sc-font); color: var(--sc-text2); }
+@media (max-width: 760px) { .sc-bracket-btns { right: 108px; } .sc-chart .sc-bracket-btn { height: 32px; padding: 0 12px; } }
+
+/* price alerts panel (right-click > Price alerts) */
+.sc-alerts-panel {
+  position: absolute; top: 48px; right: 12px; z-index: 96; width: min(280px, calc(100% - 24px));
+  background: #1e222d; border: 1px solid #2a2e39; border-radius: 8px;
+  box-shadow: 0 12px 24px -6px rgba(0, 0, 0, .6); padding: 10px;
+  color: var(--sc-text); font-family: var(--sc-font);
+}
+.sc-alerts-head { display: flex; justify-content: space-between; align-items: center; font: 600 12px var(--sc-font); margin-bottom: 8px; }
+.sc-alerts-head button, .sc-alerts-row button {
+  border: 0; background: transparent; color: var(--sc-text2); cursor: pointer;
+  width: 26px; height: 26px; border-radius: 6px;
+}
+.sc-alerts-head button:hover, .sc-alerts-row button:hover { background: #2a2e39; color: #fff; }
+.sc-alerts-empty { font-size: 11.5px; color: var(--sc-text2); line-height: 1.45; }
+.sc-alerts-row { display: flex; align-items: center; gap: 8px; padding: 5px 2px; font: 500 12px var(--font-mono, monospace); }
+.sc-alerts-row .up { color: #22c585; } .sc-alerts-row .down { color: #f4495f; }
+.sc-alerts-row b { flex: 1; }
+.sc-alerts-dir { color: var(--sc-text2); font-family: var(--sc-font); font-size: 11px; }

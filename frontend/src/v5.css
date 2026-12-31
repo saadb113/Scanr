@@ -959,7 +959,7 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display); color: var(--text-pri
   flex-wrap: wrap;
 }
 .v5-dashboard .stat-meta .dot { width: 3px; height: 3px; border-radius: 50%; background: var(--text-disabled); }
-.v5-dashboard .delta { display: inline-flex; align-items: center; gap: 3px; font: 500 11.5px var(--font-mono); }
+.v5-dashboard .delta { display: inline-flex; align-items: center; justify-content: center; text-align: center; gap: 3px; font: 500 11.5px var(--font-mono); }
 .v5-dashboard .delta i { font-size: 9px; }
 .v5-dashboard .delta.up { color: var(--bull-500); }
 .v5-dashboard .delta.down { color: var(--bear-500); }

@@ -323,7 +323,7 @@ test('ScanrChart: Reset chart view is first context-menu item, wired to reset', 
   const resetIdx = src.indexOf("item('Reset chart view', () => resetZoom())");
   assert.ok(resetIdx > 0);
   assert.ok(resetIdx < src.indexOf("item('Settings…'"), 'before drawing items');
-  assert.ok(resetIdx < src.indexOf("item('Add alert…'"), 'before chart items');
+  assert.ok(resetIdx < src.indexOf("Add alert at"), 'before chart items');
   assert.ok(!src.includes("item('Reset view'"), 'old bottom reset removed');
   assert.ok(src.includes('setAutoScaleOn(true); // reset price-scale'), 'reset also resets price scale');
 });

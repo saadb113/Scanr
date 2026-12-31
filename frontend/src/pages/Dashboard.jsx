@@ -571,7 +571,7 @@ function DashboardInner() {
                   {showTotal ? (
                     <>
                       <span className={`delta${changeValue < 0 ? ' down' : ''}`}>
-                        <i className={`fa-solid fa-arrow-${changeValue >= 0 ? 'up-right' : 'down-right'}`} />{fmtPct(changePct)}
+                        {fmtPct(changePct)}
                       </span>
                       <span>last 30 days</span>
                     </>
