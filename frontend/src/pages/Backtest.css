@@ -1924,3 +1924,9 @@ body.bt-modal-open { overflow: hidden; }
 @media (pointer: coarse) {
   .bt-card-actions button, .btv-lot button { min-width: 36px; min-height: 36px; }
 }
+
+/* Mobile overflow fixes */
+@media (max-width: 680px) {
+  .btv-bottombar { flex: 0 0 auto; }
+  .btv-ind-menu { left: 8px; right: auto; width: min(262px, calc(100vw - 16px)); }
+}

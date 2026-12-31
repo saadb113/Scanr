@@ -2985,10 +2985,10 @@ export default function ScanrChart({
           <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Custom formula" title="Custom indicators (Indicator Builder)" onClick={() => openIndicators('scripts')}>
             <AdcIcon name="customFormula" />
           </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Undo" title={canUndo ? 'Undo drawing (Ctrl+Z)' : 'Undo'} disabled={!canUndo} onClick={undo}>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Undo" title={canUndo ? 'Undo drawing (Ctrl+Z)' : 'Undo'} disabled={!canUndo} onClick={undo}>
             <AdcIcon name="undo" />
           </button>
-          <button type="button" className="sc-tb-btn sc-tb-icon" aria-label="Redo" title={canRedo ? 'Redo drawing (Ctrl+Shift+Z)' : 'Redo'} disabled={!canRedo} onClick={redo}>
+          <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Redo" title={canRedo ? 'Redo drawing (Ctrl+Shift+Z)' : 'Redo'} disabled={!canRedo} onClick={redo}>
             <AdcIcon name="redo" />
           </button>
         </div>
@@ -4417,7 +4417,7 @@ export default function ScanrChart({
                 <span className="sc-tz-inner">
                   <span className="sc-tz-clock">{clock}</span>
                   <span className="sc-bar-countdown" title="Time to bar close">-{barCloseCountdown(clockTick, timeframeMinutes)}</span>
-                  {timezoneShortLabel(tzMode)}
+                  <span className="sc-tz-city">{timezoneShortLabel(tzMode)}</span>
                 </span>
               </button>
             </div>

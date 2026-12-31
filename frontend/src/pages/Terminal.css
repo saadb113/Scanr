@@ -777,3 +777,16 @@
 /* Responsive audit round 2 */
 .trd-history-table-wrap { overflow-x: auto; }
 .term-toast { max-width: calc(100vw - 24px); }
+
+/* Mobile overflow: no unclipped spill to document */
+@media (max-width: 1100px) {
+  .terminal-page { overflow-x: clip; max-width: 100%; min-width: 0; }
+}
+@media (max-width: 760px) {
+  .term-market-strip { overflow: hidden; }
+  .tms-right { flex: 1 1 100%; min-width: 0; }
+  .tms-account { flex: 1 1 auto; min-width: 0; width: 100%; }
+  .tms-coin-text, .tms-sym, .tms-exch, .tms-stat span, .tms-stat b {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+}

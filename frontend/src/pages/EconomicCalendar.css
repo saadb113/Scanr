@@ -85,7 +85,7 @@
   align-items: stretch;
   gap: 7px;
   width: 100%;
-  overflow-x: hidden;
+  overflow-x: auto;
   padding: 10px 2px 2px;
   scrollbar-width: none;
   -ms-overflow-style: none;

@@ -494,7 +494,7 @@
 .ai-trade-btn { width: 100%; }
 
 @media (max-width: 900px) {
-  .coin-modal { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; }
+  .coin-modal { width: 100%; max-width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; }
   .coin-modal-head { padding: var(--space-3) var(--space-4); }
   .coin-modal-infobar { gap: var(--space-4); overflow-x: auto; flex-wrap: nowrap; }
   .coin-modal-toolbar { gap: 6px; }

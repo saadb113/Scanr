@@ -2297,3 +2297,15 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display); color: var(--text-pri
   .v5-app .settings-page,
   .v5-app .ch-wrap { padding-top: 0; }
 }
+
+/* Mobile overflow: dashboard rows/tooltip/skeletons fit 360/390 */
+.v5-dashboard .perf-foot { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.v5-dashboard .perf-foot > div { min-width: 0; }
+.v5-dashboard .equity-tooltip { max-width: min(280px, calc(100vw - 32px)); }
+.v5-dashboard .equity-tooltip span { white-space: normal; }
+@media (max-width: 560px) {
+  .v5-dashboard .preview-rows > div { grid-template-columns: 20px minmax(0,1fr) minmax(0,auto) minmax(0,auto); }
+  .v5-dashboard .preview-rows > div > :last-child { display: none; }
+  .v5-dashboard .preview-rows > div > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+[class*="skel"] { max-width: 100%; }

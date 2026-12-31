@@ -1319,3 +1319,18 @@
   .sc-chart .sc-scale-controls button { width: 28px; height: 24px; }
   .sc-sel-pop-item, .sc-context-item { min-height: 40px; }
 }
+
+/* Mobile overflow: chart fits container, topbar/bottombar fit 336px chart */
+.sc-chart { width: 100%; max-width: 100%; min-width: 0; }
+.sc-chart .sc-body, .sc-chart .sc-stage, .sc-chart .sc-plot-wrap { min-width: 0; }
+.sc-chart.is-fullscreen, .sc-chart:fullscreen { width: auto; }
+@container sc-chart (max-width: 480px) {
+  .sc-chart .sc-tb-symbol { max-width: 56px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sc-chart .sc-tf-more { padding: 0 4px; }
+  .sc-topbar-right .sc-tb-btn { width: 28px; }
+  .sc-bar-countdown, .sc-tz-city { display: none; }
+}
+@media (max-width: 480px) {
+  .sc-chart .sc-tb-symbol { max-width: 56px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sc-bar-countdown, .sc-tz-city { display: none; }
+}

@@ -551,7 +551,7 @@
             .filter-bar > span { display: none; }
             .filter-bar > div:last-child { flex-shrink: 0; }
             .cell { height: 200px !important; }
-            .modal-content { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; display: flex; flex-direction: column; }
+            .modal-content { width: 100%; max-width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; display: flex; flex-direction: column; }
             .modal-header { flex-shrink: 0; padding: 0.6rem 0.9rem; }
             .modal-header h2 { font-size: 1.00rem; }
             .modal-infobar { flex-shrink: 0; flex-wrap: nowrap; overflow-x: auto; gap: 0.65rem; padding: 0.35rem 0.9rem; font-size: 12px; }

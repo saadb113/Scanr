@@ -2464,3 +2464,10 @@
 }
 [data-theme="light"] .bots-back { background: rgba(255, 255, 255, .72); }
 [data-theme="light"] .bots-back:hover { background: #ffffff; }
+
+/* Mobile overflow: metric values never spill */
+.bots-metric, .bots-perf-stats > * { min-width: 0; }
+.bots-metric-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 560px) {
+  .bots-metric-value { font-size: clamp(15px, 5vw, 22px); }
+}

@@ -3,7 +3,7 @@
    Floating glass navigation, page stage and command palette.
    ========================================================================== */
 
-.v5-app { position: relative; z-index: 1; min-height: 100vh; display: flex; flex-direction: column; }
+.v5-app { position: relative; z-index: 1; min-height: 100vh; display: flex; flex-direction: column; min-width: 0; max-width: 100%; overflow-x: clip; }
 #root { position: relative; z-index: 1; }
 
 /* ---------------------------------------------------------------- nav */
@@ -327,7 +327,7 @@
 .v5-mobile-link.active, .v5-mobile-link:hover { background: rgba(255, 255, 255, .07); color: var(--text-primary); }
 
 /* ---------------------------------------------------------------- stage */
-.v5-main { flex: 1; padding: 0 22px; }
+.v5-main { flex: 1; padding: 0 22px; min-width: 0; max-width: 100%; }
 /* Viewport-fit pages (Community chat): the app fills the viewport exactly, the
    page inside stretches to the space left under the nav and scrolls internally. */
 .v5-app.v5-app-fill { height: 100dvh; min-height: 0; overflow: hidden; }
@@ -418,3 +418,12 @@
   .v5-mobile-link, .v5-account-item, .v5-more-item { min-height: 44px; }
   .v5-palette-input { font-size: 16px; }
 }
+
+/* Mobile overflow: header shrink path at 360/390 */
+@media (max-width: 480px) {
+  .v5-nav { gap: 6px; padding: 0 6px 0 10px; min-width: 0; }
+  .v5-brand { min-width: 0; max-width: 92px; overflow: hidden; }
+  .v5-brand .brand-lockup { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .v5-actions { gap: 2px; }
+}
+@media (max-width: 400px) { .v5-mode-switch { width: 96px; } }

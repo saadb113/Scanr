@@ -245,7 +245,7 @@ function EquityCurve({ values, dates = [], range = '30D', benchmark = null, benc
             <div
               className="equity-tooltip"
               style={{
-                left: `${Math.min(94, Math.max(6, (activePoint[0] / width) * 100))}%`,
+                left: `${Math.min(70, Math.max(30, (activePoint[0] / width) * 100))}%`,
                 top: `${(activePoint[1] / height) * 100}%`,
               }}
             >

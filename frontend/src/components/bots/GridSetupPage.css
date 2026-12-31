@@ -47,7 +47,7 @@
 .sgc-wrap { position: relative; width: 100%; height: 420px; border-radius: 12px; overflow: hidden; background: #0c1017; }
 .sgc-wrap.is-picking { cursor: crosshair; box-shadow: inset 0 0 0 1.5px rgba(43, 127, 255, .7); }
 .sgc-svg { width: 100%; height: 100%; display: block; }
-.sgc-pick-hint { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); background: rgba(11, 13, 19, .94); border: 1px solid rgba(43, 127, 255, .5); color: #d6e7ff; padding: 6px 12px; border-radius: 999px; font-size: 11.5px; white-space: nowrap; box-shadow: 0 6px 20px rgba(0, 0, 0, .4); }
+.sgc-pick-hint { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); background: rgba(11, 13, 19, .94); border: 1px solid rgba(43, 127, 255, .5); color: #d6e7ff; padding: 6px 12px; border-radius: 999px; font-size: 11.5px; white-space: normal; text-align: center; max-width: calc(100% - 16px); box-sizing: border-box; box-shadow: 0 6px 20px rgba(0, 0, 0, .4); }
 .sgc-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background: radial-gradient(90% 90% at 20% 10%, #12221f, #0e1018 55%, #141221); border-radius: 12px; padding: 30px 20px; min-height: 430px; }
 .sgc-empty-art { width: 86px; height: 86px; border-radius: 50%; display: grid; place-items: center; background: radial-gradient(circle at 35% 30%, rgba(69, 213, 162, .35), rgba(69, 213, 162, .06) 65%); color: #45d5a2; font-size: 30px; margin-bottom: 14px; }
 .sgc-empty-no { margin: 0 0 6px; font: 700 19px var(--font-display, var(--font-ui)); color: #f4f7fc; }

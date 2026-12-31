@@ -141,7 +141,7 @@
 
 /* Responsive audit round 2 */
 @media (max-width: 640px) {
-  .adm-modal-backdrop { padding: 12px; }
+  .adm-modal-bg { padding: 12px; }
   .adm-modal { padding: 18px; max-height: calc(100dvh - 24px); overflow-y: auto; }
   .adm-detail-kv { grid-template-columns: 96px minmax(0, 1fr); overflow-wrap: anywhere; }
 }
