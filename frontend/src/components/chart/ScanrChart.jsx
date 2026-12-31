@@ -555,6 +555,13 @@ export default function ScanrChart({
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(''), 3600);
   }, []);
+  // Declared before the price-alert block below, which reads them during
+  // render (alertSymbol) — a later declaration is a TDZ ReferenceError.
+  const isForex = exchange === 'oanda' || exchange === 'forex';
+  const displaySymbol = isForex ? String(symbol || '').replace('_', '/') : String(symbol || '').toUpperCase();
+  const fxPrecision = /_JPY$/.test(String(symbol || '').toUpperCase()) ? 3
+    : /^(XAU_)/.test(String(symbol || '').toUpperCase()) ? 2
+      : /^(XAG_)/.test(String(symbol || '').toUpperCase()) ? 3 : 5;
   const livePriceNow = useCallback(() => {
     const list = candlesDataRef.current || [];
     return Number(list[list.length - 1]?.close) || Number(position?.markPrice) || 0;
@@ -649,17 +656,12 @@ export default function ScanrChart({
   const levelsRef = useRef(levels);
   levelsRef.current = levels;
 
-  const isForex = exchange === 'oanda' || exchange === 'forex';
   const venue = isForex
     ? 'Yahoo Finance'
     : exchange === 'binance' ? (testnet ? 'Binance Demo' : 'Binance')
       : exchange === 'bybit' ? (testnet ? 'Bybit Demo' : 'Bybit') : `Unknown exchange (${exchange})`;
-  const displaySymbol = isForex ? String(symbol || '').replace('_', '/') : String(symbol || '').toUpperCase();
   const marketBadge = isForex ? 'FX' : (category === 'spot' ? 'S' : 'F');
   const venueLine = `${venue}${!isForex ? (category === 'spot' ? ' Spot' : ' Futures') : ''}`;
-  const fxPrecision = /_JPY$/.test(String(symbol || '').toUpperCase()) ? 3
-    : /^(XAU_)/.test(String(symbol || '').toUpperCase()) ? 2
-      : /^(XAG_)/.test(String(symbol || '').toUpperCase()) ? 3 : 5;
   const timeframeMinutes = timeframeSpec(timeframe).minutes;
   const clock = formatChartTime(clockTick, { timezone: tzMode, timeFormat: chartSettings.timeFormat === 'HH:mm' ? 'HH:mm:ss' : chartSettings.timeFormat === 'hh:mm A' ? 'hh:mm:ss A' : chartSettings.timeFormat });
   // Header quick timeframes = starred favourites ∪ the active timeframe, in the

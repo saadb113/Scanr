@@ -45,3 +45,15 @@ test('green delta pill centred, no icon slot', () => {
   const dash = read('frontend/src/pages/DashboardDetails.jsx');
   assert.ok(!dash.includes('fa-arrow-${changeValue'), 'icon slot removed');
 });
+
+test('no TDZ: isForex/displaySymbol/fxPrecision declared before render-time alert use', () => {
+  const chart = read('frontend/src/components/chart/ScanrChart.jsx');
+  const decl = chart.indexOf('const isForex =');
+  const use = chart.indexOf('const alertSymbol = normalizeAlertSymbol(symbol, isForex)');
+  assert.ok(decl > -1 && use > -1 && decl < use, 'isForex must be declared before alertSymbol reads it during render');
+  assert.ok(chart.indexOf('const displaySymbol =') < chart.indexOf('const createPriceAlert'));
+  assert.ok(chart.indexOf('const fxPrecision =') < chart.indexOf('const createPriceAlert'));
+  assert.equal((chart.match(/const isForex =/g) || []).length, 1);
+  assert.equal((chart.match(/const displaySymbol =/g) || []).length, 1);
+  assert.equal((chart.match(/const fxPrecision =/g) || []).length, 1);
+});
