@@ -36,6 +36,8 @@ import { clampDragLevel, pnlAtPrice } from '../../utils/chartProtection';
 import {
   CHART_INDICATORS, CHART_INDICATOR_IDS, DEFAULT_INDICATORS,
   buildChartIndicator, withAlpha, createZonePrimitive, numericRange, candlePriceRange, overlapsPriceRange,
+  INDICATOR_DEFS, normalizeIndicatorSettings, indicatorSettingsFor, indicatorParamsLabel,
+  visibleOnTimeframeRange, VISIBILITY_RANGES,
 } from './chartIndicators';
 import useDrawingLayer from './useDrawingLayer';
 import { ALT_DRAW_GROUPS, TOOL_SPECS, EMOJI_CATEGORIES, isCursorTool } from './drawingTemplates';
@@ -430,6 +432,11 @@ export default function ScanrChart({
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
   const [indicatorQuery, setIndicatorQuery] = useState('');
   const [indicatorCategory, setIndicatorCategory] = useState('Moving Average');
+  const [indicatorSettings, setIndicatorSettings] = useState(() => normalizeIndicatorSettings(localPrefs.indicatorSettings));
+  const [indSettingsId, setIndSettingsId] = useState(null);
+  const [indSettingsDraft, setIndSettingsDraft] = useState(null);
+  const [indSettingsTab, setIndSettingsTab] = useState('inputs');
+  const [legendMoreId, setLegendMoreId] = useState(null);
   const [indicatorFavorites, setIndicatorFavorites] = useState(() => (
     normalizeIndicatorFavorites(localPrefs.indicatorFavorites).length
       ? normalizeIndicatorFavorites(localPrefs.indicatorFavorites)
@@ -767,7 +774,7 @@ export default function ScanrChart({
     const applyPrefs = (p) => {
       if (!p || typeof p !== 'object') return;
       if (Array.isArray(p.indicators)) {
-        setActiveIndicators(p.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 40));
+        setActiveIndicators(p.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 80));
       }
       if (CHART_TIMEFRAMES.some((t) => t.label === p.timeframe)) { savedTimeframeRef.current = p.timeframe; if (!forcedTf) setTimeframe(p.timeframe); }
       if (HEX_RE.test(p.drawColor || '')) setDrawColor(migrateDrawColor(p));
@@ -787,6 +794,7 @@ export default function ScanrChart({
       if (Array.isArray(p.drawingGroups)) setDrawingGroups(p.drawingGroups.filter((g) => g && g.id).slice(0, 24));
       if (Array.isArray(p.hiddenIndicators)) setHiddenIndicators(p.hiddenIndicators.slice(0, 40));
       if (Array.isArray(p.indicatorFavorites)) setIndicatorFavorites(normalizeIndicatorFavorites(p.indicatorFavorites));
+      if (p.indicatorSettings && typeof p.indicatorSettings === 'object') setIndicatorSettings(normalizeIndicatorSettings(p.indicatorSettings));
       if (p.chartSettings && typeof p.chartSettings === 'object') {
         setChartSettings(normalizeChartSettings(p.chartSettings));
         if (typeof p.chartSettings.scaleAuto === 'boolean') setAutoScaleOn(p.chartSettings.scaleAuto);
@@ -808,13 +816,13 @@ export default function ScanrChart({
       drawingsVisible: !drawingsHidden, drawingsLocked, historyCandles: INITIAL_HISTORY,
       chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing,
       toolFavorites, favBarVisible, emojiGlyph, recentEmojis,
-      recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, drawColorMigrated: true,
+      recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, indicatorSettings, drawColorMigrated: true,
       chartSettings: { ...chartSettings, scaleAuto: autoScaleOn, scaleLog: logScale, timezone: tzMode },
     };
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
     const id = setTimeout(() => { api.put('/api/chart/prefs', { prefs }).catch(() => {}); }, 450);
     return () => clearTimeout(id);
-  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing, toolFavorites, favBarVisible, emojiGlyph, recentEmojis, chartSettings, recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, autoScaleOn, logScale, tzMode]);
+  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing, toolFavorites, favBarVisible, emojiGlyph, recentEmojis, chartSettings, recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, indicatorSettings, autoScaleOn, logScale, tzMode]);
 
   // Every tool belongs to a rail group; selecting a tool from a flyout makes it
   // that group's active face (Altrady behaviour: the main icon becomes the tool).
@@ -963,13 +971,14 @@ export default function ScanrChart({
   // Hide-all flyout: indicators visibility (series-level, SMC zone
   // primitives stay attached to the main series).
   useEffect(() => {
-    const applyTo = (series, id) => {
-      try { series.applyOptions({ visible: !indicatorsHidden && !hiddenIndicators.includes(id) }); } catch { /* gone */ }
+    const applyTo = (series, id, seriesVisible = true) => {
+      const tfVisible = visibleOnTimeframeRange(indicatorSettingsFor(indicatorSettings, id).visibility, timeframeMinutes);
+      try { series.applyOptions({ visible: seriesVisible && tfVisible && !indicatorsHidden && !hiddenIndicators.includes(id) }); } catch { /* gone */ }
     };
-    builtinSeriesRef.current.forEach((entry, id) => entry.series.forEach((series) => applyTo(series, id)));
+    builtinSeriesRef.current.forEach((entry, id) => entry.series.forEach((series, i) => applyTo(series, id, entry.seriesVisible?.[i] !== false)));
     customSeriesRef.current.forEach((entry, id) => (entry.series || []).forEach((series) => applyTo(series, `custom:${id}`)));
     if (volumeRef.current) applyTo(volumeRef.current, 'volume');
-  }, [indicatorsHidden, hiddenIndicators, candlesRev]);
+  }, [indicatorsHidden, hiddenIndicators, candlesRev, indicatorSettings, timeframeMinutes]);
 
   // Anchor the floating style toolbar to the selected drawing.
   useEffect(() => {
@@ -1070,6 +1079,22 @@ export default function ScanrChart({
     balancePanes();
   }, [panesCollapsed, balancePanes]);
 
+  // Comparison indicators: fetch second symbol with existing feeds.
+  const compareCandlesRef = useRef([]);
+  const [compareRev, setCompareRev] = useState(0);
+  const compareSymbol = (() => {
+    const id = activeIndicators.find((x) => INDICATOR_DEFS[x]?.inputs?.some((i) => i.key === 'compareSymbol'));
+    return id ? (indicatorSettingsFor(indicatorSettings, id).inputs.compareSymbol || 'BTCUSDT') : null;
+  })();
+  useEffect(() => {
+    if (!compareSymbol) { compareCandlesRef.current = []; return undefined; }
+    let alive = true;
+    fetchInitialCandles({ exchange, category, testnet, symbol: compareSymbol, timeframe, count: INITIAL_HISTORY })
+      .then(({ candles }) => { if (alive) { compareCandlesRef.current = candles || []; setCompareRev((v) => v + 1); } })
+      .catch(() => { if (alive) { compareCandlesRef.current = []; setCompareRev((v) => v + 1); } });
+    return () => { alive = false; };
+  }, [compareSymbol, exchange, category, testnet, timeframe]);
+
   // ── built-in indicators (all Strategy Builder indicator types) ─────────────
   const applyBuiltinIndicators = useCallback(() => {
     const chart = chartRef.current;
@@ -1083,10 +1108,11 @@ export default function ScanrChart({
     }
     const readout = {};
     for (const id of wanted) {
-      const spec = buildChartIndicator(id, candles);
+      const spec = buildChartIndicator(id, candles, indicatorSettings, { compareCandles: compareCandlesRef.current });
       if (!spec) continue;
       const prev = builtinSeriesRef.current.get(id);
-      if (!prev || prev.pane !== !!spec.pane) {
+      const sig = spec.series.map((x) => `${x.key}:${x.kind}`).join('|');
+      if (!prev || prev.pane !== !!spec.pane || prev.sig !== sig) {
         if (prev) prev.series.forEach((s) => { try { chart.removeSeries(s); } catch { /* already gone */ } });
         let paneApi = null;
         if (spec.pane) {
@@ -1111,13 +1137,16 @@ export default function ScanrChart({
         }
         if (spec.range) { try { series[0].applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
         if (spec.margins) { try { series[0].priceScale().applyOptions({ scaleMargins: spec.margins }); } catch { /* ignore */ } }
-        builtinSeriesRef.current.set(id, { series, pane: !!spec.pane });
+        builtinSeriesRef.current.set(id, { series, pane: !!spec.pane, sig, seriesVisible: spec.series.map((x) => x.visible !== false) });
       } else {
-        spec.series.forEach((s, i) => { try { prev.series[i]?.setData(s.data); } catch { /* ignore */ } });
+        prev.seriesVisible = spec.series.map((x) => x.visible !== false);
+        spec.series.forEach((s, i) => {
+          try { prev.series[i]?.setData(s.data); prev.series[i]?.applyOptions(s.options); } catch { /* ignore */ }
+        });
       }
       // Legend readout: last finite value of each series, coloured like the line.
       const reg = CHART_INDICATORS.find((i) => i.id === id);
-      const parts = legendNameParts(reg || { id });
+      const parts = { name: reg?.short || id, params: indicatorParamsLabel(id, indicatorSettings) };
       const values = spec.series.map((s) => {
         let val = null;
         for (let k = s.data.length - 1; k >= 0; k -= 1) {
@@ -1137,16 +1166,16 @@ export default function ScanrChart({
         values: [{ color: up ? 'rgba(8,153,129,0.5)' : 'rgba(242,54,69,0.5)', text: fmtCompactVol(lastC.volume) }],
       });
     }
-    for (const reg of CHART_INDICATORS) {
-      if (reg.id === 'volume') continue;
-      if (readout[reg.id]) nextRows.push(readout[reg.id]);
+    for (const id of activeIndicators) {
+      if (id === 'volume') continue;
+      if (readout[id]) nextRows.push(readout[id]);
     }
     setLegendRows((prev) => (JSON.stringify(prev) === JSON.stringify(nextRows) ? prev : nextRows));
     balancePanes();
     updateAxisW();
-  }, [activeIndicators, balancePanes, updateAxisW]);
+  }, [activeIndicators, balancePanes, updateAxisW, indicatorSettings]);
 
-  useEffect(() => { applyBuiltinIndicators(); }, [applyBuiltinIndicators, candlesRev]);
+  useEffect(() => { applyBuiltinIndicators(); }, [applyBuiltinIndicators, candlesRev, compareRev]);
 
   // Volume visibility (kept as its own bottom histogram overlay)
   useEffect(() => {
@@ -1861,6 +1890,72 @@ export default function ScanrChart({
 
   function toggleIndicator(id) {
     setActiveIndicators((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
+  }
+  function openIndicatorSettings(id) {
+    if (!INDICATOR_DEFS[id]) return;
+    setIndSettingsId(id);
+    setIndSettingsDraft(JSON.parse(JSON.stringify(indicatorSettingsFor(indicatorSettings, id))));
+    setIndSettingsTab('inputs');
+    setLegendMoreId(null);
+  }
+  function saveIndicatorSettings() {
+    if (!indSettingsId || !indSettingsDraft) return;
+    setIndicatorSettings((prev) => normalizeIndicatorSettings({ ...prev, [indSettingsId]: indSettingsDraft }));
+    setIndSettingsId(null);
+    setIndSettingsDraft(null);
+  }
+  function toggleHiddenIndicator(id) {
+    setHiddenIndicators((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id]));
+  }
+  // Altrady legend hover actions: eye / alert / code-info / settings / trash / more.
+  function legendActions(row) {
+    const id = row.id;
+    const isCustom = String(id).startsWith('custom:');
+    const hidden = hiddenIndicators.includes(id);
+    const def = INDICATOR_DEFS[id];
+    return (
+      <span className="sc-legend-actions" onPointerDown={(e) => e.stopPropagation()}>
+        <button type="button" title={hidden ? 'Show' : 'Hide'} aria-label={`${hidden ? 'Show' : 'Hide'} ${row.name}`}
+          onClick={() => toggleHiddenIndicator(id)}>{hidden ? '◌' : '👁'}</button>
+        <button type="button" title="Add alert" aria-label={`Add alert on ${row.name}`}
+          onClick={() => showToast(`Alert on ${row.name}: use Add alert… (right-click chart) — indicator alerts are stored only, no trigger engine yet`)}>🔔</button>
+        <button type="button" title={isCustom ? 'Open in Script editor' : 'About'} aria-label={`About ${row.name}`}
+          onClick={() => { if (isCustom) window.location.assign('/indicators'); else showToast(`${def?.label || row.name} — ${def?.description || ''}`); }}>{isCustom ? '</>' : 'ⓘ'}</button>
+        {!isCustom && (
+          <button type="button" title="Settings" aria-label={`Settings for ${row.name}`}
+            onClick={() => openIndicatorSettings(id)}>⚙</button>
+        )}
+        <button type="button" title="Remove" aria-label={`Remove ${row.name}`}
+          onClick={() => toggleIndicator(id)}>🗑</button>
+        <span className="sc-legend-more-wrap">
+          <button type="button" title="More" aria-label={`More options for ${row.name}`} aria-expanded={legendMoreId === id}
+            onClick={() => setLegendMoreId((v) => (v === id ? null : id))}>•••</button>
+          {legendMoreId === id && (
+            <span className="sc-legend-more" role="menu">
+              {!isCustom && <button type="button" onClick={() => openIndicatorSettings(id)}>Settings…</button>}
+              <button type="button" onClick={() => { toggleHiddenIndicator(id); setLegendMoreId(null); }}>{hidden ? 'Show' : 'Hide'}</button>
+              <button type="button" onClick={() => { toggleIndicatorFavorite(id); setLegendMoreId(null); }}>
+                {indicatorFavorites.includes(id) ? 'Remove from favorites' : 'Add to favorites'}
+              </button>
+              <button type="button" onClick={() => {
+                setActiveIndicators((cur) => { const i = cur.indexOf(id); if (i <= 0) return cur; const n = [...cur]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; return n; });
+                setLegendMoreId(null);
+              }}>Move up</button>
+              <button type="button" onClick={() => {
+                setActiveIndicators((cur) => { const i = cur.indexOf(id); if (i < 0 || i >= cur.length - 1) return cur; const n = [...cur]; [n[i + 1], n[i]] = [n[i], n[i + 1]]; return n; });
+                setLegendMoreId(null);
+              }}>Move down</button>
+              <button type="button" onClick={() => {
+                try { navigator.clipboard?.writeText(JSON.stringify(indicatorSettingsFor(indicatorSettings, id))); showToast('Indicator settings copied'); } catch { showToast('Copy unavailable'); }
+                setLegendMoreId(null);
+              }}>Copy settings</button>
+              <button type="button" onClick={() => { showToast('One instance per indicator type on Scanr chart — duplicate not supported yet'); setLegendMoreId(null); }}>Duplicate</button>
+              <button type="button" onClick={() => { toggleIndicator(id); setLegendMoreId(null); }}>Remove</button>
+            </span>
+          )}
+        </span>
+      </span>
+    );
   }
   // Indicator modal: reopening resets search + category (catalog).
   function openIndicators(category = 'Moving Average') {
@@ -2831,6 +2926,7 @@ export default function ScanrChart({
                         <span className="sc-legend-vals">
                           {row.values.map((v, i) => <span key={i} style={{ color: v.color }}>{v.text}</span>)}
                         </span>
+                        {legendActions(row)}
                       </div>
                     ))}
                     {customRows.map((row) => (
@@ -2839,6 +2935,7 @@ export default function ScanrChart({
                         <span className="sc-legend-vals">
                           {row.values.map((v, i) => <span key={i} style={{ color: v.color }}>{v.text}</span>)}
                         </span>
+                        {legendActions(row)}
                       </div>
                     ))}
                   </div>
@@ -4062,6 +4159,96 @@ export default function ScanrChart({
                 >Restore Defaults</button>
                 <button type="button" onClick={closeChartSettings}>Cancel</button>
                 <button type="button" className="sc-dialog-save" onClick={applyChartSettings}>Apply</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+      {/* Per-indicator settings (Altrady): Inputs | Style | Visibility */}
+      {indSettingsId && indSettingsDraft && INDICATOR_DEFS[indSettingsId] && (() => {
+        const def = INDICATOR_DEFS[indSettingsId];
+        const draft = indSettingsDraft;
+        const setInput = (key, value) => setIndSettingsDraft((d) => ({ ...d, inputs: { ...d.inputs, [key]: value } }));
+        const setStyle = (key, patch) => setIndSettingsDraft((d) => ({
+          ...d, style: { ...d.style, [key]: { ...(d.style?.[key] || {}), ...patch } },
+        }));
+        let previewSeries = [];
+        try { previewSeries = def.compute(candlesDataRef.current || [], draft.inputs)?.series || []; } catch { previewSeries = []; }
+        return (
+          <div className="sc-dialog-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) { setIndSettingsId(null); setIndSettingsDraft(null); } }}>
+            <div className="sc-dialog sc-ind-settings" role="dialog" aria-modal="true" aria-label={`${def.short} settings`} ref={overlayRef}>
+              <div className="sc-dialog-head">
+                <span>{def.short}</span>
+                <button type="button" className="sc-dialog-x" aria-label="Close"
+                  onClick={() => { setIndSettingsId(null); setIndSettingsDraft(null); }}>✕</button>
+              </div>
+              <div className="sc-dialog-tabs" role="tablist">
+                {[['inputs', 'Inputs'], ['style', 'Style'], ['visibility', 'Visibility']].map(([key, label]) => (
+                  <button key={key} type="button" role="tab" aria-selected={indSettingsTab === key}
+                    className={indSettingsTab === key ? 'active' : ''} onClick={() => setIndSettingsTab(key)}>{label}</button>
+                ))}
+              </div>
+              <div className="sc-dialog-body">
+                {indSettingsTab === 'inputs' && (
+                  <>
+                    {(def.inputs || []).length === 0 && <div className="sc-ind-none">No inputs for this indicator.</div>}
+                    {(def.inputs || []).map((input) => (
+                      <label key={input.key} className="sc-dialog-row">
+                        <span>{input.label}</span>
+                        {input.type === 'bool' ? (
+                          <input type="checkbox" checked={draft.inputs[input.key] === true}
+                            onChange={(e) => setInput(input.key, e.target.checked)} />
+                        ) : input.type === 'select' ? (
+                          <select value={draft.inputs[input.key]} onChange={(e) => setInput(input.key, e.target.value)}>
+                            {(input.options || []).map((o) => <option key={o} value={o}>{o}</option>)}
+                          </select>
+                        ) : input.type === 'text' ? (
+                          <input type="text" value={draft.inputs[input.key] || ''} maxLength={32}
+                            onChange={(e) => setInput(input.key, e.target.value)} />
+                        ) : (
+                          <input type="number" value={draft.inputs[input.key]} min={input.min} max={input.max} step={input.step || 1}
+                            onChange={(e) => setInput(input.key, e.target.value === '' ? '' : Number(e.target.value))} />
+                        )}
+                      </label>
+                    ))}
+                  </>
+                )}
+                {indSettingsTab === 'style' && previewSeries.map((ser) => {
+                  const st = draft.style?.[ser.key] || {};
+                  const color = HEX_RE.test(st.color || '') ? st.color : (HEX_RE.test(ser.color || '') ? ser.color : '#2962ff');
+                  return (
+                    <div key={ser.key} className="sc-dialog-row sc-ind-style-row">
+                      <span>{ser.label}</span>
+                      <input type="color" value={color} aria-label={`${ser.label} colour`}
+                        onChange={(e) => setStyle(ser.key, { color: e.target.value })} />
+                      <select value={st.width || ser.width || 1} aria-label={`${ser.label} width`}
+                        onChange={(e) => setStyle(ser.key, { width: Number(e.target.value) })}>
+                        {[1, 2, 3, 4].map((w) => <option key={w} value={w}>{w}px</option>)}
+                      </select>
+                      <select value={st.style || ser.style || 'solid'} aria-label={`${ser.label} style`}
+                        onChange={(e) => setStyle(ser.key, { style: e.target.value })}>
+                        <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option>
+                      </select>
+                      <label className="sc-ind-vis-check">
+                        <input type="checkbox" checked={st.visible !== false}
+                          onChange={(e) => setStyle(ser.key, { visible: e.target.checked })} /> Show
+                      </label>
+                    </div>
+                  );
+                })}
+                {indSettingsTab === 'visibility' && VISIBILITY_RANGES.map((r) => (
+                  <label key={r.key} className="sc-dialog-row">
+                    <span>{r.label}</span>
+                    <input type="checkbox" checked={draft.visibility?.[r.key] !== false}
+                      onChange={(e) => setIndSettingsDraft((d) => ({ ...d, visibility: { ...d.visibility, [r.key]: e.target.checked } }))} />
+                  </label>
+                ))}
+              </div>
+              <div className="sc-dialog-foot">
+                <button type="button" onClick={() => setIndSettingsDraft(JSON.parse(JSON.stringify(indicatorSettingsFor({}, indSettingsId))))}>Defaults</button>
+                <span className="sc-dialog-foot-spacer" />
+                <button type="button" onClick={() => { setIndSettingsId(null); setIndSettingsDraft(null); }}>Cancel</button>
+                <button type="button" className="sc-dialog-save" onClick={saveIndicatorSettings}>Save</button>
               </div>
             </div>
           </div>

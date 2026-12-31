@@ -108,7 +108,7 @@ test('SCAN-15 EMA/MACD warmup nulls + frontend/backend MACD parity', async () =>
   assert.ok(Math.abs(m.signal.at(-1) - b.signal) < 1e-9, 'signal parity');
   assert.ok(Math.abs(m.hist.at(-1) - b.hist) < 1e-9, 'hist parity');
   const chartInd = read('frontend/src/components/chart/chartIndicators.js');
-  assert.match(chartInd, /v == null \? \{ time: candles\[i\]\.time \}/, 'hist whitespace on warmup');
+  assert.match(chartInd, /v == null \|\| !Number\.isFinite\(v\)\) return \{ time: candles\[i\]\.time \}/, 'hist whitespace on warmup');
 });
 
 // ── SCAN-16 forexData with stubbed Yahoo ──────────────────────────────────

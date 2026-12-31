@@ -52,6 +52,42 @@ function cleanPrefs(raw) {
             if (CHART_TYPES.has(id) && !seenTypes.has(id)) { seenTypes.add(id); out.chartFavorites.push(id); }
         }
     }
+    if (src.indicatorSettings && typeof src.indicatorSettings === 'object' && !Array.isArray(src.indicatorSettings)) {
+        const clean = {};
+        for (const [id, v] of Object.entries(src.indicatorSettings).slice(0, 120)) {
+            if (!/^[a-zA-Z0-9_.-]{1,48}$/.test(id) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+            const entry = {};
+            for (const section of ['inputs', 'visibility']) {
+                if (!v[section] || typeof v[section] !== 'object' || Array.isArray(v[section])) continue;
+                entry[section] = {};
+                for (const [k, val] of Object.entries(v[section]).slice(0, 24)) {
+                    if (!/^[a-zA-Z0-9_.-]{1,40}$/.test(k)) continue;
+                    if (typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) entry[section][k] = val;
+                    else if (typeof val === 'string' && val.length <= 40) entry[section][k] = val;
+                }
+            }
+            if (v.style && typeof v.style === 'object' && !Array.isArray(v.style)) {
+                entry.style = {};
+                for (const [k, sv] of Object.entries(v.style).slice(0, 24)) {
+                    if (!/^[a-zA-Z0-9_.-]{1,40}$/.test(k) || !sv || typeof sv !== 'object') continue;
+                    const st = {};
+                    if (typeof sv.color === 'string' && HEX_RE.test(sv.color)) st.color = sv.color;
+                    if (Number.isFinite(Number(sv.width))) st.width = Math.max(1, Math.min(4, Math.round(Number(sv.width))));
+                    if (['solid', 'dashed', 'dotted'].includes(sv.style)) st.style = sv.style;
+                    if (typeof sv.visible === 'boolean') st.visible = sv.visible;
+                    if (Object.keys(st).length) entry.style[k] = st;
+                }
+            }
+            if (Object.keys(entry).length) clean[id] = entry;
+        }
+        out.indicatorSettings = clean;
+    }
+    if (Array.isArray(src.hiddenIndicators)) {
+        out.hiddenIndicators = [...new Set(src.hiddenIndicators.map((v) => String(v || '').slice(0, 60)).filter((v) => /^[a-zA-Z0-9_:.-]+$/.test(v)))].slice(0, 80);
+    }
+    if (Array.isArray(src.indicatorFavorites)) {
+        out.indicatorFavorites = [...new Set(src.indicatorFavorites.map((v) => String(v || '').slice(0, 60)).filter((v) => /^[a-zA-Z0-9_:.-]+$/.test(v)))].slice(0, 100);
+    }
     return out;
 }
 

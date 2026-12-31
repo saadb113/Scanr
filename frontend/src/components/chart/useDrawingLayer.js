@@ -123,6 +123,7 @@ export default function useDrawingLayer({
 
   const drawingsRef = useRef([]);
   const selectedRef = useRef(null);
+  const hoveredRef = useRef(null);
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
   const effectiveMagnetMode = magnetMode || (magnet ? 'weak' : 'off');
@@ -640,7 +641,7 @@ export default function useDrawingLayer({
       if (d.hidden || !visibleOnTimeframe(d, timeframeMinRef.current)) continue;
       const g = mkEl('g', d.opacity != null && d.opacity < 1 ? { opacity: d.opacity } : {});
       const rec = { segments: [], boxes: [], points: [] };
-      renderDrawing(g, d, { ...ctxBase, preview: false, rec, selected: d.id === selected });
+      renderDrawing(g, d, { ...ctxBase, preview: false, rec, selected: d.id === selected, hovered: d.id === hoveredRef.current });
       geom.set(d.id, rec);
       order.push(d.id);
       root.appendChild(g);
@@ -1102,6 +1103,13 @@ export default function useDrawingLayer({
     const x = Math.max(0, Math.min(pw, local.x));
     const y = Math.max(0, Math.min(ph, local.y));
     if (!drag) {
+      // Position pills show on hover: track hovered drawing (cursor tools).
+      if (!draftRef.current) {
+        const hit = hitTest(x, y);
+        const hd = hit ? drawingsRef.current.find((d) => d.id === hit.id) : null;
+        const hid = hd && (hd.type === 'longPosition' || hd.type === 'shortPosition') ? hd.id : null;
+        if (hid !== hoveredRef.current) { hoveredRef.current = hid; bump(); }
+      }
       // Hover preview for click-click placement (every tool, incl. 2-point).
       const dr = draftRef.current;
       if (dr && dr.awaitingSecond) {

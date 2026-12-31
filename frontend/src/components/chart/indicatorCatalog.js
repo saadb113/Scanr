@@ -1,51 +1,15 @@
 // Indicator popup catalogue (Altrady/TV "Indicator" modal semantics).
-//
-// Pure + DOM-free so backend/test/chart-ui-part2.test.js can pin the
-// catalogue: every built-in chart indicator (which together cover every
-// Strategy Builder INDICATORS block) mapped into Altrady's category names,
-// custom Indicator Builder indicators under "Scripts", favourites and
-// search. ScanrChart.jsx renders this; selecting a row toggles the id in
-// the existing activeIndicators machinery (custom ids are `custom:<_id>`).
-
+// Pure + DOM-free; categories/descriptions derived from indicator defs.
 export const INDICATOR_FAVORITES_KEY = 'scanr-indicator-favorites';
-
-// Altrady left-nav order (live catalog). Only categories that actually
-// contain Scanr indicators are shown, in this order; Favorites / Scripts /
-// Scanr (Altrady's own-brand slot) always show.
 export const INDICATOR_CATEGORIES = [
   'Moving Average', 'Oscillators', 'Trend', 'Volatility', 'Volume', 'Cycle',
   'Support & Resistance', 'Pattern Recognition', 'Trend & Momentum',
   'Price Action', 'Volatility & Bands', 'Volume & Order Flow',
-  'Options & Derivatives', 'Seasonality', 'Liquidity',
+  'Options & Derivatives', 'Seasonality', 'Liquidity', 'Sessions', 'Comparison', 'Levels',
 ];
-
-// id -> Altrady category + one-line description (second row line).
-export const INDICATOR_META = {
-  ema20: ['Moving Average', 'Exponential moving average of close, 20 bars'],
-  ema50: ['Moving Average', 'Exponential moving average of close, 50 bars'],
-  ema200: ['Moving Average', 'Exponential moving average of close, 200 bars'],
-  sma20: ['Moving Average', 'Simple moving average of close, 20 bars'],
-  sma50: ['Moving Average', 'Simple moving average of close, 50 bars'],
-  bb: ['Volatility & Bands', 'Bollinger Bands: 20-bar mean ± 2 standard deviations'],
-  donchian: ['Support & Resistance', 'Donchian Channels: highest high / lowest low of 20 bars'],
-  vwap: ['Volume & Order Flow', 'Volume-weighted average price, rolling 20 bars'],
-  supertrend: ['Trend', 'Supertrend trailing stop from ATR (10, 3)'],
-  ichimoku: ['Trend', 'Ichimoku Cloud: Tenkan, Kijun and Senkou spans (9, 26, 52)'],
-  psar: ['Trend', 'Parabolic SAR trailing dots (0.02, 0.2)'],
-  rsi: ['Oscillators', 'Relative Strength Index, 14 bars'],
-  macd: ['Trend & Momentum', 'MACD line, signal and histogram (12, 26, 9)'],
-  stoch: ['Oscillators', 'Stochastic %K / %D (14, 3)'],
-  stochrsi: ['Oscillators', 'Stochastic RSI %K / %D (14, 14, 3, 3)'],
-  adx: ['Trend & Momentum', 'Average Directional Index with +DI / -DI, 14 bars'],
-  dmi: ['Trend & Momentum', 'Directional Movement Index +DI / -DI, 14 bars'],
-  atr: ['Volatility', 'Average True Range, 14 bars'],
-  cci: ['Oscillators', 'Commodity Channel Index, 20 bars'],
-  willr: ['Oscillators', 'Williams %R momentum oscillator, 14 bars'],
-  mfi: ['Volume & Order Flow', 'Money Flow Index: volume-weighted RSI, 14 bars'],
-  obv: ['Volume & Order Flow', 'On-Balance Volume with 20-bar EMA'],
-  volratio: ['Volume', 'Volume versus its 20-bar average'],
-  volume: ['Volume', 'Traded volume per bar'],
-};
+// Category/description travel on CHART_INDICATORS entries (from defs);
+// kept for backwards-compatible lookups in tests.
+export const INDICATOR_META = {};
 
 // Strategy Builder INDICATORS block -> chart indicator id(s) that plot it.
 // The popup must list every strategy-builder indicator type; variants
@@ -63,7 +27,7 @@ export const STRATEGY_INDICATOR_COVERAGE = {
 };
 
 export function indicatorRowForBuiltin(ind) {
-  const [category, description] = INDICATOR_META[ind.id] || ['Trend', ind.label];
+  const [category, description] = INDICATOR_META[ind.id] || [ind.category || ind.group || 'Trend', ind.description || ind.label];
   return {
     id: ind.id, label: ind.label, description, category,
     color: ind.color || '#2962FF', kind: 'builtin',

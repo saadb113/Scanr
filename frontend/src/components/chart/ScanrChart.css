@@ -986,14 +986,14 @@
 .sc-ind-head-link:hover { color: var(--sc-text); }
 .sc-ind-modal .sc-ind-search-wrap,
 .sc-settings-search {
-  margin: 12px 16px 0; padding: 0 12px; height: 38px; box-sizing: border-box;
+  margin: 12px 16px 0; padding: 0 12px; height: 40px; min-height: 40px; max-height: 40px; flex: none; box-sizing: border-box;
   display: flex; align-items: center; gap: 8px;
   background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 6px;
   color: var(--sc-disabled);
 }
 .sc-ind-modal .sc-ind-search,
 .sc-settings-search .sc-ind-search {
-  flex: 1; min-width: 0; height: 100%; border: 0; outline: none; background: transparent;
+  flex: 1; min-width: 0; height: 38px; max-height: 38px; padding: 0; margin: 0; line-height: 38px; border: 0; outline: none; background: transparent;
   color: var(--sc-text); font: 400 14px var(--sc-font);
 }
 .sc-ind-modal-body, .sc-settings-body {
@@ -1121,3 +1121,16 @@
   .sc-ind-star { opacity: 1; }
 }
 .sc-ind-none { padding: 20px 12px; font-size: 12.5px; color: var(--sc-disabled); text-align: center; }
+
+/* Legend hover actions (Altrady) + per-indicator settings dialog */
+.sc-legend-row { position: relative; }
+.sc-legend-actions { display: none; align-items: center; gap: 2px; margin-left: 8px; background: rgba(19,23,34,.92); border: 1px solid var(--sc-border); border-radius: 6px; padding: 1px 4px; }
+.sc-legend-row:hover .sc-legend-actions, .sc-legend-row:focus-within .sc-legend-actions { display: inline-flex; }
+.sc-legend-actions button { background: none; border: 0; color: var(--sc-text2); cursor: pointer; font-size: 12px; padding: 2px 4px; border-radius: 4px; line-height: 1.4; }
+.sc-legend-actions button:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-legend-more-wrap { position: relative; }
+.sc-legend-more { position: absolute; right: 0; top: calc(100% + 4px); z-index: 100; display: flex; flex-direction: column; min-width: 180px; background: var(--sc-panel, #1e222d); border: 1px solid var(--sc-border); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+.sc-legend-more button { text-align: left; padding: 7px 10px; font-size: 13px; }
+.sc-ind-settings { width: min(520px, calc(100% - 16px)); }
+.sc-ind-style-row { gap: 8px; }
+.sc-ind-vis-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }

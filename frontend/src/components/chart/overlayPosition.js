@@ -242,13 +242,13 @@ export function positionLayout({ a, b, c, pw, ph } = {}) {
     lines: { entry: line(a.y), target: line(b.y), stop: line(c.y) },
     // Pill anchor x: just inside the box's left edge, but never so far
     // right that the (clamped) pill starts off-pane on a narrow pane.
-    pillX: clampNum(xL + 4, 2, Math.max(2, paneW - 2)),
+    pillX: clampNum(xL + 14, 2, Math.max(2, paneW - 2)),
     pillAnchors: {
-      target: { x: clampNum(xL + 4, 2, Math.max(2, paneW - 2)), y: pillY(b.y) },
-      entry: { x: clampNum(xL + 4, 2, Math.max(2, paneW - 2)), y: pillY(a.y) },
-      stop: { x: clampNum(xL + 4, 2, Math.max(2, paneW - 2)), y: pillY(c.y) },
+      target: { x: clampNum(xL + 14, 2, Math.max(2, paneW - 2)), y: pillY(b.y) },
+      entry: { x: clampNum(xL + 14, 2, Math.max(2, paneW - 2)), y: pillY(a.y) },
+      stop: { x: clampNum(xL + 14, 2, Math.max(2, paneW - 2)), y: pillY(c.y) },
     },
-    handles: [handle(xL0, a.y, 0), handle(xR0, b.y, 1), handle(xR0, c.y, 2)],
+    handles: [handle(xL0, a.y, 0), handle(xL0, b.y, 1), handle(xL0, c.y, 2)], // drag dots on LEFT (owner)
   };
 }
 

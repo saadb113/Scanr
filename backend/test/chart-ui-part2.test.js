@@ -24,9 +24,10 @@ const SRC = path.join(__dirname, '..', '..', 'frontend', 'src');
 const importFrontend = (file) => import(pathToFileURL(path.join(CHART, file)).href);
 const readChart = (file) => fs.readFileSync(path.join(CHART, file), 'utf8');
 
-let CAT; let SET; let G; let T; let O; let BLOCKS;
+let CAT; let SET; let G; let T; let O; let BLOCKS; let CI;
 test.before(async () => {
   CAT = await importFrontend('indicatorCatalog.js');
+  CI = await importFrontend('chartIndicators.js');
   SET = await importFrontend('chartSettings.js');
   G = await importFrontend('drawingGeometry.js');
   T = await importFrontend('drawingTemplates.js');
@@ -36,10 +37,7 @@ test.before(async () => {
 
 // Built-in catalogue parsed from chartIndicators.js source.
 function builtinCatalogue() {
-  const src = readChart('chartIndicators.js');
-  const body = src.slice(src.indexOf('export const CHART_INDICATORS'), src.indexOf('export const CHART_INDICATOR_IDS'));
-  return [...body.matchAll(/\{\s*id:\s*'([^']+)',\s*label:\s*'([^']+)'[^}]*color:\s*'([^']+)'/g)]
-    .map((m) => ({ id: m[1], label: m[2], color: m[3] }));
+  return CI.CHART_INDICATORS;
 }
 const CUSTOM = [
   { _id: 'a1', name: 'My RSI Cross', description: 'Custom momentum', output: { label: 'RSI X', color: '#ff9800' } },
@@ -51,7 +49,7 @@ const rows = () => CAT.buildIndicatorRows({ builtins: builtinCatalogue(), custom
 
 test('popup lists every built-in + custom indicator (count vs source catalogue)', () => {
   const builtins = builtinCatalogue();
-  assert.equal(builtins.length, 24);
+  assert.ok(builtins.length >= 90, builtins.length);
   const all = rows();
   assert.equal(all.length, builtins.length + CUSTOM.length);
   assert.deepEqual(all.filter((r) => r.kind === 'builtin').map((r) => r.id), builtins.map((b) => b.id));
@@ -79,16 +77,17 @@ test('category nav: Favorites/Scripts/Scanr first, then populated Altrady catego
   assert.deepEqual(nav.slice(0, 3).map((n) => n.id), ['favorites', 'scripts', 'scanr']);
   assert.equal(nav[0].count, 2);
   assert.equal(nav[1].count, 2);
-  assert.equal(nav[2].count, 24);
+  assert.equal(nav[2].count, builtinCatalogue().length);
   const cats = nav.slice(3).map((n) => n.id);
   assert.deepEqual(cats, CAT.INDICATOR_CATEGORIES.filter((c) => cats.includes(c)));
   assert.ok(cats.includes('Moving Average') && cats.includes('Oscillators') && cats.includes('Trend'));
   // Default category (Moving Average) holds the five MA overlays.
   const ma = CAT.filterIndicatorRows(rows(), { navId: 'Moving Average' });
-  assert.deepEqual(ma.map((r) => r.id), ['ema20', 'ema50', 'ema200', 'sma20', 'sma50']);
+  assert.ok(ma.length >= 20, ma.length);
+  for (const id of ['ema20', 'sma50', 'alma', 'guppy']) assert.ok(ma.some((r) => r.id === id), id);
   // Scripts = custom indicators; Scanr = all built-ins.
   assert.equal(CAT.filterIndicatorRows(rows(), { navId: 'scripts' }).length, 2);
-  assert.equal(CAT.filterIndicatorRows(rows(), { navId: 'scanr' }).length, 24);
+  assert.equal(CAT.filterIndicatorRows(rows(), { navId: 'scanr' }).length, builtinCatalogue().length);
   assert.deepEqual(
     CAT.filterIndicatorRows(rows(), { navId: 'favorites', favorites: ['rsi', 'custom:a1'] }).map((r) => r.id),
     ['rsi', 'custom:a1'],
@@ -97,8 +96,8 @@ test('category nav: Favorites/Scripts/Scanr first, then populated Altrady catego
 
 test('search filters across all categories incl. custom; no match is empty', () => {
   const all = rows();
-  assert.deepEqual(CAT.filterIndicatorRows(all, { query: 'rsi' }).map((r) => r.id),
-    ['rsi', 'stochrsi', 'mfi', 'custom:a1']); // label + description matches
+  const rsiHits = CAT.filterIndicatorRows(all, { query: 'rsi' }).map((r) => r.id);
+  for (const id of ['rsi', 'stochrsi', 'custom:a1']) assert.ok(rsiHits.includes(id), id);
   assert.ok(CAT.filterIndicatorRows(all, { query: 'VOLUME' }).length >= 4);
   assert.deepEqual(CAT.filterIndicatorRows(all, { query: 'zzzz' }), []);
   // Search ignores the selected category.

@@ -1503,7 +1503,7 @@ function renderOne(g, d, ctx) {
     if (lay.lines.stop) seg(lay.lines.stop.x1, yS, lay.lines.stop.x2, yS, TV_DOWN, Math.max(1.2, sw), { dash: '' });
     if (lay.lines.entry) seg(lay.lines.entry.x1, yE, lay.lines.entry.x2, yE, '#d1d4dc', Math.max(1.2, sw), { dash: '' });
     lay.handles.forEach((hd) => touchRec(rec, 'points', [hd.x, hd.y]));
-    if (!preview) {
+    if (!preview && (ctx.selected || ctx.hovered)) { // pills only when focused (hover/select)
       const dec = Math.max(0, Math.min(8, (String(fmt(entry)).split('.')[1] || '').replace(/[^0-9]/g, '').length));
       const sizing = positionSizing({ entry, stop, qty: d.qty, accountSize: d.accountSize, riskPct: d.riskPct, riskAmount: d.riskAmount, leverage: d.leverage || 1 });
       const m = positionMaths({ entry, target, stop, qty: sizing.qty, tickSize: 10 ** (-dec) });
