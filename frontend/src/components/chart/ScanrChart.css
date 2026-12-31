@@ -1248,3 +1248,24 @@
 @media (pointer: coarse) {
   .sc-tz-picker input, .sc-tz-picker select { min-height: 40px; font-size: 16px; }
 }
+
+/* In-pane oscillator labels (Altrady): label inside each pane, options on
+   hover / focus / tap (is-active). Values follow the crosshair bar. */
+.sc-pane-label {
+  position: absolute; left: 8px; z-index: var(--sc-z-legend);
+  max-width: calc(100% - 84px); pointer-events: auto; cursor: default;
+  font-family: var(--sc-font); user-select: none;
+}
+.sc-pane-label.is-menu-open { z-index: var(--sc-z-menu); }
+.sc-pane-label .sc-legend-actions { display: none; }
+.sc-pane-label:hover .sc-legend-actions,
+.sc-pane-label:focus-within .sc-legend-actions,
+.sc-pane-label.is-active .sc-legend-actions { display: inline-flex; }
+@media (hover: none), (pointer: coarse) {
+  /* Touch: actions only after tapping the label, so panes stay clean;
+     tap targets stay >=32px via the legend-actions coarse rules. */
+  .sc-pane-label .sc-legend-actions { display: none; }
+  .sc-pane-label.is-active .sc-legend-actions,
+  .sc-pane-label:focus-within .sc-legend-actions { display: inline-flex; }
+  .sc-pane-label { min-height: 32px; max-width: calc(100% - 58px); }
+}

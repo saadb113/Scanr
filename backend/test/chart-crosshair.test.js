@@ -60,7 +60,8 @@ test('axis level formatting + label clamp', () => {
 test('chart wiring: pane level label, hover legend, touch tracking', () => {
   const src = read(path.join(CHART, 'ScanrChart.jsx'));
   assert.match(src, /paneIndex > 0/);
-  assert.match(src, /coordinateToPrice\(param\.point\.y - paneTop\)/);
+  assert.match(src, /coordinateToPrice\(param\.point\.y\)/); // point.y is pane-relative in LW v5
+  assert.match(src, /clampLabelTop\(paneTop \+ param\.point\.y/);
   assert.match(src, /sc-crosshair-axis-label/);
   assert.match(src, /legendRowsAtTime\(legendRows, legendDataRef\.current, hoverTime/);
   assert.match(src, /legendRowsAtTime\(customRows, customLegendDataRef\.current, hoverTime/);

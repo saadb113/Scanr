@@ -48,7 +48,7 @@ import {
 } from './drawingGeometry.js';
 import ChartIcon, { AdcIcon, ToolIcon, ChartTypeIcon } from './ChartIcons';
 import ChartTypeMenu from './ChartTypeMenu';
-import { intersectBounds, shiftIntoBounds, placeOverlay, paneAllocation } from './overlayPosition.js';
+import { intersectBounds, shiftIntoBounds, placeOverlay } from './overlayPosition.js';
 import {
   normalizeTimezone, timezoneLabel, timezoneShortLabel, timezoneOptions,
   formatChartTime, formatChartDateTime, formatTickMark,
@@ -69,6 +69,7 @@ import {
   loadSettingsTemplates, saveSettingsTemplate, draftFromTemplate, PRECISION_OPTIONS,
 } from './chartSettings.js';
 import { valueAtTime, legendRowsAtTime, formatAxisLevel, clampLabelTop } from './crosshairLegend.js';
+import { normalizePaneHeights, paneShares, capturePaneHeights, paneTops } from './paneLayout.js';
 import './ScanrChart.css';
 
 const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
@@ -486,6 +487,15 @@ export default function ScanrChart({
   // TradingView crosshair: level label on the hovered oscillator pane's
   // right axis + legend values at the hovered bar.
   const [hoverAxis, setHoverAxis] = useState(null);
+  // Oscillator pane heights persisted per indicator id as chart-height
+  // fractions (local + server prefs); restored on load / add / remove.
+  const [paneHeights, setPaneHeights] = useState(() => normalizePaneHeights(localPrefs.paneHeights));
+  const paneHeightsRef = useRef(paneHeights);
+  paneHeightsRef.current = paneHeights;
+  // Pane top offsets (px) for in-pane indicator labels.
+  const [paneTopList, setPaneTopList] = useState([]);
+  const [activePaneLabelId, setActivePaneLabelId] = useState(null);
+  const stagePointerDownRef = useRef(false);
   const legendDataRef = useRef(new Map());
   const customLegendDataRef = useRef(new Map());
   const [levels, setLevels] = useState({ sl: 0, tp: 0 });
@@ -611,26 +621,96 @@ export default function ScanrChart({
     } catch { /* scale unavailable */ }
   }, []);
 
+  // Indicator id owning each pane index (>0), from live series.
+  const paneOwners = useCallback(() => {
+    const owners = new Map();
+    for (const [id, entry] of builtinSeriesRef.current.entries()) {
+      if (!entry.pane || !entry.series[0]) continue;
+      try { owners.set(entry.series[0].getPane().paneIndex(), id); } catch { /* gone */ }
+    }
+    for (const [id, entry] of customSeriesRef.current.entries()) {
+      if (!entry.series?.length) continue;
+      try {
+        const idx = entry.series[0].getPane().paneIndex();
+        if (idx > 0) owners.set(idx, `custom:${id}`);
+      } catch { /* gone */ }
+    }
+    return owners;
+  }, []);
+
+  const refreshPaneTops = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    try {
+      const tops = paneTops(chart.panes().map((pane) => pane.getHeight()));
+      setPaneTopList((prev) => (JSON.stringify(prev) === JSON.stringify(tops) ? prev : tops));
+    } catch { /* panes unavailable */ }
+  }, []);
+
   const balancePanes = useCallback(() => {
     const chart = chartRef.current;
     if (!chart) return;
     try {
       const panes = chart.panes();
       const extra = panes.length - 1;
-      if (extra <= 0) return;
-      const alloc = paneAllocation(extra, {
+      if (extra <= 0) { setPaneTopList((prev) => (prev.length ? [] : prev)); return; }
+      const owners = paneOwners();
+      const ids = [];
+      for (let i = 1; i < panes.length; i += 1) ids.push(owners.get(i) || `pane-${i}`);
+      const { mainShare, shares } = paneShares(ids, paneHeightsRef.current, {
         collapsed: panesCollapsedRef.current,
-        chartHeight: containerRef.current?.clientHeight || stageRef.current?.clientHeight || 0,
       });
-      panes[0].setStretchFactor(alloc.main);
+      const chartHeight = containerRef.current?.clientHeight || stageRef.current?.clientHeight || 0;
+      panes[0].setStretchFactor(Math.max(1, Math.round(mainShare * 1000)));
       for (let i = 1; i < panes.length; i += 1) {
-        panes[i].setStretchFactor(alloc.each);
-        // Explicit height too (LW v5): stretch alone left RSI squashed
-        // when the volume overlay + margins ate the main pane.
-        if (alloc.eachHeight > 0) { try { panes[i].setHeight(alloc.eachHeight); } catch { /* older LW */ } }
+        panes[i].setStretchFactor(Math.max(1, Math.round(shares[i - 1] * 1000)));
+        // Explicit height too (LW v5): stretch alone left RSI squashed.
+        // Never fight an in-progress separator drag (pointer down on the
+        // stage): the poll-driven rebalance used to snap user heights back.
+        if (chartHeight > 0 && !stagePointerDownRef.current) {
+          const target = Math.round(shares[i - 1] * chartHeight);
+          if (Math.abs(panes[i].getHeight() - target) > 2) {
+            try { panes[i].setHeight(target); } catch { /* older LW */ }
+          }
+        }
       }
+      refreshPaneTops();
     } catch { /* panes unavailable */ }
-  }, []);
+  }, [paneOwners, refreshPaneTops]);
+
+  // Capture user-dragged pane heights after any pointer release: LW has no
+  // pane-resize event, so read heights back and persist fractions. Only
+  // writes when a height actually moved vs the saved share (no churn).
+  const capturePaneHeightsFromChart = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart || panesCollapsedRef.current) return;
+    try {
+      const panes = chart.panes();
+      if (panes.length <= 1) return;
+      const chartHeight = containerRef.current?.clientHeight || stageRef.current?.clientHeight || 0;
+      if (!chartHeight) return;
+      const owners = paneOwners();
+      const pxById = {};
+      let changed = false;
+      for (let i = 1; i < panes.length; i += 1) {
+        const id = owners.get(i);
+        if (!id) continue;
+        const px = panes[i].getHeight();
+        pxById[id] = px;
+        const saved = paneHeightsRef.current[id];
+        if (!Number.isFinite(saved) || Math.abs(px / chartHeight - saved) > 0.004) changed = true;
+      }
+      refreshPaneTops();
+      if (!changed || !Object.keys(pxById).length) return;
+      setPaneHeights((prev) => capturePaneHeights(pxById, chartHeight, prev));
+    } catch { /* panes unavailable */ }
+  }, [paneOwners, refreshPaneTops]);
+  const capturePaneHeightsRef = useRef(capturePaneHeightsFromChart);
+  capturePaneHeightsRef.current = capturePaneHeightsFromChart;
+  const balancePanesRef = useRef(balancePanes);
+  balancePanesRef.current = balancePanes;
+  const refreshPaneTopsRef = useRef(refreshPaneTops);
+  refreshPaneTopsRef.current = refreshPaneTops;
 
   // ── chart creation ──────────────────────────────────────────────────────────
   useEffect(() => {
@@ -689,7 +769,7 @@ export default function ScanrChart({
 
     chart.subscribeCrosshairMove((param) => {
       const series = candlesSeriesRef.current;
-      if (!param?.time || !series || !param.seriesData || !param.point) { setHoverCandle(null); setHoverAxis(null); return; }
+      if (!series || !param?.point) { setHoverCandle(null); setHoverAxis(null); return; }
       // Oscillator pane level label (TV): value at mouse height on the
       // hovered pane's own scale, shown on its right axis.
       try {
@@ -703,20 +783,26 @@ export default function ScanrChart({
             if (entry.series?.[0]?.getPane?.().paneIndex() === paneIndex) { paneSeries = entry.series[0]; break; }
           }
           if (paneSeries) {
+            // LW v5 point.y is RELATIVE TO THE HOVERED PANE (clamped to
+            // pane height), not the stage: level = coordinateToPrice(y)
+            // directly, label stage-top = paneTop + y. Subtracting paneTop
+            // (previous code) extrapolated a wrong level and pinned the
+            // label near the chart top instead of tracking the cursor.
             const panes = chart.panes();
-            let paneTop = 0;
-            for (let i = 0; i < paneIndex && i < panes.length; i += 1) paneTop += panes[i].getHeight() + 1;
-            const level = paneSeries.coordinateToPrice(param.point.y - paneTop);
+            const paneTop = paneTops(panes.map((pane) => pane.getHeight()))[paneIndex] || 0;
+            const level = paneSeries.coordinateToPrice(param.point.y);
             const text = formatAxisLevel(level);
             if (text) {
-              const next = { top: clampLabelTop(param.point.y, element.clientHeight), text };
+              const next = { top: clampLabelTop(paneTop + param.point.y, element.clientHeight), text };
               setHoverAxis((prev) => (prev && prev.text === next.text && Math.abs(prev.top - next.top) < 1 ? prev : next));
             } else setHoverAxis(null);
           } else setHoverAxis(null);
         } else setHoverAxis(null);
       } catch { setHoverAxis(null); }
       const t = timeToUnix(param.time);
-      if (t == null) { setHoverCandle(null); setHoverAxis(null); return; }
+      // Beyond loaded data / on the axis: keep the level label tracking,
+      // only the legend readout reverts.
+      if (t == null || !param.seriesData) { setHoverCandle(null); return; }
       const list = candlesDataRef.current;
       const near = findNearestIndex(list, t);
       const full = near >= 0 && list[near] && list[near].time === t ? list[near] : null;
@@ -725,12 +811,12 @@ export default function ScanrChart({
       const d = param.seriesData.get(series);
       const hasOhlc = d && [d.open, d.high, d.low, d.close].every((v) => Number.isFinite(Number(v)));
       const src = hasOhlc ? d : full;
-      if (!src) { setHoverCandle(null); setHoverAxis(null); return; }
+      if (!src) { setHoverCandle(null); return; }
       const next = {
         time: t, open: Number(src.open), high: Number(src.high), low: Number(src.low), close: Number(src.close),
         volume: full ? Number(full.volume) || 0 : null,
       };
-      if (![next.open, next.high, next.low, next.close].every(Number.isFinite)) { setHoverCandle(null); setHoverAxis(null); return; }
+      if (![next.open, next.high, next.low, next.close].every(Number.isFinite)) { setHoverCandle(null); return; }
       setHoverCandle((prev) => (prev && prev.time === next.time && prev.close === next.close && prev.high === next.high && prev.low === next.low && prev.volume === next.volume ? prev : next));
     });
 
@@ -749,6 +835,7 @@ export default function ScanrChart({
           const w = c.priceScale('right').width();
           if (Number.isFinite(w) && w > 0) setAxisW((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
         } catch { /* ignore */ }
+        balancePanesRef.current?.();
       });
       ro.observe(element);
     }
@@ -858,6 +945,7 @@ export default function ScanrChart({
       if (Array.isArray(p.recentColors)) setRecentColors(p.recentColors.filter((c) => HEX_RE.test(c)).slice(0, 10));
       if (Array.isArray(p.drawingGroups)) setDrawingGroups(p.drawingGroups.filter((g) => g && g.id).slice(0, 24));
       if (Array.isArray(p.hiddenIndicators)) setHiddenIndicators(p.hiddenIndicators.slice(0, 40));
+      if (p.paneHeights && typeof p.paneHeights === 'object') setPaneHeights(normalizePaneHeights(p.paneHeights));
       if (Array.isArray(p.indicatorFavorites)) setIndicatorFavorites(normalizeIndicatorFavorites(p.indicatorFavorites));
       if (p.indicatorSettings && typeof p.indicatorSettings === 'object') setIndicatorSettings(normalizeIndicatorSettings(p.indicatorSettings));
       if (p.chartSettings && typeof p.chartSettings === 'object') {
@@ -881,13 +969,13 @@ export default function ScanrChart({
       drawingsVisible: !drawingsHidden, drawingsLocked, historyCandles: INITIAL_HISTORY,
       chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing,
       toolFavorites, favBarVisible, emojiGlyph, recentEmojis,
-      recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, indicatorSettings, drawColorMigrated: true,
+      recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, indicatorSettings, paneHeights, drawColorMigrated: true,
       chartSettings: { ...chartSettings, scaleAuto: autoScaleOn, scaleLog: logScale, timezone: tzMode },
     };
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
     const id = setTimeout(() => { api.put('/api/chart/prefs', { prefs }).catch(() => {}); }, 450);
     return () => clearTimeout(id);
-  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing, toolFavorites, favBarVisible, emojiGlyph, recentEmojis, chartSettings, recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, indicatorSettings, autoScaleOn, logScale, tzMode]);
+  }, [prefsLoaded, activeIndicators, timeframe, drawColor, drawWidth, drawingsHidden, drawingsLocked, chartType, chartFavorites, tfFavorites, magnetMode, stayInDrawing, toolFavorites, favBarVisible, emojiGlyph, recentEmojis, chartSettings, recentColors, drawingGroups, hiddenIndicators, indicatorFavorites, indicatorSettings, paneHeights, autoScaleOn, logScale, tzMode]);
 
   // Every tool belongs to a rail group; selecting a tool from a flyout makes it
   // that group's active face (Altrady behaviour: the main icon becomes the tool).
@@ -1148,6 +1236,35 @@ export default function ScanrChart({
     balancePanes();
   }, [panesCollapsed, balancePanes]);
 
+  // Saved pane heights (server prefs landing after first paint) reapply.
+  useEffect(() => { balancePanes(); }, [paneHeights, balancePanes]);
+
+  // Separator-drag capture: LW exposes no pane-resize event, so track
+  // pointer state on the stage and read heights back on release (window,
+  // so releasing outside the chart still saves). Touch included.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return undefined;
+    const down = () => { stagePointerDownRef.current = true; };
+    // In-pane labels follow the separator live during the drag.
+    const move = () => { if (stagePointerDownRef.current) refreshPaneTopsRef.current?.(); };
+    const up = () => {
+      if (!stagePointerDownRef.current) return;
+      stagePointerDownRef.current = false;
+      capturePaneHeightsRef.current?.();
+    };
+    stage.addEventListener('pointerdown', down, true);
+    stage.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', up, true);
+    return () => {
+      stage.removeEventListener('pointerdown', down, true);
+      stage.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', up, true);
+      window.removeEventListener('pointercancel', up, true);
+    };
+  }, []);
+
   // Comparison indicators: fetch second symbol with existing feeds.
   const compareCandlesRef = useRef([]);
   const [compareRev, setCompareRev] = useState(0);
@@ -1234,7 +1351,7 @@ export default function ScanrChart({
         }
         return { color: s.options?.color || reg?.color || ADC.brand, text: fmtIndValue(val) };
       });
-      readout[id] = { id, name: parts.name, params: parts.params, values, title: reg?.label || id };
+      readout[id] = { id, name: parts.name, params: parts.params, values, title: reg?.label || id, pane: !!spec.pane };
       legendDataRef.current.set(id, spec.series.map((x) => x.data));
     }
     const nextRows = [];
@@ -1310,11 +1427,11 @@ export default function ScanrChart({
       const lineStyle = LW_LINE_STYLE[meta.lineStyle] || LineStyle.Solid;
       const style = result.style || 'line';
       const rowName = ind.output?.label || ind.name || 'Custom';
-      const pushRow = (valueText, vColor, dataPoints = null) => {
+      const pushRow = (valueText, vColor, dataPoints = null, inPane = false) => {
         if (dataPoints) customLegendDataRef.current.set(`custom:${id}`, [dataPoints]);
         setCustomRows((prev) => {
           const rest = prev.filter((r) => r.id !== `custom:${id}`);
-          return [...rest, { id: `custom:${id}`, name: rowName, params: '', title: ind.name || rowName, values: [{ color: vColor || color, text: valueText }] }];
+          return [...rest, { id: `custom:${id}`, name: rowName, params: '', title: ind.name || rowName, pane: inPane, values: [{ color: vColor || color, text: valueText }] }];
         });
       };
       const lastValueOf = (points) => {
@@ -1392,7 +1509,7 @@ export default function ScanrChart({
       try { series[0].priceScale().applyOptions({ autoScale: true, mode: PriceScaleMode.Normal, scaleMargins: { top: 0.16, bottom: 0.1 } }); } catch { /* ignore */ }
       balancePanes();
       customSeriesRef.current.set(id, { series, style, meta, pane: pane.paneIndex() });
-      pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color, mainPoints.length ? mainPoints : upperPoints);
+      pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color, mainPoints.length ? mainPoints : upperPoints, true);
     };
 
     (async () => {
@@ -2329,6 +2446,30 @@ export default function ScanrChart({
       : row));
   const displayCustomRows = hoverTime == null ? customRows
     : legendRowsAtTime(customRows, customLegendDataRef.current, hoverTime, (v) => fmtIndValue(v));
+  // Altrady/TV: oscillator indicators carry their label INSIDE their pane
+  // (top-left), overlay indicators stay in the top legend. Pane index is
+  // read from live series; tops come from balancePanes/refreshPaneTops.
+  const paneIndexById = (() => {
+    const map = new Map();
+    for (const [id, entry] of builtinSeriesRef.current.entries()) {
+      if (!entry.pane || !entry.series[0]) continue;
+      try { map.set(id, entry.series[0].getPane().paneIndex()); } catch { /* gone */ }
+    }
+    for (const [id, entry] of customSeriesRef.current.entries()) {
+      if (!entry.series?.length) continue;
+      try {
+        const idx = entry.series[0].getPane().paneIndex();
+        if (idx > 0) map.set(`custom:${id}`, idx);
+      } catch { /* gone */ }
+    }
+    return map;
+  })();
+  const paneLabelRows = [...displayLegendRows, ...displayCustomRows]
+    .filter((row) => row.pane && paneIndexById.has(row.id) && paneTopList[paneIndexById.get(row.id)] != null)
+    .map((row) => ({ row, top: paneTopList[paneIndexById.get(row.id)] + 4 }));
+  const paneLabelIds = new Set(paneLabelRows.map(({ row }) => row.id));
+  const topLegendRows = displayLegendRows.filter((row) => !paneLabelIds.has(row.id));
+  const topCustomRows = displayCustomRows.filter((row) => !paneLabelIds.has(row.id));
   // Altrady colours OHLC + change by the candle's own direction, and shows
   // change = close - open.
   const legendDiff = legendCandle ? legendCandle.close - legendCandle.open : 0;
@@ -2377,7 +2518,6 @@ export default function ScanrChart({
     // Capture once per dialog open, not on every edit inside it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settingsId]);
-  const hasLegendRows = legendRows.length > 0 || customRows.length > 0;
 
   // Style picker shown at the bottom of every drawing-group flyout: shared
   // colour picker (10x8 grid, recent, custom) + line widths 1-4.
@@ -3016,9 +3156,9 @@ export default function ScanrChart({
                     </div>
                   )}
                 </div>
-                {chartSettings.statusIndicators && !legendCollapsed && hasLegendRows && (
+                {chartSettings.statusIndicators && !legendCollapsed && (topLegendRows.length > 0 || topCustomRows.length > 0) && (
                   <div className="sc-legend-rows">
-                    {displayLegendRows.map((row) => (
+                    {topLegendRows.map((row) => (
                       <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
                         {chartSettings.statusIndicatorTitles && (
                           <span className="sc-legend-name">
@@ -3032,7 +3172,7 @@ export default function ScanrChart({
                         {legendActions(row)}
                       </div>
                     ))}
-                    {displayCustomRows.map((row) => (
+                    {topCustomRows.map((row) => (
                       <div key={row.id} className="sc-legend-row" title={row.title || row.name}>
                         {chartSettings.statusIndicatorTitles && <span className="sc-legend-name">{row.name}</span>}
                         <span className="sc-legend-vals">
@@ -3043,7 +3183,7 @@ export default function ScanrChart({
                     ))}
                   </div>
                 )}
-                {chartSettings.statusIndicators && hasLegendRows && (
+                {chartSettings.statusIndicators && (topLegendRows.length > 0 || topCustomRows.length > 0) && (
                   <button
                     type="button"
                     className="sc-legend-collapse"
@@ -3057,6 +3197,29 @@ export default function ScanrChart({
                 )}
               </div>
             </div>
+
+            {/* In-pane oscillator labels (Altrady): name/params/values at the
+                pane's top-left; hover (or tap on touch) shows options. */}
+            {chartSettings.statusIndicators && paneLabelRows.map(({ row, top }) => (
+              <div
+                key={row.id}
+                className={`sc-pane-label sc-legend-row${activePaneLabelId === row.id ? ' is-active' : ''}${legendMoreId === row.id ? ' is-menu-open' : ''}`}
+                style={{ top, fontSize: chartSettings.statusFontSize, color: chartSettings.statusTextColor }}
+                title={row.title || row.name}
+                onClick={() => setActivePaneLabelId((v) => (v === row.id ? null : row.id))}
+              >
+                {chartSettings.statusIndicatorTitles && (
+                  <span className="sc-legend-name">
+                    {row.name}
+                    {chartSettings.statusIndicatorArgs && row.params ? <em> {row.params}</em> : null}
+                  </span>
+                )}
+                <span className="sc-legend-vals">
+                  {row.values.map((v, i) => <span key={i} style={{ color: v.color }}>{v.text}</span>)}
+                </span>
+                {legendActions(row)}
+              </div>
+            ))}
 
             {/* Floating style toolbar: per-type capability map — only controls
                 the renderer honours for this drawing type. */}

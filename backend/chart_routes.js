@@ -85,6 +85,15 @@ function cleanPrefs(raw) {
     if (Array.isArray(src.hiddenIndicators)) {
         out.hiddenIndicators = [...new Set(src.hiddenIndicators.map((v) => String(v || '').slice(0, 60)).filter((v) => /^[a-zA-Z0-9_:.-]+$/.test(v)))].slice(0, 80);
     }
+    if (src.paneHeights && typeof src.paneHeights === 'object' && !Array.isArray(src.paneHeights)) {
+        const clean = {};
+        for (const [id, v] of Object.entries(src.paneHeights).slice(0, 40)) {
+            const share = Number(v);
+            if (!/^[a-zA-Z0-9_:.-]{1,60}$/.test(id) || !Number.isFinite(share)) continue;
+            clean[id] = Math.round(Math.max(0.05, Math.min(0.6, share)) * 10000) / 10000;
+        }
+        out.paneHeights = clean;
+    }
     if (Array.isArray(src.indicatorFavorites)) {
         out.indicatorFavorites = [...new Set(src.indicatorFavorites.map((v) => String(v || '').slice(0, 60)).filter((v) => /^[a-zA-Z0-9_:.-]+$/.test(v)))].slice(0, 100);
     }
