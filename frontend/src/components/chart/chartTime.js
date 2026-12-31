@@ -100,11 +100,22 @@ export function formatChartTime(unixSeconds, { timezone = 'utc', timeFormat = 'H
   }
 }
 
-export function formatChartDate(unixSeconds, { timezone = 'utc' } = {}) {
+export const DATE_FORMATS = ['yyyy-MM-dd', 'dd MMM yyyy', 'MM/dd/yyyy', 'dd/MM/yyyy'];
+export function formatChartDate(unixSeconds, { timezone = 'utc', dateFormat = 'yyyy-MM-dd' } = {}) {
   const d = new Date(Number(unixSeconds) * 1000);
   if (Number.isNaN(d.getTime())) return '';
+  const tz = resolveTimeZone(timezone);
   try {
-    return d.toLocaleDateString('en-CA', { timeZone: resolveTimeZone(timezone) });
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(d).map((x) => [x.type, x.value]));
+    const mon = d.toLocaleDateString('en-US', { timeZone: tz, month: 'short' });
+    switch (dateFormat) {
+      case 'dd MMM yyyy': return `${parts.day} ${mon} ${parts.year}`;
+      case 'MM/dd/yyyy': return `${parts.month}/${parts.day}/${parts.year}`;
+      case 'dd/MM/yyyy': return `${parts.day}/${parts.month}/${parts.year}`;
+      default: return `${parts.year}-${parts.month}-${parts.day}`;
+    }
   } catch {
     return d.toISOString().slice(0, 10);
   }
@@ -116,14 +127,19 @@ export function formatChartDateTime(unixSeconds, opts = {}) {
 
 // Time-axis tick label. tickMarkType follows lightweight-charts:
 // 0 Year, 1 Month, 2 DayOfMonth, 3 Time, 4 TimeWithSeconds.
-export function formatTickMark(unixSeconds, tickMarkType, { timezone = 'utc', timeFormat = 'HH:mm' } = {}) {
+export function formatTickMark(unixSeconds, tickMarkType, { timezone = 'utc', timeFormat = 'HH:mm', dateFormat = 'yyyy-MM-dd' } = {}) {
   const d = new Date(Number(unixSeconds) * 1000);
   if (Number.isNaN(d.getTime())) return '';
   const tz = resolveTimeZone(timezone);
   try {
     if (tickMarkType === 0) return d.toLocaleDateString('en-US', { timeZone: tz, year: 'numeric' });
     if (tickMarkType === 1) return d.toLocaleDateString('en-US', { timeZone: tz, month: 'short', year: '2-digit' });
-    if (tickMarkType === 2) return d.toLocaleDateString('en-US', { timeZone: tz, day: 'numeric', month: 'short' });
+    if (tickMarkType === 2) {
+      // Day ticks honour the date-format setting's ordering.
+      if (dateFormat === 'MM/dd/yyyy') return d.toLocaleDateString('en-US', { timeZone: tz, month: 'numeric', day: 'numeric' });
+      if (dateFormat === 'yyyy-MM-dd') return formatChartDate(unixSeconds, { timezone, dateFormat }).slice(5);
+      return d.toLocaleDateString('en-US', { timeZone: tz, day: 'numeric', month: 'short' });
+    }
     return formatChartTime(unixSeconds, {
       timezone,
       timeFormat: tickMarkType === 4 && !normalizeTimeFormat(timeFormat).includes(':ss')

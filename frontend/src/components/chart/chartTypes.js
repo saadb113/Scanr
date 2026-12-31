@@ -44,6 +44,8 @@ export const ALT_CHART_TYPES = [
   { value: 'column', label: 'Columns', group: 3 },
   { value: 'high_low', label: 'High-low', group: 3 },
   { value: 'heikin_ashi', label: 'Heikin Ashi', group: 4 },
+  { value: 'renko', label: 'Renko', group: 5, disabledReason: 'Renko needs a brick-size setting and time-independent axis this chart does not support yet — not silently drawn as line.' },
+  { value: 'volume_candles', label: 'Volume candles', group: 5, disabledReason: 'Volume candles need per-bar volume scaling this chart feed does not provide yet.' },
   { value: 'footprint', label: 'Volume footprint', group: 5, disabledReason: 'Volume footprint needs bid/ask footprint data, which this chart feed does not provide.' },
 ];
 
@@ -55,6 +57,57 @@ export const isChartType = (v) => CHART_TYPE_VALUES.includes(v);
 export const isCustomChartType = (v) => ['hlc_area', 'baseline', 'column', 'high_low'].includes(v);
 
 const num = (v) => Number.isFinite(Number(v));
+
+// Single precision source for axis + legend (crypto auto).
+export function precisionForPrice(price) {
+  const px = Math.abs(Number(price)) || 0;
+  if (px >= 1) return 2;
+  if (px >= 0.1) return 4;
+  if (px > 0) return Math.min(12, Math.max(5, -Math.floor(Math.log10(px)) + 3));
+  return 2;
+}
+// Legend bar change vs PREVIOUS bar close (TV), first bar vs its open.
+export function barChange(candles, candle) {
+  if (!candle) return { diff: 0, pct: 0, base: null };
+  const list = Array.isArray(candles) ? candles : [];
+  const idx = list.findIndex((c) => c.time === candle.time);
+  const prev = idx > 0 ? list[idx - 1] : null;
+  const base = prev && Number.isFinite(Number(prev.close)) ? Number(prev.close) : Number(candle.open);
+  const diff = Number(candle.close) - base;
+  return { diff, pct: base ? (diff / base) * 100 : 0, base };
+}
+export function sanitizeScreenshotName(symbol, timeframe) {
+  const clean = (v) => String(v || 'chart').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[.-]+|[.-]+$/g, '').replace(/\.{2,}/g, '.') || 'chart';
+  return `${clean(symbol)}_${clean(timeframe)}.png`;
+}
+// Live-edge follow: if the visible range was at the live edge, shift it
+// by the number of new bars so new bars don't drift off-screen.
+export function followLiveEdgeRange(prevRange, prevCount, newCount) {
+  if (!prevRange || !Number.isFinite(prevRange.from) || !Number.isFinite(prevRange.to)) return prevRange;
+  const added = Math.max(0, (newCount || 0) - (prevCount || 0));
+  if (!added) return prevRange;
+  const atEdge = prevRange.to >= (prevCount || 0) - 1;
+  return atEdge ? { from: prevRange.from + added, to: prevRange.to + added } : prevRange;
+}
+export function barCloseCountdown(nowSec, timeframeMinutes) {
+  const span = Math.max(60, (Number(timeframeMinutes) || 5) * 60);
+  const remain = span - (Math.floor(nowSec) % span);
+  const m = Math.floor(remain / 60); const s = remain % 60;
+  return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m}:${String(s).padStart(2, '0')}`;
+}
+// Body colours -> palette for every chart type (line/area/baseline/columns…)
+export function paletteFromSettings(cs = {}) {
+  const up = cs.upColor || CT_COLORS.up; const down = cs.downColor || CT_COLORS.down;
+  return { ...CT_COLORS, up, down, line: up,
+    upFill: hexAlpha(up, 0.2), downFill: hexAlpha(down, 0.2),
+    areaTop: hexAlpha(up, 0.24), areaBottom: hexAlpha(up, 0.08) };
+}
+function hexAlpha(hex, a) {
+  const m = String(hex || '').match(/^#([0-9a-f]{6})$/i);
+  if (!m) return CT_COLORS.upFill;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
 
 // Altrady's Heikin Ashi conversion:
 //   haClose = (o + h + l + c) / 4
@@ -113,7 +166,9 @@ export function buildSeriesData(type, candles, priceSource = 'close') {
     case 'high_low':
       return list.map((c, i) => ({ ...ohlc(c), pc: withPrev(c, i) }));
     case 'column':
-      return list.map((c, i) => ({ time: c.time, value: priceSourceValue(c, priceSource), pc: withPrev(c, i) }));
+      // Colour compares the SAME source as the plotted value.
+      return list.map((c, i) => ({ time: c.time, value: priceSourceValue(c, priceSource),
+        pc: i > 0 ? priceSourceValue(list[i - 1], priceSource) : Number(c.open) }));
     case 'baseline':
       return list.map((c) => ({ time: c.time, value: priceSourceValue(c, priceSource) }));
     case 'line':
@@ -141,7 +196,8 @@ export function lastDisplayCandle(type, candles) {
 // the library does not ship: HLC area, Baseline, Columns and High-low.
 // Rendering follows Altrady's canvas renderer (fills/lines clipped halves, etc.).
 export function createAltPaneView(mode, palette = CT_COLORS) {
-  const state = { bars: [], barSpacing: 6 };
+  const state = { bars: [], barSpacing: 6, palette };
+  const paletteRef = () => state.palette;
 
   const drawHlcArea = (ctx, priceConverter) => {
     const hi = []; const cl = []; const lo = [];
@@ -164,11 +220,11 @@ export function createAltPaneView(mode, palette = CT_COLORS) {
       for (let i = 1; i < p.length; i += 1) ctx.lineTo(p[i].x, p[i].y);
       ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke();
     };
-    fillBetween(hi, cl, palette.upFill);
-    fillBetween(cl, lo, palette.downFill);
-    stroke(hi, palette.up, 1);
-    stroke(lo, palette.down, 1);
-    stroke(cl, palette.line, 1);
+    fillBetween(hi, cl, paletteRef().upFill);
+    fillBetween(cl, lo, paletteRef().downFill);
+    stroke(hi, paletteRef().up, 1);
+    stroke(lo, paletteRef().down, 1);
+    stroke(cl, paletteRef().line, 1);
   };
 
   const drawHighLow = (ctx, priceConverter, H) => {
@@ -179,7 +235,7 @@ export function createAltPaneView(mode, palette = CT_COLORS) {
       const yh = priceConverter(Number(d.high)); const yl = priceConverter(Number(d.low));
       if (![yh, yl].every(Number.isFinite)) continue;
       const close = Number(d.close); const prev = num(d.pc) ? Number(d.pc) : Number(d.open);
-      const color = close > prev ? palette.up : close < prev ? palette.down : palette.neutral;
+      const color = close > prev ? paletteRef().up : close < prev ? paletteRef().down : paletteRef().neutral;
       const top = Math.min(yh, yl); const h = Math.max(1, Math.abs(yl - yh));
       ctx.fillStyle = color;
       ctx.fillRect(b.x - half, top, half * 2, Math.min(h, H));
@@ -194,7 +250,7 @@ export function createAltPaneView(mode, palette = CT_COLORS) {
       const y = priceConverter(Number(d.value));
       if (!Number.isFinite(y)) continue;
       const val = Number(d.value); const prev = num(d.pc) ? Number(d.pc) : val;
-      const color = val > prev ? palette.up : val < prev ? palette.down : palette.neutral;
+      const color = val > prev ? paletteRef().up : val < prev ? paletteRef().down : paletteRef().neutral;
       const yy = Math.max(0, Math.min(H, y));
       const top = Math.min(yy, H);
       ctx.fillStyle = color;
@@ -231,8 +287,8 @@ export function createAltPaneView(mode, palette = CT_COLORS) {
       ctx.strokeStyle = line; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke();
       ctx.restore();
     };
-    half(true, palette.upFill, palette.up);
-    half(false, palette.downFill, palette.down);
+    half(true, paletteRef().upFill, paletteRef().up);
+    half(false, paletteRef().downFill, paletteRef().down);
   };
 
   const renderer = {
@@ -276,69 +332,74 @@ export function createAltPaneView(mode, palette = CT_COLORS) {
       return !num(data.close);
     },
     defaultOptions() {
-      return { color: palette.line };
+      return { color: paletteRef().line };
     },
+    setPalette(next) { state.palette = next || CT_COLORS; },
   };
 }
 
 const COMMON = { priceLineVisible: false, lastValueVisible: false };
 
 // Creates the main price series for a chart type on the given chart.
-export function createMainSeries(chart, type) {
+export function createMainSeries(chart, type, palette = CT_COLORS) {
+  const P = palette || CT_COLORS;
   switch (type) {
     case 'ohlc':
       return chart.addSeries(BarSeries, {
-        ...COMMON, upColor: CT_COLORS.up, downColor: CT_COLORS.down, thinBars: false, openVisible: true,
+        ...COMMON, upColor: P.up, downColor: P.down, thinBars: false, openVisible: true,
       });
     case 'candle_solid':
       return chart.addSeries(CandlestickSeries, {
-        ...COMMON, upColor: CT_COLORS.up, downColor: CT_COLORS.down,
-        borderUpColor: CT_COLORS.up, borderDownColor: CT_COLORS.down,
-        wickUpColor: CT_COLORS.up, wickDownColor: CT_COLORS.down,
+        ...COMMON, upColor: P.up, downColor: P.down,
+        borderUpColor: P.up, borderDownColor: P.down,
+        wickUpColor: P.up, wickDownColor: P.down,
       });
     case 'candle_up_stroke':
       // Hollow up candles (outline only) + solid down candles, like Altrady's candle_up_stroke renderer.
       return chart.addSeries(CandlestickSeries, {
-        ...COMMON, upColor: 'rgba(0, 0, 0, 0)', downColor: CT_COLORS.down,
-        borderUpColor: CT_COLORS.up, borderDownColor: CT_COLORS.down,
-        wickUpColor: CT_COLORS.up, wickDownColor: CT_COLORS.down,
+        ...COMMON, upColor: 'rgba(0, 0, 0, 0)', downColor: P.down,
+        borderUpColor: P.up, borderDownColor: P.down,
+        wickUpColor: P.up, wickDownColor: P.down,
       });
     case 'line':
       return chart.addSeries(LineSeries, {
-        ...COMMON, color: CT_COLORS.line, lineWidth: 2, lineType: LineType.Simple,
+        ...COMMON, color: P.line, lineWidth: 2, lineType: LineType.Simple,
         crosshairMarkerVisible: true, crosshairMarkerRadius: 3,
-        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: CT_COLORS.line,
+        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: P.line,
       });
     case 'line_markers':
       return chart.addSeries(LineSeries, {
-        ...COMMON, color: CT_COLORS.line, lineWidth: 2, lineType: LineType.Simple,
+        ...COMMON, color: P.line, lineWidth: 2, lineType: LineType.Simple,
         pointMarkersVisible: true, pointMarkersRadius: 3,
         crosshairMarkerVisible: true, crosshairMarkerRadius: 3,
-        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: CT_COLORS.line,
+        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: P.line,
       });
     case 'step_line':
       return chart.addSeries(LineSeries, {
-        ...COMMON, color: CT_COLORS.line, lineWidth: 2, lineType: LineType.WithSteps,
+        ...COMMON, color: P.line, lineWidth: 2, lineType: LineType.WithSteps,
         crosshairMarkerVisible: true, crosshairMarkerRadius: 3,
-        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: CT_COLORS.line,
+        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: P.line,
       });
     case 'area':
       return chart.addSeries(AreaSeries, {
-        ...COMMON, lineColor: CT_COLORS.line, lineWidth: 2, lineType: LineType.Simple,
-        topColor: CT_COLORS.areaTop, bottomColor: CT_COLORS.areaBottom,
+        ...COMMON, lineColor: P.line, lineWidth: 2, lineType: LineType.Simple,
+        topColor: P.areaTop, bottomColor: P.areaBottom,
         crosshairMarkerVisible: true, crosshairMarkerRadius: 3,
-        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: CT_COLORS.line,
+        crosshairMarkerBorderColor: '#0c0c0d', crosshairMarkerBackgroundColor: P.line,
       });
     case 'hlc_area':
     case 'baseline':
     case 'column':
     case 'high_low':
-      return chart.addCustomSeries(createAltPaneView(type, CT_COLORS), { ...COMMON });
+      { const view = createAltPaneView(type, P);
+        const ser = chart.addCustomSeries(view, { ...COMMON });
+        ser.__setPalette = (next) => view.setPalette(next);
+        return ser; }
     default:
       return chart.addSeries(CandlestickSeries, {
-        ...COMMON, upColor: CT_COLORS.up, downColor: CT_COLORS.down,
-        borderUpColor: CT_COLORS.up, borderDownColor: CT_COLORS.down,
-        wickUpColor: CT_COLORS.up, wickDownColor: CT_COLORS.down,
+        ...COMMON, upColor: P.up, downColor: P.down,
+        borderUpColor: P.up, borderDownColor: P.down,
+        wickUpColor: P.up, wickDownColor: P.down,
       });
   }
 }

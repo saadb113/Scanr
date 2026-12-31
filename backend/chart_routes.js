@@ -97,6 +97,38 @@ function cleanPrefs(raw) {
     if (Array.isArray(src.indicatorFavorites)) {
         out.indicatorFavorites = [...new Set(src.indicatorFavorites.map((v) => String(v || '').slice(0, 60)).filter((v) => /^[a-zA-Z0-9_:.-]+$/.test(v)))].slice(0, 100);
     }
+    // Whitelist parity with the frontend prefs payload (was silently
+    // dropping chartSettings/magnet/stay/favourites/emoji/recent/groups,
+    // so they never survived a server round-trip).
+    if (['off', 'weak', 'strong'].includes(src.magnetMode)) out.magnetMode = src.magnetMode;
+    if (typeof src.stayInDrawing === 'boolean') out.stayInDrawing = src.stayInDrawing;
+    if (typeof src.favBarVisible === 'boolean') out.favBarVisible = src.favBarVisible;
+    if (typeof src.drawColorMigrated === 'boolean') out.drawColorMigrated = src.drawColorMigrated;
+    if (Array.isArray(src.toolFavorites)) {
+        out.toolFavorites = [...new Set(src.toolFavorites.map((v) => String(v || '').slice(0, 48))
+            .filter((v) => /^[a-zA-Z0-9_:.-]+$/.test(v)))].slice(0, 24);
+    }
+    if (typeof src.emojiGlyph === 'string' && src.emojiGlyph.length <= 16) out.emojiGlyph = src.emojiGlyph;
+    if (Array.isArray(src.recentEmojis)) {
+        out.recentEmojis = src.recentEmojis.filter((v) => typeof v === 'string' && v.length <= 16).slice(0, 16);
+    }
+    if (Array.isArray(src.recentColors)) {
+        out.recentColors = [...new Set(src.recentColors.filter((v) => typeof v === 'string' && HEX_RE.test(v)))].slice(0, 10);
+    }
+    if (Array.isArray(src.drawingGroups)) {
+        out.drawingGroups = src.drawingGroups.slice(0, 24)
+            .filter((g) => g && typeof g === 'object' && /^[a-zA-Z0-9_:.-]{1,48}$/.test(String(g.id || '')))
+            .map((g) => ({ id: String(g.id), name: String(g.name || 'Group').slice(0, 48) }));
+    }
+    if (src.chartSettings && typeof src.chartSettings === 'object' && !Array.isArray(src.chartSettings)) {
+        const cs = {};
+        for (const [k, v] of Object.entries(src.chartSettings).slice(0, 80)) {
+            if (!/^[a-zA-Z][a-zA-Z0-9]{0,40}$/.test(k)) continue;
+            if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) cs[k] = v;
+            else if (typeof v === 'string' && v.length <= 64 && /^[#a-zA-Z0-9 _/.:+-]+$/.test(v)) cs[k] = v;
+        }
+        out.chartSettings = cs;
+    }
     return out;
 }
 
@@ -120,3 +152,4 @@ router.put('/prefs', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.cleanPrefs = cleanPrefs;

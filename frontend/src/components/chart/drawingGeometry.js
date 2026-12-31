@@ -558,6 +558,20 @@ export function candleAtTime(candles, time) {
 
 // ── drawing defaults, capabilities, schema (Altrady/TV settings deltas) ──────
 
+export const MAX_DRAWINGS = 500;
+export const COORD_ROW_CAP = 24;
+// Clone placement: hidden clones become visible; hline-family clones
+// offset in PRICE (time offset is invisible on a full-width line).
+export function clonePlacement(src, stepSec) {
+  const priceOff = Math.abs(src.points?.[0]?.price || 0) * 0.01 || 1;
+  const hlineLike = ['hline', 'horizontalRayLine', 'priceLine', 'priceLabel'].includes(src.type);
+  return {
+    hidden: false,
+    points: (src.points || []).map((pt) => (hlineLike
+      ? { time: pt.time, price: pt.price + priceOff }
+      : { time: pt.time + stepSec * 4, price: pt.price })),
+  };
+}
 export const TEXT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48];
 export const LINE_WIDTHS = [1, 2, 3, 4];
 export const LINE_STYLES = ['solid', 'dashed', 'dotted'];
@@ -728,13 +742,15 @@ export function toolCapabilities(type) {
     return { ...all, bringFront: false, line: false, fill: false, text: false, font: false, bold: false, style: false, addText: false, alert: false };
   }
   if (FIB_TYPES.has(type)) {
-    return { ...all, fill: false, bold: false, addText: false, alert: false };
+    // Level colours are per-level; the single line colour is dead except
+    // fib retracement (trend line) — settings handle that separately.
+    return { ...all, line: type === 'fib', fill: false, bold: false, addText: false, alert: false, text: true, font: true };
   }
   if (['pitchfork', 'schiffPitchfork', 'modifiedSchiffPitchfork', 'insidePitchfork'].includes(type)) {
-    return { ...all, line: false, fill: false, text: false, font: false, bold: false, addText: false };
+    return { ...all, line: false, fill: false, text: false, font: false, bold: false, addText: false, width: false, style: false };
   }
   if (type === 'pitchfan') {
-    return { ...all, line: false, fill: false, text: false, font: false, bold: false, addText: false, style: false };
+    return { ...all, line: false, fill: false, text: false, font: false, bold: false, addText: false, style: false, width: false };
   }
   if (['priceChannelLine', 'parallelStraightLine', 'regressionTrend'].includes(type)) {
     return { ...all, fill: false, text: false, font: false, bold: false, addText: false };
@@ -745,14 +761,16 @@ export function toolCapabilities(type) {
   const FORECAST = new Set(['longPosition', 'shortPosition', 'forecast', 'barsPattern',
     'ghostFeed', 'projection', 'priceRange', 'dateRange', 'dateAndPriceRange']);
   if (FORECAST.has(type)) {
-    return { ...all, fill: false, text: false, font: false, bold: false, addText: false, alert: false };
+    // Position/forecast/measurer renderers use fixed semantic colours.
+    return { ...all, line: false, fill: false, text: false, font: false, bold: false, addText: false, alert: false, style: false };
   }
   const SHAPES = new Set(['rect', 'rotatedRectangle', 'circle', 'ellipse', 'triangle', 'parallelogram']);
   if (SHAPES.has(type)) return { ...all, text: false, font: false, bold: false, addText: false };
   const ANNOT = new Set(['note', 'anchoredNote', 'callout', 'comment', 'signpost', 'flagMark', 'balloon']);
-  if (ANNOT.has(type)) return { ...all, width: false, style: false, bold: false, addText: false };
-  if (type === 'emoji') {
-    return { ...all, line: false, fill: false, text: false, bold: false, width: false, style: false, addText: false, alert: false };
+  if (ANNOT.has(type)) return { ...all, width: false, style: false, bold: false, addText: false, fill: type === 'balloon' };
+  if (type === 'emoji' || type.startsWith('emoji')) {
+    // Font size scales the glyph; nothing else in Style applies.
+    return { ...all, line: false, fill: false, text: false, bold: false, width: false, style: false, addText: false, alert: false, font: true };
   }
   if (type === 'image' || type === 'priceLabel' || type === 'priceNote') {
     return { ...all, fill: false, text: false, font: false, bold: false, width: false, style: false, addText: false };
@@ -774,8 +792,11 @@ export function toolCapabilities(type) {
     'elliottDoubleCombo', 'elliottTripleCombo', 'eightWaves', 'anyWaves',
     'cyclicLines', 'timeCycles', 'sineLine']);
   if (NO_FILL.has(type) || type.startsWith('gann') || type === 'tvGannBox') {
-    return { ...all, fill: type === 'tvGannBox' || type === 'gannSquare' || type === 'gannSquareFixed',
-      bold: false, alert: false };
+    // Gann/pattern renderers use fixed palettes: line colour dead.
+    // Patterns honour width/style/text; gann fixed honours fill/bg.
+    const isGann = type.startsWith('gann') || type === 'tvGannBox';
+    return { ...all, line: false, fill: type === 'tvGannBox' || type === 'gannSquare' || type === 'gannSquareFixed',
+      bold: false, alert: false, text: !isGann, font: !isGann };
   }
   return all;
 }

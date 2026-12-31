@@ -18,7 +18,7 @@ import {
   magnetSnap, candleAtTime, rotatedRectCorners, DRAWING_DEFAULT_COLOR,
   toolDefaults, normalizeAnchors, isDegenerateDrawing, sanitizeDrawingFields,
   TEMPLATE_FIELDS, defaultFibLevels, DRAWINGS_ALL_KEY, mergeSymbolDrawings,
-  canonicalDrawingStore, visibleOnTimeframe,
+  canonicalDrawingStore, visibleOnTimeframe, MAX_DRAWINGS, clonePlacement,
 } from './drawingGeometry.js';
 
 export { DRAW_TOOL_IDS };
@@ -110,7 +110,7 @@ export default function useDrawingLayer({
   stageRef, svgRef, chartRef, seriesRef, candlesRef,
   symbol, timeframe, timeframeMinutes = 5,
   tool, setTool, color, width, hidden, locked, magnet, magnetMode, stayInDrawing = false,
-  emojiGlyph = '', cursorMode = 'cross', formatPrice, onOpenSettings = null,
+  emojiGlyph = '', cursorMode = 'cross', formatPrice, onOpenSettings = null, onToast = null,
 }) {
   const [drawings, setDrawings] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
@@ -130,7 +130,7 @@ export default function useDrawingLayer({
   const toolbarRef = useRef({});
   toolbarRef.current = {
     tool, color, width, hidden, locked, magnetMode: effectiveMagnetMode,
-    stayInDrawing, emojiGlyph, cursorMode, onOpenSettings,
+    stayInDrawing, emojiGlyph, cursorMode, onOpenSettings, onToast,
   };
   const tempMagnetRef = useRef(false); // Ctrl held = temporary weak magnet
   const formatPriceRef = useRef(formatPrice);
@@ -212,7 +212,14 @@ export default function useDrawingLayer({
     setSyncState('saving');
     api.post(`/api/drawings/${encodeURIComponent(sym)}/${DRAWINGS_ALL_KEY}`, { objs: list })
       .then(() => { if (seq === saveSeqRef.current && !pendingSaveRef.current) setSyncState('saved'); })
-      .catch(() => { if (seq === saveSeqRef.current && !pendingSaveRef.current) setSyncState('error'); })
+      .catch(() => {
+        if (seq === saveSeqRef.current && !pendingSaveRef.current) {
+          setSyncState('error');
+          // Keep the failed list pending so Retry (or next edit) resends it.
+          pendingSaveRef.current = { symbol: sym, list };
+          toolbarRef.current.onToast?.('Drawings could not be saved — use Retry in the chart header');
+        }
+      })
       .finally(() => {
         saveInFlightRef.current = false;
         if (pendingSaveRef.current) flushRef.current?.();
@@ -338,6 +345,7 @@ export default function useDrawingLayer({
   const deleteSelected = useCallback(() => {
     const id = selectedRef.current;
     if (!id) return;
+    if (drawingsRef.current.find((d) => d.id === id)?.locked) return; // locked: unlock first
     const next = drawingsRef.current.filter((d) => d.id !== id);
     select(null);
     commit(next);
@@ -345,8 +353,15 @@ export default function useDrawingLayer({
 
   const clearAll = useCallback(() => {
     if (!drawingsRef.current.length) return;
+    // Locked drawings survive delete-all (unlock first to remove them).
+    const kept = drawingsRef.current.filter((d) => d.locked);
+    if (kept.length === drawingsRef.current.length) {
+      toolbarRef.current.onToast?.('All drawings are locked — unlock them before deleting');
+      return;
+    }
     select(null);
-    commit([]);
+    commit(kept);
+    if (kept.length) toolbarRef.current.onToast?.(`${kept.length} locked drawing${kept.length === 1 ? '' : 's'} kept — unlock to delete`);
   }, [commit, select]);
 
   // Generic per-drawing patch (style, settings dialog, object tree).
@@ -397,16 +412,23 @@ export default function useDrawingLayer({
   const deleteManyDrawings = useCallback((ids) => {
     const set = new Set(ids || []);
     if (!set.size) return;
-    if (selectedRef.current && set.has(selectedRef.current)) select(null);
-    commit(drawingsRef.current.filter((d) => !set.has(d.id)));
+    const lockedKept = drawingsRef.current.filter((d) => set.has(d.id) && d.locked);
+    if (lockedKept.length) toolbarRef.current.onToast?.(`${lockedKept.length} locked drawing${lockedKept.length === 1 ? '' : 's'} kept — unlock to delete`);
+    if (selectedRef.current && set.has(selectedRef.current)
+      && !drawingsRef.current.find((d) => d.id === selectedRef.current)?.locked) select(null);
+    commit(drawingsRef.current.filter((d) => !set.has(d.id) || d.locked));
   }, [commit, select]);
 
   // Wholesale restore (settings-dialog Cancel): replaces the drawing with
   // the snapshot taken when the dialog opened, dropping fields added since.
   const replaceDrawing = useCallback((id, snapshot) => {
     if (!id || !snapshot) return;
-    commit(drawingsRef.current.map((d) => (d.id === id ? { ...snapshot, id } : d)));
-  }, [commit]);
+    // Cancel restore is NOT an undo step, and must not be redoable back
+    // into the cancelled edits: clear redo, don't push undo.
+    redoStackRef.current = [];
+    syncHistoryFlags();
+    commit(drawingsRef.current.map((d) => (d.id === id ? { ...snapshot, id } : d)), { snapshot: false });
+  }, [commit, syncHistoryFlags]);
 
   const applyStyleToSelected = useCallback((patch) => {
     if (selectedRef.current) updateDrawing(selectedRef.current, patch);
@@ -414,6 +436,10 @@ export default function useDrawingLayer({
 
   const deleteDrawing = useCallback((id) => {
     if (!id) return;
+    if (drawingsRef.current.find((d) => d.id === id)?.locked) {
+      toolbarRef.current.onToast?.('Drawing is locked — unlock it before deleting');
+      return;
+    }
     if (selectedRef.current === id) select(null);
     commit(drawingsRef.current.filter((d) => d.id !== id));
   }, [commit, select]);
@@ -421,12 +447,16 @@ export default function useDrawingLayer({
   const cloneDrawing = useCallback((id) => {
     const src = drawingsRef.current.find((d) => d.id === id);
     if (!src) return null;
+    if (drawingsRef.current.length >= MAX_DRAWINGS) {
+      toolbarRef.current.onToast?.(`Drawing limit reached (${MAX_DRAWINGS} per symbol)`);
+      return null;
+    }
     const step = Math.max(1, (timeframeMinRef.current || 5) * 60);
+    const placed = clonePlacement(src, step);
     const copy = {
-      ...JSON.parse(JSON.stringify(src)), id: uid(),
-      points: src.points.map((pt) => ({ time: pt.time + step * 4, price: pt.price })),
+      ...JSON.parse(JSON.stringify(src)), id: uid(), points: placed.points,
     };
-    delete copy.locked; delete copy.alert;
+    delete copy.locked; delete copy.alert; delete copy.hidden; // clone is visible
     commit([...drawingsRef.current, copy]);
     select(copy.id);
     return copy;
@@ -438,13 +468,17 @@ export default function useDrawingLayer({
     const src = drawingsRef.current.find((d) => d.id === id);
     if (!src) return null;
     const step = Math.max(1, (timeframeMinRef.current || 5) * 60);
+    if (drawingsRef.current.length >= MAX_DRAWINGS) {
+      toolbarRef.current.onToast?.(`Drawing limit reached (${MAX_DRAWINGS} per symbol)`);
+      return null;
+    }
     const base = Math.abs(src.points[0]?.price || 0);
     const priceOff = base > 0 ? base * 0.01 : 1;
     const copy = {
       ...JSON.parse(JSON.stringify(src)), id: uid(), name: src.name ? `${src.name} copy` : undefined,
       points: src.points.map((pt) => ({ time: pt.time + step * 12, price: pt.price + priceOff })),
     };
-    delete copy.locked; delete copy.alert;
+    delete copy.locked; delete copy.alert; delete copy.hidden;
     if (!copy.name) delete copy.name;
     commit([...drawingsRef.current, copy]);
     select(copy.id);
@@ -603,7 +637,12 @@ export default function useDrawingLayer({
     svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     while (svg.firstChild) svg.removeChild(svg.firstChild);
 
-    if (toolbarRef.current.hidden) return;
+    if (toolbarRef.current.hidden) {
+      // Clear stale hit geometry: right-click must not hit invisible drawings.
+      geomRef.current = new Map();
+      geomOrderRef.current = [];
+      return;
+    }
 
     const defs = mkEl('defs');
     const clip = mkEl('clipPath', { id: clipIdRef.current });
@@ -639,7 +678,7 @@ export default function useDrawingLayer({
     const order = [];
     for (const d of list) {
       if (d.hidden || !visibleOnTimeframe(d, timeframeMinRef.current)) continue;
-      const g = mkEl('g', d.opacity != null && d.opacity < 1 ? { opacity: d.opacity } : {});
+      const g = mkEl('g'); // opacity applied once inside renderDrawing (op)
       const rec = { segments: [], boxes: [], points: [] };
       renderDrawing(g, d, { ...ctxBase, preview: false, rec, selected: d.id === selected, hovered: d.id === hoveredRef.current });
       geom.set(d.id, rec);
@@ -760,6 +799,7 @@ export default function useDrawingLayer({
   // ── hit testing ─────────────────────────────────────────────────────────────
 
   const hitTest = useCallback((x, y) => {
+    if (toolbarRef.current.hidden || toolbarRef.current.locked) return null;
     const list = drawingsRef.current || [];
     const selected = selectedRef.current;
     const sel = list.find((d) => d.id === selected);
@@ -819,6 +859,10 @@ export default function useDrawingLayer({
   // ── editing actions ─────────────────────────────────────────────────────────
 
   const createDrawing = useCallback((type, points, extra = {}) => {
+    if (drawingsRef.current.length >= MAX_DRAWINGS) {
+      toolbarRef.current.onToast?.(`Drawing limit reached (${MAX_DRAWINGS} per symbol) — delete some drawings first`);
+      return null;
+    }
     const { color: col, width: w } = toolbarRef.current;
     const d = {
       id: uid(), type,
@@ -872,6 +916,7 @@ export default function useDrawingLayer({
       extra = { text: dr.text != null ? dr.text : defaultTextFor(dr.type) };
     }
     const d = createDrawing(dr.type, pts, extra);
+    if (!d) { bump(); return; }
     if (!toolbarRef.current.stayInDrawing) setTool('cursor');
     if ((dr.type === 'text' || dr.type === 'anchoredText') && toolbarRef.current.onOpenSettings) {
       toolbarRef.current.onOpenSettings(d.id); // settings dialog opens on place
@@ -885,6 +930,7 @@ export default function useDrawingLayer({
 
   const openTextAt = useCallback((tool, x, y, anchor) => {
     const d = createDrawing(tool, [anchor], { text: defaultTextFor(tool) });
+    if (!d) return;
     if (!toolbarRef.current.stayInDrawing) setTool('cursor');
     if ((tool === 'text' || tool === 'anchoredText') && toolbarRef.current.onOpenSettings) {
       toolbarRef.current.onOpenSettings(d.id);
@@ -1434,13 +1480,20 @@ export default function useDrawingLayer({
         else { draftRef.current = null; bump(); }
         return;
       }
+      const dialogOpen = typeof document !== 'undefined'
+        && !!document.querySelector('.sc-dialog-backdrop, .sc-ind-modal, .sc-settings-modal');
       if (key === 'Escape') {
+        if (dialogOpen) return; // dialog's own Esc handler closes it
         if (draftRef.current) { draftRef.current = null; dragRef.current = null; bump(); return; }
         if (measureRef.current) { measureRef.current = null; bump(); return; }
-        if (toolbarRef.current.tool !== 'cursor') { setTool('cursor'); return; }
+        if (toolbarRef.current.tool !== 'cursor'
+          || (toolbarRef.current.cursorMode && toolbarRef.current.cursorMode !== 'cross')) {
+          setTool('cursor'); return;
+        }
         if (selectedRef.current) select(null);
         return;
       }
+      if (dialogOpen) return; // no Delete/undo/tool shortcuts behind a dialog
       if ((key === 'Delete' || key === 'Backspace') && selectedRef.current && !toolbarRef.current.locked && !toolbarRef.current.hidden) {
         const selD = drawingsRef.current.find((d) => d.id === selectedRef.current);
         if (selD?.locked) return; // locked: unlock first (toolbar still reachable)
@@ -1497,6 +1550,7 @@ export default function useDrawingLayer({
       if (ex != null && ey != null) setTextEditor({ id: d.id, x: ex, y: ey, value: d.text || '' });
     },
     syncState,
+    retrySave: () => { if (pendingSaveRef.current) flushPendingSave(); },
     storeReady,
     dragging,
     textEditor,

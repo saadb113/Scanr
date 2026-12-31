@@ -309,7 +309,8 @@ export function paneAllocation(extraPanes, { collapsed = false, chartHeight = 0 
   const extra = Math.max(0, Math.floor(finite(extraPanes)));
   if (!extra) return { main: 1, each: 0, mainShare: 1, eachShare: 0, mainHeight: chartHeight || 0, eachHeight: 0 };
   if (collapsed) {
-    const eachShare = 0.03;
+    // Clamp: many collapsed panes must not starve/negate the main pane.
+    const eachShare = Math.min(0.03, 0.65 / extra);
     return {
       main: 14, each: 0.32, mainShare: 1 - eachShare * extra, eachShare,
       mainHeight: chartHeight ? Math.round(chartHeight * (1 - eachShare * extra)) : 0,

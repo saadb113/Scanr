@@ -44,7 +44,7 @@ import { ALT_DRAW_GROUPS, TOOL_SPECS, EMOJI_CATEGORIES, isCursorTool } from './d
 import {
   toolCapabilities, TEXT_SIZES, LINE_WIDTHS, swatchGrid, hexToHsv, hsvToHex,
   defaultFibLevels, defaultLevelsFor, normalizeFibLevels, TEMPLATE_FIELDS, DRAWING_DEFAULT_COLOR,
-  TEXT_DEFAULT_COLOR, VWAP_SOURCES, positionSizing, isFibType, isChannelType, isTextType,
+  TEXT_DEFAULT_COLOR, VWAP_SOURCES, positionSizing, isFibType, isChannelType, isTextType, COORD_ROW_CAP,
 } from './drawingGeometry.js';
 import ChartIcon, { AdcIcon, ToolIcon, ChartTypeIcon } from './ChartIcons';
 import ChartTypeMenu from './ChartTypeMenu';
@@ -56,6 +56,8 @@ import {
 import {
   buildSeriesData, createMainSeries, lastDisplayCandle, ALT_CHART_TYPES,
   isChartType, DEFAULT_CHART_TYPE, DEFAULT_CHART_FAVORITES,
+  precisionForPrice, barChange, sanitizeScreenshotName, followLiveEdgeRange,
+  barCloseCountdown, paletteFromSettings,
 } from './chartTypes';
 import {
   buildIndicatorRows, indicatorNav, filterIndicatorRows,
@@ -160,11 +162,9 @@ function fmtSmartPrice(value, isForex, fxPrecision) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return '-';
   if (isForex) return n.toFixed(fxPrecision);
-  const abs = Math.abs(n);
-  // Sub-cent coins (PEPE, etc.) need enough decimals to stay meaningful.
-  const subDec = abs >= 0.01 ? 5 : Math.min(12, Math.max(7, -Math.floor(Math.log10(abs)) + 3));
-  const maxDec = abs >= 1000 ? 2 : abs >= 100 ? 3 : abs >= 1 ? 4 : subDec;
-  return n.toLocaleString('en-US', { minimumFractionDigits: Math.min(2, maxDec), maximumFractionDigits: maxDec });
+  // Same precision source as the axis (precisionForPrice).
+  const dec = precisionForPrice(n);
+  return n.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
 }
 
 // Altrady-style compact volume ("6.21 K", "125.05 M", "1.20 B").
@@ -445,7 +445,7 @@ export default function ScanrChart({
   const [chartError, setChartError] = useState('');
   const [activeIndicators, setActiveIndicators] = useState(() => (
     Array.isArray(localPrefs.indicators)
-      ? localPrefs.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:'))
+      ? localPrefs.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 40)
       : DEFAULT_INDICATORS
   ));
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
@@ -531,7 +531,7 @@ export default function ScanrChart({
   const [settingsTab, setSettingsTab] = useState('style');
   const [recentColors, setRecentColors] = useState(() => (Array.isArray(localPrefs.recentColors) ? localPrefs.recentColors.filter((c) => HEX_RE.test(c)).slice(0, 10) : []));
   const [drawingGroups, setDrawingGroups] = useState(() => (Array.isArray(localPrefs.drawingGroups) ? localPrefs.drawingGroups.filter((g) => g && g.id).slice(0, 24) : []));
-  const [hiddenIndicators, setHiddenIndicators] = useState(() => (Array.isArray(localPrefs.hiddenIndicators) ? localPrefs.hiddenIndicators.slice(0, 40) : []));
+  const [hiddenIndicators, setHiddenIndicators] = useState(() => (Array.isArray(localPrefs.hiddenIndicators) ? localPrefs.hiddenIndicators.slice(0, 80) : []));
   const [toast, setToast] = useState('');
   const toastTimerRef = useRef(null);
   const showToast = useCallback((msg) => {
@@ -567,7 +567,8 @@ export default function ScanrChart({
   const isForex = exchange === 'oanda' || exchange === 'forex';
   const venue = isForex
     ? 'Yahoo Finance'
-    : (exchange === 'binance' ? (testnet ? 'Binance Demo' : 'Binance') : (testnet ? 'Bybit Demo' : 'Bybit'));
+    : exchange === 'binance' ? (testnet ? 'Binance Demo' : 'Binance')
+      : exchange === 'bybit' ? (testnet ? 'Bybit Demo' : 'Bybit') : `Unknown exchange (${exchange})`;
   const displaySymbol = isForex ? String(symbol || '').replace('_', '/') : String(symbol || '').toUpperCase();
   const marketBadge = isForex ? 'FX' : (category === 'spot' ? 'S' : 'F');
   const venueLine = `${venue}${!isForex ? (category === 'spot' ? ' Spot' : ' Futures') : ''}`;
@@ -598,18 +599,19 @@ export default function ScanrChart({
     stageRef, svgRef, chartRef, seriesRef: candlesSeriesRef, candlesRef: candlesDataRef,
     symbol, timeframe, timeframeMinutes,
     tool: layerTool,
-    setTool: (next) => { if (next === 'cursor' && isCursorTool(drawTool)) return; setDrawTool(next); },
+    setTool: (next) => setDrawTool(next),
     color: drawColor, width: drawWidth,
     hidden: drawingsHidden, locked: drawingsLocked, magnetMode, stayInDrawing,
     emojiGlyph, cursorMode: activeCursorMode, formatPrice,
     onOpenSettings: (id) => { setSettingsTab('text'); setSettingsId(id); },
+    onToast: showToast,
   });
   const {
     drawings, selectedId, select, count: drawingCount, canUndo, canRedo, undo, redo,
     clearAll, applyStyleToSelected, updateDrawing, deleteDrawing, cloneDrawing, copyDrawing,
     bulkUpdateDrawings, deleteManyDrawings, replaceDrawing,
     bringToFront, deleteSelected, hitTestAt, getDrawingBounds, openTextEditor,
-    syncState, dragging, textEditor, setTextEditorValue, commitTextEditor, cancelTextEditor,
+    syncState, retrySave, dragging, textEditor, setTextEditorValue, commitTextEditor, cancelTextEditor,
   } = layer;
 
   const updateAxisW = useCallback(() => {
@@ -681,6 +683,7 @@ export default function ScanrChart({
   // Capture user-dragged pane heights after any pointer release: LW has no
   // pane-resize event, so read heights back and persist fractions. Only
   // writes when a height actually moved vs the saved share (no churn).
+  const draggedPaneRef = useRef(null);
   const capturePaneHeightsFromChart = useCallback(() => {
     const chart = chartRef.current;
     if (!chart || panesCollapsedRef.current) return;
@@ -692,7 +695,9 @@ export default function ScanrChart({
       const owners = paneOwners();
       const pxById = {};
       let changed = false;
+      const onlyPane = draggedPaneRef.current;
       for (let i = 1; i < panes.length; i += 1) {
+        if (onlyPane != null && i !== onlyPane) continue; // only the dragged pane
         const id = owners.get(i);
         if (!id) continue;
         const px = panes[i].getHeight();
@@ -738,7 +743,8 @@ export default function ScanrChart({
       rightPriceScale: { borderColor: ADC.grid, scaleMargins: { top: chartSettings.marginTop / 100, bottom: chartSettings.marginBottom / 100 } },
       timeScale: {
         borderColor: ADC.grid, timeVisible: true, secondsVisible: false,
-        rightOffset: 7, barSpacing: 7, minBarSpacing: 0.35,
+        rightOffset: chartSettings.scaleRightOffset ?? 7,
+        barSpacing: chartSettings.scaleBarSpacing ?? 7, minBarSpacing: 0.35,
       },
       handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
       // Touch: long-press enters crosshair tracking (TV), drag moves it,
@@ -749,7 +755,7 @@ export default function ScanrChart({
 
     const initType = isChartType(chartType) ? chartType : DEFAULT_CHART_TYPE;
     mainTypeRef.current = initType;
-    candlesSeriesRef.current = createMainSeries(chart, initType);
+    candlesSeriesRef.current = createMainSeries(chart, initType, paletteFromSettings(effectiveChartSettings(chartSettings)));
 
     volumeRef.current = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
@@ -870,7 +876,7 @@ export default function ScanrChart({
     // creation throws, the old series (and its ENTRY/SL/TP lines) stays
     // live and the failure is surfaced instead of stranding dead refs.
     let next = null;
-    try { next = createMainSeries(chart, type); } catch { next = null; }
+    try { next = createMainSeries(chart, type, paletteFromSettings(effectiveChartSettings(chartSettingsRef.current))); } catch { next = null; }
     if (!next) {
       setChartError('Could not switch chart type — keeping the previous chart.');
       setChartType(mainTypeRef.current);
@@ -926,7 +932,7 @@ export default function ScanrChart({
     const applyPrefs = (p) => {
       if (!p || typeof p !== 'object') return;
       if (Array.isArray(p.indicators)) {
-        setActiveIndicators(p.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 80));
+        setActiveIndicators(p.indicators.filter((id) => CHART_INDICATOR_IDS.has(id) || String(id).startsWith('custom:')).slice(0, 40));
       }
       if (CHART_TIMEFRAMES.some((t) => t.label === p.timeframe)) { savedTimeframeRef.current = p.timeframe; if (!forcedTf) setTimeframe(p.timeframe); }
       if (HEX_RE.test(p.drawColor || '')) setDrawColor(migrateDrawColor(p));
@@ -944,7 +950,7 @@ export default function ScanrChart({
       if (Array.isArray(p.recentEmojis)) setRecentEmojis(p.recentEmojis.slice(0, 16));
       if (Array.isArray(p.recentColors)) setRecentColors(p.recentColors.filter((c) => HEX_RE.test(c)).slice(0, 10));
       if (Array.isArray(p.drawingGroups)) setDrawingGroups(p.drawingGroups.filter((g) => g && g.id).slice(0, 24));
-      if (Array.isArray(p.hiddenIndicators)) setHiddenIndicators(p.hiddenIndicators.slice(0, 40));
+      if (Array.isArray(p.hiddenIndicators)) setHiddenIndicators(p.hiddenIndicators.slice(0, 80));
       if (p.paneHeights && typeof p.paneHeights === 'object') setPaneHeights(normalizePaneHeights(p.paneHeights));
       if (Array.isArray(p.indicatorFavorites)) setIndicatorFavorites(normalizeIndicatorFavorites(p.indicatorFavorites));
       if (p.indicatorSettings && typeof p.indicatorSettings === 'object') setIndicatorSettings(normalizeIndicatorSettings(p.indicatorSettings));
@@ -957,11 +963,23 @@ export default function ScanrChart({
     };
     try { applyPrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* ignore */ }
     api.get('/api/chart/prefs')
-      .then((d) => { if (!alive) return; if (d?.prefs && Object.keys(d.prefs).length) applyPrefs(d.prefs); setPrefsLoaded(true); })
+      .then((d) => {
+        if (!alive) return;
+        // Edits made while server prefs were loading win over the server copy.
+        if (!prefsDirtyRef.current && d?.prefs && Object.keys(d.prefs).length) applyPrefs(d.prefs);
+        setPrefsLoaded(true);
+      })
       .catch(() => { if (alive) setPrefsLoaded(true); });
     return () => { alive = false; };
   }, []);
 
+  const prefsDirtyRef = useRef(false);
+  const prefsMountRef = useRef(true);
+  useEffect(() => {
+    if (prefsMountRef.current) { prefsMountRef.current = false; return; }
+    if (!prefsLoaded) prefsDirtyRef.current = true;
+  }, [activeIndicators, timeframe, drawColor, chartType, magnetMode, stayInDrawing,
+    chartSettings, hiddenIndicators, indicatorSettings, prefsLoaded]);
   useEffect(() => {
     if (!prefsLoaded) return undefined;
     const prefs = {
@@ -995,6 +1013,7 @@ export default function ScanrChart({
     }
     const onKey = (event) => {
       if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      if (document.querySelector('.sc-dialog-backdrop, .sc-ind-modal, .sc-settings-modal')) return;
       const t = event.target;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
       const id = byKey[String(event.key || '').toLowerCase()];
@@ -1042,14 +1061,14 @@ export default function ScanrChart({
           tickMarkFormatter: (t, tickMarkType) => formatTickMark(
             typeof t === 'number' ? t : timeToUnix(t) || 0,
             tickMarkType,
-            { timezone: tzMode, timeFormat: cs.timeFormat },
+            { timezone: tzMode, timeFormat: cs.timeFormat, dateFormat: cs.dateFormat },
           ),
         },
         localization: {
           dateFormat: cs.dateFormat || 'yyyy-MM-dd',
           timeFormatter: (t) => formatChartDateTime(
             typeof t === 'number' ? t : timeToUnix(t) || 0,
-            { timezone: tzMode, timeFormat: cs.timeFormat },
+            { timezone: tzMode, timeFormat: cs.timeFormat, dateFormat: cs.dateFormat },
           ),
         },
       });
@@ -1059,15 +1078,31 @@ export default function ScanrChart({
     // price-derived decimals applyCandles uses.
     try {
       const lastClose = Math.abs(Number(candlesDataRef.current[candlesDataRef.current.length - 1]?.close) || 0);
-      const autoPrecision = lastClose >= 1 ? 2 : lastClose >= 0.1 ? 4
-        : lastClose > 0 ? Math.min(12, Math.max(5, -Math.floor(Math.log10(lastClose)) + 3)) : 2;
+      // Forex precision must not be overridden by the generic auto rule.
+      const autoPrecision = isForex ? fxPrecision : precisionForPrice(lastClose);
       const precision = cs.precision === 'auto' ? autoPrecision : Number(cs.precision);
+      const pal = paletteFromSettings(cs);
+      const hollow = mainTypeRef.current === 'candle_up_stroke';
       candlesSeriesRef.current?.applyOptions({
-        upColor: cs.upColor, downColor: cs.downColor,
+        // Hollow candles: up body stays transparent.
+        upColor: hollow ? 'rgba(0, 0, 0, 0)' : cs.upColor, downColor: cs.downColor,
         borderUpColor: cs.borderUpColor, borderDownColor: cs.borderDownColor,
         wickUpColor: cs.wickUpColor, wickDownColor: cs.wickDownColor,
+        // Body colours drive line/area/baseline/column types too.
+        color: pal.line, lineColor: pal.line,
+        topColor: pal.areaTop, bottomColor: pal.areaBottom,
+        crosshairMarkerBackgroundColor: pal.line,
+        // Left placement actually assigns the series to the left scale.
+        priceScaleId: cs.scalePlacement === 'left' ? 'left' : 'right',
         priceFormat: { type: 'price', precision, minMove: 10 ** -precision },
       });
+      if (candlesSeriesRef.current?.__setPalette) {
+        candlesSeriesRef.current.__setPalette(pal);
+        try {
+          candlesSeriesRef.current.setData(buildSeriesData(
+            mainTypeRef.current, candlesDataRef.current, cs.priceSource));
+        } catch { /* redraw best-effort */ }
+      }
     } catch { /* non-candle series ignores candle colours */ }
     // Last-price line toggle / colour / style / axis label.
     try {
@@ -1096,7 +1131,7 @@ export default function ScanrChart({
         volumeMaRef.current?.setData(volumeMaPoints(list));
       }
     } catch { /* volume colours are best-effort */ }
-  }, [chartSettings, candlesRev, tzMode, seriesVersion]);
+  }, [chartSettings, candlesRev, tzMode, seriesVersion, isForex, fxPrecision]);
 
   // Price source: value chart types re-plot from the chosen source.
   const priceSourceRef = useRef(chartSettings.priceSource);
@@ -1115,7 +1150,17 @@ export default function ScanrChart({
   const scaleSpacingRef = useRef(null);
   useEffect(() => {
     const next = `${chartSettings.scaleRightOffset}|${chartSettings.scaleBarSpacing}`;
-    if (scaleSpacingRef.current === null) { scaleSpacingRef.current = next; return; }
+    if (scaleSpacingRef.current === null) {
+      // First run = persisted prefs landing: apply, don't swallow.
+      scaleSpacingRef.current = next;
+      try {
+        chartRef.current?.timeScale().applyOptions({
+          rightOffset: chartSettings.scaleRightOffset,
+          barSpacing: chartSettings.scaleBarSpacing,
+        });
+      } catch { /* chart not ready */ }
+      return;
+    }
     if (scaleSpacingRef.current === next) return;
     scaleSpacingRef.current = next;
     try {
@@ -1126,17 +1171,41 @@ export default function ScanrChart({
     } catch { /* chart not ready */ }
   }, [chartSettings.scaleRightOffset, chartSettings.scaleBarSpacing]);
 
-  // Hide-all flyout: indicators visibility (series-level, SMC zone
-  // primitives stay attached to the main series).
-  useEffect(() => {
-    const applyTo = (series, id, seriesVisible = true) => {
-      const tfVisible = visibleOnTimeframeRange(indicatorSettingsFor(indicatorSettings, id).visibility, timeframeMinutes);
-      try { series.applyOptions({ visible: seriesVisible && tfVisible && !indicatorsHidden && !hiddenIndicators.includes(id) }); } catch { /* gone */ }
-    };
-    builtinSeriesRef.current.forEach((entry, id) => entry.series.forEach((series, i) => applyTo(series, id, entry.seriesVisible?.[i] !== false)));
-    customSeriesRef.current.forEach((entry, id) => (entry.series || []).forEach((series) => applyTo(series, `custom:${id}`)));
-    if (volumeRef.current) applyTo(volumeRef.current, 'volume');
-  }, [indicatorsHidden, hiddenIndicators, candlesRev, indicatorSettings, timeframeMinutes]);
+  // Effective visibility: SINGLE source (hide-all + per-indicator hidden +
+  // timeframe visibility + per-series style). Every creation/update path
+  // reapplies it so hidden indicators never resurrect on poll.
+  const visStateRef = useRef({});
+  visStateRef.current = { indicatorsHidden, hiddenIndicators, indicatorSettings, timeframeMinutes };
+  const effectiveVisible = useCallback((id, seriesVisible = true) => {
+    const v = visStateRef.current;
+    const tfVisible = visibleOnTimeframeRange(
+      indicatorSettingsFor(v.indicatorSettings, id).visibility, v.timeframeMinutes);
+    return seriesVisible && tfVisible && !v.indicatorsHidden && !v.hiddenIndicators.includes(id);
+  }, []);
+  const applyIndicatorVisibility = useCallback(() => {
+    builtinSeriesRef.current.forEach((entry, id) => entry.series.forEach((series, i) => {
+      try { series.applyOptions({ visible: effectiveVisible(id, entry.seriesVisible?.[i] !== false) }); } catch { /* gone */ }
+    }));
+    customSeriesRef.current.forEach((entry, id) => {
+      const vis = effectiveVisible(`custom:${id}`);
+      (entry.series || []).forEach((series) => {
+        try { series.applyOptions({ visible: vis }); } catch { /* gone */ }
+      });
+      if (entry.zonePrimitives && candlesSeriesRef.current) {
+        entry.zonePrimitives.forEach((prim) => {
+          try {
+            if (vis && !entry.zoneAttached) candlesSeriesRef.current.attachPrimitive(prim);
+            if (!vis && entry.zoneAttached) candlesSeriesRef.current.detachPrimitive(prim);
+          } catch { /* already in state */ }
+        });
+        entry.zoneAttached = vis;
+      }
+    });
+    try { volumeRef.current?.applyOptions({ visible: effectiveVisible('volume') }); } catch { /* gone */ }
+    try { volumeMaRef.current?.applyOptions({ visible: effectiveVisible('volume') }); } catch { /* gone */ }
+  }, [effectiveVisible]);
+  useEffect(() => { applyIndicatorVisibility(); },
+    [applyIndicatorVisibility, indicatorsHidden, hiddenIndicators, candlesRev, indicatorSettings, timeframeMinutes]);
 
   // Anchor the floating style toolbar to the selected drawing.
   useEffect(() => {
@@ -1203,6 +1272,10 @@ export default function ScanrChart({
   useEffect(() => {
     const onKey = (event) => {
       if (event.key !== 'Escape') return;
+      if (indSettingsId) { setIndSettingsId(null); setIndSettingsDraft(null); return; }
+      if (confirmDeleteAll) { setConfirmDeleteAll(false); setRailOpen(null); return; }
+      if (legendMoreId) { setLegendMoreId(null); return; }
+      if (stylePop) { setStylePop(null); return; }
       if (indicatorsOpen) { setIndicatorsOpen(false); return; }
       if (tfMenuOpen) { setTfMenuOpen(false); return; }
       if (ctypeOpen) { setCtypeOpen(false); return; }
@@ -1210,13 +1283,13 @@ export default function ScanrChart({
       if (gotoOpen) { setGotoOpen(false); return; }
       if (scaleSettingsOpen) { setScaleSettingsOpen(false); return; }
       if (contextMenu) { setContextMenu(null); return; }
-      if (settingsId) { setSettingsId(null); return; }
+      if (settingsId) { cancelDrawingSettings(); return; }
       if (chartSettingsOpen) { setChartSettingsOpen(false); setSettingsDraft(null); setTemplateMenuOpen(false); return; }
       if (objectTreeOpen) { setObjectTreeOpen(false); return; }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen, contextMenu, settingsId, chartSettingsOpen, objectTreeOpen]);
+  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen, contextMenu, settingsId, chartSettingsOpen, objectTreeOpen, indSettingsId, confirmDeleteAll, legendMoreId, stylePop]); // cancelDrawingSettings via closure
 
   // Price scale mode (A = auto fit, L = logarithmic).
   useEffect(() => {
@@ -1245,7 +1318,22 @@ export default function ScanrChart({
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return undefined;
-    const down = () => { stagePointerDownRef.current = true; };
+    const down = (event) => {
+      stagePointerDownRef.current = true;
+      // Remember which pane the separator drag started in (by Y offset).
+      try {
+        const chart = chartRef.current;
+        const rect = stage.getBoundingClientRect();
+        const y = (event.clientY ?? 0) - rect.top;
+        const heights = chart ? chart.panes().map((pane) => pane.getHeight()) : [];
+        const tops = paneTops(heights);
+        let idx = null;
+        for (let i = 1; i < heights.length; i += 1) {
+          if (Math.abs(y - tops[i]) <= 8) { idx = i; break; }
+        }
+        draggedPaneRef.current = idx;
+      } catch { draggedPaneRef.current = null; }
+    };
     // In-pane labels follow the separator live during the drag.
     const move = () => { if (stagePointerDownRef.current) refreshPaneTopsRef.current?.(); };
     const up = () => {
@@ -1266,20 +1354,36 @@ export default function ScanrChart({
   }, []);
 
   // Comparison indicators: fetch second symbol with existing feeds.
-  const compareCandlesRef = useRef([]);
+  const compareCandlesRef = useRef(new Map()); // symbol -> candles
   const [compareRev, setCompareRev] = useState(0);
-  const compareSymbol = (() => {
-    const id = activeIndicators.find((x) => INDICATOR_DEFS[x]?.inputs?.some((i) => i.key === 'compareSymbol'));
-    return id ? (indicatorSettingsFor(indicatorSettings, id).inputs.compareSymbol || 'BTCUSDT') : null;
-  })();
+  const [compareError, setCompareError] = useState('');
+  const compareSymbols = [...new Set(activeIndicators
+    .filter((x) => INDICATOR_DEFS[x]?.inputs?.some((i) => i.key === 'compareSymbol'))
+    .map((id) => indicatorSettingsFor(indicatorSettings, id).inputs.compareSymbol || 'BTCUSDT'))];
+  const compareKey = compareSymbols.join(',');
   useEffect(() => {
-    if (!compareSymbol) { compareCandlesRef.current = []; return undefined; }
+    if (!compareKey) { compareCandlesRef.current = new Map(); setCompareError(''); return undefined; }
     let alive = true;
-    fetchInitialCandles({ exchange, category, testnet, symbol: compareSymbol, timeframe, count: INITIAL_HISTORY })
-      .then(({ candles }) => { if (alive) { compareCandlesRef.current = candles || []; setCompareRev((v) => v + 1); } })
-      .catch(() => { if (alive) { compareCandlesRef.current = []; setCompareRev((v) => v + 1); } });
+    (async () => {
+      const next = new Map();
+      const errors = [];
+      for (const sym of compareKey.split(',')) {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          const { candles } = await fetchInitialCandles({
+            exchange, category, testnet, symbol: sym, timeframe, count: INITIAL_HISTORY,
+          });
+          next.set(sym, candles || []);
+          if (!candles?.length) errors.push(sym);
+        } catch { next.set(sym, []); errors.push(sym); }
+      }
+      if (!alive) return;
+      compareCandlesRef.current = next;
+      setCompareError(errors.length ? `Comparison data unavailable for ${errors.join(', ')}` : '');
+      setCompareRev((v) => v + 1);
+    })();
     return () => { alive = false; };
-  }, [compareSymbol, exchange, category, testnet, timeframe]);
+  }, [compareKey, exchange, category, testnet, timeframe]);
 
   // ── built-in indicators (all Strategy Builder indicator types) ─────────────
   const applyBuiltinIndicators = useCallback(() => {
@@ -1295,7 +1399,10 @@ export default function ScanrChart({
     }
     const readout = {};
     for (const id of wanted) {
-      const spec = buildChartIndicator(id, candles, indicatorSettings, { compareCandles: compareCandlesRef.current });
+      const cmpSym = indicatorSettingsFor(indicatorSettings, id).inputs.compareSymbol;
+      const spec = buildChartIndicator(id, candles, indicatorSettings, {
+        compareCandles: (cmpSym && compareCandlesRef.current.get(cmpSym)) || [],
+      });
       if (!spec) continue;
       const prev = builtinSeriesRef.current.get(id);
       const sig = spec.series.map((x) => `${x.key}:${x.kind}`).join('|');
@@ -1312,6 +1419,7 @@ export default function ScanrChart({
           // the default 'right' scale let main-pane scale mode/margins and
           // other panes corrupt oscillator scaling (Stoch axis 0-400).
           const opts = { priceLineVisible: false, lastValueVisible: !!spec.pane, crosshairMarkerVisible: false, ...s.options,
+            visible: effectiveVisible(id, s.visible !== false),
             ...(spec.pane ? { priceScaleId: `ind-${id}` } : {}),
             ...(s.kind === 'hist' ? { base: 0 } : {}) };
           let ser;
@@ -1335,7 +1443,10 @@ export default function ScanrChart({
       } else {
         prev.seriesVisible = spec.series.map((x) => x.visible !== false);
         spec.series.forEach((s, i) => {
-          try { prev.series[i]?.setData(s.data); prev.series[i]?.applyOptions(s.options); } catch { /* ignore */ }
+          try {
+            prev.series[i]?.setData(s.data);
+            prev.series[i]?.applyOptions({ ...s.options, visible: effectiveVisible(id, s.visible !== false) });
+          } catch { /* ignore */ }
         });
         if (spec.range) for (const ser of prev.series) { try { ser.applyOptions({ autoscaleInfoProvider: () => ({ priceRange: spec.range }) }); } catch { /* ignore */ } }
         if (spec.pane && prev.series[0]) { try { prev.series[0].priceScale().applyOptions({ autoScale: true, mode: PriceScaleMode.Normal, scaleMargins: spec.margins || { top: 0.12, bottom: 0.12 } }); } catch { /* ignore */ } }
@@ -1377,15 +1488,16 @@ export default function ScanrChart({
     setLegendRows((prev) => (JSON.stringify(prev) === JSON.stringify(nextRows) ? prev : nextRows));
     balancePanes();
     updateAxisW();
-  }, [activeIndicators, balancePanes, updateAxisW, indicatorSettings]);
+  }, [activeIndicators, balancePanes, updateAxisW, indicatorSettings, effectiveVisible]);
 
   useEffect(() => { applyBuiltinIndicators(); }, [applyBuiltinIndicators, candlesRev, compareRev]);
 
   // Volume visibility (kept as its own bottom histogram overlay)
   useEffect(() => {
-    volumeRef.current?.applyOptions({ visible: activeIndicators.includes('volume') });
-    volumeMaRef.current?.applyOptions({ visible: activeIndicators.includes('volume') });
-  }, [activeIndicators]);
+    const on = activeIndicators.includes('volume');
+    volumeRef.current?.applyOptions({ visible: on && effectiveVisible('volume') });
+    volumeMaRef.current?.applyOptions({ visible: on && effectiveVisible('volume') });
+  }, [activeIndicators, effectiveVisible, hiddenIndicators, indicatorsHidden]);
 
   // ── custom indicators (Indicator Builder) ────────────────────────────────────
   useEffect(() => {
@@ -1410,7 +1522,8 @@ export default function ScanrChart({
       if (!activeIds.includes(id) || !customIndicators.some((x) => String(x._id) === id)) removeEntry(id);
     }
     if (!activeIds.length) { setCustomRows((prev) => (prev.length ? [] : prev)); return undefined; }
-    const candles = customCandlesRef.current;
+    // Trim payload: preview only needs recent history, not 20k bars/poll.
+    const candles = (customCandlesRef.current || []).slice(-2000);
     if (!candles?.length) return undefined;
     const list = customIndicators.filter((ind) => activeIds.includes(String(ind._id)));
     if (!list.length) return undefined;
@@ -1420,6 +1533,29 @@ export default function ScanrChart({
 
     const draw = (ind, result) => {
       const id = String(ind._id);
+      // Update in place when shape is unchanged (no pane/series churn on poll).
+      const existing = customSeriesRef.current.get(id);
+      const style0 = result.style || 'line';
+      if (existing && existing.style === style0 && existing.series?.length
+        && style0 !== 'zone' && style0 !== 'band') {
+        const pts = (result.series || [])
+          .filter((p) => p && Number.isFinite(Number(p.value)))
+          .map((p) => ({ time: p.time, value: Number(p.value),
+            ...(style0 === 'histogram' ? { color: withAlpha(existing.meta?.color || '#2b7fff', 0.85) } : {}) }));
+        if (pts.length) {
+          try {
+            existing.series[0].setData(pts);
+            existing.series[0].applyOptions({ visible: effectiveVisible(`custom:${id}`) });
+            const rowName0 = ind.output?.label || ind.name || 'Custom';
+            customLegendDataRef.current.set(`custom:${id}`, [pts]);
+            setCustomRows((prev) => [...prev.filter((r) => r.id !== `custom:${id}`),
+              { id: `custom:${id}`, name: rowName0, params: '', title: ind.name || rowName0,
+                pane: !!existing.pane, values: [{ color: existing.meta?.color || '#2b7fff',
+                  text: fmtIndValue(pts[pts.length - 1].value) }] }]);
+            return;
+          } catch { /* fall through to recreate */ }
+        }
+      }
       removeEntry(id);
       const meta = result.meta || {};
       const color = meta.color || ind.output?.color || '#2b7fff';
@@ -1446,7 +1582,8 @@ export default function ScanrChart({
         if (!target) return;
         const primitive = createZonePrimitive(result.zones || [], candles[candles.length - 1]?.time);
         try { target.attachPrimitive(primitive); } catch { return; }
-        customSeriesRef.current.set(id, { series: [], style: 'zone', meta, zonePrimitives: [primitive] });
+        customSeriesRef.current.set(id, { series: [], style: 'zone', meta, zonePrimitives: [primitive], zoneAttached: true });
+        if (!effectiveVisible(`custom:${id}`)) applyIndicatorVisibility();
         pushRow('—', color);
         return;
       }
@@ -1476,6 +1613,7 @@ export default function ScanrChart({
           series.push(s);
         }
         customSeriesRef.current.set(id, { series, style, meta });
+        series.forEach((s) => { try { s.applyOptions({ visible: effectiveVisible(`custom:${id}`) }); } catch { /* gone */ } });
         pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color, mainPoints.length ? mainPoints : upperPoints);
         return;
       }
@@ -1509,6 +1647,7 @@ export default function ScanrChart({
       try { series[0].priceScale().applyOptions({ autoScale: true, mode: PriceScaleMode.Normal, scaleMargins: { top: 0.16, bottom: 0.1 } }); } catch { /* ignore */ }
       balancePanes();
       customSeriesRef.current.set(id, { series, style, meta, pane: pane.paneIndex() });
+      series.forEach((s) => { try { s.applyOptions({ visible: effectiveVisible(`custom:${id}`) }); } catch { /* gone */ } });
       pushRow(fmtIndValue(lastValueOf(mainPoints.length ? mainPoints : upperPoints)), color, mainPoints.length ? mainPoints : upperPoints, true);
     };
 
@@ -1518,11 +1657,18 @@ export default function ScanrChart({
           const d = await api.post('/api/indicators/preview', { name: ind.name, steps: ind.steps, candles, allowLookAhead: false });
           if (cancelled || req !== customReqRef.current) return;
           if (d?.result) draw(ind, d.result);
-        } catch { /* skip this custom indicator */ }
+          else throw new Error('empty result');
+        } catch {
+          if (cancelled || req !== customReqRef.current) return;
+          const cid = `custom:${ind._id}`;
+          setCustomRows((prev) => [...prev.filter((r) => r.id !== cid),
+            { id: cid, name: ind.output?.label || ind.name || 'Custom', params: '',
+              title: ind.name || 'Custom', values: [{ color: '#F23645', text: 'error' }] }]);
+        }
       }
     })();
     return () => { cancelled = true; };
-  }, [activeIndicators, customIndicators, candlesRev, balancePanes]);
+  }, [activeIndicators, customIndicators, candlesRev, balancePanes, effectiveVisible, applyIndicatorVisibility]);
 
   // ── apply candles to chart ────────────────────────────────────────────────────
   const visibleBarsForWidth = useCallback(() => {
@@ -1536,6 +1682,7 @@ export default function ScanrChart({
     const chart = chartRef.current;
     if (!chart || !candlesSeriesRef.current) return;
     const prevRange = chart.timeScale().getVisibleLogicalRange();
+    const prevCount = candlesDataRef.current.length;
     // Don't let setData's transient scroll events auto-load older history.
     autoLoadArmedRef.current = false;
     if (armTimerRef.current) { clearTimeout(armTimerRef.current); armTimerRef.current = null; }
@@ -1551,7 +1698,7 @@ export default function ScanrChart({
       const prefPrecision = chartSettingsRef.current?.precision;
       const precision = prefPrecision !== 'auto' && prefPrecision != null
         ? Number(prefPrecision)
-        : px >= 1 ? 2 : px >= 0.1 ? 4 : Math.min(12, Math.max(5, -Math.floor(Math.log10(px)) + 3));
+        : precisionForPrice(px);
       try {
         const curFmt = candlesSeriesRef.current.options?.()?.priceFormat || null;
         if (!curFmt || curFmt.precision !== precision) {
@@ -1592,7 +1739,7 @@ export default function ScanrChart({
     if (resetView && n) {
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - visibleBarsForWidth()), to: n + 6 });
     } else if (prevRange) {
-      chart.timeScale().setVisibleLogicalRange(prevRange);
+      chart.timeScale().setVisibleLogicalRange(followLiveEdgeRange(prevRange, prevCount, n));
     }
     setHistoryStats((prev) => (
       prev.count === n && prev.oldest === (first?.time || null) && prev.newest === (last?.time || null)
@@ -1614,6 +1761,21 @@ export default function ScanrChart({
     candlesDataRef.current = [];
     customCandlesRef.current = [];
     setHoverCandle(null);
+    setHoverAxis(null);
+    setLegendRows([]);
+    setCustomRows([]);
+    legendDataRef.current = new Map();
+    customLegendDataRef.current = new Map();
+    if (lastPriceLineRef.current && candlesSeriesRef.current) {
+      try { candlesSeriesRef.current.removePriceLine(lastPriceLineRef.current); } catch { /* gone */ }
+      lastPriceLineRef.current = null;
+    }
+    for (const line of [...priceLinesRef.current, ...gridLinesRef.current]) {
+      try { candlesSeriesRef.current?.removePriceLine(line); } catch { /* gone */ }
+    }
+    priceLinesRef.current = [];
+    gridLinesRef.current = [];
+    setCandlesRev((v) => v + 1);
     try { candlesSeriesRef.current?.setData([]); } catch { /* series not ready */ }
     try { volumeRef.current?.setData([]); volumeMaRef.current?.setData([]); } catch { /* ignore */ }
     // Old-symbol indicator series must not linger under the new label.
@@ -2097,7 +2259,13 @@ export default function ScanrChart({
   }
 
   function toggleIndicator(id) {
-    setActiveIndicators((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
+    if (!activeIndicators.includes(id)) {
+      if (activeIndicators.length >= 40) { showToast('Indicator limit reached (40 on chart)'); return; }
+      const isPane = INDICATOR_DEFS[id]?.pane && id !== 'volume';
+      const paneCount = activeIndicators.filter((x) => INDICATOR_DEFS[x]?.pane && x !== 'volume').length;
+      if (isPane && paneCount >= 8) { showToast('Oscillator pane limit reached (8)'); return; }
+    }
+    setActiveIndicators((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id].slice(0, 40)));
   }
   function openIndicatorSettings(id) {
     if (!INDICATOR_DEFS[id]) return;
@@ -2321,7 +2489,17 @@ export default function ScanrChart({
     if (selectedId) applyStyleToSelected({ width: w });
   }
   function toggleToolFavorite(id) {
+    if (!toolFavorites.includes(id) && toolFavorites.length >= 24) {
+      showToast('Tool favourites limit reached (24)');
+      return;
+    }
     setToolFavorites((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id].slice(0, 24)));
+  }
+  function deleteTemplate(index) {
+    const next = templates.filter((_, i) => i !== index);
+    setTemplates(next);
+    try { localStorage.setItem('scanr-drawing-templates', JSON.stringify(next)); } catch { /* ignore */ }
+    showToast('Template deleted');
   }
   function pickEmoji(glyph) {
     setEmojiGlyph(glyph);
@@ -2346,6 +2524,16 @@ export default function ScanrChart({
     if (!chart || !n) return;
     setActiveRange(null);
     setAutoScaleOn(true); // reset price-scale position/zoom too
+    setLogScale(false);
+    setPanesCollapsed(false);
+    try {
+      chart.timeScale().applyOptions({
+        rightOffset: chartSettings.scaleRightOffset ?? 7,
+        barSpacing: chartSettings.scaleBarSpacing ?? 7,
+      });
+      chart.priceScale('right').applyOptions({ autoScale: true, invertScale: false });
+      chart.priceScale('left').applyOptions({ autoScale: true, invertScale: false });
+    } catch { /* best-effort */ }
     chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - visibleBarsForWidth()), to: n + 6 });
   }
   function restorePanes() {
@@ -2368,7 +2556,7 @@ export default function ScanrChart({
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${displaySymbol}_${timeframe}.png`;
+        a.download = sanitizeScreenshotName(displaySymbol, timeframe);
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -2472,8 +2660,9 @@ export default function ScanrChart({
   const topCustomRows = displayCustomRows.filter((row) => !paneLabelIds.has(row.id));
   // Altrady colours OHLC + change by the candle's own direction, and shows
   // change = close - open.
-  const legendDiff = legendCandle ? legendCandle.close - legendCandle.open : 0;
-  const legendPct = legendCandle && legendCandle.open ? (legendDiff / legendCandle.open) * 100 : 0;
+  const legendChange = barChange(candlesDataRef.current, legendCandle);
+  const legendDiff = legendChange.diff;
+  const legendPct = legendChange.pct;
   const legendUp = legendDiff >= 0;
   const legendVol = legendCandle?.volume ?? null;
   const legendVolUp = legendUp;
@@ -2498,7 +2687,7 @@ export default function ScanrChart({
     query: indicatorQuery, navId: indicatorCategory, favorites: indicatorFavorites,
   });
   const syncTitle = syncState === 'saving' ? 'Saving drawings…'
-    : syncState === 'error' ? 'Drawings could not be saved — retry with your next edit'
+    : syncState === 'error' ? 'Drawings could not be saved — click Retry'
       : syncState === 'saved' ? `Drawings saved · ${drawingCount} on ${displaySymbol} ${timeframe}`
         : `${drawingCount} drawing${drawingCount === 1 ? '' : 's'} on ${displaySymbol} ${timeframe} · saved automatically`;
   const selectedDrawing = drawings.find((d) => d.id === selectedId) || null;
@@ -2518,6 +2707,14 @@ export default function ScanrChart({
     // Capture once per dialog open, not on every edit inside it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settingsId]);
+  // Cancel semantics on EVERY close path (Cancel/Esc/X/backdrop): restore
+  // the snapshot taken at open. Save is the only keep-edits path.
+  const cancelDrawingSettings = useCallback(() => {
+    const snap = settingsSnapshotRef.current;
+    if (settingsId && snap && snap.id === settingsId) replaceDrawing(settingsId, snap);
+    setStylePop(null);
+    setSettingsId(null);
+  }, [settingsId, replaceDrawing]);
 
   // Style picker shown at the bottom of every drawing-group flyout: shared
   // colour picker (10x8 grid, recent, custom) + line widths 1-4.
@@ -3156,6 +3353,7 @@ export default function ScanrChart({
                     </div>
                   )}
                 </div>
+                {compareError && <div className="sc-compare-error" role="status">{compareError}</div>}
                 {chartSettings.statusIndicators && !legendCollapsed && (topLegendRows.length > 0 || topCustomRows.length > 0) && (
                   <div className="sc-legend-rows">
                     {topLegendRows.map((row) => (
@@ -3168,6 +3366,9 @@ export default function ScanrChart({
                         )}
                         <span className="sc-legend-vals">
                           {row.values.map((v, i) => <span key={i} style={{ color: v.color }}>{v.text}</span>)}
+                          {row.values.length > 0 && row.values.every((v) => v.text === '—') && (
+                            <span className="sc-legend-nodata" title="No values yet — this feed may have no volume, or history is shorter than the indicator length">no data</span>
+                          )}
                         </span>
                         {legendActions(row)}
                       </div>
@@ -3237,9 +3438,13 @@ export default function ScanrChart({
                       <div className="sc-sel-pop sc-sel-pop-list" role="dialog" aria-label="Drawing templates" ref={overlayRef}>
                         <button type="button" className="sc-sel-pop-item" onClick={saveTemplate}>Save as template</button>
                         {templates.map((tpl, i) => (
-                          <button key={i} type="button" className="sc-sel-pop-item" onClick={() => applyTemplate(tpl)}>
-                            <span className="sc-tpl-dot" style={{ background: tpl.color || DRAWING_DEFAULT_COLOR }} />{tpl.name}
-                          </button>
+                          <span key={i} className="sc-tpl-row">
+                            <button type="button" className="sc-sel-pop-item" onClick={() => applyTemplate(tpl)}>
+                              <span className="sc-tpl-dot" style={{ background: tpl.color || DRAWING_DEFAULT_COLOR }} />{tpl.name}
+                            </button>
+                            <button type="button" className="sc-tpl-del" aria-label={`Delete template ${tpl.name}`} title="Delete template"
+                              onClick={() => deleteTemplate(i)}>✕</button>
+                          </span>
                         ))}
                         {templates.length === 0 && <div className="sc-sel-pop-empty">No templates yet</div>}
                       </div>
@@ -3295,7 +3500,13 @@ export default function ScanrChart({
                     {stylePop === 'width' && (
                       <div className="sc-sel-pop sc-sel-pop-list" role="dialog" aria-label="Line width" ref={overlayRef}>
                         {LINE_WIDTHS.map((n) => (
-                          <button key={n} type="button" className={`sc-sel-pop-item${curWidth === n ? ' active' : ''}`} onClick={() => { applyStyleToSelected({ width: n }); setDrawWidth(n); setStylePop(null); }}>
+                          <button key={n} type="button" className={`sc-sel-pop-item${curWidth === n ? ' active' : ''}`} onClick={() => {
+                            if (isFibType(selectedDrawing.type) || selectedDrawing.type === 'gannSquareFixed') {
+                              const lvls = normalizeFibLevels(selectedDrawing.fibLevels) || defaultLevelsFor(selectedDrawing.type);
+                              applyStyleToSelected({ width: n, levelsLineWidth: n, fibLevels: lvls.map((l) => ({ ...l, width: n })) });
+                            } else applyStyleToSelected({ width: n });
+                            setDrawWidth(n); setStylePop(null);
+                          }}>
                             <span className="sc-sel-line" style={{ height: n, width: 36 }} />{n}px
                           </button>
                         ))}
@@ -3311,7 +3522,13 @@ export default function ScanrChart({
                     {stylePop === 'style' && (
                       <div className="sc-sel-pop sc-sel-pop-list" role="dialog" aria-label="Line style" ref={overlayRef}>
                         {['solid', 'dashed', 'dotted'].map((st) => (
-                          <button key={st} type="button" className={`sc-sel-pop-item${curLineStyle === st ? ' active' : ''}`} onClick={() => { applyStyleToSelected({ lineStyle: st }); setStylePop(null); }}>
+                          <button key={st} type="button" className={`sc-sel-pop-item${curLineStyle === st ? ' active' : ''}`} onClick={() => {
+                            if (isFibType(selectedDrawing.type) || selectedDrawing.type === 'gannSquareFixed') {
+                              const lvls = normalizeFibLevels(selectedDrawing.fibLevels) || defaultLevelsFor(selectedDrawing.type);
+                              applyStyleToSelected({ lineStyle: st, levelsLineStyle: st, fibLevels: lvls.map((l) => ({ ...l, style: st })) });
+                            } else applyStyleToSelected({ lineStyle: st });
+                            setStylePop(null);
+                          }}>
                             <span className={`sc-sel-dash ${st}`} />{st}
                           </button>
                         ))}
@@ -3442,8 +3659,9 @@ export default function ScanrChart({
                 </button>
               );
               const newGroup = () => {
+                if (drawingGroups.length >= 24) { showToast('Drawing group limit reached (24)'); return; }
                 const id = `g_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-                setDrawingGroups((prev) => [...prev, { id, name: `Group ${prev.length + 1}` }].slice(0, 24));
+                setDrawingGroups((prev) => (prev.length >= 24 ? prev : [...prev, { id, name: `Group ${prev.length + 1}` }]));
                 if (selectedId) updateDrawing(selectedId, { groupId: id });
                 showToast(selectedId ? 'Group created with the selected drawing' : 'Group created — assign drawings with the group selector');
               };
@@ -3476,7 +3694,7 @@ export default function ScanrChart({
                     <span className="sc-object-head-actions">
                       <button type="button" onClick={newGroup}>New group</button>
                       <button type="button" disabled={!drawings.length}
-                        onClick={() => { clearAll(); setDrawingGroups([]); }}>Remove all</button>
+                        onClick={(e) => openDeleteAllConfirm(e.currentTarget.getBoundingClientRect())}>Remove all</button>
                       <button type="button" className="sc-object-close" aria-label="Close object tree" onClick={() => setObjectTreeOpen(false)}>✕</button>
                     </span>
                   </div>
@@ -3538,7 +3756,7 @@ export default function ScanrChart({
                 aria-label="Auto (fit data to scale)"
                 aria-pressed={autoScaleOn}
                 className={autoScaleOn ? 'active' : ''}
-                onClick={() => setAutoScaleOn(true)}
+                onClick={() => setAutoScaleOn((v) => !v)}
               >A</button>
               <button
                 type="button"
@@ -3698,11 +3916,11 @@ export default function ScanrChart({
                 ? Math.abs(d.points[1].price - d.points[0].price) / Math.abs(d.points[0].price - d.points[2].price) : 0;
               const setPointPrice = (i, price) => upd({ points: d.points.map((q, j) => (j === i ? { ...q, price } : q)) });
               return (
-                <div className="sc-dialog-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) setSettingsId(null); }}>
+                <div className="sc-dialog-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) cancelDrawingSettings(); }}>
                   <div className="sc-dialog sc-dialog-wide" role="dialog" aria-label={`${TOOL_SPECS[d.type]?.label || d.type} settings`}>
                     <div className="sc-dialog-head">
                       <span>{TOOL_SPECS[d.type]?.label || d.type}</span>
-                      <button type="button" aria-label="Close settings" onClick={() => setSettingsId(null)}>✕</button>
+                      <button type="button" aria-label="Close settings" onClick={cancelDrawingSettings}>✕</button>
                     </div>
                     <div className="sc-dialog-tabs" role="tablist" aria-label="Drawing settings tabs">
                       {tabs.map(([k, label]) => (
@@ -3843,6 +4061,13 @@ export default function ScanrChart({
                           )}
                           {isFibType(d.type) && d.type !== 'fib' && d.type !== 'fibonacciExtension' && d.type !== 'fibonacciLine' && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
                           {!isFibType(d.type) && d.type !== 'gannSquareFixed' && !isChannelType(d.type) && caps.text && check('Show labels', d.showLabels !== false, (v) => upd({ showLabels: v }))}
+                          {caps.font && !caps.line && (
+                            <label className="sc-dialog-row"><span>Size</span>
+                              <select value={d.fontSize || 14} aria-label="Emoji size" onChange={(e) => upd({ fontSize: Number(e.target.value) })}>
+                                {TEXT_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
+                              </select>
+                            </label>
+                          )}
                         </>
                       )}
                       {tab === 'inputs' && isPosition && (
@@ -3941,7 +4166,10 @@ export default function ScanrChart({
                           )}
                         </>
                       )}
-                      {tab === 'coords' && d.points.map((pt, i) => (
+                      {tab === 'coords' && d.points.length > COORD_ROW_CAP && (
+                        <div className="sc-dialog-sec">Showing first {COORD_ROW_CAP} of {d.points.length} points — drag the rest on the chart</div>
+                      )}
+                      {tab === 'coords' && d.points.slice(0, COORD_ROW_CAP).map((pt, i) => (
                         <div className="sc-dialog-row" key={i}>
                           <span>Point {i + 1}</span>
                           <span className="sc-dialog-coords">
@@ -3987,21 +4215,21 @@ export default function ScanrChart({
                             <button type="button" className="sc-sel-pop-item"
                               onClick={() => { saveTemplateFor(d); setStylePop(null); }}>Save as template</button>
                             {templates.map((tpl, i) => (
-                              <button key={i} type="button" className="sc-sel-pop-item"
-                                onClick={() => { applyTemplateTo(d.id, tpl); setStylePop(null); }}>
-                                <span className="sc-tpl-dot" style={{ background: tpl.color || DRAWING_DEFAULT_COLOR }} />{tpl.name}
-                              </button>
+                              <span key={i} className="sc-tpl-row">
+                                <button type="button" className="sc-sel-pop-item"
+                                  onClick={() => { applyTemplateTo(d.id, tpl); setStylePop(null); }}>
+                                  <span className="sc-tpl-dot" style={{ background: tpl.color || DRAWING_DEFAULT_COLOR }} />{tpl.name}
+                                </button>
+                                <button type="button" className="sc-tpl-del" aria-label={`Delete template ${tpl.name}`} title="Delete template"
+                                  onClick={() => deleteTemplate(i)}>✕</button>
+                              </span>
                             ))}
                             {templates.length === 0 && <div className="sc-sel-pop-empty">No templates yet</div>}
                           </div>
                         )}
                       </span>
                       <span className="sc-dialog-foot-spacer" />
-                      <button type="button" onClick={() => {
-                        const snap = settingsSnapshotRef.current;
-                        if (snap && snap.id === d.id) replaceDrawing(d.id, snap);
-                        setStylePop(null); setSettingsId(null);
-                      }}>Cancel</button>
+                      <button type="button" onClick={cancelDrawingSettings}>Cancel</button>
                       <button type="button" className="sc-dialog-save" onClick={() => { setStylePop(null); setSettingsId(null); }}>Save</button>
                     </div>
                   </div>
@@ -4090,6 +4318,7 @@ export default function ScanrChart({
               >
                 <span className="sc-tz-inner">
                   <span className="sc-tz-clock">{clock}</span>
+                  <span className="sc-bar-countdown" title="Time to bar close">-{barCloseCountdown(clockTick, timeframeMinutes)}</span>
                   {timezoneShortLabel(tzMode)}
                 </span>
               </button>
@@ -4645,7 +4874,7 @@ export default function ScanrChart({
               <span className="sc-ind-foot-count">
                 {activeIndicators.length} on chart · {indicatorRows.length} available
               </span>
-              <button type="button" onClick={() => setActiveIndicators(['volume'])}>Remove all</button>
+              <button type="button" onClick={() => setActiveIndicators([])}>Remove all</button>
             </div>
           </div>
         </div>
@@ -4656,7 +4885,7 @@ export default function ScanrChart({
           ref={overlayRef} style={{ top: confirmPos.top, left: confirmPos.left }}
           onPointerDown={(e) => e.stopPropagation()}
         >
-          <div className="sc-confirm-text">Delete all {drawingCount} drawing{drawingCount === 1 ? '' : 's'} on {displaySymbol} {timeframe}?</div>
+          <div className="sc-confirm-text">Delete all {drawingCount} drawing{drawingCount === 1 ? '' : 's'} on {displaySymbol} (all timeframes)? Locked drawings are kept.</div>
           <div className="sc-confirm-actions">
             <button type="button" className="sc-confirm-cancel" onClick={() => { setConfirmDeleteAll(false); setRailOpen(null); }}>Cancel</button>
             <button
@@ -4666,6 +4895,9 @@ export default function ScanrChart({
             >Delete all</button>
           </div>
         </div>
+      )}
+      {syncState === 'error' && (
+        <button type="button" className="sc-sync-retry" onClick={retrySave}>Drawings not saved — Retry</button>
       )}
       <span className="sc-sr-only" role="status" aria-live="polite" title={syncTitle}>
         {syncState === 'saving' ? 'Saving drawings…' : syncState === 'error' ? 'Drawings could not be saved' : ''}

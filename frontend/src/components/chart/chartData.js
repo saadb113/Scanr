@@ -95,6 +95,9 @@ async function fetchCryptoPage({ exchange, category, testnet, symbol, timeframe,
     return { rows, rawCount: Array.isArray(data) ? data.length : 0 };
   }
 
+  if (exchange !== 'bybit') {
+    throw new Error(`Unknown exchange "${exchange}" — expected binance, bybit, oanda or forex.`);
+  }
   // CHART-07: honour the requested Bybit category; unsupported categories
   // error explicitly instead of silently substituting linear.
   const bybitCategory = ['linear', 'spot', 'inverse'].includes(category) ? category : null;

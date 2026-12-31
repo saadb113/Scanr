@@ -47,7 +47,7 @@ test('CHART-07 no silent spot->futures substitution; Bybit category honoured', (
 
 test('CHART-08 series recreation re-attaches lines; create-before-remove', () => {
   const chart = read('frontend/src/components/chart/ScanrChart.jsx');
-  const createIdx = chart.indexOf('next = createMainSeries(chart, type)');
+  const createIdx = chart.indexOf('next = createMainSeries(chart, type');
   const removeIdx = chart.indexOf('chart.removeSeries(old)');
   assert.ok(createIdx > 0 && removeIdx > createIdx, 'new series created before old removed');
   assert.match(chart, /Could not switch chart type — keeping the previous chart/);

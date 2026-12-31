@@ -273,11 +273,15 @@ export const isCursorTool = (id) => CUR.has(id);
 export const isFreehand = (id) => TOOL_SPECS[id]?.pts === 'free';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+// mode: 'right' (a->edge through b, default), 'left' (edge->b through a,
+// extend-left alone), 'both' (edge to edge). Boolean true = 'both'.
 function rayEnd(a, b, pw, ph, both = false) {
+  const mode = both === true ? 'both' : both === 'left' || both === 'both' ? both : 'right';
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return { sx: a.x, sy: a.y, ex: b.x, ey: b.y };
-  let kMax = Infinity; let kMin = both ? -Infinity : 0;
+  let kMax = mode === 'left' ? 1 : Infinity;
+  let kMin = mode === 'right' ? 0 : -Infinity;
   if (Math.abs(dx) > 0.001) {
     const k1 = (pw - a.x) / dx; const k2 = (0 - a.x) / dx;
     kMax = Math.min(kMax, Math.max(k1, k2)); kMin = Math.max(kMin, Math.min(k1, k2));
@@ -287,7 +291,9 @@ function rayEnd(a, b, pw, ph, both = false) {
     kMax = Math.min(kMax, Math.max(k1, k2)); kMin = Math.max(kMin, Math.min(k1, k2));
   }
   if (!Number.isFinite(kMax)) kMax = 1;
-  if (!Number.isFinite(kMin)) kMin = both ? 0 : 0;
+  if (!Number.isFinite(kMin)) kMin = 0;
+  if (mode === 'left') kMax = Math.min(kMax, 1);
+  if (mode === 'right') kMin = Math.max(kMin, 0);
   return { sx: a.x + dx * kMin, sy: a.y + dy * kMin, ex: a.x + dx * kMax, ey: a.y + dy * kMax };
 }
 
@@ -308,7 +314,7 @@ function renderOne(g, d, ctx) {
   // Extend-left/right (settings): stretch a segment's ends to the pane edge.
   const extSeg = (p1, p2) => {
     if (!d.extendLeft && !d.extendRight) return [p1, p2];
-    const e = rayEnd(p1, p2, pw, ph, !!(d.extendLeft && d.extendRight));
+    const e = rayEnd(p1, p2, pw, ph, d.extendLeft && d.extendRight ? 'both' : d.extendLeft ? 'left' : 'right');
     return [
       d.extendLeft ? { x: e.sx, y: e.sy } : p1,
       d.extendRight ? { x: e.ex, y: e.ey } : p2,
@@ -349,8 +355,25 @@ function renderOne(g, d, ctx) {
       ...((dashArr ?? dash) ? { 'stroke-dasharray': dashArr ?? dash } : {}),
     });
     g.appendChild(el);
-    const loop = close ? usable.concat([usable[0]]) : usable;
-    for (let i = 0; i < loop.length - 1; i += 1) touchRec(rec, 'segments', [loop[i].x, loop[i].y, loop[i + 1].x, loop[i + 1].y]);
+    if (smooth && usable.length >= 3) {
+      // Record the actual quadratic-bezier curve (sampled), not chords,
+      // so curve/doubleCurve hit-testing follows the drawn bulge.
+      let prev = usable[0];
+      for (let i = 1; i < usable.length - 1; i += 1) {
+        const ctrl = usable[i];
+        const end = i === usable.length - 2 ? usable[usable.length - 1]
+          : { x: (usable[i].x + usable[i + 1].x) / 2, y: (usable[i].y + usable[i + 1].y) / 2 };
+        for (let sIdx = 1; sIdx <= 12; sIdx += 1) {
+          const t = sIdx / 12; const u = 1 - t;
+          const q = { x: u * u * prev.x + 2 * u * t * ctrl.x + t * t * end.x, y: u * u * prev.y + 2 * u * t * ctrl.y + t * t * end.y };
+          touchRec(rec, 'segments', [prev.x, prev.y, q.x, q.y]);
+          prev = q;
+        }
+      }
+    } else {
+      const loop = close ? usable.concat([usable[0]]) : usable;
+      for (let i = 0; i < loop.length - 1; i += 1) touchRec(rec, 'segments', [loop[i].x, loop[i].y, loop[i + 1].x, loop[i + 1].y]);
+    }
   };
   const rect = (x, y, w, h, { fill = null, stroke = color, sw: lw = sw, rx = 0, dashArr = null, opa = op } = {}) => {
     if (![x, y, w, h].every(Number.isFinite)) return;
@@ -376,7 +399,7 @@ function renderOne(g, d, ctx) {
     arrowHead(a.x, a.y, b.x, b.y, size, col);
   };
   const tag = (x, y, s, { col = color, align = 'right', bg = 'rgba(24,24,27,0.92)', size = 9.5, textCol = null } = {}) => {
-    if (!s) return;
+    if (!s || d.showLabels === false) return;
     addLabel(g, x, y, String(s), { color: textCol || col, bg, align, size, pw, ph });
   };
   // Plain coloured text at the geometry (TradingView labels are not boxed).
@@ -424,7 +447,7 @@ function renderOne(g, d, ctx) {
     return { x, y, w, h };
   };
   const pill = (x, y, lines, { bg = DRAWING_DEFAULT_COLOR, col = '#ffffff', align = 'center', size = 11.5, padX = 6, padY = 3, valign = 'middle', weight = 500, border = null, lh = 1.35 } = {}) => {
-    if (d.showLabels === false && ['xabcd', 'cypherPattern', 'abcd', 'threeDrives'].includes(type)) {
+    if (d.showLabels === false) {
       return { bx: x, by: y, w: 0, h: 0 };
     }
     const arr = (Array.isArray(lines) ? lines : [lines]).map(String).filter((s) => s !== '');
@@ -632,6 +655,21 @@ function renderOne(g, d, ctx) {
     // handled above
   }
 
+  // Partial placement preview: multi-anchor tools whose renderer needs
+  // every anchor (pitchforks, flatBottom, fib ext/channel/time, wedge,
+  // pitchfan, rotated rect, triangle, arc/curve/doubleCurve,
+  // parallelogram, patterns…) showed nothing after the first click.
+  // Draw the placed anchors + hover as a dashed polyline until complete.
+  if (preview) {
+    const need = TOOL_SPECS[type]?.placementPts || TOOL_SPECS[type]?.pts;
+    const have = A.filter(ok);
+    if (typeof need === 'number' && need > 2 && have.length >= 2 && have.length < need) {
+      poly(have, { col: color, w: Math.max(1.2, sw), dashArr: '5 4' });
+      A.forEach((q) => { if (ok(q)) touchRec(rec, 'points', [q.x, q.y]); });
+      return;
+    }
+  }
+
   // Two+ point tools ───────────────────────────────────────────────────────────
   const renderedSingle = type === 'hline' || type === 'priceLine' || type === 'horizontalRayLine' || type === 'vline' || type === 'crossLine'
     || type === 'arrowMarkUp' || type === 'arrowMarkDown' || type === 'arrowMarkLeft' || type === 'arrowMarkRight' || type === 'flagMark'
@@ -651,7 +689,7 @@ function renderOne(g, d, ctx) {
       const ey = b.y >= a.y ? ph : 0; seg(a.x, a.y, a.x, ey, color, sw);
     } else if (type === 'trend' || type === 'infoLine' || type === 'trendAngle') {
       if (type === 'trend' && (d.extendLeft || d.extendRight)) {
-        const e = rayEnd(a, b, pw, ph, !!(d.extendLeft && d.extendRight));
+        const e = rayEnd(a, b, pw, ph, d.extendLeft && d.extendRight ? 'both' : d.extendLeft ? 'left' : 'right');
         const sx = d.extendLeft ? e.sx : a.x; const sy = d.extendLeft ? e.sy : a.y;
         const ex = d.extendRight ? e.ex : b.x; const ey = d.extendRight ? e.ey : b.y;
         seg(sx, sy, ex, ey, color, sw);
@@ -949,9 +987,14 @@ function renderOne(g, d, ctx) {
     lv.forEach((r) => {
       const L = at(r); const col = lvObjs.find((l) => l.ratio === r)?.color || fibCol(r);
       const e = rayEnd(L.p1, L.p2, pw, ph, false);
-      seg(L.p1.x, L.p1.y, e.ex, e.ey, col, r === 0 || r === 1 ? Math.max(1.5, sw) : Math.max(1, sw));
+      const lvObj = lvObjs.find((l) => l.ratio === r);
+      seg(L.p1.x, L.p1.y, e.ex, e.ey, col, lvObj?.width || (r === 0 || r === 1 ? Math.max(1.5, sw) : Math.max(1, sw)),
+        { dash: preview ? dash : lvObj?.style === 'dashed' ? '7 5' : lvObj?.style === 'dotted' ? '2 4' : '' });
       const price = d.points[0].price + (d.points[2].price - d.points[0].price) * r;
-      plain(L.p1.x - 6, L.p1.y - 4, `${ratioTxt(r)} (${fmt(price)})`, { col, size: 11, align: 'right' });
+      const lm = lvObj?.labelMode || 'text';
+      if (lm !== 'none' && d.showLabels !== false) {
+        plain(L.p1.x - 6, L.p1.y - 4, lm === 'price' ? fmt(price) : lm === 'ratio' ? ratioTxt(r) : `${ratioTxt(r)} (${fmt(price)})`, { col, size: d.fontSize || 11, align: 'right' });
+      }
     });
     segDash(a.x, a.y, c.x, c.y, 'rgba(209,212,220,0.5)', 1, '3 3');
   } else if (type === 'fibonacciExtension') {
@@ -963,7 +1006,7 @@ function renderOne(g, d, ctx) {
     segDash(b.x, b.y, c.x, c.y, 'rgba(209,212,220,0.7)', 1.2, '4 3');
     const leg = d.points[1].price - d.points[0].price;
     const lvls = (normalizeFibLevels(d.fibLevels) || defaultLevelsFor(type)).filter((l) => l.visible !== false)
-      .map((l) => ({ r: l.ratio, color: l.color, price: d.points[2].price + leg * l.ratio, y: c.y + (b.y - a.y) * l.ratio }));
+      .map((l) => ({ r: l.ratio, color: l.color, width: l.width, style: l.style, labelMode: l.labelMode, price: d.points[2].price + leg * l.ratio, y: c.y + (b.y - a.y) * l.ratio }));
     for (let i = 0; i < lvls.length - 1; i += 1) {
       const y0 = lvls[i].y; const y1 = lvls[i + 1].y;
       g.appendChild(mk('rect', { x: c.x, y: Math.min(y0, y1), width: Math.max(0, pw - c.x), height: Math.abs(y1 - y0), fill: hexToRgba(fibCol(lvls[i + 1].r), preview ? 0.05 : 0.11) }));
@@ -971,8 +1014,12 @@ function renderOne(g, d, ctx) {
     }
     lvls.forEach((lv) => {
       const col = lv.color || fibCol(lv.r);
-      seg(c.x, lv.y, pw, lv.y, col, lv.r === 1 || lv.r === 0 ? Math.max(1.3, sw) : Math.max(1, sw));
-      plain(c.x - 6, lv.y - 4, `${ratioTxt(lv.r)} (${fmt(lv.price)})`, { col, size: 11, align: 'right' });
+      seg(c.x, lv.y, pw, lv.y, col, lv.width || (lv.r === 1 || lv.r === 0 ? Math.max(1.3, sw) : Math.max(1, sw)),
+        { dash: preview ? dash : lv.style === 'dashed' ? '7 5' : lv.style === 'dotted' ? '2 4' : '' });
+      const lm = lv.labelMode || 'text';
+      if (lm !== 'none' && d.showLabels !== false) {
+        plain(c.x - 6, lv.y - 4, lm === 'price' ? fmt(lv.price) : lm === 'ratio' ? ratioTxt(lv.r) : `${ratioTxt(lv.r)} (${fmt(lv.price)})`, { col, size: d.fontSize || 11, align: 'right' });
+      }
     });
   } else if (type === 'fibTimeZone' || type === 'trendBasedFibTime') {
     // Fib Time Zone: verticals at fib multiples of the 0->1 interval,
@@ -1702,12 +1749,22 @@ function renderOne(g, d, ctx) {
       touchRec(rec, 'boxes', [Math.min(A[0].x, A[1].x, A[2].x), Math.min(A[0].y, A[1].y, A[2].y), Math.abs(Math.max(A[0].x, A[1].x, A[2].x) - Math.min(A[0].x, A[1].x, A[2].x)), Math.abs(Math.max(A[0].y, A[1].y, A[2].y) - Math.min(A[0].y, A[1].y, A[2].y))]);
     } else if (type === 'curve') {
       if (!ok(A[2])) return;
-      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} Q${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round', ...(dash ? { 'stroke-dasharray': dash } : {}) }));
+      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} Q${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round', opacity: op, ...(dash ? { 'stroke-dasharray': dash } : {}) }));
+      // Hit-test the sampled quadratic bezier, not the control chords.
+      { let prev = A[0];
+        for (let i = 1; i <= 24; i += 1) { const t = i / 24; const u = 1 - t;
+          const q = { x: u * u * A[0].x + 2 * u * t * A[1].x + t * t * A[2].x, y: u * u * A[0].y + 2 * u * t * A[1].y + t * t * A[2].y };
+          touchRec(rec, 'segments', [prev.x, prev.y, q.x, q.y]); prev = q; } }
       segDash(A[0].x, A[0].y, A[1].x, A[1].y, 'rgba(209,212,220,0.4)', 1, '3 3');
       segDash(A[1].x, A[1].y, A[2].x, A[2].y, 'rgba(209,212,220,0.4)', 1, '3 3');
     } else if (type === 'doubleCurve') {
       if (!ok(A[2]) || !ok(A[3])) return;
-      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} C${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y} ${A[3].x} ${A[3].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round', ...(dash ? { 'stroke-dasharray': dash } : {}) }));
+      g.appendChild(mk('path', { d: `M${A[0].x} ${A[0].y} C${A[1].x} ${A[1].y} ${A[2].x} ${A[2].y} ${A[3].x} ${A[3].y}`, fill: 'none', stroke: color, 'stroke-width': sw, 'stroke-linecap': 'round', opacity: op, ...(dash ? { 'stroke-dasharray': dash } : {}) }));
+      { let prev = A[0];
+        for (let i = 1; i <= 32; i += 1) { const t = i / 32; const u = 1 - t;
+          const q = { x: u ** 3 * A[0].x + 3 * u * u * t * A[1].x + 3 * u * t * t * A[2].x + t ** 3 * A[3].x,
+            y: u ** 3 * A[0].y + 3 * u * u * t * A[1].y + 3 * u * t * t * A[2].y + t ** 3 * A[3].y };
+          touchRec(rec, 'segments', [prev.x, prev.y, q.x, q.y]); prev = q; } }
       segDash(A[0].x, A[0].y, A[1].x, A[1].y, 'rgba(209,212,220,0.4)', 1, '3 3');
       segDash(A[3].x, A[3].y, A[2].x, A[2].y, 'rgba(209,212,220,0.4)', 1, '3 3');
     } else if (type === 'arc') {
