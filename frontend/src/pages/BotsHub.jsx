@@ -467,12 +467,6 @@ export default function BotsHub() {
             <button type="button" className="btn btn-primary" onClick={() => openDeploy(null)}>
               <i className="fa-solid fa-bolt" /> Deploy a bot
             </button>
-            <button type="button" className="btn btn-secondary" onClick={() => openDeploy('dca')}>
-              <i className="fa-solid fa-arrow-trend-down" /> DCA Bot
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => openDeploy('grid')}>
-              <i className="fa-solid fa-border-all" /> Grid Bot
-            </button>
           </div>
           <div className="strategy-hero-meta">
             <span>
@@ -609,15 +603,6 @@ export default function BotsHub() {
           <div className="bh-empty-actions">
             <button type="button" className="btn btn-primary" onClick={() => openDeploy(null)}>
               <i className="fa-solid fa-bolt" /> Deploy a bot
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => openDeploy('strategy')}>
-              <i className="fa-solid fa-robot" /> Strategy bot
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => openDeploy('dca')}>
-              <i className="fa-solid fa-arrow-trend-down" /> DCA bot
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => openDeploy('grid')}>
-              <i className="fa-solid fa-border-all" /> Grid bot
             </button>
           </div>
         </div>

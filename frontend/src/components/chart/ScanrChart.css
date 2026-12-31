@@ -1289,7 +1289,13 @@
 
 /* E2E indicators/UI: container queries root at .sc-chart (not topbar) */
 .sc-chart { container-type: inline-size; container-name: sc-chart; }
-.sc-legend-rows { max-height: min(42vh, 340px); overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; scrollbar-width: thin; }
+.sc-legend-rows { max-height: min(42vh, 340px); overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; scrollbar-width: none; -ms-overflow-style: none; }
+.sc-legend-rows::-webkit-scrollbar { width: 0; height: 0; display: none; }
+/* The "..." menu is absolutely positioned inside this scroll container;
+   overflow-y:auto clipped it to the rows box (only the first item
+   showed). While a menu is open the container must not clip — the
+   menu itself is clamped inside the stage by overlayRef. */
+.sc-legend-rows.is-menu-open { overflow: visible; max-height: none; }
 .sc-compare-error { color: #ffb3ba; font-size: 11.5px; background: rgba(42,20,24,.85); border-radius: 6px; padding: 3px 7px; }
 .sc-legend-nodata { color: var(--sc-disabled); font-size: 11px; font-style: italic; }
 .sc-bar-countdown { color: var(--sc-text2); font-variant-numeric: tabular-nums; margin-left: 6px; }

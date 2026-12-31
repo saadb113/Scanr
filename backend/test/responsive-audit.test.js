@@ -38,7 +38,7 @@ test('indicators popup: no Scanr category, Altrady categories only', async () =>
 
 test('app header fits 360px; marketing header collapses by 960px', () => {
   const shell = read('frontend/src/components/AppShell.css');
-  assert.match(shell, /@media \(max-width: 760px\)[\s\S]*\.v5-mode-switch \{ width: 88px/);
+  assert.match(shell, /@media \(max-width: 760px\)[\s\S]*\.v5-mode-switch \{ width: 112px/);
   assert.match(shell, /@media \(max-width: 400px\)/);
   const mkt = read('frontend/src/components/MarketingLayout.css');
   assert.match(mkt, /@media \(max-width: 960px\)[\s\S]*\.lp-nav \{ display: none/);

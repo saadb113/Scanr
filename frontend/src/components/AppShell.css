@@ -10,7 +10,10 @@
 .v5-nav-wrap {
   position: sticky;
   top: 0;
-  z-index: 60;
+  /* Above chart/page overlays (chart dialogs reach z-120 inside the
+     stage) so nav dropdowns (More/account) are never hidden behind
+     the chart. Palette/route-loader sit higher still. */
+  z-index: 200;
   padding: 14px 22px 0;
 }
 .v5-nav {
@@ -125,8 +128,8 @@
   grid-template-columns: 1fr 1fr;
   align-items: center;
   flex: 0 0 auto;
-  width: 112px;
-  height: 32px;
+  width: 140px;
+  height: 34px;
   padding: 3px;
   border: 1px solid var(--border-default);
   border-radius: 999px;
@@ -155,7 +158,7 @@
   padding: 4px 0;
   text-align: center;
   color: var(--text-tertiary);
-  font: 650 10px/1 var(--font-ui);
+  font: 650 11px/1 var(--font-ui);
   letter-spacing: .02em;
   transition: color .15s ease;
 }
@@ -249,7 +252,7 @@
 .v5-route-loader {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 210;
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
@@ -334,7 +337,7 @@
 .page-shell-wide { max-width: 1600px; }
 /* ---------------------------------------------------------------- palette */
 .v5-palette-backdrop {
-  position: fixed; inset: 0; z-index: 90;
+  position: fixed; inset: 0; z-index: 300;
   display: grid; place-items: start center;
   padding: 14vh 20px 20px;
   background: rgba(15, 23, 42, .6);
@@ -401,15 +404,15 @@
 @media (max-width: 760px) {
   .v5-nav { gap: 8px; }
   .v5-actions { gap: 4px; min-width: 0; }
-  .v5-mode-switch { width: 88px; height: 34px; }
-  .v5-mode-opt { font-size: 9px; }
+  .v5-mode-switch { width: 112px; height: 34px; }
+  .v5-mode-opt { font-size: 10px; }
   .v5-actions .v5-icon-btn, .v5-avatar { width: 32px; height: 32px; flex-basis: 32px; }
   .v5-account-menu { max-width: calc(100vw - 20px); }
   .v5-more-menu { max-width: calc(100vw - 20px); }
 }
 @media (max-width: 400px) {
   .v5-brand .brand-lockup { font-size: 17px; }
-  .v5-mode-switch { width: 80px; }
+  .v5-mode-switch { width: 104px; }
 }
 @media (pointer: coarse) {
   .v5-mobile-link, .v5-account-item, .v5-more-item { min-height: 44px; }

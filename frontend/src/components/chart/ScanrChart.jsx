@@ -3431,7 +3431,7 @@ export default function ScanrChart({
                 </div>
                 {compareError && <div className="sc-compare-error" role="status">{compareError}</div>}
                 {chartSettings.statusIndicators && !legendCollapsed && (topLegendRows.length > 0 || topCustomRows.length > 0) && (
-                  <div className="sc-legend-rows">
+                  <div className={`sc-legend-rows${legendMoreId ? ' is-menu-open' : ''}`}>
                     {topLegendRows.map((row) => (
                       <div key={row.id} className={`sc-legend-row${activeLegendRowId === row.id ? ' is-active' : ''}`} title={row.title || row.name}
                         onClick={(e) => toggleLegendRow(row.id, e)}>
@@ -3827,7 +3827,17 @@ export default function ScanrChart({
             </div>
 
             {/* Altrady price-scale controls A / L (bottom of price axis) */}
-            <div className="sc-scale-controls" role="group" aria-label="Price scale" style={{ right: Math.max(2, axisW - 48) }}>
+            <div className="sc-scale-controls" role="group" aria-label="Price scale" style={{
+              right: Math.max(2, axisW - 48),
+              // Anchor to the PRICE pane's bottom edge (paneBoxList[0]),
+              // not the stage bottom — with oscillator panes present the
+              // stage bottom is inside the lowest oscillator, where A/L
+              // overlapped it. translateY(-100%) keeps the buttons fully
+              // inside the price pane at any button height (touch 40px).
+              ...(paneBoxList.length > 1 && paneBoxList[0]?.height > 60
+                ? { top: Math.round(paneBoxList[0].top + paneBoxList[0].height - 6), bottom: 'auto', transform: 'translateY(-100%)' }
+                : {}),
+            }}>
               <button
                 type="button"
                 title="Auto (fit data to scale)"
