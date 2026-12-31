@@ -30,6 +30,7 @@ function decimalsOf(step) {
 // Mirrors gridBot.qtyForLevel + roundDownToStep, classic N-level ladder.
 export function previewForex(cfg, price, filters = {}) {
   const px = n(price); const inv = n(cfg?.investmentAmount); const N = Math.round(n(cfg?.gridCount));
+  const specsMissing = !(n(filters.tickSize) > 0) || !(n(filters.lotSize) > 0) || !(n(filters.minQty) > 0);
   const tick = n(filters.tickSize) > 0 ? n(filters.tickSize) : 0.00001;
   const lot = n(filters.lotSize) > 0 ? n(filters.lotSize) : 1;
   const minQty = n(filters.minQty) > 0 ? n(filters.minQty) : lot;
@@ -44,15 +45,17 @@ export function previewForex(cfg, price, filters = {}) {
   const rows = levels.map((p, i) => {
     const qty = inv > 0 ? roundLot((inv / N) / p) : 0;
     const entry = short ? p > px : p < px;         // initial orders (strictly beyond price)
-    const side = short ? (p >= px ? 'sell' : 'buy') : (p <= px ? 'buy' : 'sell'); // chart ladder colours
+    const side = entry ? (short ? 'sell' : 'buy') : ''; // GRID-73: level-at-price is not an entry
     return { levelIndex: i, i, price: p, rawPrice: p, side, qty, value: qty * p, entry };
   });
   const entries = rows.filter((r) => r.entry);
   const buys = rows.filter((r) => r.side === 'buy').length;
-  const sells = rows.length - buys;
+  const sells = rows.filter((r) => r.side === 'sell').length;
   const initialOrders = entries.length;
   const initialUnits = entries.reduce((s, r) => s + r.qty, 0);
-  const capitalAtFullFill = entries.reduce((s, r) => s + r.qty * r.price, 0);
+  const capitalInitialEntries = entries.reduce((s, r) => s + r.qty * r.price, 0);
+  const capitalAllLevels = rows.reduce((s, r) => s + r.qty * r.price, 0);
+  const capitalAtFullFill = capitalInitialEntries; // legacy alias: initial entries only
   const totalQty = rows.reduce((s, r) => s + r.qty, 0);
   const gross = (gridMode) => (gridMode === 'geometric'
     ? (Math.pow(levels[N - 1] / levels[0], 1 / (N - 1)) - 1) * 100
@@ -63,9 +66,10 @@ export function previewForex(cfg, price, filters = {}) {
   const minInvestment = N * minQty * levels[N - 1];
   const qtyAtPrice = inv > 0 && px > 0 ? roundLot((inv / N) / px) : 0;
   return {
-    levels: rows, buys, sells, initialOrders, initialUnits, totalQty, capitalAtFullFill, perLevelQuote, qtyAtPrice,
-    orderQty: entries[0]?.qty || 0, stepPct, grossStepPct, feePct, spreadPips, minInvestment, minQty, lotSize: lot,
-    inRange: px > levels[0] && px < levels[N - 1], direction: short ? 'short' : (cfg?.direction === 'long' ? 'long' : 'neutral'),
+    levels: rows, buys, sells, initialOrders, initialUnits, totalQty, capitalAtFullFill, capitalInitialEntries, capitalAllLevels, perLevelQuote, qtyAtPrice,
+    specsMissing, duplicateLevels: rows.some((r, i) => i > 0 && !(r.price > rows[i - 1].price)),
+    orderQty: entries[0]?.qty || 0, orderQtyMin: entries.length ? Math.min(...entries.map((r) => r.qty)) : 0, orderQtyMax: entries.length ? Math.max(...entries.map((r) => r.qty)) : 0, stepPct, grossStepPct, feePct, spreadPips, minInvestment, minQty, lotSize: lot,
+    inRange: px > levels[0] && px < levels[N - 1], direction: short ? 'short' : 'long', requestedDirection: cfg?.direction || 'long',
     ordersSide: short ? 'sell' : 'buy',
   };
 }

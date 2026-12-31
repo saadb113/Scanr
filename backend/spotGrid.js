@@ -30,6 +30,7 @@
 const { GridBot, GridLevel, GridFill, BotLog, DcaBot } = require('./models');
 const brokerLib = require('./botBroker');
 const gridSlot = require('./utils/gridSlot');
+const { recordGridFill } = require('./utils/gridFillRecord');
 
 let _io = null;
 let brokerOverride = null;
@@ -190,7 +191,7 @@ async function addLog(bot, levelType, message) {
 
 async function resolveBroker(bot) {
     if (brokerOverride) return brokerOverride(bot);
-    return brokerLib.getSpotBroker(bot.userId, bot.exchangeAccount || 'binance:mainnet');
+    return brokerLib.getSpotBroker(bot.userId, bot.exchangeAccount);
 }
 
 const roundPrice = (price, filters) => Number((filters.tickPrice ? filters.tickPrice(price) : price));
@@ -334,7 +335,7 @@ async function placeBuy(bot, level, qty, broker, filters) {
     try {
         res = await placeSpotLimitIdempotent(broker, bot.symbol, clientId, { symbol: bot.symbol, side: 'buy', price: tickRound(level.price, filters), quantity: q });
     } catch (error) {
-        if (typeof broker.getOrderByClientId !== 'function') { clearResting(level, false); level.clientId = ''; await saveLevel(level); }
+        if (typeof broker.getOrderByClientId !== 'function') { clearResting(level, true); level.clientId = ''; await saveLevel(level); }
         throw error;
     }
     level.orderId = String(res.orderId); level.qty = num(res.origQty, q) || q; level.status = 'pending';
@@ -353,8 +354,12 @@ async function ensureBaseForSell(bot, broker, levels, target, needed, refPrice, 
         try { available = num(await broker.getBaseBalance(bot.baseAsset || brokerLib.splitSpotSymbol(bot.symbol).base), 0); } catch (_) { available = null; }
     }
     if (available == null) return need;
+    // GRID-31: only bot-owned (reserved) base may back this sell; manual or
+    // other-bot base in the same wallet is never consumed.
+    const reserved = num(bot.reservedBaseQty, 0);
+    const owned = reserved > 0 ? Math.min(available, reserved) : available;
     const step = num(filters.stepSize, 0) || 1e-8;
-    const shortfall = need - available;
+    const shortfall = need - owned;
     if (shortfall > step * 0.5) {
         if (bot.autoTopUpFees) {
             // Buy enough gross base so that, after the fee, the shortfall is covered.
@@ -367,42 +372,48 @@ async function ensureBaseForSell(bot, broker, levels, target, needed, refPrice, 
             const exec = num(res.executedQty, gross) || gross;
             const fee = fillPx * exec * feeRate;
             const netExtra = exec * (1 - feeRate);
-            // The top-up only covers the fee shortfall; the grid lot keeps its size
-            // and simply absorbs the top-up cost as a fee expense.
+            // GRID-35: principal is not a fee. Lot grows by the net base bought,
+            // cost basis is the weighted average incl. fee, totalFees grows by
+            // the fee only, quote budget falls by principal + fee.
             const priorQty = num(target.lotQty, 0);
-            if (priorQty > 0) target.lotPrice = (priorQty * num(target.lotPrice, 0) + exec * fillPx + fee) / priorQty;
+            const newQty = priorQty + netExtra;
+            target.lotPrice = newQty > 0 ? (priorQty * num(target.lotPrice, 0) + exec * fillPx + fee) / newQty : fillPx;
+            target.lotQty = r8(newQty);
             target.lotAt = new Date(nowMs);
-            bot.totalFees = r8(num(bot.totalFees, 0) + fee + exec * fillPx);
-            bot.quoteBudget = r8(Math.max(0, num(bot.quoteBudget, 0) - exec * fillPx));
+            bot.totalFees = r8(num(bot.totalFees, 0) + fee);
+            bot.quoteBudget = r8(Math.max(0, num(bot.quoteBudget, 0) - (exec * fillPx + fee)));
+            bot.reservedBaseQty = r8(num(bot.reservedBaseQty, 0) + netExtra);
             bot.feeTopUps = num(bot.feeTopUps, 0) + 1;
             await addLog(bot, 'info', `Auto top-up for fees: bought ${r8(netExtra)} ${bot.baseAsset || 'base'} at ${fillPx} to cover a ${r8(shortfall)} shortfall.`);
-            need = stepFloor(target.lotQty, filters);
             await saveLevel(target);
-            return Math.min(need, stepFloor(priorQty + netExtra, filters));
+            return stepFloor(Math.min(target.lotQty, owned + netExtra), filters);
         }
-        // No top-up: shrink the sell order to what the wallet can actually sell.
-        const shrunk = stepFloor(available, filters);
-        await addLog(bot, 'warn', `Base balance is ${r8(Math.max(0, shortfall))} ${bot.baseAsset || ''} short for the sell at ${target.price} (trading fees). Selling ${shrunk} instead — enable Auto top-up for fees to cover this automatically.`);
-        const oldQty = num(target.lotQty, 0);
-        target.lotQty = Math.min(oldQty, shrunk);
-        if (!(target.lotQty > 0)) return 0;
-        // Keep the per-unit cost basis unchanged: the unsold dust from step rounding stays in
-        // the wallet and must not be loaded onto the remaining units as extra cost.
+        // No top-up: sell only bot-owned base; the residual lot stays recorded
+        // (explicit pending exit), never silently shrunk away.
+        const shrunk = stepFloor(owned, filters);
+        await addLog(bot, 'warn', `Bot-owned base is ${r8(Math.max(0, shortfall))} ${bot.baseAsset || ''} short for the sell at ${target.price}. Selling ${shrunk}; residual lot stays recorded — enable Auto top-up for fees to cover this automatically.`);
+        if (!(shrunk > 0)) { target.pendingExit = true; await saveLevel(target); return 0; }
+        if (shrunk < num(target.lotQty, 0)) target.pendingExit = true;
         await saveLevel(target);
-        return stepFloor(target.lotQty, filters);
+        return shrunk;
     }
     return need;
 }
 
 async function placeOrMergeSell(bot, target, broker, filters, levels, price, nowMs) {
     let qty = stepFloor(target.lotQty, filters);
-    if (!(qty > 0)) return null;
+    if (!(qty > 0)) { if (num(target.lotQty, 0) > 0) { target.pendingExit = true; await saveLevel(target); } return null; }
     // Cancel whatever was resting on the target level (an older, smaller sell).
-    if (target.orderId) await cancelResting(broker, bot, target, true);
+    // GRID-33: a failed cancel aborts the merge; the original order/lot stays.
+    if (target.orderId) {
+        const r = await cancelResting(broker, bot, target, true);
+        if (r && r.ok === false) throw new Error(`Could not cancel resting order ${r.orderId} at level ${target.levelIndex} to merge the sell; original order and lot kept.`);
+    }
     qty = await ensureBaseForSell(bot, broker, levels, target, qty, price, filters, nowMs);
     qty = stepFloor(Math.min(qty, target.lotQty), filters);
-    if (!(qty > 0)) { clearLot(target); target.status = 'empty'; await saveLevel(target); return null; }
-    target.lotQty = qty;
+    if (!(qty > 0)) { target.pendingExit = true; target.status = 'filled'; await saveLevel(target); return null; }
+    // Lot quantity is NOT overwritten by the (possibly smaller) order quantity:
+    // any residual stays recorded for the replacement sell after this fills.
     const px = tickRound(target.price, filters);
     const clientId = nextSpotClientId(bot, target, 'sell');
     target.side = 'sell'; target.orderId = null; target.clientId = clientId; target.qty = qty; target.status = 'pending';
@@ -415,6 +426,7 @@ async function placeOrMergeSell(bot, target, broker, filters, levels, price, now
         throw error;
     }
     target.orderId = String(res.orderId); target.qty = num(res.origQty, qty) || qty; target.status = 'pending';
+    if (qty >= stepFloor(target.lotQty, filters)) { target.pendingExit = false; target.pendingExitPolls = 0; }
     await saveLevel(target);
     return target;
 }
@@ -422,17 +434,22 @@ async function placeOrMergeSell(bot, target, broker, filters, levels, price, now
 async function placeOrMergeBuy(bot, target, qty, broker, filters) {
     let q = stepFloor(qty, filters);
     if (!(q > 0)) return null;
-    if (target.orderId) await cancelResting(broker, bot, target, false);
+    if (target.orderId) {
+        const r = await cancelResting(broker, bot, target, true);
+        if (r && r.ok === false) throw new Error(`Could not cancel resting order ${r.orderId} at level ${target.levelIndex} to merge the buy; original order and lot kept.`);
+    }
     const px = tickRound(target.price, filters);
     const clientId = nextSpotClientId(bot, target, 'buy');
     target.side = 'buy'; target.orderId = null; target.clientId = clientId; target.qty = q; target.status = 'pending';
-    target.lotQty = 0; target.lotPrice = 0; target.lotAt = null; target.sourceLevel = null;
+    // GRID-33: a lot held on this level is preserved (pending exit), never zeroed.
+    if (num(target.lotQty, 0) > 0) target.pendingExit = true;
+    target.sourceLevel = null;
     await saveLevel(target);
     let res;
     try {
         res = await placeSpotLimitIdempotent(broker, bot.symbol, clientId, { symbol: bot.symbol, side: 'buy', price: px, quantity: q });
     } catch (error) {
-        if (typeof broker.getOrderByClientId !== 'function') { clearResting(target, false); target.clientId = ''; await saveLevel(target); }
+        if (typeof broker.getOrderByClientId !== 'function') { clearResting(target, true); target.clientId = ''; await saveLevel(target); }
         throw error;
     }
     target.orderId = String(res.orderId); target.qty = num(res.origQty, q) || q; target.status = 'pending';
@@ -456,10 +473,42 @@ function validateSpotSetup(bot, filters, price) {
     }
     const alloc = allocationFor({ ...bot, currentPrice: price });
     const orderQty = stepFloor(alloc.orderQty, filters);
-    if (minNotional > 0 && alloc.buys > 0 && alloc.minBuyNotional < minNotional - 1e-9) {
-        throw new Error(`Each grid order needs at least ${minNotional} USDT; increase the investment or reduce the grid quantity.`);
-    }
     if (!(orderQty > 0) && alloc.buys > 0) throw new Error('Investment is too small for the exchange lot size on this grid.');
+    // GRID-41: validate FINAL floored quantities on BOTH sides (buy levels
+    // and the sell levels the initial base will back) — pre-floor notional
+    // passing does not mean the resting order passes, and a sell rejection
+    // must surface before the initial market buy, not after it.
+    const buyPrices = alloc.levels.filter((p) => p < price).map((p) => tickRound(p, filters));
+    const sellPrices = alloc.levels.filter((p) => p >= price).map((p) => tickRound(p, filters));
+    const perSellQty = sellPrices.length ? stepFloor((alloc.baseQty || 0) / sellPrices.length, filters) : 0;
+    for (const [side, prices, qty] of [['buy', buyPrices, orderQty], ['sell', sellPrices, perSellQty]]) {
+        for (const px of prices) {
+            if (num(filters.minPrice, 0) > 0 && px < num(filters.minPrice, 0)) throw new Error(`Grid ${side} level price ${px} is below the minimum price ${filters.minPrice} on ${bot.symbol}.`);
+            if (num(filters.maxPrice, 0) > 0 && px > num(filters.maxPrice, 0)) throw new Error(`Grid ${side} level price ${px} exceeds the maximum price ${filters.maxPrice} on ${bot.symbol}.`);
+            if (!(qty > 0)) throw new Error(`Grid ${side} quantity rounds to zero at level ${px} on ${bot.symbol}; increase the investment or reduce the grid quantity.`);
+            if (num(filters.minQty, 0) > 0 && qty < num(filters.minQty, 0)) throw new Error(`Grid ${side} quantity ${qty} is below the minimum quantity ${filters.minQty} on ${bot.symbol} after step rounding.`);
+            if (num(filters.maxQty, 0) > 0 && qty > num(filters.maxQty, 0)) throw new Error(`Grid ${side} quantity ${qty} exceeds the maximum quantity ${filters.maxQty} on ${bot.symbol}.`);
+            if (minNotional > 0 && qty * px < minNotional - 1e-9) throw new Error(`Grid ${side} order at ${px} is ${(qty * px).toFixed(2)} USDT after step rounding, below the ${minNotional} USDT minimum on ${bot.symbol}; increase the investment or reduce the grid quantity.`);
+        }
+    }
+    // GRID-11: validate the FINAL tick-rounded ladder.
+    const finalLevels = computeSpotLevels(bot).map((v) => tickRound(v, filters));
+    const tick = num(filters.tickSize, 0);
+    for (let i = 0; i < finalLevels.length; i += 1) {
+        if (i > 0 && !(finalLevels[i] > finalLevels[i - 1])) throw new Error(`Grid levels ${i - 1} and ${i} collapse to the same tick-rounded price ${finalLevels[i]} on ${bot.symbol}. Widen the range or reduce the grid quantity.`);
+        if (i > 0 && tick > 0 && finalLevels[i] - finalLevels[i - 1] < tick - 1e-12) throw new Error(`Grid spacing between levels ${i - 1} and ${i} is below one tick (${tick}) on ${bot.symbol}. Widen the range or reduce the grid quantity.`);
+        const upMult = num(filters.percentPriceMultiplierUp, 0); const downMult = num(filters.percentPriceMultiplierDown, 0);
+        if (price > 0 && (upMult > 0 || downMult > 0)) {
+            const hi = upMult > 0 ? price * upMult : Infinity; const lo = downMult > 0 ? price * downMult : 0;
+            if (finalLevels[i] > hi || finalLevels[i] < lo) throw new Error(`Grid level ${i} price ${finalLevels[i]} is outside the percent-price band (${lo} – ${hi}) around ${price} on ${bot.symbol}. Narrow the range.`);
+        }
+    }
+    if (num(filters.maxQty, 0) > 0 && orderQty > num(filters.maxQty, 0)) throw new Error(`Grid order quantity ${orderQty} exceeds the maximum quantity ${filters.maxQty} on ${bot.symbol}. Reduce investment or increase grid quantity.`);
+    if (num(filters.minQty, 0) > 0 && alloc.buys > 0 && orderQty < num(filters.minQty, 0)) throw new Error(`Grid order quantity ${orderQty} is below the minimum quantity ${filters.minQty} on ${bot.symbol} after step rounding.`);
+    const rLower = finalLevels[0]; const rUpper = finalLevels[finalLevels.length - 1];
+    if (bot.takeProfitEnabled && !(tickRound(num(bot.takeProfitPrice), filters) > rUpper)) throw new Error('Take profit collapses into the grid range after tick rounding; move it further above the upper price.');
+    if (bot.stopLossEnabled && !(tickRound(num(bot.stopLossPrice), filters) < rLower)) throw new Error('Stop loss collapses into the grid range after tick rounding; move it further below the lower price.');
+    return { finalLevels };
 }
 
 async function initSpotGrid(bot, broker, filters, price, nowMs) {
@@ -467,6 +516,10 @@ async function initSpotGrid(bot, broker, filters, price, nowMs) {
     const feeRate = clamp(num(bot.feeRate, 0.001), 0, 0.05);
     const N = alloc.levels.length;
     const feeRateSafe = feeRate;
+    const roundedLevels = alloc.levels.map((raw) => tickRound(raw, filters));
+    for (let i = 1; i < roundedLevels.length; i += 1) {
+        if (!(roundedLevels[i] > roundedLevels[i - 1])) throw new Error(`Grid levels collapse after tick rounding at ${roundedLevels[i]}; widen the range or reduce the grid quantity.`);
+    }
     await GridLevel.deleteMany({ gridBotId: String(bot._id) });
     const docs = alloc.levels.map((raw, i) => ({
         gridBotId: String(bot._id), userId: bot.userId, levelIndex: i, price: tickRound(raw, filters),
@@ -480,23 +533,54 @@ async function initSpotGrid(bot, broker, filters, price, nowMs) {
 
     let initialBaseQty = 0; let totalFees = 0; let initialFillPrice = price;
     const baseBudget = alloc.baseBudget;
-    const quoteBudget = num(bot.investmentAmount, 0) - baseBudget;
+    let quoteBudget = num(bot.investmentAmount, 0) - baseBudget;
     if (bot.fundingMode === 'quote') {
         // Market buy the base that backs the sell orders above price.
         const grossQty = stepFloor(baseBudget / price, filters);
         if (grossQty > 0) {
             const res = await broker.placeMarket({ symbol: bot.symbol, side: 'buy', quantity: grossQty });
             const fillQty = num(res.executedQty, grossQty) || grossQty;
-            initialBaseQty = fillQty * (1 - feeRateSafe);
             initialFillPrice = num(res.avgPrice, price) || price;
-            totalFees += fillQty * initialFillPrice * feeRateSafe;
+            // GRID-43: net base and spend from ACTUAL commission asset/qty.
+            // Base-denominated fee reduces received base; quote fee adds to
+            // spend; other-asset (BNB) fee does neither. No commission data
+            // (demo) falls back to the labelled feeRate estimate.
+            const byAsset = res.commissionByAsset && typeof res.commissionByAsset === 'object' ? res.commissionByAsset : null;
+            const baseAsset = bot.baseAsset || brokerLib.splitSpotSymbol(bot.symbol).base;
+            const quoteAsset = bot.quoteAsset || brokerLib.splitSpotSymbol(bot.symbol).quote;
+            let spent = fillQty * initialFillPrice;
+            if (byAsset && Object.keys(byAsset).length) {
+                initialBaseQty = fillQty - Math.max(0, num(byAsset[baseAsset], 0));
+                spent += Math.max(0, num(byAsset[quoteAsset], 0));
+                totalFees += Math.max(0, num(res.commission, 0)) + Math.max(0, num(byAsset[baseAsset], 0)) * initialFillPrice;
+            } else {
+                initialBaseQty = fillQty * (1 - feeRateSafe);
+                totalFees += fillQty * initialFillPrice * feeRateSafe;
+            }
+            // Price moved during the buy: deployment must never exceed the
+            // investment — the quote budget absorbs the actual spend.
+            quoteBudget = Math.max(0, num(bot.investmentAmount, 0) - spent);
+            if (spent > num(bot.investmentAmount, 0) + 0.01) await addLog(bot, 'warn', `Initial buy spent ${r8(spent)} USDT (price moved to ${initialFillPrice}); quote budget reduced to ${r8(quoteBudget)} so total deployment stays within the ${bot.investmentAmount} USDT investment.`);
             recordEntryFill(bot, { t: nowMs, price: initialFillPrice, qty: fillQty, kind: 'initial', levelIndex: -1 });
             bot.lastError = '';
         }
     } else {
-        // Both (or base): the user already holds the base; it counts toward the investment.
-        initialBaseQty = baseBudget / price * (1 - 0);
+        // GRID-31: 'both'/'base' funding requires the user to ALREADY hold the
+        // base. Verify it (fail closed) and reserve exactly that quantity;
+        // never assume it or consume manual/other-bot assets later.
+        initialBaseQty = baseBudget / price;
+        if (initialBaseQty > 0) {
+            if (typeof broker.getBaseBalance !== 'function') throw new Error('Could not verify your existing base balance for this funding mode; start blocked.');
+            let held;
+            try { held = num(await broker.getBaseBalance(bot.baseAsset || brokerLib.splitSpotSymbol(bot.symbol).base), NaN); }
+            catch (e) { throw new Error(`Could not verify your existing base balance (${e.message}); start blocked.`); }
+            if (!(held >= initialBaseQty - 1e-9)) {
+                throw new Error(`This grid needs ${r8(initialBaseQty)} ${bot.baseAsset || 'base'} already in your wallet for the sell side, but only ${r8(Math.max(0, held || 0))} is available. Buy/hold the base first or choose quote funding.`);
+            }
+        }
     }
+    bot.reservedBaseQty = r8(initialBaseQty);
+    bot.reservedQuoteQty = r8(Math.max(0, quoteBudget));
     bot.initialBaseQty = r8(initialBaseQty);
     bot.initialBaseBudget = r8(baseBudget);
     bot.quoteBudget = r8(quoteBudget);
@@ -507,10 +591,21 @@ async function initSpotGrid(bot, broker, filters, price, nowMs) {
     const buyLevels = levels.filter((l) => l.price < price);
     // Initial sell orders: attach the base inventory equally to every sell level.
     const perSell = sellLevels.length ? initialBaseQty / sellLevels.length : 0;
-    const avgCost = bot.fundingMode === 'quote' ? (initialFillPrice / (1 - feeRateSafe)) : price;
+    const avgCost = bot.fundingMode === 'quote' ? (initialBaseQty > 0 ? (num(bot.investmentAmount, 0) - quoteBudget) / initialBaseQty : initialFillPrice) : (num(bot.costBasisPrice, 0) > 0 ? num(bot.costBasisPrice, 0) : price); // GRID-43: declared basis or start price (labelled vs-start in UI/logs)
     for (const l of sellLevels) {
         const q = stepFloor(perSell, filters);
         if (q > 0) { l.lotQty = q; l.lotPrice = avgCost; l.lotAt = new Date(nowMs); }
+    }
+    // GRID-37: step-flooring dust is preserved on the top sell level, not dropped.
+    if (sellLevels.length && initialBaseQty > 0) {
+        const distributed = sellLevels.reduce((sum, l) => sum + num(l.lotQty, 0), 0);
+        const dust = r8(initialBaseQty - distributed);
+        if (dust > 0) {
+            const top = sellLevels[sellLevels.length - 1];
+            top.lotQty = r8(num(top.lotQty, 0) + dust);
+            top.lotPrice = avgCost; top.lotAt = new Date(nowMs);
+            if (!(stepFloor(top.lotQty, filters) > 0)) top.pendingExit = true;
+        }
     }
     let placedSells = 0;
     for (const l of sellLevels) {
@@ -583,19 +678,53 @@ async function handleBuyFill(bot, level, levels, order, broker, filters, nowMs) 
     bot.buysCount = num(bot.buysCount, 0) + 1;
     bot.fillsCount = num(bot.fillsCount, 0) + 1;
     bot.quoteBudget = r8(Math.max(0, num(bot.quoteBudget, 0) - qty * fillPrice));
+    bot.reservedQuoteQty = r8(Math.max(0, num(bot.reservedQuoteQty, 0) - qty * fillPrice));
+    bot.reservedBaseQty = r8(num(bot.reservedBaseQty, 0) + qty * (1 - feeRate));
+    const orderedQty = num(order.origQty, 0) || qty;
+    if (orderedQty > qty + 1e-12) {
+        // GRID-34: terminal partial buy — paired sell is sized to executed qty
+        // and the missing buy quantity is recorded for healing re-arm.
+        level.pendingBuybackQty = r8(num(level.pendingBuybackQty, 0) + (orderedQty - qty));
+        await addLog(bot, 'warn', `Grid buy at level ${idx} partially filled ${qty} of ${orderedQty}; sell paired for executed qty, missing ${r8(orderedQty - qty)} recorded for re-arm.`);
+    }
     recordEntryFill(bot, { t: nowMs, price: fillPrice, qty, kind: 'buy', levelIndex: idx });
     await addLog(bot, 'trade', `Grid BUY filled at level ${idx} @ ${fillPrice} (${r8(qty)}) — fee ${r8(fee)}.`);
 
-    clearResting(level, false);
+    // Preserve any lot already parked on this level (GRID-32): only the
+    // resting order state is cleared, inventory is merged, never erased.
+    const parkedQty = num(level.lotQty, 0); const parkedCost = parkedQty * num(level.lotPrice, 0);
+    clearResting(level, true);
     level.filledQty = qty; level.fillPrice = fillPrice; level.filledAt = new Date(nowMs);
     await saveLevel(level);
 
     const target = levels[Math.min(levels.length - 1, idx + 1)];
-    if (!target || target === level) return;
+    if (!target || target === level) {
+        // GRID-32 top level: bought base attaches here as an explicit lot with
+        // pending-exit state (no level above to sell at).
+        const total = parkedQty + qty;
+        level.lotQty = r8(total);
+        level.lotPrice = total > 0 ? (parkedCost + qty * fillPrice + fee) / total : fillPrice;
+        level.lotAt = new Date(nowMs); level.pendingExit = true; level.status = 'filled';
+        await saveLevel(level);
+        await addLog(bot, 'warn', `Grid buy filled at the top level ${idx}; ${r8(qty)} base held as an explicit lot with pending-exit state (no sell level above the range).`);
+        return;
+    }
     // An adjacent order may have filled too in this same poll: settle it first.
     if (target.orderId && target.status === 'pending') await settleFilledOrder(bot, target, levels, broker, filters, nowMs);
     // If the next level somehow holds a buy, cancel it — this base is going to a sell there.
-    if (target.orderId && target.side === 'buy') await cancelResting(broker, bot, target, false);
+    if (target.orderId && target.side === 'buy') {
+        const r = await cancelResting(broker, bot, target, true);
+        if (r && r.ok === false) {
+            // Keep bought base as an explicit pending lot on its own level.
+            const total = parkedQty + qty;
+            level.lotQty = r8(total);
+            level.lotPrice = total > 0 ? (parkedCost + qty * fillPrice + fee) / total : fillPrice;
+            level.pendingExit = true; level.status = 'filled';
+            await saveLevel(level);
+            await addLog(bot, 'error', `Could not cancel buy at level ${target.levelIndex} to place the paired sell; bought base held as pending lot at level ${idx}.`);
+            return;
+        }
+    }
     const prior = num(target.lotQty, 0);
     const priorCost = prior * num(target.lotPrice, 0);
     target.lotQty = prior + qty;
@@ -605,8 +734,8 @@ async function handleBuyFill(bot, level, levels, order, broker, filters, nowMs) 
     try {
         const placed = await placeOrMergeSell(bot, target, broker, filters, levels, fillPrice, nowMs);
         if (placed) await addLog(bot, 'trade', `SELL placed at level ${target.levelIndex} @ ${target.price} for ${r8(target.lotQty)} (avg cost ${target.lotPrice.toFixed(4)}).`);
-        else await addLog(bot, 'warn', `Could not place the paired sell at level ${target.levelIndex}: base quantity too small.`);
-    } catch (e) { await addLog(bot, 'error', `Paired sell at level ${target.levelIndex} rejected: ${e.message}`); }
+        else { target.pendingExit = true; await saveLevel(target); await addLog(bot, 'warn', `Could not place the paired sell at level ${target.levelIndex}: base quantity too small; pending-exit state recorded.`); }
+    } catch (e) { target.pendingExit = true; await saveLevel(target).catch(() => {}); await addLog(bot, 'error', `Paired sell at level ${target.levelIndex} rejected: ${e.message}; pending-exit state recorded.`); }
 }
 
 async function handleSellFill(bot, level, levels, order, broker, filters, nowMs) {
@@ -621,19 +750,26 @@ async function handleSellFill(bot, level, levels, order, broker, filters, nowMs)
     const proceeds = qty * fillPrice * (1 - feeRate);
     const cost = lotQty * avgCost;
     const profit = r8(proceeds - cost);
-    bot.totalFees = r8(num(bot.totalFees, 0) + fee);
-    bot.realizedProfit = r8(num(bot.realizedProfit, 0) + profit);
-    bot.quoteBudget = r8(num(bot.quoteBudget, 0) + proceeds);
-    bot.completedCycles = num(bot.completedCycles, 0) + 1;
-    bot.sellsCount = num(bot.sellsCount, 0) + 1;
-    bot.fillsCount = num(bot.fillsCount, 0) + 1;
-    try {
-        await GridFill.create({
-            gridBotId: String(bot._id), userId: bot.userId, symbol: bot.symbol,
-            buyPrice: avgCost, sellPrice: fillPrice, qty, profit, fees: r8(fee + qty * avgCost * feeRate),
-            buyLevelIndex: idx - 1, sellLevelIndex: idx, side: 'long', buyAt: lotBuyAt, filledAt: new Date(nowMs),
-        });
-    } catch (_) {}
+    // GRID-08: insert-first keyed by exchange order id; aggregates advance
+    // only on actual insert, errors are never swallowed.
+    const recorded = await recordGridFill(GridFill, {
+        gridBotId: String(bot._id), userId: bot.userId, symbol: bot.symbol,
+        buyPrice: avgCost, sellPrice: fillPrice, qty, profit, fees: r8(fee + qty * avgCost * feeRate),
+        buyLevelIndex: idx - 1, sellLevelIndex: idx, side: 'long', buyAt: lotBuyAt, filledAt: new Date(nowMs),
+        orderId: order.orderId ? String(order.orderId) : null, clientId: level.clientId || '',
+    });
+    if (recorded.created) {
+        bot.totalFees = r8(num(bot.totalFees, 0) + fee);
+        bot.realizedProfit = r8(num(bot.realizedProfit, 0) + profit);
+        bot.quoteBudget = r8(num(bot.quoteBudget, 0) + proceeds);
+        bot.reservedQuoteQty = r8(num(bot.reservedQuoteQty, 0) + proceeds);
+        bot.reservedBaseQty = r8(Math.max(0, num(bot.reservedBaseQty, 0) - qty));
+        bot.completedCycles = num(bot.completedCycles, 0) + 1;
+        bot.sellsCount = num(bot.sellsCount, 0) + 1;
+        bot.fillsCount = num(bot.fillsCount, 0) + 1;
+    } else {
+        await addLog(bot, 'warn', `Spot grid fill for order ${order.orderId} was already recorded; aggregates not double-counted.`);
+    }
     await addLog(bot, 'trade', `Grid SELL filled at level ${idx} @ ${fillPrice} (${r8(qty)}, avg cost ${avgCost.toFixed(4)}) → profit ${profit} (after fees). Total realized ${bot.realizedProfit}.`);
 
     // Sell level is done; whatever remains of the lot stays attached (usually 0).
@@ -643,17 +779,39 @@ async function handleSellFill(bot, level, levels, order, broker, filters, nowMs)
     level.filledQty = qty; level.fillPrice = fillPrice; level.filledAt = new Date(nowMs);
     await saveLevel(level);
 
-    // Buy-back one grid level below for the same quantity (merged into an existing buy).
+    // GRID-34: partial sell — leftover lot immediately gets a replacement sell.
+    if (leftover > 0) {
+        level.pendingExit = true;
+        await saveLevel(level);
+        try {
+            const placed = await placeOrMergeSell(bot, level, broker, filters, levels, fillPrice, nowMs);
+            if (!placed) await addLog(bot, 'warn', `Residual spot lot at level ${idx} (${r8(leftover)}) could not rest a replacement sell yet; pending-exit state recorded.`);
+        } catch (e) { await addLog(bot, 'warn', `Could not place replacement sell for residual lot at level ${idx}: ${e.message}; pending-exit state recorded.`); }
+    }
+    // Buy-back one grid level below for the executed quantity (merged into an existing buy).
     const target = levels[Math.max(0, idx - 1)];
-    if (target && target !== level) {
+    if (!target || target === level) {
+        // GRID-32 bottom level: no level below; record explicit pending buy-back.
+        level.pendingBuybackQty = r8(num(level.pendingBuybackQty, 0) + qty);
+        await saveLevel(level);
+        await addLog(bot, 'warn', `Grid sell filled at the bottom level ${idx}; buy-back of ${r8(qty)} recorded as pending (no level below the range).`);
+    } else {
         // The level we are about to re-arm as a buy may itself have just filled: settle that first.
         if (target.orderId && target.status === 'pending') await settleFilledOrder(bot, target, levels, broker, filters, nowMs);
         try {
             const existingBuy = target.orderId && target.side === 'buy' ? num(target.qty, 0) : 0;
-            if (target.orderId && target.side === 'sell') await cancelResting(broker, bot, target, false);
-            await placeOrMergeBuy(bot, target, existingBuy + qty, broker, filters);
+            if (target.orderId && target.side === 'sell') {
+                const r = await cancelResting(broker, bot, target, true);
+                if (r && r.ok === false) throw new Error(`could not cancel sell at level ${target.levelIndex} to place buy-back`);
+            }
+            await placeOrMergeBuy(bot, target, existingBuy + qty + num(target.pendingBuybackQty, 0), broker, filters);
+            target.pendingBuybackQty = 0; await saveLevel(target);
             await addLog(bot, 'trade', `BUY placed at level ${target.levelIndex} @ ${target.price} for ${r8(existingBuy + qty)}.`);
-        } catch (e) { await addLog(bot, 'error', `Buy-back at level ${target.levelIndex} rejected: ${e.message}`); }
+        } catch (e) {
+            target.pendingBuybackQty = r8(num(target.pendingBuybackQty, 0) + qty);
+            await saveLevel(target).catch(() => {});
+            await addLog(bot, 'error', `Buy-back at level ${target.levelIndex} rejected: ${e.message}; pending buy-back recorded.`);
+        }
     }
 }
 
@@ -664,31 +822,70 @@ async function handleFill(bot, level, levels, order, broker, filters, nowMs) {
 }
 
 // ── closing / triggers ───────────────────────────────────────────────────────
+// GRID-09/39: liquidate only bot-owned inventory, only as far as the venue
+// proves execution. Lots are reduced FIFO by EXECUTED qty; residual/dust
+// stays recorded. Returns { soldQty, residualQty, proceeds, inv }.
 async function liquidateInventory(bot, broker, levels, price, filters, reason) {
     const inv = inventoryFromLevels(levels);
     let soldQty = 0; let proceeds = 0;
-    if (inv.qty > 0) {
-        const qty = stepFloor(inv.qty, filters);
-        if (qty > 0) {
-            const res = await broker.placeMarket({ symbol: bot.symbol, side: 'sell', quantity: qty });
-            const fillPrice = num(res.avgPrice, price) || price;
-            const feeRate = clamp(num(bot.feeRate, 0.001), 0, 0.05);
-            const fee = qty * fillPrice * feeRate;
-            const net = qty * fillPrice * (1 - feeRate);
-            const profit = r8(net - inv.cost);
-            bot.realizedProfit = r8(num(bot.realizedProfit, 0) + profit);
-            bot.quoteBudget = r8(num(bot.quoteBudget, 0) + net);
-            bot.totalFees = r8(num(bot.totalFees, 0) + fee);
-            bot.sellsCount = num(bot.sellsCount, 0) + 1;
-            bot.fillsCount = num(bot.fillsCount, 0) + 1;
-            soldQty = qty; proceeds = net;
-            try {
-                await GridFill.create({ gridBotId: String(bot._id), userId: bot.userId, symbol: bot.symbol, buyPrice: inv.avg, sellPrice: fillPrice, qty, profit, fees: r8(fee + qty * inv.avg * feeRate), buyLevelIndex: null, sellLevelIndex: null, side: 'long', filledAt: new Date(Date.now()) });
-            } catch (_) {}
-            await addLog(bot, 'trade', `Inventory closed at market: sold ${r8(qty)} ${bot.baseAsset || ''} @ ${fillPrice} → P&L ${profit} (${reason}).`);
-        }
+    if (!(inv.qty > 0)) return { soldQty, residualQty: 0, proceeds, inv };
+    const reserved = num(bot.reservedBaseQty, 0);
+    const ownedCap = reserved > 0 ? Math.min(inv.qty, reserved) : inv.qty;
+    const qty = stepFloor(ownedCap, filters);
+    if (!(qty > 0)) {
+        await addLog(bot, 'warn', `Spot inventory ${r8(inv.qty)} ${bot.baseAsset || ''} is below the exchange step size / bot-owned cap and cannot be market-sold; it remains recorded as residual.`);
+        return { soldQty: 0, residualQty: r8(inv.qty), proceeds: 0, inv };
     }
-    return { soldQty, proceeds, inv };
+    const res = await broker.placeMarket({ symbol: bot.symbol, side: 'sell', quantity: qty });
+    let executed = num(res.executedQty, NaN);
+    let fillPrice = num(res.avgPrice, 0) || num(res.price, 0);
+    if ((!(executed >= 0) || res.fillUnknown) && res.orderId && typeof broker.getOrder === 'function') {
+        try {
+            const detail = await broker.getOrder(bot.symbol, res.orderId);
+            if (num(detail.executedQty, NaN) >= 0) executed = num(detail.executedQty, 0);
+            if (!(fillPrice > 0)) fillPrice = num(detail.avgPrice, 0) || num(detail.price, 0);
+        } catch (_) { /* unverified below */ }
+    }
+    if (!(executed >= 0)) throw new Error(`Liquidation order for ${qty} ${bot.symbol} returned no executed quantity; inventory retained until reconciled.`);
+    executed = Math.min(executed, inv.qty);
+    if (!(fillPrice > 0)) fillPrice = price;
+    const feeRate = clamp(num(bot.feeRate, 0.001), 0, 0.05);
+    const fee = executed * fillPrice * feeRate;
+    const net = executed * fillPrice * (1 - feeRate);
+    // Reduce lots FIFO by executed qty only; cost of sold portion for PnL.
+    let remaining = executed; let soldCost = 0;
+    for (const l of levels) {
+        if (!(remaining > 0)) break;
+        const lot = num(l.lotQty, 0);
+        if (!(lot > 0)) continue;
+        const q = Math.min(lot, remaining);
+        soldCost += q * num(l.lotPrice, 0);
+        l.lotQty = r8(lot - q);
+        remaining = r8(remaining - q);
+        if (!(l.lotQty > 0)) { clearLot(l); l.pendingExit = false; }
+        else l.pendingExit = true;
+        await saveLevel(l);
+    }
+    const profit = r8(net - soldCost);
+    const recorded = await recordGridFill(GridFill, {
+        gridBotId: String(bot._id), userId: bot.userId, symbol: bot.symbol,
+        buyPrice: executed > 0 ? soldCost / executed : inv.avg, sellPrice: fillPrice, qty: executed, profit,
+        fees: r8(fee + executed * inv.avg * feeRate), buyLevelIndex: null, sellLevelIndex: null, side: 'long',
+        filledAt: new Date(Date.now()), orderId: res.orderId ? String(res.orderId) : null, clientId: '',
+    });
+    if (recorded.created && executed > 0) {
+        bot.realizedProfit = r8(num(bot.realizedProfit, 0) + profit);
+        bot.quoteBudget = r8(num(bot.quoteBudget, 0) + net);
+        bot.reservedQuoteQty = r8(num(bot.reservedQuoteQty, 0) + net);
+        bot.reservedBaseQty = r8(Math.max(0, num(bot.reservedBaseQty, 0) - executed));
+        bot.totalFees = r8(num(bot.totalFees, 0) + fee);
+        bot.sellsCount = num(bot.sellsCount, 0) + 1;
+        bot.fillsCount = num(bot.fillsCount, 0) + 1;
+    }
+    soldQty = r8(executed); proceeds = net;
+    const residualQty = r8(inventoryFromLevels(levels).qty);
+    await addLog(bot, residualQty > 0 ? 'warn' : 'trade', `Inventory closed at market: sold ${soldQty} of ${r8(inv.qty)} ${bot.baseAsset || ''} @ ${fillPrice} → P&L ${profit} (${reason}).${residualQty > 0 ? ` Residual ${residualQty} remains recorded.` : ''}`);
+    return { soldQty, residualQty, proceeds, inv };
 }
 
 async function closeGrid(bot, broker, filters, levels, price, reason, behavior, nowMs) {
@@ -707,7 +904,16 @@ async function closeGrid(bot, broker, filters, levels, price, reason, behavior, 
     if (behavior === 'convert_quote') {
         const res = await liquidateInventory(bot, broker, levels, price, filters, reason);
         sold = res.soldQty;
-        for (const l of levels) clearLot(l);
+        if (res.residualQty > (num(filters.stepSize, 0) || 0)) {
+            // GRID-39: never report flat/stopped with sellable residual inventory.
+            // Sub-step fee dust is recorded on the lots and reported in the log.
+            const invNow = inventoryFromLevels(levels);
+            const detail = `Grid close (${reason}) sold ${sold}; residual inventory ${res.residualQty} ${bot.baseAsset || ''} remains recorded. Grid kept in error state; press Stop (sell) to retry.`;
+            bot.status = 'error'; bot.inventoryQty = r8(invNow.qty); bot.avgInventoryCost = invNow.avg;
+            await saveBot(bot, { status: 'error', lastError: detail.slice(0, 500), inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, quoteBudget: bot.quoteBudget, reservedBaseQty: bot.reservedBaseQty, reservedQuoteQty: bot.reservedQuoteQty });
+            await addLog(bot, 'error', detail);
+            throw new Error(detail);
+        }
     }
     // For convert_base / cancel: the base stays in the wallet; keep the lot records as held inventory.
     const inv = inventoryFromLevels(levels);
@@ -720,7 +926,7 @@ async function closeGrid(bot, broker, filters, levels, price, reason, behavior, 
     await saveBot(bot, {
         status: 'stopped', activeSlot: null, stoppedAt: closedAt, closedAt, closeReason: reason, inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost,
         realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles, fillsCount: bot.fillsCount,
-        buysCount: bot.buysCount, sellsCount: bot.sellsCount, feeTopUps: num(bot.feeTopUps, 0), pnlHistory: bot.pnlHistory, quoteBudget: bot.quoteBudget,
+        buysCount: bot.buysCount, sellsCount: bot.sellsCount, feeTopUps: num(bot.feeTopUps, 0), pnlHistory: bot.pnlHistory, quoteBudget: bot.quoteBudget, reservedBaseQty: bot.reservedBaseQty, reservedQuoteQty: bot.reservedQuoteQty,
     });
     const label = { take_profit: 'Take profit', stop_loss: 'Stop loss', auto_close: 'Auto-close', stop_sell: 'Stopped (sold inventory)', stop_keep: 'Stopped (kept base)' }[reason] || reason;
     const what = behavior === 'convert_quote' ? `sold ${r8(sold)} ${bot.baseAsset || ''} at market` : behavior === 'convert_base' ? `kept ${r8(inv.qty)} ${bot.baseAsset || ''}` : 'orders cancelled, holdings kept';
@@ -738,8 +944,16 @@ function closeBehaviorFor(bot, reason) {
 
 // ── ladder rebuild (resume / trailing) ───────────────────────────────────────
 async function rebuildSpotLadder(bot, broker, filters, price, levels, nowMs, { resetInventoryToSells = true } = {}) {
-    // cancel resting orders, keep existing lot records by pooling them
+    // GRID-37: revalidate range/TP/SL before rebuilding.
+    for (let i = 1; i < levels.length; i += 1) {
+        if (!(levels[i].price > levels[i - 1].price)) throw new Error(`Grid levels collapse at ${levels[i].price}; rebuild refused. Widen the range or reduce grid quantity.`);
+    }
+    if (bot.takeProfitEnabled && num(bot.takeProfitPrice, 0) > 0 && !(num(bot.takeProfitPrice) > num(bot.upperPrice))) throw new Error('Take profit is inside the grid range; rebuild refused.');
+    if (bot.stopLossEnabled && num(bot.stopLossPrice, 0) > 0 && !(num(bot.stopLossPrice) < num(bot.lowerPrice))) throw new Error('Stop loss is inside the grid range; rebuild refused.');
+    // Inventory is pooled at weighted-average cost for redistribution; total
+    // quantity and total cost (incl. step dust) are preserved exactly below.
     const inv = inventoryFromLevels(levels);
+    if (inv.qty > 0) await addLog(bot, 'info', `Rebuilding ladder: pooling ${r8(inv.qty)} ${bot.baseAsset || 'base'} at weighted-average cost ${inv.avg.toFixed(4)} across sell levels (total qty/cost preserved, incl. dust).`);
     // Clear every level's resting order AND lot before redistributing, so a level
     // that turns into a buy after a pause/trail can never keep a stale duplicate lot.
     // GRID-04: do not wipe level/lot state when a resting order could not be cancelled.
@@ -765,12 +979,29 @@ async function rebuildSpotLadder(bot, broker, filters, price, levels, nowMs, { r
         for (const l of sellLevels) {
             l.lotQty = stepFloor(perSell, filters);
             l.lotPrice = avgCost; l.lotAt = new Date(nowMs);
+        }
+        // Preserve step-flooring dust exactly on the top sell level.
+        const distributed = sellLevels.reduce((sum, l) => sum + num(l.lotQty, 0), 0);
+        const dust = r8(inv.qty - distributed);
+        if (dust > 0) {
+            const top = sellLevels[sellLevels.length - 1];
+            top.lotQty = r8(num(top.lotQty, 0) + dust);
+        }
+        for (const l of sellLevels) {
             if (!(l.lotQty > 0)) { await saveLevel(l); continue; }
-            try { if (await placeOrMergeSell(bot, l, broker, filters, levels, price, nowMs)) placedSells += 1; } catch (e) { await addLog(bot, 'warn', `Could not place grid sell at ${l.price}: ${e.message}`); }
+            if (!(stepFloor(l.lotQty, filters) > 0)) { l.pendingExit = true; await saveLevel(l); continue; }
+            try { if (await placeOrMergeSell(bot, l, broker, filters, levels, price, nowMs)) placedSells += 1; else { l.pendingExit = true; await saveLevel(l); } }
+            catch (e) { l.pendingExit = true; await saveLevel(l); await addLog(bot, 'warn', `Could not place grid sell at ${l.price}: ${e.message}; pending-exit state recorded.`); }
         }
     } else if (inv.qty > 0) {
-        // price above every level with inventory still held: park lots on the top level
-        const top = levels[levels.length - 1]; top.lotQty = inv.qty; top.lotPrice = inv.avg; await saveLevel(top);
+        // Price above every level: explicit parked state, not a silent no-sell.
+        const top = levels[levels.length - 1];
+        top.lotQty = inv.qty; top.lotPrice = inv.avg; top.pendingExit = true; top.status = 'filled';
+        await saveLevel(top);
+        await addLog(bot, 'warn', `Price ${price} is above the whole grid range; ${r8(inv.qty)} ${bot.baseAsset || 'base'} is parked on the top level with pending-exit state until price re-enters or the grid is closed/trailed.`);
+    }
+    if (!buyLevels.length && quoteBudget > 0) {
+        await addLog(bot, 'warn', `Price ${price} is at/above every buy level; ${r8(quoteBudget)} USDT quote budget is idle (explicit, not deployed) until price re-enters the range.`);
     }
     bot.inventoryQty = r8(inventoryFromLevels(levels).qty); bot.avgInventoryCost = inventoryFromLevels(levels).avg;
     await addLog(bot, 'info', `Ladder rebuilt at ${price}: ${placedBuys} buy + ${placedSells} sell orders resting.`);
@@ -783,8 +1014,10 @@ async function maybeTrailSpot(bot, broker, filters, price, nowMs) {
     const geometric = bot.gridMode === 'geometric';
     const N = levels.length;
     let shift = 0;
-    const spacing = geometric ? null : levels[1].price - levels[0].price;
-    const ratio = geometric ? levels[1].price / levels[0].price : null;
+    // GRID-10: spacing/ratio from validated config bounds, not stored levels.
+    const spacing = geometric ? null : (num(bot.upperPrice) - num(bot.lowerPrice)) / (N - 1);
+    const ratio = geometric && num(bot.lowerPrice) > 0 ? Math.pow(num(bot.upperPrice) / num(bot.lowerPrice), 1 / (N - 1)) : null;
+    if (geometric ? !(ratio > 1) : !(spacing > 0)) { await addLog(bot, 'warn', 'Trailing skipped: grid spacing/ratio derived from config is invalid.'); return false; }
     if (bot.trailingUp && price > num(bot.upperPrice)) {
         shift = geometric ? Math.max(1, Math.ceil(Math.log(price / num(bot.upperPrice)) / Math.log(ratio) - 1e-9)) : Math.max(1, Math.ceil((price - num(bot.upperPrice)) / spacing - 1e-9));
     } else if (bot.trailingDown && price < num(bot.lowerPrice)) {
@@ -808,6 +1041,59 @@ async function maybeTrailSpot(bot, broker, filters, price, nowMs) {
     return true;
 }
 
+
+// GRID-06/12/32/34 healing: held lots without a resting sell get one (or a
+// visible pending-exit), pending buy-backs re-arm, missing buys below price
+// re-arm within remaining quote budget. Returns hole count.
+async function healSpotLadder(bot, broker, filters, levels, price, nowMs) {
+    if (bot.status !== 'running') return 0;
+    let holes = 0;
+    for (const l of levels) {
+        if (!(num(l.lotQty, 0) > 0)) continue;
+        if (l.orderId && l.side === 'sell' && num(l.qty, 0) >= stepFloor(l.lotQty, filters)) { if (l.pendingExit) { l.pendingExit = false; l.pendingExitPolls = 0; await saveLevel(l); } continue; }
+        if (l.orderId && l.side === 'buy') {
+            const buyQty = num(l.qty, 0);
+            const r = await cancelResting(broker, bot, l, true);
+            if (r && r.ok === false) { l.pendingExit = true; await saveLevel(l); holes += 1; continue; }
+            if (buyQty > 0) l.pendingBuybackQty = r8(num(l.pendingBuybackQty, 0) + buyQty);
+        }
+        if (l.orderId) { l.pendingExit = true; await saveLevel(l); holes += 1; continue; }
+        l.pendingExit = true; l.pendingExitPolls = num(l.pendingExitPolls, 0) + 1;
+        try {
+            const placed = await placeOrMergeSell(bot, l, broker, filters, levels, price, nowMs);
+            if (placed) await addLog(bot, 'info', `Spot grid exit placed for pending lot at level ${l.levelIndex} @ ${l.price}.`);
+            else holes += 1;
+        } catch (e) { await saveLevel(l); await addLog(bot, 'warn', `Could not place pending spot sell at level ${l.levelIndex}: ${e.message}`); holes += 1; }
+    }
+    const alloc = allocationFor({ ...bot, currentPrice: price });
+    for (const l of levels) {
+        if (l.orderId || num(l.lotQty, 0) > 0 || l.status === 'pending') continue;
+        if (!(l.price < price)) continue;
+        const want = num(l.pendingBuybackQty, 0) > 0 ? num(l.pendingBuybackQty, 0) : alloc.orderQty;
+        const qty = stepFloor(want, filters);
+        if (!(qty > 0)) continue;
+        if (num(bot.quoteBudget, 0) > 0 && qty * l.price > num(bot.quoteBudget, 0) + 0.01 && num(l.pendingBuybackQty, 0) <= 0) continue;
+        try {
+            await placeBuy(bot, l, qty, broker, filters);
+            if (num(l.pendingBuybackQty, 0) > 0) { l.pendingBuybackQty = 0; await saveLevel(l); }
+            await addLog(bot, 'info', `Spot grid ladder healed: buy re-armed at level ${l.levelIndex} @ ${l.price}.`);
+        } catch (e) { holes += 1; await addLog(bot, 'warn', `Spot grid level ${l.levelIndex} is missing its buy and re-arm failed: ${e.message}`); }
+    }
+    // GRID-31: external base withdrawal below bot-owned inventory is surfaced,
+    // never silently covered from manual assets.
+    if (typeof broker.getBaseBalance === 'function' && num(bot.reservedBaseQty, 0) > 0) {
+        try {
+            const held = num(await broker.getBaseBalance(bot.baseAsset || brokerLib.splitSpotSymbol(bot.symbol).base), NaN);
+            const invQty = inventoryFromLevels(levels).qty;
+            if (Number.isFinite(held) && held + (num(filters.stepSize, 0) || 0) < Math.min(invQty, num(bot.reservedBaseQty, 0))) {
+                holes += 1;
+                await addLog(bot, 'warn', `Wallet base (${r8(held)}) is below this grid's owned inventory (${r8(invQty)}); sells are capped to owned base and the shortfall must be restored or the grid closed.`);
+            }
+        } catch (_) { /* balance read failure does not block healing */ }
+    }
+    return holes;
+}
+
 // ── polling ──────────────────────────────────────────────────────────────────
 function pollBot(bot, nowMs = Date.now()) {
     return withSpotLock(bot?._id, () => pollBotUnlocked(bot, nowMs));
@@ -824,9 +1110,17 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
         const price = num(await broker.getPrice(bot.symbol), 0);
         if (!(price > 0)) throw new Error(`No price available for ${bot.symbol}.`);
         if (!levels.length) {
-            await initSpotGrid(bot, broker, filters, price, nowMs);
-            await saveBot(bot, { ...patch, lowerPrice: bot.lowerPrice, upperPrice: bot.upperPrice, initialBaseQty: bot.initialBaseQty, initialBaseBudget: bot.initialBaseBudget, quoteBudget: bot.quoteBudget, initialPrice: price, inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, totalFees: bot.totalFees, feeRate: bot.feeRate, entryFills: bot.entryFills });
-            return { ok: true, initialized: true };
+            // GRID-30: running bot with no level rows is corruption. Never
+            // market-buy/re-init from poll; flag error, list live orders.
+            let liveIds = [];
+            if (typeof broker.getOpenOrders === 'function') {
+                try { liveIds = (await broker.getOpenOrders(bot.symbol)).map((o) => String(o.orderId)).filter(Boolean); } catch (_) { liveIds = []; }
+            }
+            const detail = `Spot grid level records are missing for a ${bot.status} bot; refusing to re-initialise from poll.${liveIds.length ? ` Live orders on the venue: ${liveIds.join(', ')}.` : ''} Stop the bot and restart it explicitly to rebuild.`;
+            await saveBot(bot, { ...patch, status: 'error', lastError: detail.slice(0, 500) });
+            bot.status = 'error';
+            await addLog(bot, 'error', detail);
+            return { ok: false, error: detail, missingLevels: true, liveOrderIds: liveIds };
         }
         // Reconcile levels whose placement intent was saved but whose order ID was never
         // confirmed (timeout/crash): adopt by client ID or retry the SAME ID [GRID-03].
@@ -848,19 +1142,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
                 } catch (e) { await addLog(bot, 'warn', `Unconfirmed spot-grid order at level ${l.levelIndex} is still waiting for confirmation: ${e.message}`); }
             }
         }
-        // ── exit triggers ──
-        if (bot.stopLossEnabled && num(bot.stopLossPrice) > 0 && price <= num(bot.stopLossPrice)) {
-            await closeGrid(bot, broker, filters, levels, price, 'stop_loss', closeBehaviorFor(bot, 'stop_loss'), nowMs);
-            return { ok: true, triggered: 'stop_loss', price };
-        }
-        if (bot.takeProfitEnabled && num(bot.takeProfitPrice) > 0 && price >= num(bot.takeProfitPrice)) {
-            await closeGrid(bot, broker, filters, levels, price, 'take_profit', closeBehaviorFor(bot, 'take_profit'), nowMs);
-            return { ok: true, triggered: 'take_profit', price };
-        }
-        if (bot.autoCloseEnabled && bot.autoCloseAt && nowMs >= new Date(bot.autoCloseAt).getTime()) {
-            await closeGrid(bot, broker, filters, levels, price, 'auto_close', closeBehaviorFor(bot, 'auto_close'), nowMs);
-            return { ok: true, triggered: 'auto_close', price };
-        }
+        // GRID-05: fills settle FIRST; whole-grid exits below use post-fill inventory.
         // ── order fills ──
         // Process filled orders so a fill that re-arms/merges its neighbour can never cancel
         // a neighbouring order that also filled in this same poll: buys from the top down,
@@ -871,18 +1153,18 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
             return a.side === 'sell' ? -1 : 1;
         });
         const snapshots = pendingSnapshots;
-        let changed = false;
+        let changed = false; let fillFetchFailed = false;
         for (const snap of snapshots) {
             const cur = levels[snap.levelIndex];
             if (!cur || cur.orderId !== snap.orderId) continue;
             let order;
             try { order = await broker.getOrder(bot.symbol, snap.orderId); } catch (e) {
                 const msg = String(e.message || e);
-                if (!/not found|does not exist|unknown order/i.test(msg)) { await addLog(bot, 'warn', `Could not read order ${snap.orderId}: ${msg}`); continue; }
+                if (!/not found|does not exist|unknown order/i.test(msg)) { fillFetchFailed = true; await addLog(bot, 'warn', `Could not read order ${snap.orderId}: ${msg}`); continue; }
                 // The exchange no longer knows this resting order (expired / vanished / cancelled outside the bot):
                 // re-arm the level instead of leaving it stuck on a missing order id forever.
                 const side = cur.side; const qty = cur.qty; const lotQty = cur.lotQty; const lotPrice = cur.lotPrice;
-                clearResting(cur, side === 'sell'); await saveLevel(cur);
+                clearResting(cur, true); await saveLevel(cur);
                 if (side === 'buy') { try { await placeBuy(bot, cur, qty, broker, filters); } catch (err) { await addLog(bot, 'warn', `Could not re-place buy at level ${cur.levelIndex}: ${err.message}`); } }
                 else if (side === 'sell' && lotQty > 0) { cur.lotQty = lotQty; cur.lotPrice = lotPrice; try { await placeOrMergeSell(bot, cur, broker, filters, levels, price, nowMs); } catch (err) { await addLog(bot, 'warn', `Could not re-place sell at level ${cur.levelIndex}: ${err.message}`); } }
                 await addLog(bot, 'warn', `Resting ${side} order at level ${cur.levelIndex} was not found on the exchange; re-placing it.`);
@@ -897,7 +1179,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
             } else if (isTerminal(order.status)) {
                 // vanished without filling while running: re-arm the same order
                 const side = cur.side; const qty = cur.qty; const lotQty = cur.lotQty; const lotPrice = cur.lotPrice;
-                clearResting(cur, side === 'sell'); await saveLevel(cur);
+                clearResting(cur, true); await saveLevel(cur);
                 if (side === 'buy') { try { await placeBuy(bot, cur, qty, broker, filters); } catch (e) { await addLog(bot, 'warn', `Could not re-place buy at level ${cur.levelIndex}: ${e.message}`); } }
                 else if (side === 'sell' && lotQty > 0) { cur.lotQty = lotQty; cur.lotPrice = lotPrice; try { await placeOrMergeSell(bot, cur, broker, filters, levels, price, nowMs); } catch (e) { await addLog(bot, 'warn', `Could not re-place sell at level ${cur.levelIndex}: ${e.message}`); } }
                 await addLog(bot, 'warn', `Resting ${side} order at level ${cur.levelIndex} ended ${order.status}; re-placing.`);
@@ -915,6 +1197,31 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
                 buysCount: num(bot.buysCount, 0), sellsCount: num(bot.sellsCount, 0), pnlHistory: bot.pnlHistory, entryFills: bot.entryFills, quoteBudget: bot.quoteBudget,
             });
         }
+        // ── whole-grid exits on post-fill inventory (GRID-05) ──
+        if (bot.status === 'running') {
+            if (fillFetchFailed) {
+                await addLog(bot, 'warn', 'Whole-grid exit check deferred this poll: a resting-order fill could not be read, so inventory may be stale.');
+            } else {
+                levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
+                const exitPrice = num(await broker.getPrice(bot.symbol).catch(() => price), price) || price;
+                if (bot.stopLossEnabled && num(bot.stopLossPrice) > 0 && exitPrice <= num(bot.stopLossPrice)) {
+                    await closeGrid(bot, broker, filters, levels, exitPrice, 'stop_loss', closeBehaviorFor(bot, 'stop_loss'), nowMs);
+                    return { ok: true, triggered: 'stop_loss', price: exitPrice };
+                }
+                if (bot.takeProfitEnabled && num(bot.takeProfitPrice) > 0 && exitPrice >= num(bot.takeProfitPrice)) {
+                    await closeGrid(bot, broker, filters, levels, exitPrice, 'take_profit', closeBehaviorFor(bot, 'take_profit'), nowMs);
+                    return { ok: true, triggered: 'take_profit', price: exitPrice };
+                }
+                if (bot.autoCloseEnabled && bot.autoCloseAt && nowMs >= new Date(bot.autoCloseAt).getTime()) {
+                    await closeGrid(bot, broker, filters, levels, exitPrice, 'auto_close', closeBehaviorFor(bot, 'auto_close'), nowMs);
+                    return { ok: true, triggered: 'auto_close', price: exitPrice };
+                }
+            }
+            levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
+            const holes = await healSpotLadder(bot, broker, filters, levels, price, nowMs);
+            if (holes > 0) patch.lastError = `Spot grid ladder degraded: ${holes} level(s) missing an exit/buy or base shortfall; healing retries every poll.`;
+            levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
+        }
         // ── trailing ──
         if (bot.status === 'running' && (bot.trailingUp || bot.trailingDown)) {
             const fresh = num(await broker.getPrice(bot.symbol).catch(() => price), price);
@@ -924,7 +1231,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now()) {
         }
         if (!changed) await maybeRecordPnl(bot, levels, price, nowMs, false);
         const st = statsFor(bot, levels, price);
-        patch.lastError = ''; patch.inventoryQty = r8(st.inventoryQty); patch.avgInventoryCost = st.avgCost; patch.pnlHistory = bot.pnlHistory;
+        if (!patch.lastError) patch.lastError = ''; patch.inventoryQty = r8(st.inventoryQty); patch.avgInventoryCost = st.avgCost; patch.pnlHistory = bot.pnlHistory;
         await saveBot(bot, patch);
         return { ok: true, changed, price, stats: st };
     } catch (error) {
@@ -946,10 +1253,23 @@ async function startBotUnlocked(userId, botId) {
     const filters = await broker.getFilters(bot.symbol);
     const price = num(await broker.getPrice(bot.symbol), 0);
     validateSpotSetup(bot, filters, price);
-    // round bounds to tick so the traded range is exact
+    // round bounds to tick so the traded range is exact, then re-validate the
+    // rounded config (GRID-11) before claiming/placing anything.
     bot.lowerPrice = tickRound(bot.lowerPrice, filters); bot.upperPrice = tickRound(bot.upperPrice, filters);
     if (bot.takeProfitEnabled) bot.takeProfitPrice = tickRound(bot.takeProfitPrice, filters);
     if (bot.stopLossEnabled) bot.stopLossPrice = tickRound(bot.stopLossPrice, filters);
+    validateSpotSetup(bot, filters, price);
+    // GRID-12/31: quote preflight for the buy side (fail closed when the
+    // broker can report a balance; brokers without one are demo fakes only in tests).
+    if (bot.fundingMode !== 'base' && (typeof broker.getAvailableBalance === 'function' || typeof broker.getBalance === 'function')) {
+        const alloc = allocationFor({ ...bot, currentPrice: price });
+        const neededQuote = bot.fundingMode === 'quote' ? num(bot.investmentAmount, 0) : Math.max(0, num(bot.investmentAmount, 0) - alloc.baseBudget); // GRID-41: quote funding also pays the initial buy
+        let avail;
+        try { avail = Number(typeof broker.getAvailableBalance === 'function' ? await broker.getAvailableBalance() : await broker.getBalance()); }
+        catch (e) { throw new Error(`Could not verify available quote balance before starting the grid (${e.message}); start blocked.`); }
+        if (!Number.isFinite(avail)) throw new Error('Could not verify available quote balance before starting the grid; start blocked.');
+        if (neededQuote > avail + 0.01) throw new Error(`Not enough quote balance: this grid needs ${neededQuote.toFixed(2)} USDT${bot.fundingMode === 'quote' ? ' (initial buy + buy side)' : ' for the buy side'}, but ${Math.max(0, avail).toFixed(2)} USDT is available. Lower the investment.`);
+    }
     // Atomic stopped → starting claim: two concurrent starts can never both pass.
     // Any failure below resets the claim to stopped. GRID-29: the claim also takes
     // the unique active slot ("userId:SYMBOL:account") so two DIFFERENT bots of the
@@ -1016,7 +1336,7 @@ async function startBotUnlocked(userId, botId) {
         throw new Error(detail);
     }
     await maybeRecordPnl(bot, await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 }), price, now.getTime(), true);
-    await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, totalFees: bot.totalFees, initialBaseQty: bot.initialBaseQty, initialBaseBudget: bot.initialBaseBudget, quoteBudget: bot.quoteBudget, feeRate: bot.feeRate, pnlHistory: bot.pnlHistory, entryFills: bot.entryFills, autoCloseAt: bot.autoCloseAt });
+    await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, totalFees: bot.totalFees, initialBaseQty: bot.initialBaseQty, initialBaseBudget: bot.initialBaseBudget, quoteBudget: bot.quoteBudget, reservedBaseQty: bot.reservedBaseQty, reservedQuoteQty: bot.reservedQuoteQty, feeRate: bot.feeRate, pnlHistory: bot.pnlHistory, entryFills: bot.entryFills, autoCloseAt: bot.autoCloseAt });
     return { ok: true, bot: await GridBot.findById(bot._id).lean(), levels: await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 }).lean() };
 }
 
@@ -1033,8 +1353,8 @@ async function pauseBotUnlocked(userId, botId) {
     const failed = [];
     for (const l of levels) { const r = await cancelResting(broker, bot, l, true); await saveLevel(l); if (r && r.ok === false) failed.push(String(l.orderId)); }
     if (failed.length) throw new Error(`Could not pause: ${failed.length} resting order(s) could not be cancelled (${failed.join(', ')}). The grid stays running so those orders remain managed; try again.`);
-    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'paused' } });
-    await addLog(bot, 'info', 'Grid bot paused — resting orders cancelled; base inventory stays attached to its sell levels.');
+    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'paused', pausedAt: new Date() } });
+    await addLog(bot, 'info', 'Grid bot paused — resting orders cancelled; base inventory stays attached to its sell levels. Auto-close clock is paused too.');
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }
 
@@ -1046,10 +1366,32 @@ async function resumeBotUnlocked(userId, botId) {
     const broker = await resolveBroker(bot);
     const filters = await broker.getFilters(bot.symbol);
     const price = num(await broker.getPrice(bot.symbol), 0);
+    // GRID-15: resume revalidates (price>0, range, TP/SL, final filters) and
+    // settles paused-period fills before rebuilding; a zero/out-of-range
+    // price must never build an all-sell ladder marked running.
+    validateSpotSetup(bot, filters, price);
     const levels = await GridLevel.find({ gridBotId: String(bot._id) }).sort({ levelIndex: 1 });
+    for (const l of levels) {
+        if (!l.orderId) continue;
+        let order = null;
+        try { order = await broker.getOrder(bot.symbol, l.orderId); } catch (_) { order = null; }
+        const executed = num(order && order.executedQty, 0);
+        if (order && (order.status === 'FILLED' || (brokerLib.isTerminalStatus(order.status) && executed > 0))) {
+            await handleFill(bot, l, levels, { ...order, origQty: order.origQty || l.qty }, broker, filters, Date.now());
+            await addLog(bot, 'warn', `Settled a fill that landed while paused at level ${l.levelIndex} before resuming.`);
+        } else if (order && !brokerLib.isTerminalStatus(order.status)) {
+            const r = await cancelResting(broker, bot, l, true);
+            if (r && r.ok === false) throw new Error(`Could not resume: resting order ${l.orderId} could not be cancelled/settled. Bot stays paused.`);
+            await saveLevel(l);
+        } else { clearResting(l, true); await saveLevel(l); }
+    }
+    const pausedMs = bot.pausedAt ? Math.max(0, Date.now() - new Date(bot.pausedAt).getTime()) : 0;
+    const autoCloseAt = bot.autoCloseEnabled && bot.autoCloseAt ? new Date(new Date(bot.autoCloseAt).getTime() + pausedMs) : bot.autoCloseAt;
     bot.status = 'running';
-    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'running', lastError: '' } });
-    await rebuildSpotLadder(bot, broker, filters, price, levels, Date.now());
+    try { await rebuildSpotLadder(bot, broker, filters, price, levels, Date.now()); }
+    catch (e) { bot.status = 'paused'; throw new Error(`Could not resume: ${e.message}. Bot stays paused.`); }
+    await GridBot.updateOne({ _id: bot._id }, { $set: { status: 'running', lastError: '', pausedAt: null, autoCloseAt } });
+    bot.autoCloseAt = autoCloseAt;
     await saveBot(bot, { inventoryQty: bot.inventoryQty, avgInventoryCost: bot.avgInventoryCost, realizedProfit: bot.realizedProfit, totalFees: bot.totalFees, completedCycles: bot.completedCycles, pnlHistory: bot.pnlHistory });
     return { ok: true, bot: await GridBot.findById(bot._id).lean() };
 }
@@ -1074,6 +1416,10 @@ async function deleteBotUnlocked(userId, botId) {
     const bot = await GridBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('Grid bot not found.');
     if (bot.status !== 'stopped') throw new Error('Stop the bot before deleting it.');
+    // GRID-14/48: never delete the only record of kept base inventory.
+    const levels = await GridLevel.find({ gridBotId: String(bot._id) }).lean();
+    const held = levels.reduce((sum, l) => sum + num(l.lotQty, 0), 0);
+    if (held > 0 || num(bot.reservedBaseQty, 0) > 0) throw new Error(`This bot still holds kept base inventory (${r8(Math.max(held, num(bot.reservedBaseQty, 0)))} ${bot.baseAsset || ''}). Sell/close it first — deleting now would orphan it.`);
     await GridLevel.deleteMany({ gridBotId: String(bot._id) });
     await GridFill.deleteMany({ gridBotId: String(bot._id) });
     await GridBot.deleteOne({ _id: bot._id, userId });
@@ -1098,6 +1444,6 @@ module.exports = {
     computeSpotLevels, profitPerStepAfterFeesPct, defaultTakeProfitStopLoss, allocationFor, previewSpotGrid, validateSpotSetup, statsFor,
     __test: {
         computeSpotLevels, profitPerStepAfterFeesPct, defaultTakeProfitStopLoss, allocationFor, previewSpotGrid, validateSpotSetup,
-        initSpotGrid, handleFill, handleBuyFill, handleSellFill, closeGrid, rebuildSpotLadder, maybeTrailSpot, statsFor, inventoryFromLevels, ensureBaseForSell, placeOrMergeSell, maybeRecordPnl,
+        initSpotGrid, handleFill, handleBuyFill, handleSellFill, closeGrid, rebuildSpotLadder, maybeTrailSpot, statsFor, inventoryFromLevels, ensureBaseForSell, placeOrMergeSell, placeOrMergeBuy, liquidateInventory, healSpotLadder, maybeRecordPnl,
     },
 };

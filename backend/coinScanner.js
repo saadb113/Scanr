@@ -96,7 +96,7 @@ async function applyHardFilters(sym, agentSettings, openSyms) {
 
     // 2. ATR(14) on entry timeframe within threshold
     const atrEntry = calcATR(cEntryClosed, 14);
-    if (atrEntry < (agentSettings.atrMin || 0) || atrEntry > (agentSettings.atrMax || 9999999)) return null;
+    if (atrEntry == null || atrEntry < (agentSettings.atrMin || 0) || atrEntry > (agentSettings.atrMax || 9999999)) return null;
 
     // 3. 4H EMA20 vs EMA50 — clear trend (not flat)
     const cls4h = c4hClosed.map(c => c.close);
@@ -117,6 +117,7 @@ async function applyHardFilters(sym, agentSettings, openSyms) {
     // 5. RSI(14) on entry timeframe < 38 for long OR > 62 for short
     const clsEntry = cEntryClosed.map(c => c.close);
     const rsiEntry = calcRSI(clsEntry, 14);
+    if (rsiEntry == null) return null;
     if (trend4h === 'long'  && rsiEntry >= 38) return null;
     if (trend4h === 'short' && rsiEntry <= 62) return null;
 

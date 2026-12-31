@@ -30,6 +30,25 @@ function calcEMASeries(values, period) {
 }
 
 /**
+ * EMA series seeded with the SMA of the first `period` values; null until
+ * the seed window completes. Used where a first-value seed would fabricate
+ * warmup values (MACD signal line, OBV EMA) [STRAT-01/08/10].
+ */
+function calcEMASeededSeries(values, period) {
+    const out = new Array(values.length).fill(null);
+    if (!values.length || period < 1 || values.length < period) return out;
+    const k = 2 / (period + 1);
+    let ema = values.slice(0, period).reduce((a, b) => a + b, 0) / period;
+    out[period - 1] = ema;
+    for (let i = period; i < values.length; i++) {
+        if (values[i] == null) { out[i] = null; continue; }
+        ema = values[i] * k + ema * (1 - k);
+        out[i] = ema;
+    }
+    return out;
+}
+
+/**
  * SMA series. Returns null for indices before the first full window.
  */
 function calcSMASeries(values, period) {
@@ -48,10 +67,11 @@ function calcSMASeries(values, period) {
 
 /**
  * RSI using Wilder's smoothing (same as TradingView).
- * Returns 50 if not enough data.
+ * STRAT-01: null when undefined (insufficient data or a flat series) —
+ * never a fabricated 50/100 that can trigger a condition.
  */
 function calcRSI(closes, period = 14) {
-    if (closes.length < period + 1) return 50;
+    if (closes.length < period + 1) return null;
     let gains = 0, losses = 0;
     for (let i = 1; i <= period; i++) {
         const d = closes[i] - closes[i - 1];
@@ -63,7 +83,7 @@ function calcRSI(closes, period = 14) {
         avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
         avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
     }
-    if (avgL === 0) return 100;
+    if (avgL === 0) return avgG === 0 ? null : 100;
     return 100 - 100 / (1 + avgG / avgL);
 }
 
@@ -73,18 +93,24 @@ function calcRSI(closes, period = 14) {
  * MACD — returns current and previous hist values for cross detection.
  */
 function calcMACD(closes, fast = 12, slow = 26, signal = 9) {
-    const ema12  = calcEMASeries(closes, fast);
-    const ema26  = calcEMASeries(closes, slow);
-    const macdL  = ema12.map((v, i) => v - ema26[i]);
-    const sigSer = calcEMASeries(macdL, signal);
-    const hist   = macdL.map((v, i) => v - sigSer[i]);
+    // STRAT-08: SMA-seeded EMAs; null until slow EMA + signal seed complete.
+    const emaFast = calcEMASeededSeries(closes, fast);
+    const emaSlow = calcEMASeededSeries(closes, slow);
+    const macdL = closes.map((_, i) => (emaFast[i] == null || emaSlow[i] == null ? null : emaFast[i] - emaSlow[i]));
+    const firstValid = macdL.findIndex((v) => v != null);
+    const sigSer = new Array(closes.length).fill(null);
+    if (firstValid >= 0) {
+        const seeded = calcEMASeededSeries(macdL.slice(firstValid), signal);
+        seeded.forEach((v, i) => { sigSer[firstValid + i] = v; });
+    }
+    const hist = macdL.map((v, i) => (v == null || sigSer[i] == null ? null : v - sigSer[i]));
     const n = macdL.length;
     return {
-        macd:     macdL[n - 1],
-        signal:   sigSer[n - 1],
-        hist:     hist[n - 1],
-        macdPrev: n >= 2 ? macdL[n - 2] : macdL[n - 1],
-        histPrev: n >= 2 ? hist[n - 2]  : hist[n - 1],
+        macd:     n ? macdL[n - 1] : null,
+        signal:   n ? sigSer[n - 1] : null,
+        hist:     n ? hist[n - 1] : null,
+        macdPrev: n >= 2 ? macdL[n - 2] : null,
+        histPrev: n >= 2 ? hist[n - 2] : null,
     };
 }
 
@@ -95,13 +121,13 @@ function calcMACD(closes, fast = 12, slow = 26, signal = 9) {
  * candles must have { high, low, close }.
  */
 function calcATR(candles, period = 14) {
-    if (candles.length < 2) return 0;
+    if (candles.length < 2) return null;
     const trs = [];
     for (let i = 1; i < candles.length; i++) {
         const h = candles[i].high, l = candles[i].low, pc = candles[i - 1].close;
         trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
     }
-    if (trs.length < period) return trs[trs.length - 1] || 0;
+    if (trs.length < period) return null; // STRAT-09: insufficient data is null, not last TR
     let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
     for (let i = period; i < trs.length; i++) {
         atr = (atr * (period - 1) + trs[i]) / period;
@@ -131,20 +157,22 @@ function calcBollingerBands(closes, period = 20, stdDev = 2) {
  * candles must have { high, low, close }.
  */
 function calcStochastic(candles, kPeriod = 14, dPeriod = 3) {
-    if (candles.length < kPeriod) return { k: 50, d: 50, prevK: 50, prevD: 50 };
+    const empty = { k: null, d: null, prevK: null, prevD: null };
+    if (candles.length < kPeriod) return empty;
     const kValues = [];
     for (let i = kPeriod - 1; i < candles.length; i++) {
         const slice   = candles.slice(i - kPeriod + 1, i + 1);
         const lowest  = Math.min(...slice.map(c => c.low));
         const highest = Math.max(...slice.map(c => c.high));
-        const k = highest === lowest ? 50 : ((candles[i].close - lowest) / (highest - lowest)) * 100;
+        // Flat window: %K is undefined, not a fabricated 50 [STRAT-01].
+        const k = highest === lowest ? null : ((candles[i].close - lowest) / (highest - lowest)) * 100;
         kValues.push(k);
     }
-    const dSeries = calcSMASeries(kValues, dPeriod);
-    const k     = kValues[kValues.length - 1];
-    const d     = dSeries[dSeries.length - 1] ?? 50;
-    const prevK = kValues.length >= 2 ? kValues[kValues.length - 2] : k;
-    const prevD = dSeries.length >= 2 ? (dSeries[dSeries.length - 2] ?? 50) : d;
+    const dSeries = smaNullable(kValues, dPeriod);
+    const k     = kValues[kValues.length - 1] ?? null;
+    const d     = dSeries[dSeries.length - 1] ?? null;
+    const prevK = kValues.length >= 2 ? (kValues[kValues.length - 2] ?? null) : null;
+    const prevD = dSeries.length >= 2 ? (dSeries[dSeries.length - 2] ?? null) : null;
     return { k, d, prevK, prevD };
 }
 
@@ -155,10 +183,10 @@ function calcStochastic(candles, kPeriod = 14, dPeriod = 3) {
  * candles must have { volume }.
  */
 function calcVolumeRatio(candles, period = 20) {
-    if (candles.length < 2) return 0;
+    if (candles.length < period + 1) return null;
     const vols   = candles.map(c => c.volume);
-    const avg    = vols.slice(-period - 1, -1).reduce((a, b) => a + b, 0) / Math.min(period, vols.length - 1);
-    return avg > 0 ? vols[vols.length - 1] / avg : 0;
+    const avg    = vols.slice(-period - 1, -1).reduce((a, b) => a + b, 0) / period;
+    return avg > 0 ? vols[vols.length - 1] / avg : null;
 }
 
 // ── RSI series (for Stoch RSI) ───────────────────────────────
@@ -174,13 +202,13 @@ function calcRSISeries(closes, period = 14) {
     }
 
     let avgG = gains / period, avgL = losses / period;
-    out[period] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+    out[period] = avgL === 0 ? (avgG === 0 ? null : 100) : 100 - 100 / (1 + avgG / avgL);
 
     for (let i = period + 1; i < closes.length; i++) {
         const d = closes[i] - closes[i - 1];
         avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
         avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
-        out[i] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+        out[i] = avgL === 0 ? (avgG === 0 ? null : 100) : 100 - 100 / (1 + avgG / avgL);
     }
 
     return out;
@@ -194,7 +222,7 @@ function calcRSISeries(closes, period = 14) {
  */
 function calcADX(candles, period = 14) {
     if (candles.length < period + 1) {
-        return { adx: 0, plusDI: 0, minusDI: 0 };
+        return { adx: null, plusDI: null, minusDI: null };
     }
 
     const trs = [], plusDM = [], minusDM = [];
@@ -227,15 +255,20 @@ function calcADX(candles, period = 14) {
         dxs.push(dx());
     }
 
-    let adx = dxs.slice(0, period).reduce((a, b) => a + b, 0) / Math.min(period, dxs.length);
-    for (let i = period; i < dxs.length; i++) {
-        adx = (adx * (period - 1) + dxs[i]) / period;
+    // STRAT-10: ADX needs a full period of DX values; averaging fewer
+    // fabricates trend strength during warmup.
+    let adx = null;
+    if (dxs.length >= period) {
+        adx = dxs.slice(0, period).reduce((a, b) => a + b, 0) / period;
+        for (let i = period; i < dxs.length; i++) {
+            adx = (adx * (period - 1) + dxs[i]) / period;
+        }
     }
 
     return {
         adx,
-        plusDI:  atr > 0 ? (pdi / atr) * 100 : 0,
-        minusDI: atr > 0 ? (mdi / atr) * 100 : 0,
+        plusDI:  atr > 0 ? (pdi / atr) * 100 : null,
+        minusDI: atr > 0 ? (mdi / atr) * 100 : null,
     };
 }
 
@@ -262,24 +295,21 @@ function calcSupertrendSeries(candles, period = 10, multiplier = 3) {
     const values = new Array(n).fill(null);
     const directions = new Array(n).fill(null);
 
-    // True range: bar 0 uses high − low; later bars include the previous close gap.
+    // IND-17: one ATR convention everywhere — Wilder, TR from bar 1 (needs a
+    // previous close), seed = SMA of the first `p` true ranges at bar p.
     const tr = new Array(n).fill(null);
-    for (let i = 0; i < n; i += 1) {
+    for (let i = 1; i < n; i += 1) {
         const c = list[i];
-        if (i === 0) tr[i] = Number(c.high) - Number(c.low);
-        else {
-            const pc = Number(list[i - 1].close);
-            tr[i] = Math.max(Number(c.high) - Number(c.low), Math.abs(Number(c.high) - pc), Math.abs(Number(c.low) - pc));
-        }
+        const pc = Number(list[i - 1].close);
+        const v = Math.max(Number(c.high) - Number(c.low), Math.abs(Number(c.high) - pc), Math.abs(Number(c.low) - pc));
+        tr[i] = Number.isFinite(v) ? v : null;
     }
-    // Wilder RMA of TR, seeded with the SMA of the first `p` true ranges.
     const atr = new Array(n).fill(null);
-    if (n >= p) {
-        let sum = 0;
-        for (let i = 0; i < p; i += 1) sum += tr[i];
-        let rma = sum / p;
-        atr[p - 1] = rma;
-        for (let i = p; i < n; i += 1) {
+    if (n > p && tr.slice(1, p + 1).every((v) => v != null)) {
+        let rma = tr.slice(1, p + 1).reduce((a, b) => a + b, 0) / p;
+        atr[p] = rma;
+        for (let i = p + 1; i < n; i += 1) {
+            if (tr[i] == null) continue; // IND-24: carry across a bad bar, stay null there
             rma = (rma * (p - 1) + tr[i]) / p;
             atr[i] = rma;
         }
@@ -293,15 +323,16 @@ function calcSupertrendSeries(candles, period = 10, multiplier = 3) {
     let firstValidBar = -1;
 
     for (let i = 0; i < n; i += 1) {
-        if (atr[i] == null) continue;
+        if (atr[i] == null || !Number.isFinite(Number(list[i].close))) continue;
         const high = Number(list[i].high);
         const low = Number(list[i].low);
         const close = Number(list[i].close);
         const src = (high + low) / 2;
         const rawUpper = src + mult * atr[i];
         const rawLower = src - mult * atr[i];
-        const prevUpper = upperBand == null ? 0 : upperBand;
-        const prevLower = lowerBand == null ? 0 : lowerBand;
+        // IND-34: initialise bands from the raw band, not 0 (breaks near-zero series).
+        const prevUpper = upperBand == null ? rawUpper : upperBand;
+        const prevLower = lowerBand == null ? rawLower : lowerBand;
         const prevClose = i > 0 ? Number(list[i - 1].close) : null;
         lowerBand = rawLower > prevLower || (prevClose != null && prevClose < prevLower) ? rawLower : prevLower;
         upperBand = rawUpper < prevUpper || (prevClose != null && prevClose > prevUpper) ? rawUpper : prevUpper;
@@ -373,12 +404,14 @@ function midpoint(candles, period, endIndex) {
 
 function calcIchimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod = 52) {
     const n = candles.length;
-    if (n < tenkanPeriod + kijunPeriod + 1) {
+    if (!n) {
         return {
             tenkan: null, kijun: null, prevTenkan: null, prevKijun: null,
             senkouA: null, senkouB: null, cloudA: null, cloudB: null,
         };
     }
+    // IND-34: no blanket gate — each line is null only until its own window
+    // (and, for the cloud, its displacement) is actually available.
 
     const i = n - 1;
     const tenkan   = midpoint(candles, tenkanPeriod, i);
@@ -387,15 +420,17 @@ function calcIchimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod
     const prevKijun  = midpoint(candles, kijunPeriod, i - 1);
 
     // Raw spans match TradingView's ta.ichimoku() values at the current bar.
-    const senkouA = (tenkan + kijun) / 2;
+    const senkouA = tenkan != null && kijun != null ? (tenkan + kijun) / 2 : null;
     const senkouB = midpoint(candles, senkouBPeriod, i);
 
     // The cloud drawn on the current candle was projected from `kijunPeriod`
     // bars ago. Keep those shifted values separately so "above/below cloud"
     // compares price with what the trader actually sees.
     const shifted = i - kijunPeriod;
-    const cloudA = shifted >= 0
-        ? (midpoint(candles, tenkanPeriod, shifted) + midpoint(candles, kijunPeriod, shifted)) / 2
+    const shiftedTenkan = shifted >= 0 ? midpoint(candles, tenkanPeriod, shifted) : null;
+    const shiftedKijun = shifted >= 0 ? midpoint(candles, kijunPeriod, shifted) : null;
+    const cloudA = shiftedTenkan != null && shiftedKijun != null
+        ? (shiftedTenkan + shiftedKijun) / 2
         : null;
     const cloudB = shifted >= 0 ? midpoint(candles, senkouBPeriod, shifted) : null;
 
@@ -405,10 +440,11 @@ function calcIchimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouBPeriod
 // ── VWAP (rolling) ───────────────────────────────────────────
 
 function calcVWAP(candles, period = 20) {
-    if (!candles.length) return { value: null, prev: null };
+    if (candles.length < period) return { value: null, prev: null };
 
     const calcAt = (end) => {
-        const start = Math.max(0, end - period + 1);
+        if (end + 1 < period) return null;
+        const start = end - period + 1;
         let pv = 0, volume = 0;
         for (let i = start; i <= end; i++) {
             const c  = candles[i];
@@ -421,6 +457,28 @@ function calcVWAP(candles, period = 20) {
 
     const n = candles.length;
     return { value: calcAt(n - 1), prev: n >= 2 ? calcAt(n - 2) : null };
+}
+
+// Session VWAP (STRAT-10): cumulative from the UTC day start of the last
+// candle. Candles need `time` (ms); without it the session is undefined.
+function calcSessionVWAP(candles) {
+    if (!candles.length || !Number.isFinite(Number(candles[candles.length - 1].time))) {
+        return { value: null, prev: null };
+    }
+    const lastTime = Number(candles[candles.length - 1].time);
+    const dayStart = Math.floor(lastTime / 86400000) * 86400000;
+    const calcUpTo = (end) => {
+        let pv = 0, volume = 0;
+        for (let i = 0; i <= end; i++) {
+            if (Number(candles[i].time) < dayStart) continue;
+            const c = candles[i];
+            pv += ((c.high + c.low + c.close) / 3) * c.volume;
+            volume += c.volume;
+        }
+        return volume > 0 ? pv / volume : null;
+    };
+    const n = candles.length;
+    return { value: calcUpTo(n - 1), prev: n >= 2 ? calcUpTo(n - 2) : null };
 }
 
 // ── Stochastic RSI ───────────────────────────────────────────
@@ -445,7 +503,7 @@ function calcStochRSI(candles, rsiPeriod = 14, stochPeriod = 14, kPeriod = 3, dP
         if (slice.some((v) => v == null)) continue;
         const min = Math.min(...slice);
         const max = Math.max(...slice);
-        raw[i] = max === min ? 50 : ((rsi[i] - min) / (max - min)) * 100;
+        raw[i] = max === min ? null : ((rsi[i] - min) / (max - min)) * 100;
     }
 
     const kSeries = smaNullable(raw, kPeriod);
@@ -458,51 +516,51 @@ function calcStochRSI(candles, rsiPeriod = 14, stochPeriod = 14, kPeriod = 3, dP
         return {
             k: kSeries[i],
             d: dSeries[i],
-            prevK: prev >= 0 ? kSeries[prev] : kSeries[i],
-            prevD: prev >= 0 ? dSeries[prev] : dSeries[i],
+            prevK: prev >= 0 ? kSeries[prev] : null,
+            prevD: prev >= 0 ? dSeries[prev] : null,
         };
     }
 
-    return { k: 50, d: 50, prevK: 50, prevD: 50 };
+    return { k: null, d: null, prevK: null, prevD: null };
 }
 
 // ── CCI ──────────────────────────────────────────────────────
 
 function calcCCI(candles, period = 20) {
-    if (candles.length < period) return { value: 0, prev: 0 };
+    if (candles.length < period) return { value: null, prev: null };
 
     const typical = candles.map((c) => (c.high + c.low + c.close) / 3);
     const calcAt = (end) => {
         const slice = typical.slice(end - period + 1, end + 1);
         const sma   = slice.reduce((a, b) => a + b, 0) / period;
         const dev   = slice.reduce((sum, v) => sum + Math.abs(v - sma), 0) / period;
-        return dev === 0 ? 0 : (typical[end] - sma) / (0.015 * dev);
+        return dev === 0 ? null : (typical[end] - sma) / (0.015 * dev);
     };
 
     const n = candles.length;
-    return { value: calcAt(n - 1), prev: n - 1 >= period ? calcAt(n - 2) : calcAt(n - 1) };
+    return { value: calcAt(n - 1), prev: n - 1 >= period ? calcAt(n - 2) : null };
 }
 
 // ── Williams %R ──────────────────────────────────────────────
 
 function calcWilliamsR(candles, period = 14) {
-    if (candles.length < period) return { value: -50, prev: -50 };
+    if (candles.length < period) return { value: null, prev: null };
 
     const calcAt = (end) => {
         const slice   = candles.slice(end - period + 1, end + 1);
         const highest = Math.max(...slice.map((c) => c.high));
         const lowest  = Math.min(...slice.map((c) => c.low));
-        return highest === lowest ? -50 : ((highest - candles[end].close) / (highest - lowest)) * -100;
+        return highest === lowest ? null : ((highest - candles[end].close) / (highest - lowest)) * -100;
     };
 
     const n = candles.length;
-    return { value: calcAt(n - 1), prev: n - 1 >= period ? calcAt(n - 2) : calcAt(n - 1) };
+    return { value: calcAt(n - 1), prev: n - 1 >= period ? calcAt(n - 2) : null };
 }
 
 // ── Money Flow Index ─────────────────────────────────────────
 
 function calcMFI(candles, period = 14) {
-    if (candles.length < period + 1) return { value: 50, prev: 50 };
+    if (candles.length < period + 1) return { value: null, prev: null };
 
     const typical = candles.map((c) => (c.high + c.low + c.close) / 3);
     const calcAt = (end) => {
@@ -512,18 +570,18 @@ function calcMFI(candles, period = 14) {
             if (typical[i] > typical[i - 1]) positive += flow;
             else if (typical[i] < typical[i - 1]) negative += flow;
         }
-        if (negative === 0) return positive === 0 ? 50 : 100;
+        if (negative === 0) return positive === 0 ? null : 100;
         return 100 - 100 / (1 + positive / negative);
     };
 
     const n = candles.length;
-    return { value: calcAt(n - 1), prev: n - 2 >= period ? calcAt(n - 2) : calcAt(n - 1) };
+    return { value: calcAt(n - 1), prev: n - 2 >= period ? calcAt(n - 2) : null };
 }
 
 // ── On-Balance Volume ────────────────────────────────────────
 
 function calcOBV(candles, emaPeriod = 20) {
-    if (!candles.length) return { obv: 0, prevObv: 0, ema: 0, prevEma: 0 };
+    if (!candles.length) return { obv: null, prevObv: null, ema: null, prevEma: null };
 
     const series = [0];
     for (let i = 1; i < candles.length; i++) {
@@ -533,62 +591,49 @@ function calcOBV(candles, emaPeriod = 20) {
         else series.push(prev);
     }
 
-    const ema = calcEMASeries(series, emaPeriod);
+    const ema = calcEMASeededSeries(series, emaPeriod);
     const n   = series.length;
     return {
         obv: series[n - 1],
-        prevObv: n >= 2 ? series[n - 2] : series[n - 1],
+        prevObv: n >= 2 ? series[n - 2] : null,
         ema: ema[n - 1],
-        prevEma: n >= 2 ? ema[n - 2] : ema[n - 1],
+        prevEma: n >= 2 ? ema[n - 2] : null,
     };
 }
 
 // ── Parabolic SAR ────────────────────────────────────────────
 
 function calcPSAR(candles, step = 0.02, max = 0.2) {
+    // STRAT-01/10: no fabricated bullish trend on insufficient data. Ordering
+    // matches the reference PSAR series (custom/frontend/technicalindicators).
     if (candles.length < 3) {
-        return { sar: null, prevSar: null, trendUp: true, prevTrendUp: true };
+        return { sar: null, prevSar: null, trendUp: null, prevTrendUp: null };
     }
-
     let trendUp = true;
-    let accel   = step;
+    let accel = step;
     let extreme = candles[0].high;
-    let sar     = candles[0].low;
+    let sar = candles[0].low;
     let prevSar = sar;
     let prevTrendUp = trendUp;
-
     for (let i = 1; i < candles.length; i++) {
-        const curr     = candles[i];
-        const prev     = candles[i - 1];
-        const furthest = i >= 2 ? candles[i - 2] : candles[i - 1];
-
-        prevSar     = sar;
+        const curr = candles[i];
+        const prev = candles[i - 1];
+        const furthest = i >= 2 ? candles[i - 2] : prev;
+        prevSar = sar;
         prevTrendUp = trendUp;
-
         sar = sar + accel * (extreme - sar);
-
-        if (trendUp) {
-            sar = Math.min(sar, furthest.low, prev.low);
-            if (curr.high > extreme) {
-                extreme = curr.high;
-                accel   = Math.min(accel + step, max);
-            }
-        } else {
-            sar = Math.max(sar, furthest.high, prev.high);
-            if (curr.low < extreme) {
-                extreme = curr.low;
-                accel   = Math.min(accel + step, max);
-            }
-        }
-
+        if (trendUp) sar = Math.min(sar, furthest.low, prev.low);
+        else sar = Math.max(sar, furthest.high, prev.high);
+        // IND-34: reversal judged before EP/AF update with the current bar.
         if ((trendUp && curr.low < sar) || (!trendUp && curr.high > sar)) {
-            accel   = step;
-            sar     = extreme;
+            sar = extreme;
+            accel = step;
             trendUp = !trendUp;
             extreme = trendUp ? curr.high : curr.low;
-        }
+        } else if (trendUp) {
+            if (curr.high > extreme) { extreme = curr.high; accel = Math.min(accel + step, max); }
+        } else if (curr.low < extreme) { extreme = curr.low; accel = Math.min(accel + step, max); }
     }
-
     return { sar, prevSar, trendUp, prevTrendUp };
 }
 
@@ -609,6 +654,7 @@ async function fetchCandles(sym, interval, limit) {
 
 module.exports = {
     calcEMASeries,
+    calcEMASeededSeries,
     calcSMASeries,
     calcRSISeries,
     calcRSI,
@@ -622,6 +668,7 @@ module.exports = {
     calcSupertrend,
     calcIchimoku,
     calcVWAP,
+    calcSessionVWAP,
     calcStochRSI,
     calcCCI,
     calcWilliamsR,

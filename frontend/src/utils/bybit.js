@@ -256,17 +256,34 @@ export async function fetchBinanceKlinesRange(symbol, interval, startTime, endTi
 
 // ── Qty/price rounding to instrument filters — ported from
 //    bytRoundQtyStr()/bytRoundPriceStr() in app.js. ────────────────────────
-export function roundQtyStr(raw, step) {
-  const s = step > 0 ? step : 0.001;
-  const dec = (s.toString().split('.')[1] || '').length;
-  const steps = Math.floor(parseFloat((raw / s).toFixed(8)));
-  return (steps * s).toFixed(dec);
+// TERM-29: exponent-aware decimals — String(1e-7) has no '.', so naive
+// parsing gave 0dp and zeroed quantities / integer-rounded prices.
+export function stepDecimals(step) {
+  const text = String(step).trim().toLowerCase();
+  const [mantissa, expText] = text.split('e');
+  const exp = expText !== undefined ? parseInt(expText, 10) || 0 : 0;
+  const frac = mantissa.includes('.') ? mantissa.split('.')[1].length : 0;
+  return Math.max(0, Math.min(18, frac - exp));
 }
 
-export function roundPriceStr(p, tick) {
-  if (!p || tick <= 0) return String(p);
-  const dec = (tick.toString().split('.')[1] || '').length;
-  return (Math.round(p / tick) * tick).toFixed(dec);
+export function roundQtyStr(raw, step) {
+  const s = Number(step);
+  if (!(s > 0)) return '0'; // never invent a step
+  const q = Number(raw) / s;
+  const steps = Math.floor(q + Math.max(1e-9, Math.abs(q) * 1e-12));
+  return (steps * s).toFixed(stepDecimals(s));
+}
+
+// Directional when side is known: buy limits round down, sell limits up.
+export function roundPriceStr(p, tick, side = '') {
+  const t = Number(tick);
+  if (!p || !(t > 0)) return String(p);
+  const q = Number(p) / t;
+  const eps = Math.max(1e-9, Math.abs(q) * 1e-12);
+  const steps = side === 'Buy' ? Math.floor(q + eps)
+    : side === 'Sell' ? Math.ceil(q - eps)
+      : Math.round(q);
+  return (steps * t).toFixed(stepDecimals(t));
 }
 
 export function decimalsFor(price) {

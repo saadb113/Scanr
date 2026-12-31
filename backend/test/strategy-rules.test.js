@@ -148,7 +148,7 @@ test('every strategy condition evaluates true and false correctly', () => {
     const swingCandles = (high1, high2, low1 = 90, low2 = 90) => {
         const rows = candlesFor(60, () => 100, () => 90, () => 95);
         rows[42] = { ...rows[42], high: high1, low: low1 };
-        rows[46] = { ...rows[46], high: high2, low: low2 };
+        rows[57] = { ...rows[57], high: high2, low: low2 }; // confirmed on last bar (formation event)
         return rows;
     };
     const higherHighs = swingCandles(105, 110);
@@ -157,7 +157,7 @@ test('every strategy condition evaluates true and false correctly', () => {
     const swingLowCandles = (low1, low2) => {
         const rows = candlesFor(60, () => 105, () => 100, () => 102);
         rows[42] = { ...rows[42], low: low1 };
-        rows[46] = { ...rows[46], low: low2 };
+        rows[57] = { ...rows[57], low: low2 }; // confirmed on last bar (formation event)
         return rows;
     };
     check('LOWER_LOW', { type: 'LOWER_LOW', params: {} }, { ...ind, candles5m: swingLowCandles(95, 90) }, true);
@@ -175,7 +175,8 @@ test('every strategy condition evaluates true and false correctly', () => {
     check('TRADING_HOURS all day', { type: 'TRADING_HOURS', params: { startHour: 0, endHour: 23 } }, ind, true);
     const pkt = new Date(Date.now() + 5 * 3600000);
     const offHour = (pkt.getUTCHours() + 2) % 24;
-    check('TRADING_HOURS false', { type: 'TRADING_HOURS', params: { startHour: offHour, endHour: offHour } }, ind, false);
+    check('TRADING_HOURS false', { type: 'TRADING_HOURS', params: { startHour: offHour, endHour: (offHour + 1) % 24 } }, ind, false);
+    check('TRADING_HOURS start=end is 24h', { type: 'TRADING_HOURS', params: { startHour: offHour, endHour: offHour } }, ind, true);
 
     const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     check('DAY_OF_WEEK all', { type: 'DAY_OF_WEEK', params: { days: 'Sun,Mon,Tue,Wed,Thu,Fri,Sat' } }, ind, true);
@@ -629,7 +630,7 @@ test('trading hours use the selected timezone', () => {
     const pkt = zonedHourMinute(utcMidnight, 'Asia/Karachi');
     assert.equal(pkt.hour, 5);
 
-    const block = { type: 'TRADING_HOURS', params: { timezone: 'UTC', startHour: 0, endHour: 0 } };
+    const block = { type: 'TRADING_HOURS', params: { timezone: 'UTC', startHour: 0, endHour: 1 } };
     const ind = { ...baseInd(), now: utcMidnight };
     assert.equal(evaluateBlock(block, ind), true);
 

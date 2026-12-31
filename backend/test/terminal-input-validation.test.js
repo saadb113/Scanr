@@ -23,7 +23,8 @@ test('TERM-09: terminal order input accepts documented values/aliases and normal
     assert.equal(ti.parseTerminalOrderInput({ ...base, orderType: 'limit', price: 5 }).orderType, 'LIMIT');
     assert.equal(ti.parseTerminalOrderInput({ ...base, marginMode: 'crossed' }).marginMode, 'CROSS');
     assert.equal(ti.parseTerminalOrderInput({ ...base, marginMode: 'isolated' }).marginMode, 'ISOLATED');
-    assert.equal(ti.parseTerminalOrderInput({ ...base }).marginMode, 'ISOLATED', 'omitted mode keeps the documented ISOLATED default');
+    assert.equal(ti.parseTerminalOrderInput({ ...base }).marginMode, null, 'TERM-10: omitted mode means do not touch the venue setting');
+    assert.equal(ti.parseTerminalOrderInput({ ...base }).leverage, null, 'TERM-10: omitted leverage means do not touch the venue setting');
     assert.equal(ti.parseTerminalOrderInput({ ...base, market: 'spot' }).market, 'spot');
     assert.equal(ti.parseTerminalOrderInput({ ...base, sl: '', tp: null }).sl, 0);
 });

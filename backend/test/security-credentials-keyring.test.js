@@ -44,8 +44,17 @@ test('SYS-09: v2 AES-256-GCM ciphertext authenticates, supports AAD binding, and
         assert.equal(credentials.decrypt(bound, aad), 'bound-secret');
         assert.equal(credentials.decrypt(bound, 'user2|binance|apiKey'), '');
         assert.equal(credentials.decrypt(bound), '');
-        // Old bound ciphertext cannot be replayed under another context.
-        assert.equal(credentials.decrypt(c, aad), '', 'an unbound blob is rejected when a context is required');
+        // Batch 5: bound ciphertext is v3; unbound v2 dual-reads during the
+        // migration window (flagged by needsReencrypt) and is rejected once
+        // the owner sets CREDENTIALS_REQUIRE_AAD=1 after migrating.
+        assert.ok(bound.startsWith('v3.'), 'AAD-bound ciphertext is v3');
+        assert.equal(credentials.decrypt(c, aad), 'binance-secret-value', 'legacy v2 dual-reads during migration window');
+        assert.equal(credentials.needsReencrypt(c, aad), true, 'unbound v2 flagged for AAD upgrade');
+        process.env.CREDENTIALS_REQUIRE_AAD = '1';
+        try {
+            assert.equal(credentials.decrypt(c, aad), '', 'unbound blob rejected under CREDENTIALS_REQUIRE_AAD');
+            assert.equal(credentials.decrypt(bound, aad), 'bound-secret', 'bound v3 still decrypts');
+        } finally { delete process.env.CREDENTIALS_REQUIRE_AAD; }
     } finally { restore(); }
 });
 

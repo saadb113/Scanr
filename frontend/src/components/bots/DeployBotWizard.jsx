@@ -5,6 +5,8 @@ import { useAuth } from '../../context/AuthContext';
 import { BLOCK_DEFS } from '../../utils/strategyBlocks';
 import { ALERT_ONLY_ID, buildAccounts, accountsForVenue, strategyAccountOptions, resolveDcaAccount, executionModeLabel } from '../../utils/wizardAccounts';
 import { validateDcaConfig, validateGridConfig } from '../../utils/wizardValidation';
+import { deployOutcomeMessage, priceIsStale, symbolValidForVenue } from '../../utils/dcaDeploy';
+import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome } from '../../utils/orderIntent';
 import { dcaPreview, gridPreviewCalc, fetchTickerPrice, fetchRecentKlines, GridSpark } from './DcaGridBots';
 import './DcaGridBots.css';
 import './DeployBotWizard.css';
@@ -196,8 +198,8 @@ function parseMoneyField(value, label) {
   if (!Number.isFinite(number) || number < 0 || number > 10000000) return { value: null, error: `${label} must be between $0 and $10,000,000.` };
   return { value: number, error: '' };
 }
-function isValidCryptoCoin(symbol) { return /^[A-Z0-9]{2,20}USDT$/.test(symbol); }
-function isValidForexCoin(symbol) { return /^[A-Z0-9]{2,6}_[A-Z0-9]{2,5}$/.test(symbol); }
+function isValidCryptoCoin(symbol) { return symbolValidForVenue(symbol, 'binance'); }
+function isValidForexCoin(symbol) { return symbolValidForVenue(symbol, 'oanda'); }
 function normalizeCoinInput(raw, isForex) {
   let text = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
   if (!text) return '';
@@ -277,12 +279,15 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
     name: '', symbol: isForex ? 'EUR_USD' : 'BTCUSDT', venue: isForex ? 'oanda' : 'binance', direction: 'long',
     baseOrderSize: 100, safetyOrderSize: 50, safetyOrderSizeScale: 1.5, maxSafetyOrders: 5,
     priceDeviationPct: 1.5, priceDeviationScale: 1.2, takeProfitPct: 1.5, stopLossPct: 0,
-    cooldownAfterCloseMinutes: 15, leverage: 1,
+    cooldownAfterCloseMinutes: 15, leverage: 1, netTakeProfit: true, allowUnderfunded: false,
     entryTrigger: 'immediate', entryTimeframe: '15m', entryConditions: [],
   });
   const [dcaAccountId, setDcaAccountId] = useState('');
   const [dcaPrice, setDcaPrice] = useState(0);
   const [dcaPriceLoading, setDcaPriceLoading] = useState(false);
+  const [dcaPriceAt, setDcaPriceAt] = useState(0);
+  const [dcaPriceManual, setDcaPriceManual] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const dcaPriceTouchedRef = useRef(false);
   const dcaLastSymRef = useRef('');
   const dcaLastVenueRef = useRef('');
@@ -425,20 +430,29 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
     if (botType !== 'dca') return undefined;
     let alive = true;
     const sym = String(dca.symbol || '').trim().toUpperCase();
-    if (dcaLastSymRef.current !== sym || dcaLastVenueRef.current !== dca.venue) { dcaLastSymRef.current = sym; dcaLastVenueRef.current = dca.venue; dcaPriceTouchedRef.current = false; }
+    if (dcaLastSymRef.current !== sym || dcaLastVenueRef.current !== dca.venue) { dcaLastSymRef.current = sym; dcaLastVenueRef.current = dca.venue; dcaPriceTouchedRef.current = false; setDcaPriceManual(false); setDcaPriceAt(0); }
     if (!sym) { setDcaPrice(0); return undefined; }
-    if (dca.venue === 'oanda') {
-      if (!/^[A-Z]{3}_[A-Z]{3}$/.test(sym)) { setDcaPrice(0); return undefined; }
+    // DCA-25: refresh the preview price every 10s and timestamp it so a
+    // stale/manual price is visible instead of silently powering the preview.
+    const load = async () => {
       setDcaPriceLoading(true);
-      api.get(`/api/market/tickers?symbols=${encodeURIComponent(sym)}`)
-        .then((d) => { if (alive) { const p = n(d?.tickers?.[0]?.price); if (p > 0 && !dcaPriceTouchedRef.current) setDcaPrice(p); setDcaPriceLoading(false); } })
-        .catch(() => { if (alive) { setDcaPrice(0); setDcaPriceLoading(false); } });
-      return () => { alive = false; };
-    }
-    if (dca.venue !== 'binance') { setDcaPrice(0); return undefined; }
-    setDcaPriceLoading(true);
-    fetchTickerPrice(sym).then((p) => { if (alive) { if (p > 0 && !dcaPriceTouchedRef.current) setDcaPrice(p); setDcaPriceLoading(false); } });
-    return () => { alive = false; };
+      try {
+        let p = 0;
+        if (dca.venue === 'oanda') {
+          if (!/^[A-Z]{3}_[A-Z]{3}$/.test(sym)) { if (alive) setDcaPrice(0); return; }
+          const d = await api.get(`/api/market/tickers?symbols=${encodeURIComponent(sym)}`);
+          p = n(d?.tickers?.[0]?.price);
+        } else if (dca.venue === 'binance') {
+          p = await fetchTickerPrice(sym);
+        } else { if (alive) setDcaPrice(0); return; }
+        if (alive && p > 0 && !dcaPriceTouchedRef.current) { setDcaPrice(p); setDcaPriceAt(Date.now()); }
+      } catch { /* staleness label covers failures */ }
+      if (alive) setDcaPriceLoading(false);
+    };
+    load();
+    const id = setInterval(load, 10000);
+    const tickId = setInterval(() => setNowMs(Date.now()), 5000);
+    return () => { alive = false; clearInterval(id); clearInterval(tickId); };
   }, [dca.symbol, dca.venue, botType]);
 
   // Grid preview price + recent candles
@@ -741,6 +755,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
     }
     setBusy(true);
     setError('');
+    let gridIntentFp = '';
     try {
       if (botType === 'strategy') {
         if (!selectedStrategy) throw new Error('Choose a strategy first.');
@@ -773,26 +788,32 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           baseOrderSize: n(dca.baseOrderSize), safetyOrderSize: n(dca.safetyOrderSize), safetyOrderSizeScale: n(dca.safetyOrderSizeScale),
           maxSafetyOrders: Math.round(n(dca.maxSafetyOrders)), priceDeviationPct: n(dca.priceDeviationPct), priceDeviationScale: n(dca.priceDeviationScale),
           takeProfitPct: n(dca.takeProfitPct), stopLossPct: n(dca.stopLossPct), cooldownAfterCloseMinutes: Math.round(n(dca.cooldownAfterCloseMinutes)),
-          leverage: Math.max(1, Math.round(n(dca.leverage) || 1)), maxActiveDeals: 1,
+          leverage: dca.venue === 'oanda' ? 1 : Math.max(1, Math.round(n(dca.leverage) || 1)), maxActiveDeals: 1,
+          netTakeProfit: dca.netTakeProfit !== false, allowUnderfunded: dca.allowUnderfunded === true,
           exchangeAccount: dcaExecAccount ? dcaExecAccount.id : (() => { throw new Error('Choose an execution account (Scanr Demo paper or live) before deploying.'); })(),
         };
         const res = await api.post('/api/dca', payload);
         if (res && res.ok === false) throw new Error(res.error || 'Could not deploy the DCA bot.');
-        onDeployed?.('dca', res?.bot?._id ? String(res.bot._id) : '');
+        onDeployed?.('dca', res?.bot?._id ? String(res.bot._id) : '', deployOutcomeMessage(res, payload.exchangeAccount));
       } else if (botType === 'grid') {
         const payload = {
           ...grid,
+          direction: grid.direction === 'short' ? 'short' : 'long',
           symbol: String(grid.symbol || '').trim().toUpperCase(),
           lowerPrice: n(grid.lowerPrice), upperPrice: n(grid.upperPrice), gridCount: Math.round(n(grid.gridCount)),
           investmentAmount: n(grid.investmentAmount), leverage: Math.max(1, Math.round(n(grid.leverage) || 1)),
           trailingUp: !!grid.trailingUp, trailingDown: !!grid.trailingDown,
           exchangeAccount: gridExecAccount ? gridExecAccount.id : (() => { throw new Error('Choose an execution account (Scanr Demo paper or live) before deploying.'); })(),
         };
+        gridIntentFp = intentFingerprint(payload);
+        payload.idempotencyKey = getOrCreateIntentKey('grid-create', gridIntentFp);
         const res = await api.post('/api/grid', payload);
+        clearIntentKey('grid-create', gridIntentFp);
         if (res && res.ok === false) throw new Error(res.error || 'Could not deploy the grid bot.');
         onDeployed?.('grid', res?.bot?._id ? String(res.bot._id) : '');
       }
     } catch (e) {
+      if (gridIntentFp && !isUnknownOutcome(e)) clearIntentKey('grid-create', gridIntentFp);
       if (aliveRef.current) setError(e.message || 'Could not deploy the bot.');
     } finally {
       // BOT-61: busy always resets — a failed (or successful) deploy must
@@ -1364,10 +1385,10 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
             {dca.venue === 'oanda'
               ? <div className="dg-field dg-static"><span>Leverage</span><strong>OANDA account leverage <small>(set at broker)</small></strong></div>
               : <label className="dg-field"><span>Leverage (1–125)</span><input type="number" min="1" max="125" step="1" value={dca.leverage} onChange={setDcaField('leverage')} /></label>}
-            <label className="dg-field"><span>Preview price {dcaPriceLoading ? '…' : ''}</span><input type="number" min="0" step="any" value={dcaPrice || ''} placeholder="live price" onChange={(e) => { dcaPriceTouchedRef.current = true; setDcaPrice(n(e.target.value)); }} /></label>
+            <label className="dg-field"><span>Preview price {dcaPriceLoading ? '…' : dcaPriceManual ? '(manual)' : priceIsStale(dcaPriceAt, nowMs, dcaPriceManual) && dcaPrice > 0 ? '(stale)' : '(live)'}</span><input type="number" min="0" step="any" value={dcaPrice || ''} placeholder="live price" onChange={(e) => { dcaPriceTouchedRef.current = true; setDcaPriceManual(true); setDcaPrice(n(e.target.value)); }} /></label>
           </div>
           {(fieldErrors.baseOrderSize || fieldErrors.leverage) && <div className="dw-err dw-err-block">{fieldErrors.baseOrderSize || fieldErrors.leverage}</div>}
-          <p className="dw-note"><i className="fa-solid fa-circle-info" /> The preview price is filled from the live market and only powers the calculator on the review screen — the bot always trades at market price.</p>
+          <p className="dw-note"><i className="fa-solid fa-circle-info" /> The preview price refreshes from the live market every 10 seconds and only powers the calculator on the review screen — the bot always trades at market price.{dcaPriceManual ? ' You edited it manually, so auto-refresh is paused.' : ''}{!dcaPriceManual && dcaPrice > 0 && priceIsStale(dcaPriceAt, nowMs, false) ? ' The current preview price is stale.' : ''}</p>
         </>
       );
     }
@@ -1436,10 +1457,14 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
             <div><span>Blended average entry</span><strong>{fmtPx(dcaPrev.avgAll)}</strong></div>
             <div><span>Take profit target</span><strong className="up">{fmtPx(dcaPrev.tpAll)} ({pctSign(dca.direction === 'short' ? -n(dca.takeProfitPct) : n(dca.takeProfitPct))})</strong></div>
             <div><span>Stop loss {n(dca.stopLossPct) > 0 ? `(−${fmtNum(dca.stopLossPct, 1)}%)` : ''}</span><strong className={n(dca.stopLossPct) > 0 ? 'down' : ''}>{n(dca.stopLossPct) > 0 ? fmtPx(dcaPrev.slAll) : 'Off'}</strong></div>
-            <div><span>Max loss at stop (all fills)</span><strong className={n(dca.stopLossPct) > 0 ? 'down' : ''}>{n(dca.stopLossPct) > 0 ? fmtSignedUsd(dcaPrev.maxLoss) : '—'}</strong></div>
+            <div><span>Max loss at stop (all fills, incl. est. fees)</span><strong className="down">{n(dca.stopLossPct) > 0 ? fmtSignedUsd(dcaPrev.maxLoss) : 'UNBOUNDED'}</strong></div>
             <div><span>Total quantity if all fill</span><strong>{fmtNum(dcaPrev.totalQty, 6)}</strong></div>
             <div><span>TP at base price only</span><strong>{fmtPx(dcaPrev.tpBase)}</strong></div>
+            <div><span>Margin required (incl. est. fees)</span><strong>{fmtUsd(dcaPrev.marginRequired)}</strong></div>
+            <div><span>Est. fees · funding/day · spread+slippage</span><strong>{fmtUsd(dcaPrev.estimatedFees)} · {fmtUsd(dcaPrev.estimatedFundingPerDay)} · {fmtUsd(dcaPrev.estimatedSpreadSlippage)}</strong></div>
+            <div><span>Liquidation estimate</span><strong>{dcaPrev.liquidationEstimate > 0 ? fmtPx(dcaPrev.liquidationEstimate) : '—'}</strong></div>
           </div>
+          {dcaPrev.unboundedLoss && <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span>No stop loss: worst-case loss is <strong>UNBOUNDED</strong> (liquidation only). Price basis: {dcaPrev.priceBasis}.</span></div>}
           <div className="dg-plan-wrap">
             <table className="dg-plan-table">
               <thead><tr><th>Order</th><th>Trigger price</th><th>Gap from previous</th><th>Size (USDT)</th><th>Est. qty</th><th>Cumulative capital</th></tr></thead>
@@ -1478,7 +1503,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
             <label className="dg-field"><span>Venue</span><select value={grid.venue} onChange={setGridField('venue')}><option value="binance">Binance Futures</option><option value="oanda">OANDA (forex)</option></select></label>
             <label className="dg-field"><span>Grid direction</span>
               <select value={grid.direction} onChange={setGridField('direction')}>
-                <option value="neutral">Neutral — spot-style long grid</option>
+                <option value="long">Long — spot-style grid (formerly Neutral)</option>
                 <option value="long">Long — buy the dips, sell the bounce</option>
                 <option value="short">Short — sell the rallies, buy back lower</option>
               </select>
@@ -1518,7 +1543,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
           {gridExecAccount?.kind === 'live' && (
             <div className="dw-warn"><i className="fa-solid fa-triangle-exclamation" /><span><strong>LIVE trading selected:</strong> this grid bot will place real orders with real funds on {gridExecAccount.label}.</span></div>
           )}
-          <p className="dw-note"><i className="fa-solid fa-circle-info" /> Neutral and long grids place buy orders below the market; short grids place sell orders above it. The bot trades one symbol per grid.</p>
+          <p className="dw-note"><i className="fa-solid fa-circle-info" /> Long grids (formerly labelled Neutral) place buy orders below the market; short grids place sell orders above it. The bot trades one symbol per grid.</p>
         </>
       );
     }
@@ -1576,7 +1601,7 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
       <>
         {stepTitle('Review the grid', 'This is the ladder Scanr will place and what each completed cycle earns on average.')}
         <div className="dw-summary-grid">
-          <div><span>Bot</span><strong>{grid.name || `${String(grid.symbol || '').toUpperCase()} Grid`}</strong><small>{String(grid.symbol || '').toUpperCase()} · {grid.direction === 'short' ? 'Short' : grid.direction === 'long' ? 'Long' : 'Neutral'} grid · {grid.venue === 'oanda' ? 'OANDA' : 'Binance Futures'}</small></div>
+          <div><span>Bot</span><strong>{grid.name || `${String(grid.symbol || '').toUpperCase()} Grid`}</strong><small>{String(grid.symbol || '').toUpperCase()} · {grid.direction === 'short' ? 'Short' : 'Long'} grid · {grid.venue === 'oanda' ? 'OANDA' : 'Binance Futures'}</small></div>
           <div><span>Price range</span><strong>{fmtPx(grid.lowerPrice)} – {fmtPx(grid.upperPrice)}</strong><small>{gridRangeInvalid ? 'Range incomplete' : gridOutOfRange ? 'Live price outside range' : 'Live price sits inside'}</small></div>
           <div><span>Capital</span><strong>{fmtUsd(grid.investmentAmount)}</strong><small>{grid.gridCount} levels · margin {fmtUsd(n(grid.investmentAmount) / Math.max(1, n(grid.leverage) || 1))} at {grid.leverage || 1}×</small></div>
           <div><span>Grid mode</span><strong>{grid.gridMode === 'geometric' ? 'Geometric (%)' : 'Arithmetic ($)'}</strong><small>{grid.trailingUp || grid.trailingDown ? `Trailing ${grid.trailingUp && grid.trailingDown ? 'up & down' : grid.trailingUp ? 'up' : 'down'} on` : 'Trailing off'}</small></div>
@@ -1601,11 +1626,11 @@ export default function DeployBotWizard({ initialKind = null, onClose, onDeploye
               <GridSpark candles={gridCandles} levels={gridPrev.levels} price={gridPrice} mode={grid.gridMode} />
               <div className="dg-preview-stats dg-grid-stats">
                 <div><span>{grid.gridMode === 'geometric' ? 'Step (% per level)' : 'Spacing ($ per level)'}</span><strong>{grid.gridMode === 'geometric' ? `${fmtNum(gridPrev.ratioPct, 3)}%` : fmtPx(gridPrev.spacing)}</strong></div>
-                <div><span>Profit / completed cycle (avg)</span><strong className="up">{fmtUsd(gridPrev.profitPerCycle)} ({fmtNum(gridPrev.profitPct, 2)}% of level)</strong></div>
+                <div><span>Net profit / completed cycle (avg, after est. fees)</span><strong className="up">{fmtUsd(gridPrev.profitPerCycle)} ({fmtNum(gridPrev.profitPct, 2)}% of level)</strong></div>
                 <div><span>Capital allocated</span><strong>{fmtUsd(gridPrev.totalCapital)}</strong></div>
                 <div><span>Margin needed at {Math.max(1, n(grid.leverage) || 1)}×</span><strong>{fmtUsd(gridPrev.margin)}</strong></div>
                 <div><span>Per-level order value</span><strong>{fmtUsd(gridPrev.perLevelQuote)}</strong></div>
-                <div><span>Qty per level (avg)</span><strong>{fmtNum(gridPrev.avgQty, 6)}</strong></div>
+                <div><span>Qty per level (range)</span><strong>{fmtNum(gridPrev.qtyMin, 6)}–{fmtNum(gridPrev.qtyMax, 6)}</strong></div>
               </div>
             </div>
             <div className="dg-plan-wrap dg-levels-wrap">

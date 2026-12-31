@@ -20,11 +20,28 @@ async function syncDerivedBotJournal(userId) {
     let created = 0; let updated = 0;
     const since = new Date(Date.now() - WINDOW_MS);
     const isFx = (sym) => /^[A-Z]{3}_[A-Z]{3}$/.test(String(sym || '').toUpperCase());
+    // DCA-24: upsert WITH correction propagation — a re-sync updates PnL,
+    // fees, exit, venue/leverage/timeframe and notes when the source deal
+    // was corrected, instead of insert-only freezing the first version.
     const upsertEntry = async (botTradeId, fields) => {
-        let doc = await JournalTrade.findOne({ userId, botTradeId });
-        if (doc) return false;
         const dismissed = await JournalDismissal.exists({ userId, kind: 'bot', refId: botTradeId }).catch(() => null);
         if (dismissed) return false;
+        let doc = await JournalTrade.findOne({ userId, botTradeId });
+        if (doc) {
+            const patch = {};
+            for (const [k, v] of Object.entries(fields)) {
+                const cur = doc[k];
+                const same = cur instanceof Date || v instanceof Date
+                    ? new Date(cur || 0).getTime() === new Date(v || 0).getTime()
+                    : cur === v;
+                if (!same) patch[k] = v;
+            }
+            if (!Object.keys(patch).length) return false;
+            Object.assign(doc, patch);
+            if (typeof doc.save === 'function') await doc.save();
+            else await JournalTrade.updateOne({ userId, botTradeId }, { $set: patch });
+            return 'updated';
+        }
         try {
             doc = await JournalTrade.findOneAndUpdate(
                 { userId, botTradeId },
@@ -38,41 +55,66 @@ async function syncDerivedBotJournal(userId) {
         if (!doc) return false;
         try { await charts.ensureChart(doc, 'entry'); } catch (_) {}
         if (fields.exitPrice) { try { await charts.ensureChart(doc, 'exit'); } catch (_) {} }
-        return true;
+        return 'created';
     };
 
     // ── DCA closed deals ────────────────────────────────────────────────────
+    // DCA-24: no 14-day cliff and no oldest-300 starvation — page through
+    // ALL closed deals by (closedAt,_id) cursor. Cancelled deals that had
+    // real fills are journalled too; snapshot fields on the deal (venue,
+    // account, leverage, timeframe, bot name) win over the current bot, so
+    // deleting/editing the bot never relabels history.
     try {
-        const deals = await DcaDeal.find({ userId, status: 'completed', closedAt: { $gte: since } }).sort({ closedAt: 1 }).limit(300).lean();
-        if (deals.length) {
+        let cursor = null;
+        for (let page = 0; page < 100; page += 1) {
+            const query = { userId, status: { $in: ['completed', 'cancelled'] } };
+            if (cursor) {
+                query.$or = [
+                    { closedAt: { $gt: cursor.closedAt } },
+                    { closedAt: cursor.closedAt, _id: { $gt: cursor.id } },
+                ];
+            }
+            const deals = await DcaDeal.find(query).sort({ closedAt: 1, _id: 1 }).limit(300).lean();
+            if (!deals.length) break;
+            const last = deals[deals.length - 1];
+            cursor = { closedAt: last.closedAt || new Date(0), id: last._id };
             const botIds = [...new Set(deals.map((d) => String(d.dcaBotId)))];
-            const bots = await DcaBot.find({ _id: { $in: botIds } }).select('name venue leverage exchangeAccount').lean().catch(() => []);
+            const bots = await DcaBot.find({ _id: { $in: botIds } }).select('name venue leverage exchangeAccount entryTimeframe').lean().catch(() => []);
             const botMap = new Map(bots.map((b) => [String(b._id), b]));
             for (const deal of deals) {
                 try {
+                    const everFilled = Number(deal.baseOrderQty) > 0 || (deal.safetyOrders || []).length > 0 || Number(deal.closedQty) > 0;
+                    if (deal.status === 'cancelled' && !everFilled) continue;
                     const bot = botMap.get(String(deal.dcaBotId));
                     const fx = isFx(deal.symbol);
-                    // Scanr Demo (demo:paper) deals are paper trades and must not be labelled live.
-                    const dcaVenue = String(bot?.exchangeAccount || '').startsWith('demo') ? 'demo' : 'live';
+                    const account = String(deal.exchangeAccount || bot?.exchangeAccount || '');
+                    const dcaVenue = account.startsWith('demo') ? 'demo' : 'live';
                     const side = deal.direction === 'short' ? 'SHORT' : 'LONG';
+                    const safetyDetail = (deal.safetyOrders || [])
+                        .map((x) => `safety ${x.level}: ${x.qty} @ ${x.price}`).join('; ');
                     const made = await upsertEntry(`dca:${deal._id}`, {
                         symbol: String(deal.symbol).toUpperCase(), side,
                         market: fx ? 'forex' : 'futures', assetClass: fx ? 'forex' : 'crypto',
                         accountCurrency: fx ? 'USD' : 'USDT', orderType: 'Market', status: 'closed',
-                        exchange: fx ? 'oanda' : 'binance', venue: dcaVenue, timeframe: '5m',
+                        exchange: fx ? 'oanda' : 'binance', venue: dcaVenue,
+                        timeframe: charts.normalizeTimeframe(deal.entryTimeframe || bot?.entryTimeframe || '5m'),
                         entryPrice: Number(deal.averageEntryPrice) || 0, exitPrice: Number(deal.exitPrice) || 0,
-                        quantity: Number(deal.totalQty) || 0, leverage: Math.max(1, Number(bot?.leverage) || 1),
+                        quantity: Number(deal.totalQty) || 0,
+                        leverage: Math.max(1, Number(deal.leverage) || Number(bot?.leverage) || 1),
                         stopLoss: Number(deal.stopLossPrice) || 0, takeProfit: Number(deal.takeProfitPrice) || 0,
                         openedAt: deal.openedAt || deal.createdAt || new Date(), filledAt: deal.openedAt || deal.createdAt || new Date(),
-                        closedAt: deal.closedAt || new Date(), pnl: Number(deal.realizedPnl) || 0, fees: Number(deal.fees) || 0,
+                        closedAt: deal.closedAt || new Date(), pnl: Number(deal.realizedPnl) || 0,
+                        fees: (Number(deal.fees) || 0) + (Number(deal.fundingFees) || 0),
                         closeReason: deal.closeReason || 'TP',
-                        setup: `DCA · ${bot?.name || 'DCA Bot'}`,
-                        notes: `Auto-journaled DCA deal (${side.toLowerCase()}): base order ${deal.baseOrderQty} @ ${deal.baseOrderPrice} + ${deal.safetyOrdersFilled || 0} safety order(s) → blended average ${Number(deal.averageEntryPrice).toFixed(6)}, closed ${deal.closeReason || 'TP'} @ ${deal.exitPrice}.`,
+                        setup: `DCA · ${deal.botName || bot?.name || 'DCA Bot'}`,
+                        notes: `Auto-journaled DCA deal (${side.toLowerCase()}): base order ${deal.baseOrderQty} @ ${deal.baseOrderPrice}${safetyDetail ? ` + ${safetyDetail}` : ''} → blended average ${Number(deal.averageEntryPrice).toFixed(6)}, closed ${deal.closeReason || 'TP'} @ ${deal.exitPrice}${deal.exitEstimated ? ' (exit estimated from mark — external close)' : ''}. Fees ${Number(deal.fees) || 0}${Number(deal.fundingFees) ? `, funding ${Number(deal.fundingFees)}` : ''}.`,
                         orderId: String(deal.baseOrderId || ''),
                     });
-                    if (made) created += 1;
+                    if (made === 'created') created += 1;
+                    else if (made === 'updated') updated += 1;
                 } catch (error) { console.warn(`[journal-bot] dca ${deal.symbol}: ${error.message}`); }
             }
+            if (deals.length < 300) break;
         }
     } catch (error) { console.warn(`[journal-bot] dca sync: ${error.message}`); }
 
@@ -105,7 +147,8 @@ async function syncDerivedBotJournal(userId) {
                         notes: `Auto-journaled grid cycle: buy @ ${fill.buyPrice} → sell @ ${fill.sellPrice} (${fill.qty}), profit ${fill.profit}.`,
                         orderId: '',
                     });
-                    if (made) created += 1;
+                    if (made === 'created') created += 1;
+                    else if (made === 'updated') updated += 1;
                 } catch (error) { console.warn(`[journal-bot] grid ${fill.symbol}: ${error.message}`); }
             }
         }
@@ -295,7 +338,7 @@ async function syncAllBotUsers() {
         try {
             const since = new Date(Date.now() - WINDOW_MS);
             const baseIds = await BotTrade.distinct('userId', { $or: [{ status: 'open' }, { $or: [{ openedAt: { $gte: since } }, { createdAt: { $gte: since } }] }] });
-            const dcaIds = await DcaDeal.distinct('userId', { status: 'completed', closedAt: { $gte: since } }).catch(() => []);
+            const dcaIds = await DcaDeal.distinct('userId', { status: { $in: ['completed', 'cancelled'] } }).catch(() => []); // DCA-24: no window cliff
             const gridIds = await GridFill.distinct('userId', { filledAt: { $gte: since } }).catch(() => []);
             userIds = [...new Set([...baseIds, ...dcaIds, ...gridIds].map(String))];
         } catch (_) {

@@ -5,8 +5,27 @@
 export function emaSeries(values, period) {
     if (!values.length) return [];
     const k = 2 / (period + 1);
-    const out = [values[0]];
-    for (let i = 1; i < values.length; i += 1) out.push(values[i] * k + out[i - 1] * (1 - k));
+    const raw = [values[0]];
+    for (let i = 1; i < values.length; i += 1) raw.push(values[i] * k + raw[i - 1] * (1 - k));
+    // SCAN-15: warmup honesty — same recursion/values as backend
+    // calcEMASeries, but indices before the seed window completes are
+    // null instead of fabricated readings consumers cannot distinguish.
+    return raw.map((v, i) => (i < period - 1 ? null : v));
+}
+
+// SMA-seeded EMA (mirrors backend calcEMASeededSeries): null until the
+// seed window completes, used for MACD so frontend == backend values.
+function emaSeededSeries(values, period) {
+    const out = new Array(values.length).fill(null);
+    if (!values.length || period < 1 || values.length < period) return out;
+    const k = 2 / (period + 1);
+    let ema = values.slice(0, period).reduce((a, b) => a + b, 0) / period;
+    out[period - 1] = ema;
+    for (let i = period; i < values.length; i += 1) {
+        if (values[i] == null) { out[i] = null; continue; }
+        ema = values[i] * k + ema * (1 - k);
+        out[i] = ema;
+    }
     return out;
 }
 
@@ -44,22 +63,29 @@ export function rsiSeries(closes, period = 14) {
     }
     let avgG = gains / period;
     let avgL = losses / period;
-    out[period] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+    out[period] = avgL === 0 ? (avgG === 0 ? null : 100) : 100 - 100 / (1 + avgG / avgL);
     for (let i = period + 1; i < closes.length; i += 1) {
         const d = closes[i] - closes[i - 1];
         avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
         avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
-        out[i] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+        out[i] = avgL === 0 ? (avgG === 0 ? null : 100) : 100 - 100 / (1 + avgG / avgL);
     }
     return out;
 }
 
 export function macdSeries(closes, fast = 12, slow = 26, signal = 9) {
-    const emaFast = emaSeries(closes, fast);
-    const emaSlow = emaSeries(closes, slow);
-    const macd = emaFast.map((v, i) => v - emaSlow[i]);
-    const signalLine = emaSeries(macd, signal);
-    const hist = macd.map((v, i) => v - signalLine[i]);
+    // SCAN-15: SMA-seeded EMAs exactly like backend calcMACD — macd null
+    // until slow seed (index slow-1), signal/hist null until signal seed
+    // completes (index slow+signal-2). No bar-0 artefacts.
+    const emaFast = emaSeededSeries(closes, fast);
+    const emaSlow = emaSeededSeries(closes, slow);
+    const macd = closes.map((_, i) => (emaFast[i] == null || emaSlow[i] == null ? null : emaFast[i] - emaSlow[i]));
+    const firstValid = macd.findIndex((v) => v != null);
+    const signalLine = new Array(closes.length).fill(null);
+    if (firstValid >= 0) {
+        emaSeededSeries(macd.slice(firstValid), signal).forEach((v, i) => { signalLine[firstValid + i] = v; });
+    }
+    const hist = macd.map((v, i) => (v == null || signalLine[i] == null ? null : v - signalLine[i]));
     return { macd, signal: signalLine, hist };
 }
 
@@ -109,11 +135,11 @@ export function stochasticSeries(candles, kPeriod = 14, dPeriod = 3) {
         const slice = candles.slice(i - kPeriod + 1, i + 1);
         const lowest = Math.min(...slice.map((c) => c.low));
         const highest = Math.max(...slice.map((c) => c.high));
-        const value = highest === lowest ? 50 : ((candles[i].close - lowest) / (highest - lowest)) * 100;
+        const value = highest === lowest ? null : ((candles[i].close - lowest) / (highest - lowest)) * 100;
         kValues.push(value);
         k[i] = value;
     }
-    const dSeries = smaSeries(kValues, dPeriod);
+    const dSeries = smaNullable(kValues, dPeriod);
     for (let j = 0; j < dSeries.length; j += 1) {
         d[kPeriod - 1 + j] = dSeries[j];
     }
@@ -150,12 +176,10 @@ export function adxSeries(candles, period = 14) {
         return sum === 0 ? 0 : (Math.abs(pdi - mdi) / sum) * 100;
     };
 
-    const firstDx = dx();
-    const dxs = [firstDx];
-    let adxValue = firstDx;
-    adx[period] = adxValue;
-    plusDI[period] = atr > 0 ? (pdi / atr) * 100 : 0;
-    minusDI[period] = atr > 0 ? (mdi / atr) * 100 : 0;
+    const dxs = [dx()];
+    let adxValue = null;
+    plusDI[period] = atr > 0 ? (pdi / atr) * 100 : null;
+    minusDI[period] = atr > 0 ? (mdi / atr) * 100 : null;
 
     for (let i = period; i < trs.length; i += 1) {
         atr = (atr * (period - 1) + trs[i]) / period;
@@ -163,15 +187,15 @@ export function adxSeries(candles, period = 14) {
         mdi = (mdi * (period - 1) + minusDM[i]) / period;
         const dxValue = dx();
         dxs.push(dxValue);
-        if (dxs.length <= period) {
-            adxValue = dxs.reduce((a, b) => a + b, 0) / dxs.length;
-        } else {
+        if (dxs.length === period) {
+            adxValue = dxs.reduce((a, b) => a + b, 0) / period;
+        } else if (dxs.length > period) {
             adxValue = (adxValue * (period - 1) + dxValue) / period;
         }
         const index = i + 1;
         adx[index] = adxValue;
-        plusDI[index] = atr > 0 ? (pdi / atr) * 100 : 0;
-        minusDI[index] = atr > 0 ? (mdi / atr) * 100 : 0;
+        plusDI[index] = atr > 0 ? (pdi / atr) * 100 : null;
+        minusDI[index] = atr > 0 ? (mdi / atr) * 100 : null;
     }
 
     return { adx, plusDI, minusDI };
@@ -241,11 +265,16 @@ export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senk
     for (let i = 0; i < n; i += 1) {
         const t = midpoint(candles, tenkanPeriod, i);
         const k = midpoint(candles, kijunPeriod, i);
-        const b = midpoint(candles, senkouBPeriod, i);
         tenkan[i] = t;
         kijun[i] = k;
-        senkouA[i] = t != null && k != null ? (t + k) / 2 : null;
-        senkouB[i] = b;
+        // IND-08: spans displaced kijun bars ahead.
+        const j = i - kijunPeriod;
+        if (j >= 0) {
+            const tj = midpoint(candles, tenkanPeriod, j);
+            const kj = midpoint(candles, kijunPeriod, j);
+            senkouA[i] = tj != null && kj != null ? (tj + kj) / 2 : null;
+            senkouB[i] = midpoint(candles, senkouBPeriod, j);
+        }
     }
     return { tenkan, kijun, senkouA, senkouB };
 }
@@ -253,7 +282,8 @@ export function ichimokuSeries(candles, tenkanPeriod = 9, kijunPeriod = 26, senk
 export function vwapSeries(candles, period = 20) {
     const out = new Array(candles.length).fill(null);
     for (let i = 0; i < candles.length; i += 1) {
-        const start = Math.max(0, i - period + 1);
+        if (i < period - 1) continue;
+        const start = i - period + 1;
         let pv = 0;
         let volume = 0;
         for (let j = start; j <= i; j += 1) {
@@ -276,7 +306,7 @@ export function stochRsiSeries(candles, rsiPeriod = 14, stochPeriod = 14, kPerio
         if (slice.some((v) => v == null)) continue;
         const min = Math.min(...slice);
         const max = Math.max(...slice);
-        raw[i] = max === min ? 50 : ((rsi[i] - min) / (max - min)) * 100;
+        raw[i] = max === min ? null : ((rsi[i] - min) / (max - min)) * 100;
     }
     const k = smaNullable(raw, kPeriod);
     const d = smaNullable(k, dPeriod);
@@ -291,7 +321,7 @@ export function cciSeries(candles, period = 20) {
         const slice = typical.slice(i - period + 1, i + 1);
         const sma = slice.reduce((a, b) => a + b, 0) / period;
         const dev = slice.reduce((sum, v) => sum + Math.abs(v - sma), 0) / period;
-        out[i] = dev === 0 ? 0 : (typical[i] - sma) / (0.015 * dev);
+        out[i] = dev === 0 ? null : (typical[i] - sma) / (0.015 * dev);
     }
     return out;
 }
@@ -303,7 +333,7 @@ export function williamsRSeries(candles, period = 14) {
         const slice = candles.slice(i - period + 1, i + 1);
         const highest = Math.max(...slice.map((c) => c.high));
         const lowest = Math.min(...slice.map((c) => c.low));
-        out[i] = highest === lowest ? -50 : ((highest - candles[i].close) / (highest - lowest)) * -100;
+        out[i] = highest === lowest ? null : ((highest - candles[i].close) / (highest - lowest)) * -100;
     }
     return out;
 }
@@ -320,7 +350,7 @@ export function mfiSeries(candles, period = 14) {
             if (typical[j] > typical[j - 1]) positive += flow;
             else if (typical[j] < typical[j - 1]) negative += flow;
         }
-        out[i] = negative === 0 ? (positive === 0 ? 50 : 100) : 100 - 100 / (1 + positive / negative);
+        out[i] = negative === 0 ? (positive === 0 ? null : 100) : 100 - 100 / (1 + positive / negative);
     }
     return out;
 }
@@ -328,7 +358,7 @@ export function mfiSeries(candles, period = 14) {
 export function obvSeries(candles, emaPeriod = 20) {
     const n = candles.length;
     const obv = new Array(n).fill(null);
-    if (!n) return { obv, ema: [] };
+    if (!n || !candles.some((c) => (c.volume || 0) > 0)) return { obv, ema: new Array(n).fill(null) };
     obv[0] = 0;
     for (let i = 1; i < n; i += 1) {
         if (candles[i].close > candles[i - 1].close) obv[i] = obv[i - 1] + candles[i].volume;
@@ -354,25 +384,16 @@ export function psarSeries(candles, step = 0.02, max = 0.2) {
         const prev = candles[i - 1];
         const furthest = i >= 2 ? candles[i - 2] : candles[i - 1];
         value += accel * (extreme - value);
-        if (up) {
-            value = Math.min(value, furthest.low, prev.low);
-            if (curr.high > extreme) {
-                extreme = curr.high;
-                accel = Math.min(accel + step, max);
-            }
-        } else {
-            value = Math.max(value, furthest.high, prev.high);
-            if (curr.low < extreme) {
-                extreme = curr.low;
-                accel = Math.min(accel + step, max);
-            }
-        }
+        if (up) value = Math.min(value, furthest.low, prev.low);
+        else value = Math.max(value, furthest.high, prev.high);
         if ((up && curr.low < value) || (!up && curr.high > value)) {
             accel = step;
             value = extreme;
             up = !up;
             extreme = up ? curr.high : curr.low;
-        }
+        } else if (up) {
+            if (curr.high > extreme) { extreme = curr.high; accel = Math.min(accel + step, max); }
+        } else if (curr.low < extreme) { extreme = curr.low; accel = Math.min(accel + step, max); }
         sar[i] = value;
         trendUp[i] = up;
     }
@@ -381,11 +402,11 @@ export function psarSeries(candles, step = 0.02, max = 0.2) {
 
 export function volumeRatioSeries(candles, period = 20) {
     const out = new Array(candles.length).fill(null);
-    for (let i = 1; i < candles.length; i += 1) {
-        const start = Math.max(0, i - period);
+    for (let i = period; i < candles.length; i += 1) {
+        const start = i - period;
         const slice = candles.slice(start, i);
         const avg = slice.reduce((sum, c) => sum + (c.volume || 0), 0) / Math.max(1, slice.length);
-        out[i] = avg > 0 ? (candles[i].volume || 0) / avg : 0;
+        out[i] = avg > 0 ? (candles[i].volume || 0) / avg : null;
     }
     return out;
 }

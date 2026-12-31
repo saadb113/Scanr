@@ -18,8 +18,12 @@ const normSide = (side) => {
     return '';
 };
 const num = (v, f = 0) => { const n = Number(v); return Number.isFinite(n) ? n : f; };
+const algoTypeOf = (a) => String(a?.type || a?.orderType || '').toUpperCase();
+const isStopType = (a) => ['STOP_MARKET', 'STOP', 'STOP_LOSS', 'STOP_LOSS_LIMIT'].includes(algoTypeOf(a));
+const isTakeProfitType = (a) => ['TAKE_PROFIT_MARKET', 'TAKE_PROFIT', 'TAKE_PROFIT_LIMIT'].includes(algoTypeOf(a));
+const isTrailingType = (a) => algoTypeOf(a).includes('TRAILING');
 
-function positionsFromRisk(risk, algos, protectionUnknown = false) {
+function positionsFromRisk(risk, algos, protectionUnknown = false, dual = false) {
     return (Array.isArray(risk) ? risk : [])
         .filter((p) => Number(p.positionAmt) !== 0)
         .map((p) => {
@@ -27,9 +31,12 @@ function positionsFromRisk(risk, algos, protectionUnknown = false) {
             const side = amount > 0 ? 'Buy' : 'Sell';
             const mark = Number(p.markPrice) || 0;
             const positionSide = String(p.positionSide || (side === 'Buy' ? 'LONG' : 'SHORT'));
-            const related = (algos || []).filter((a) => a.symbol === p.symbol && orderBelongsToPosition(a, side, positionSide));
-            const sl = related.find((a) => String(a.type || a.orderType || '').includes('STOP'));
-            const tp = related.find((a) => String(a.type || a.orderType || '').includes('TAKE_PROFIT'));
+            const related = (algos || []).filter((a) => a.symbol === p.symbol && orderBelongsToPosition(a, side, positionSide, dual));
+            // DASH-25: exact type sets — substring 'STOP' also matched
+            // TRAILING_STOP_MARKET and TAKE_PROFIT variants.
+            const sl = related.find((a) => isStopType(a));
+            const tp = related.find((a) => isTakeProfitType(a));
+            const trailing = related.find((a) => isTrailingType(a));
             return {
                 symbol: p.symbol,
                 side,
@@ -41,6 +48,11 @@ function positionsFromRisk(risk, algos, protectionUnknown = false) {
                 unrealisedPnl: Number(p.unRealizedProfit) || 0,
                 positionValue: Math.abs(amount) * mark,
                 positionIM: Number(p.positionInitialMargin) || 0,
+                // DASH-25: map venue liquidation price (column read liqPrice,
+                // which no producer emitted, so Liq was always —).
+                liquidationPrice: Number(p.liquidationPrice) || 0,
+                liqPrice: Number(p.liquidationPrice) || 0,
+                trailingStop: protectionUnknown ? null : (Number(trailing?.triggerPrice ?? trailing?.stopPrice) || 0),
                 protectionUnknown: Boolean(protectionUnknown),
                 stopLoss: protectionUnknown ? null : (Number(sl?.triggerPrice ?? sl?.stopPrice) || 0),
                 takeProfit: protectionUnknown ? null : (Number(tp?.triggerPrice ?? tp?.stopPrice) || 0),
@@ -50,28 +62,49 @@ function positionsFromRisk(risk, algos, protectionUnknown = false) {
 
 // Does an algo order protect the given position leg? Matches by the position-closing side
 // and (in hedge mode) positionSide, never by symbol alone.
-function orderBelongsToPosition(order, positionSide /* 'Buy'|'Sell' */, hedgeSide /* 'LONG'|'SHORT' */ = '') {
+function orderBelongsToPosition(order, positionSide /* 'Buy'|'Sell' */, hedgeSide /* 'LONG'|'SHORT' */ = '', dual = false) {
     if (!order) return false;
     const wantClose = closeSideOf(positionSide);
     const got = String(order.side || '').toUpperCase();
     if (got && got !== wantClose) return false;
-    if (order.positionSide && hedgeSide && String(order.positionSide).toUpperCase() !== String(hedgeSide).toUpperCase()) return false;
+    const algoSide = String(order.positionSide || '').toUpperCase();
+    if (dual) {
+        // TERM-06: in hedge mode an algo without a leg attribution belongs to
+        // neither leg — never display it as both legs' protection.
+        if (algoSide !== 'LONG' && algoSide !== 'SHORT') return false;
+        if (hedgeSide && algoSide !== String(hedgeSide).toUpperCase()) return false;
+    } else if (algoSide && algoSide !== 'BOTH' && hedgeSide && algoSide !== String(hedgeSide).toUpperCase()) {
+        return false;
+    }
     return true;
 }
 
-function validateProtectionTriggers(position, sl, tp) {
+function validateProtectionTriggers(position, sl, tp, { tickSize = 0, distanceLegs = null } = {}) {
     const ref = num(position.markPrice) || num(position.avgPrice);
     if (sl > 0 || tp > 0) {
         if (!(ref > 0)) throw new Error('Cannot validate stop-loss/take-profit: no reference price is available.');
     }
     const isLong = position.side === 'Buy';
+    const tick = num(tickSize);
+    const checkDistance = (leg, value, label) => {
+        // TERM-11: a trigger within one tick of the reference would fire
+        // immediately; reject it (only for legs being set, not kept legs).
+        if (tick > 0 && (!distanceLegs || distanceLegs[leg]) && Math.abs(value - ref) <= tick + 1e-12) {
+            throw new Error(`${label} is within one tick of the current price (${ref}) and would trigger immediately.`);
+        }
+    };
     if (sl > 0) {
         if (!Number.isFinite(Number(sl))) throw new Error('Stop-loss must be a number.');
         if (isLong ? !(sl < ref) : !(sl > ref)) throw new Error(`Stop-loss must be ${isLong ? 'below' : 'above'} the current price (${ref}).`);
+        checkDistance('sl', sl, 'Stop-loss');
     }
     if (tp > 0) {
         if (!Number.isFinite(Number(tp))) throw new Error('Take-profit must be a number.');
         if (isLong ? !(tp > ref) : !(tp < ref)) throw new Error(`Take-profit must be ${isLong ? 'above' : 'below'} the current price (${ref}).`);
+        checkDistance('tp', tp, 'Take-profit');
+    }
+    if (sl > 0 && tp > 0 && (isLong ? !(sl < tp) : !(sl > tp))) {
+        throw new Error('Stop-loss and take-profit are crossed for this position side.');
     }
 }
 
@@ -84,7 +117,9 @@ async function listPositions(ctx) {
     const risk = await ctx.request('GET', '/fapi/v2/positionRisk');
     let algos = []; let protectionUnknown = false;
     try { algos = await getAlgoOrders(ctx, null); } catch (_) { protectionUnknown = true; }
-    return positionsFromRisk(risk, algos, protectionUnknown);
+    let dual = false;
+    try { dual = typeof ctx.dual === 'function' ? await ctx.dual() : false; } catch (_) { protectionUnknown = true; }
+    return positionsFromRisk(risk, algos, protectionUnknown, dual);
 }
 
 // Find the single matching leg for a close/protection request. Fails closed on ambiguity.
@@ -124,10 +159,15 @@ async function placeProtection(ctx, position, { sl = 0, tp = 0, retry = false } 
     if (!side) throw new Error('Protection requires a position side (Buy/Sell).');
     const markForValidation = num(position.markPrice) || num(position.avgPrice);
     const checkPos = { ...position, side, markPrice: markForValidation };
-    const slPx = sl > 0 ? ctx.roundToTick(sl, filters.tickSize) : 0;
-    const tpPx = tp > 0 ? ctx.roundToTick(tp, filters.tickSize) : 0;
+    // TERM-29: directional rounding — long legs round up, short legs down,
+    // so rounding never moves a trigger away from the market.
+    const roundProt = (v) => (typeof ctx.roundProtectionPrice === 'function'
+        ? ctx.roundProtectionPrice(v, filters.tickSize, side)
+        : ctx.roundToTick(v, filters.tickSize));
+    const slPx = sl > 0 ? Number(roundProt(sl)) : 0;
+    const tpPx = tp > 0 ? Number(roundProt(tp)) : 0;
     // Validate AFTER rounding too, so rounding never crosses the market.
-    validateProtectionTriggers(checkPos, slPx, tpPx);
+    validateProtectionTriggers(checkPos, slPx, tpPx, { tickSize: filters.tickSize });
     const qty = ctx.roundDownToStep(position.size, filters.stepSize);
     if (!(Number(qty) > 0)) throw new Error('Protection quantity is too small after lot-size rounding.');
     const hedgeSide = position.positionSide || (side === 'Buy' ? 'LONG' : 'SHORT');
@@ -173,8 +213,22 @@ async function closePositionScoped(ctx, { symbol, side = '', quantity = null, cl
         if (q > target.size + Math.max(1e-12, target.size * 1e-9)) throw new Error(`Close quantity ${q} exceeds the open position size ${target.size} — position may have changed; refresh and retry.`);
         wantQty = q;
     }
-    const qty = ctx.roundDownToStep(wantQty, filters.stepSize);
-    if (!(Number(qty) > 0)) throw new Error('Close quantity is below the exchange lot size.');
+    // TERM-53: market closes obey MARKET_LOT_SIZE when present. A full close
+    // rounds UP to the step: reduce-only/positionSide caps execution at the
+    // position, so dust below one step is included instead of stranded
+    // (previously round-down left dust that every retry rounded to zero).
+    // Partial closes round down so they never exceed the requested fraction.
+    const step = Number(filters.marketStepSize) > 0 ? filters.marketStepSize : filters.stepSize;
+    const closingAll = wantQty >= target.size - Math.max(1e-12, target.size * 1e-9);
+    let qty = closingAll && typeof ctx.roundUpToStep === 'function'
+        ? ctx.roundUpToStep(wantQty, step)
+        : ctx.roundDownToStep(wantQty, step);
+    const minQty = Number(filters.marketMinQty) > 0 ? Number(filters.marketMinQty) : Number(filters.minQty) || 0;
+    if (closingAll && minQty > 0 && Number(qty) < minQty) {
+        // Reduce-only caps at the position; bumping to minQty cannot flip it.
+        qty = typeof ctx.roundUpToStep === 'function' ? ctx.roundUpToStep(minQty, step) : String(minQty);
+    }
+    if (!(Number(qty) > 0)) throw new Error('Close quantity is below the exchange lot size. Protection was left in place.');
     const params = {
         symbol: target.symbol, side: closeSideOf(target.side), type: 'MARKET',
         quantity: qty, newOrderRespType: 'RESULT',
@@ -203,7 +257,12 @@ async function closePositionScoped(ctx, { symbol, side = '', quantity = null, cl
             cleanupWarnings.push(`Close filled but existing protection could not be read/cleaned: ${e.message}`);
         }
     }
-    return { order, side: target.side, requestedQty: num(qty), executedQty: executed || num(qty), averagePrice: num(order?.avgPrice), cleanupWarnings };
+    const executedQty = executed || num(qty);
+    const dustRemaining = Math.max(0, target.size - Math.min(executedQty, target.size));
+    if (dustRemaining > Math.max(1e-12, target.size * 1e-9)) {
+        cleanupWarnings.push(`Close executed ${executedQty} of ${target.size}; ${dustRemaining} remains open (dust/partial fill) and its protection was kept.`);
+    }
+    return { order, side: target.side, requestedQty: num(qty), executedQty, averagePrice: num(order?.avgPrice), cleanupWarnings, dustRemaining, closedAll };
 }
 
 // Shared parser [TERM-12/13, SYS-31]: absent/blank = keep; null or explicit clear flag = remove;
@@ -218,9 +277,13 @@ async function replaceProtection(ctx, { symbol, side = '', sl, tp, clearSl = fal
     const algos = await getAlgoOrders(ctx, target.symbol); // throws -> nothing mutated
     const mark = typeof ctx.markPrice === 'function' ? await ctx.markPrice(target.symbol) : 0;
     if (mark > 0) target.markPrice = mark;
-    const existing = algos.filter((a) => orderBelongsToPosition(a, target.side, target.positionSide));
-    const oldSL = existing.find((a) => String(a.type || a.orderType || '').includes('STOP'));
-    const oldTP = existing.find((a) => String(a.type || a.orderType || '').includes('TAKE_PROFIT'));
+    let dual = false;
+    try { dual = typeof ctx.dual === 'function' ? await ctx.dual() : false; } catch (_) { /* attribution falls back to side */ }
+    const existing = algos.filter((a) => orderBelongsToPosition(a, target.side, target.positionSide, dual));
+    const oldSLs = existing.filter((a) => isStopType(a));
+    const oldTPs = existing.filter((a) => isTakeProfitType(a));
+    const oldSL = oldSLs[0];
+    const oldTP = oldTPs[0];
     const oldSlVal = Number(oldSL?.triggerPrice ?? oldSL?.stopPrice) || 0;
     const oldTpVal = Number(oldTP?.triggerPrice ?? oldTP?.stopPrice) || 0;
 
@@ -233,9 +296,12 @@ async function replaceProtection(ctx, { symbol, side = '', sl, tp, clearSl = fal
     const desiredSL = slReq.mode === 'keep' ? oldSlVal : (slReq.mode === 'clear' ? 0 : slReq.value);
     const desiredTP = tpReq.mode === 'keep' ? oldTpVal : (tpReq.mode === 'clear' ? 0 : tpReq.value);
     const filters = await ctx.getFilters(target.symbol);
-    const roundedSL = desiredSL > 0 ? ctx.roundToTick(desiredSL, filters.tickSize) : 0;
-    const roundedTP = desiredTP > 0 ? ctx.roundToTick(desiredTP, filters.tickSize) : 0;
-    validateProtectionTriggers(target, roundedSL, roundedTP);
+    const roundProt = (v) => (typeof ctx.roundProtectionPrice === 'function'
+        ? ctx.roundProtectionPrice(v, filters.tickSize, target.side)
+        : ctx.roundToTick(v, filters.tickSize));
+    const roundedSL = desiredSL > 0 ? Number(roundProt(desiredSL)) : 0;
+    const roundedTP = desiredTP > 0 ? Number(roundProt(desiredTP)) : 0;
+    validateProtectionTriggers(target, roundedSL, roundedTP, { tickSize: filters.tickSize, distanceLegs: { sl: slReq.mode === 'set', tp: tpReq.mode === 'set' } });
 
     const needSL = roundedSL > 0 && (Math.abs(roundedSL - oldSlVal) > 1e-12 || !oldSL);
     const needTP = roundedTP > 0 && (Math.abs(roundedTP - oldTpVal) > 1e-12 || !oldTP);
@@ -246,9 +312,11 @@ async function replaceProtection(ctx, { symbol, side = '', sl, tp, clearSl = fal
         newlyPlaced.push(...created);
     }
     // 2) Only after new legs are accepted, delete the old orders they replace (or cleared legs).
+    // TERM-06: cancel every matching old leg (duplicates included), not just
+    // the first, so no stale protection survives an edit.
     const oldToDelete = [];
-    if (oldSL && (needSL || roundedSL === 0)) oldToDelete.push(String(oldSL.algoId));
-    if (oldTP && (needTP || roundedTP === 0)) oldToDelete.push(String(oldTP.algoId));
+    if (needSL || roundedSL === 0) oldToDelete.push(...oldSLs.map((a) => String(a.algoId)));
+    if (needTP || roundedTP === 0) oldToDelete.push(...oldTPs.map((a) => String(a.algoId)));
     const cleanup = await cancelAlgoOrders(ctx, target.symbol, oldToDelete);
     if (cleanup.failed.length) {
         const e = new Error(`New protection is live, but old protection order(s) could not be cancelled: ${cleanup.failed.map((f) => `${f.algoId} (${f.error})`).join(', ')}`);
@@ -258,4 +326,41 @@ async function replaceProtection(ctx, { symbol, side = '', sl, tp, clearSl = fal
     return { position: target, stopLoss: roundedSL, takeProfit: roundedTP, placed: newlyPlaced, cancelled: cleanup.cancelled };
 }
 
-module.exports = { positionsFromRisk, orderBelongsToPosition, validateProtectionTriggers, getAlgoOrders, listPositions, findTargetPosition, cancelAlgoOrders, placeProtection, closePositionScoped, parseProtectionField, replaceProtection };
+// TERM-51: sibling/orphan protection reconciliation. Quantity-scoped
+// reduce-only (or closePosition) conditional legs whose position leg no
+// longer exists are cancelled, so a TP fill cannot leave an SL that later
+// closes a reopened position. Entry stop orders (not reduce-only) are never
+// touched; hedge-mode legs without reduceOnly attribution are left alone
+// (cannot be distinguished from entries without persisted IDs).
+async function sweepOrphanProtection(ctx) {
+    const risk = await ctx.request('GET', '/fapi/v2/positionRisk');
+    const positions = positionsFromRisk(risk, []);
+    let dual = false;
+    try { dual = typeof ctx.dual === 'function' ? await ctx.dual() : false; } catch (_) { dual = false; }
+    const algos = await getAlgoOrders(ctx, null);
+    const orphans = [];
+    for (const a of algos || []) {
+        if (!isStopType(a) && !isTakeProfitType(a) && !isTrailingType(a)) continue;
+        const reduceOnly = a.reduceOnly === true || String(a.reduceOnly).toLowerCase() === 'true'
+            || a.closePosition === true || String(a.closePosition).toLowerCase() === 'true';
+        if (!reduceOnly) continue;
+        const algoSide = String(a.positionSide || '').toUpperCase();
+        const matches = positions.some((p) => {
+            if (String(p.symbol).toUpperCase() !== String(a.symbol || '').toUpperCase()) return false;
+            if (dual && (algoSide === 'LONG' || algoSide === 'SHORT')
+                && algoSide !== String(p.positionSide || '').toUpperCase()) return false;
+            return orderBelongsToPosition(a, p.side, p.positionSide, dual);
+        });
+        if (!matches) orphans.push(a);
+    }
+    const cancelled = []; const failed = [];
+    for (const a of orphans) {
+        const id = String(a.algoId || a.orderId || '');
+        if (!id) continue;
+        const r = await cancelAlgoOrders(ctx, a.symbol, [id]);
+        cancelled.push(...r.cancelled); failed.push(...r.failed);
+    }
+    return { orphans: orphans.map((a) => String(a.algoId || a.orderId || '')), cancelled, failed };
+}
+
+module.exports = { sweepOrphanProtection, isStopType, isTakeProfitType, positionsFromRisk, orderBelongsToPosition, validateProtectionTriggers, getAlgoOrders, listPositions, findTargetPosition, cancelAlgoOrders, placeProtection, closePositionScoped, parseProtectionField, replaceProtection };

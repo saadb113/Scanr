@@ -511,7 +511,8 @@ export default function DcaGridDetail({ kind, id, isNew = false }) {
           <div className="bd-deal-stat"><span>Average entry</span><strong>{fmtPx(avg)}</strong></div>
           <div className="bd-deal-stat"><span>Total qty</span><strong>{fmtNum(qty, 6)}</strong></div>
           <div className="bd-deal-stat"><span>Safety orders filled</span><strong>{deal.safetyOrdersFilled ?? deal.safetyOrders?.length ?? 0} / {bot?.maxSafetyOrders ?? '—'}</strong></div>
-          <div className="bd-deal-stat"><span>Take profit</span><strong className="up">{fmtPx(tp)}</strong><small>{distTp != null ? `${distTp >= 0 ? '+' : ''}${distTp.toFixed(2)}% away` : '—'}</small></div>
+          <div className="bd-deal-stat"><span>Take profit</span><strong className="up">{deal.protectionDisabledByUser ? 'Off by you' : fmtPx(tp)}</strong><small>{deal.protectionDisabledByUser ? 'TP/SL removed — will not be re-armed' : distTp != null ? `${distTp >= 0 ? '+' : ''}${distTp.toFixed(2)}% away` : '—'}</small></div>
+          <div className="bd-deal-stat"><span>Protection</span><strong className={deal.protectionDisabledByUser ? 'down' : ''}>{deal.protectionDisabledByUser ? 'Off by user' : (deal.tpOrderId || deal.slOrderId ? 'Armed' : 'Arming…')}</strong><small>{deal.protectionDisabledByUser ? 'self-heal will not fight this' : `TP ${deal.tpOrderId ? 'resting' : '—'} · SL ${deal.slOrderId ? 'resting' : '—'}`}</small></div>
           <div className="bd-deal-stat">
             <span>Next safety trigger</span>
             <strong>{deal.pendingSafety ? fmtPx(next) : ((deal.safetyOrdersFilled || 0) >= (bot?.maxSafetyOrders || 0) ? 'Ladder complete' : '—')}</strong>
@@ -782,6 +783,24 @@ export default function DcaGridDetail({ kind, id, isNew = false }) {
                       {isDca && status !== 'stopped' && activeDeal && (
                         <button
                           type="button"
+                          className="bots-btn"
+                          disabled={!!actionBusy}
+                          onClick={() => setConfirm(activeDeal.protectionDisabledByUser ? {
+                            title: 'Re-enable TP/SL protection?',
+                            text: 'Take-profit and stop-loss orders will be re-armed for the open deal at the configured levels.',
+                            actions: [{ label: 'Re-enable protection', tone: 'stop', run: () => api.post(`${base}/protection`, { disabled: false }), done: 'TP/SL protection re-enabled.' }],
+                          } : {
+                            title: 'Remove TP/SL protection?',
+                            text: 'The resting take-profit and stop-loss orders will be cancelled and will NOT be re-armed by self-heal until you re-enable protection. The deal stays open unprotected.',
+                            actions: [{ label: 'Remove protection', tone: 'danger', run: () => api.post(`${base}/protection`, { disabled: true }), done: 'TP/SL protection removed — it will not be re-armed.' }],
+                          })}
+                        >
+                          <i className={`fa-solid ${activeDeal.protectionDisabledByUser ? 'fa-shield-halved' : 'fa-shield'}`} /> {activeDeal.protectionDisabledByUser ? 'Re-enable TP/SL' : 'Remove TP/SL'}
+                        </button>
+                      )}
+                      {isDca && status !== 'stopped' && activeDeal && (
+                        <button
+                          type="button"
                           className="bots-btn danger"
                           disabled={!!actionBusy}
                           onClick={() => setConfirm({
@@ -855,6 +874,9 @@ export default function DcaGridDetail({ kind, id, isNew = false }) {
                       </div>
                       {gridLadderBlock()}
                     </>
+                  )}
+                  {bot.health && bot.health.state && bot.health.state !== 'ok' && (
+                    <div className="dg-error-line"><i className="fa-solid fa-heart-pulse" /> Health: {bot.health.state}{bot.health.reason ? ` — ${bot.health.reason}` : ''}</div>
                   )}
                   {bot.lastError && (
                     <div className="dg-error-line"><i className="fa-solid fa-triangle-exclamation" /> {bot.lastError}</div>

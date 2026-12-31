@@ -30,7 +30,10 @@ const secretBox = require('./utils/secretBox');
 const pricingSettings = require('./utils/pricingSettings');
 const passwordPolicy = require('./utils/passwordPolicy');
 const { createTelegramLinkToken } = require('./utils/telegramLink');
-const { sessionTokenProblem, publicUserDto } = require('./utils/authGuard');
+const { sessionTokenProblem, sessionVersionProblem, publicUserDto } = require('./utils/authGuard');
+const authTokens = require('./utils/authTokens');
+const mailer = require('./utils/mailer');
+const loginRateLimit = require('./utils/loginRateLimit');
 const { checkCsrfRequest } = require('./utils/csrfGuard');
 const adminDtos = require('./utils/adminDtos');
 const orderReceipts = require('./utils/orderReceipts');
@@ -39,12 +42,17 @@ const secretHash = require('./utils/secretHash');
 const secretMigration = require('./utils/secretMigration');
 const limitProtection = require('./utils/limitProtection');
 const { verifyProtectionAccount } = require('./utils/accountGuard');
+const idempotency = require('./utils/idempotency');
+const leverageGuard = require('./utils/leverageGuard');
+const orderFilters = require('./utils/orderFilters');
+const { isKillSwitchRequest } = require('./utils/killSwitchPaths');
 const demoRoutes      = require('./demo_routes');
 const demoBroker      = require('./demo_broker');
 const autopilot      = require('./autopilot');
 const dayAgent       = require('./dayAgent');
 const strategyRoutes = require('./strategy_routes');
 const terminalOps = require('./terminalOps');
+const { closeAllPositions } = require('./utils/closeAll');
 const indicatorRoutes = require('./indicator_routes');
 const calendarRoutes = require('./calendar_routes');
 const unlockSync = require('./unlockSync');
@@ -90,6 +98,8 @@ const {
     chatCompletion:  chatWithProvider,
     listModels:      listProviderModels,
     testProvider:    testProviderConnection,
+    originOf:        aiOriginOf,
+    resolveProviderConfig,
 } = require('./aiProviders');
 
 const app        = express();
@@ -146,6 +156,21 @@ app.use((req, res, next) => {
 // Render terminates TLS in front of this app, so trust its proxy headers —
 // required for `cookie.secure` below to work correctly.
 if (IS_PRODUCTION) app.set('trust proxy', 1);
+
+// SYS-04: unauthenticated health check for the platform/load balancer
+// (render.yaml healthCheckPath). No data beyond liveness.
+app.get('/api/health', (req, res) => res.json({ ok: true }));
+if (IS_PRODUCTION) {
+    for (const key of ['PUBLIC_BASE_URL', 'FRONTEND_URL']) {
+        const v = String(process.env[key] || '').trim();
+        if (v && (/^http:\/\//i.test(v) || /\/\/\d{1,3}(\.\d{1,3}){3}([:/]|$)/.test(v))) {
+            console.warn(`[SYS-04] ${key} is plain HTTP or a bare IP (${v}) — production traffic must be TLS behind a real hostname.`);
+        }
+    }
+    if (!String(process.env.PUBLIC_BASE_URL || '').trim()) {
+        console.warn('[SYS-04] PUBLIC_BASE_URL is not set — webhook/share URLs will be derived from request headers.');
+    }
+}
 
 const io = new Server(httpServer, { cors: corsOptions });
 dayAgent.setIO(io);
@@ -334,8 +359,8 @@ async function requireAuth(req, res, next) {
         return res.redirect('/login');
     }
     try {
-        const user = await User.findById(req.session.userId).select('role activeSessionToken mustChangePassword').lean();
-        const problem = sessionTokenProblem(user, req.session.sessionToken);
+        const user = await User.findById(req.session.userId).select('role activeSessionToken mustChangePassword sessionVersion').lean();
+        const problem = sessionTokenProblem(user, req.session.sessionToken) || sessionVersionProblem(user, req.session.sessionVersion);
         if (problem) {
             req.session.destroy(() => {});
             if (req.originalUrl.startsWith('/api/')) return res.status(problem.status).json({ error: problem.reason === 'session_replaced' ? 'session_ended' : 'reauth_required', reason: problem.reason });
@@ -373,7 +398,7 @@ async function requireActiveAuth(req, res, next) {
             return res.redirect('/login');
         }
         // Single-session enforcement, fail-closed: missing/mismatched tokens are rejected [SYS-07].
-        const tokenProblem = sessionTokenProblem(user, req.session.sessionToken);
+        const tokenProblem = sessionTokenProblem(user, req.session.sessionToken) || sessionVersionProblem(user, req.session.sessionVersion);
         if (tokenProblem) {
             req.session.destroy(() => {});
             if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: tokenProblem.reason === 'session_replaced' ? 'session_ended' : 'reauth_required', reason: tokenProblem.reason, message: tokenProblem.reason === 'session_replaced' ? 'Your session was ended because your account was accessed from another location.' : 'Please sign in again.' });
@@ -387,6 +412,10 @@ async function requireActiveAuth(req, res, next) {
         req.appUserId = req.session.userId;
         req.appUser = user;
         if (user.role === 'admin') return next();
+        // SYS-06/BOT-59: kill switches are never licence-gated — a suspended
+        // or expired user can always pause/stop/close/delete and close
+        // positions, even though creating/resuming/trading stays blocked.
+        if (isKillSwitchRequest(req.method, req.originalUrl)) return next();
         if (user.licenseStatus === 'suspended') {
             if (req.originalUrl.startsWith('/api/')) return res.status(403).json({ error: 'License suspended' });
             return res.redirect('/suspended');
@@ -446,10 +475,11 @@ app.post('/api/auth/register', registerRateLimit, async (req, res) => {
             return res.status(400).json({ error: 'All fields are required' });
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 254)
             return res.status(400).json({ error: 'Enter a valid email address' });
-        if (password.length < 8 || password.length > 128)
-            return res.status(400).json({ error: 'Password must be 8–128 characters' });
+        try { passwordPolicy.assertStrongPassword(password, { email: cleanEmail }); }
+        catch (e) { return res.status(400).json({ error: e.message }); }
         const existing = await User.findOne({ email: cleanEmail });
-        if (existing) return res.status(400).json({ error: 'An account with this email already exists' });
+        // SYS-05: generic response — never confirm whether an email is registered.
+        if (existing) return res.status(400).json({ error: 'Could not create account. If you already have an account, sign in or reset your password.' });
         const hash = await bcrypt.hash(password, 10);
         const sessionToken = crypto.randomUUID();
         const user = await User.create({
@@ -458,6 +488,9 @@ app.post('/api/auth/register', registerRateLimit, async (req, res) => {
             email:     cleanEmail,
             password:  hash,
             licenseStatus: 'active',
+            emailVerificationRequired: true,
+            emailVerifiedAt: null,
+            sessionVersion: 0,
             activeSessionToken: sessionToken,
             activeSessionAt: new Date(),
             onboarding: { required: true, completed: false, tourRequired: true, tourCompleted: false },
@@ -482,6 +515,18 @@ app.post('/api/auth/register', registerRateLimit, async (req, res) => {
         req.session.userId = user._id.toString();
         req.session.role   = user.role;
         req.session.sessionToken = sessionToken;
+        req.session.sessionVersion = 0;
+        // SYS-05: send the verification link (hashed token at rest, 24h expiry).
+        // Mail failure never blocks sign-up; resend is available in settings.
+        try {
+            const verifyToken = authTokens.generateToken();
+            await User.updateOne({ _id: user._id }, { $set: { emailVerifyTokenHash: authTokens.hashToken(verifyToken), emailVerifyTokenExpiresAt: new Date(Date.now() + 24 * 3600000) } });
+            await mailer.sendMail({
+                to: cleanEmail,
+                subject: 'Verify your Scanr email',
+                text: `Welcome to Scanr. Verify your email address:\n${mailer.frontendBase()}/verify-email?token=${verifyToken}\nThis link expires in 24 hours.`,
+            });
+        } catch (e) { console.error('[register] verification email failed:', e.message); }
         res.json({ ok: true, referral: referralResult, affiliate: affiliateResult });
     } catch (e) { console.error('[register]', e.message); res.status(500).json({ error: 'Could not create account' }); }
 });
@@ -490,15 +535,47 @@ app.post('/api/auth/login', async (req, res) => {
     try {
         const ip          = req.ip || req.socket.remoteAddress || 'unknown';
         const userAgent   = String(req.headers['user-agent'] || '').slice(0, 300);
-        if (!_checkRateLimit(ip))
-            return res.status(429).json({ error: 'Too many login attempts. Try again in 15 minutes.' });
-        const { email, password, deviceFingerprint } = req.body || {};
+        const { email, password, deviceFingerprint, totpCode } = req.body || {};
         if (typeof email !== 'string' || typeof password !== 'string' || !email || !password)
             return res.status(400).json({ error: 'Email and password are required' });
-        const user = await User.findOne({ email: email.trim().toLowerCase() });
-        if (!user || !(await bcrypt.compare(password, user.password))) {
+        const cleanEmail = email.trim().toLowerCase();
+        // SYS-05: per-IP + per-account throttling in the shared Mongo store
+        // (survives restarts/instances); in-memory IP limiter is the fallback
+        // if the store is unreachable.
+        let rateBlocked = false;
+        try {
+            rateBlocked = (await loginRateLimit.checkLoginAllowed(allModels.AuthAttempt, { ip, email: cleanEmail })).blocked;
+        } catch (_) { rateBlocked = !_checkRateLimit(ip); }
+        if (rateBlocked)
+            return res.status(429).json({ error: 'Too many login attempts. Try again in 15 minutes.' });
+        const user = await User.findOne({ email: cleanEmail });
+        // Dummy compare for unknown users: timing must not reveal registration.
+        const passwordOk = user
+            ? await bcrypt.compare(password, user.password)
+            : await bcrypt.compare(password, '$2b$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidinv').catch(() => false);
+        if (!user || !passwordOk) {
             _recordAttempt(ip);
+            await loginRateLimit.recordLoginFailure(allModels.AuthAttempt, { ip, email: cleanEmail }).catch(() => {});
             return res.status(401).json({ error: 'Invalid email or password' });
+        }
+        // SYS-05 MFA: password alone is not enough when TOTP is enabled.
+        if (user.totpEnabledAt && user.totpSecretEnc) {
+            const code = typeof totpCode === 'string' ? totpCode.trim() : '';
+            if (!code) return res.status(401).json({ error: 'Enter your authenticator code.', mfaRequired: true });
+            const secret = credentials.decrypt(user.totpSecretEnc, credentials.aadFor(user._id, 'auth', 'totpSecret'));
+            let mfaOk = secret && authTokens.verifyTotp(secret, code);
+            if (!mfaOk && Array.isArray(user.totpRecoveryHashes) && user.totpRecoveryHashes.length) {
+                const h = authTokens.hashRecoveryCode(code);
+                if (user.totpRecoveryHashes.includes(h)) {
+                    mfaOk = true;
+                    await User.updateOne({ _id: user._id }, { $pull: { totpRecoveryHashes: h } });
+                }
+            }
+            if (!mfaOk) {
+                _recordAttempt(ip);
+                await loginRateLimit.recordLoginFailure(allModels.AuthAttempt, { ip, email: cleanEmail }).catch(() => {});
+                return res.status(401).json({ error: 'Invalid authenticator code.', mfaRequired: true });
+            }
         }
         const fingerprint = typeof deviceFingerprint === 'string' ? deviceFingerprint.slice(0, 200) : '';
         // Generate new session token for single-session enforcement
@@ -533,7 +610,9 @@ app.post('/api/auth/login', async (req, res) => {
         req.session.userId       = user._id.toString();
         req.session.role         = user.role;
         req.session.sessionToken = sessionToken;
+        req.session.sessionVersion = Number(user.sessionVersion) || 0;
         _loginAttempts.delete(ip);
+        await loginRateLimit.clearLoginFailures(allModels.AuthAttempt, { ip, email: cleanEmail }).catch(() => {});
         res.json({ ok: true, licenseStatus: user.licenseStatus, role: user.role, mustChangePassword: user.mustChangePassword === true });
     } catch (e) {
         console.error('[login]', e.message);
@@ -560,9 +639,12 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
 app.post('/api/auth/change-password', requireAuth, async (req, res) => {
     try {
         const { currentPassword, newPassword } = req.body || {};
-        await passwordPolicy.changePasswordForUser({
+        const changed = await passwordPolicy.changePasswordForUser({
             User, bcrypt, userId: req.session.userId, currentPassword, newPassword,
         });
+        // SYS-05: other sessions are revoked by the version bump; keep this one.
+        req.session.sessionVersion = changed.sessionVersion;
+        req.session.sessionToken = changed.sessionToken;
         res.json({ ok: true });
     } catch (e) {
         const msg = String(e.message || 'Could not change password.');
@@ -571,12 +653,137 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
     }
 });
 
+// ── SYS-05 account lifecycle: verification, reset, MFA ──────────
+const forgotRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 5, message: 'Too many requests. Try again in 15 minutes.' })();
+
+// Always the same response, whether or not the email is registered.
+app.post('/api/auth/forgot-password', forgotRateLimit, async (req, res) => {
+    try {
+        const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+        if (email) {
+            const user = await User.findOne({ email }).select('_id email').lean();
+            if (user) {
+                const token = authTokens.generateToken();
+                await User.updateOne({ _id: user._id }, { $set: { passwordResetTokenHash: authTokens.hashToken(token), passwordResetTokenExpiresAt: new Date(Date.now() + 3600000) } });
+                const sent = await mailer.sendMail({
+                    to: email,
+                    subject: 'Reset your Scanr password',
+                    text: `Reset your Scanr password:\\n${mailer.frontendBase()}/reset-password?token=${token}\\nThis link expires in 1 hour and can be used once. If you did not request this, ignore this email.`,
+                });
+                if (!sent.sent) console.error('[forgot-password] mail not sent:', sent.reason);
+            }
+        }
+    } catch (e) { console.error('[forgot-password]', e.message); }
+    res.json({ ok: true, message: 'If an account exists for that email, a reset link has been sent.' });
+});
+
+app.post('/api/auth/reset-password', forgotRateLimit, async (req, res) => {
+    try {
+        const { token, newPassword } = req.body || {};
+        if (typeof token !== 'string' || !token) return res.status(400).json({ error: 'Reset link is invalid or expired.' });
+        const user = await User.findOne({ passwordResetTokenHash: authTokens.hashToken(token) }).lean();
+        if (!user || !authTokens.tokenValid(token, user.passwordResetTokenHash, user.passwordResetTokenExpiresAt)) {
+            return res.status(400).json({ error: 'Reset link is invalid or expired.' });
+        }
+        try { passwordPolicy.assertStrongPassword(newPassword, { email: user.email || '' }); }
+        catch (e) { return res.status(400).json({ error: e.message }); }
+        const hash = await bcrypt.hash(newPassword, 10);
+        // Single-use token + revoke every existing session.
+        await User.updateOne({ _id: user._id }, { $set: {
+            password: hash, mustChangePassword: false, passwordChangedAt: new Date(),
+            passwordResetTokenHash: null, passwordResetTokenExpiresAt: null,
+            sessionVersion: (Number(user.sessionVersion) || 0) + 1,
+            activeSessionToken: crypto.randomUUID(), activeSessionAt: new Date(),
+        } });
+        res.json({ ok: true, message: 'Password reset. Sign in with your new password.' });
+    } catch (e) { console.error('[reset-password]', e.message); res.status(500).json({ error: 'Could not reset password.' }); }
+});
+
+app.post('/api/auth/verify-email', async (req, res) => {
+    try {
+        const { token } = req.body || {};
+        if (typeof token !== 'string' || !token) return res.status(400).json({ error: 'Verification link is invalid or expired.' });
+        const user = await User.findOne({ emailVerifyTokenHash: authTokens.hashToken(token) }).lean();
+        if (!user || !authTokens.tokenValid(token, user.emailVerifyTokenHash, user.emailVerifyTokenExpiresAt)) {
+            return res.status(400).json({ error: 'Verification link is invalid or expired.' });
+        }
+        await User.updateOne({ _id: user._id }, { $set: { emailVerifiedAt: new Date(), emailVerifyTokenHash: null, emailVerifyTokenExpiresAt: null } });
+        res.json({ ok: true, message: 'Email verified.' });
+    } catch (e) { console.error('[verify-email]', e.message); res.status(500).json({ error: 'Could not verify email.' }); }
+});
+
+app.post('/api/auth/resend-verification', requireAuth, forgotRateLimit, async (req, res) => {
+    try {
+        const user = await User.findById(req.session.userId).select('email emailVerifiedAt').lean();
+        if (!user) return res.status(401).json({ error: 'Not authenticated' });
+        if (user.emailVerifiedAt) return res.json({ ok: true, message: 'Email already verified.' });
+        const token = authTokens.generateToken();
+        await User.updateOne({ _id: user._id }, { $set: { emailVerifyTokenHash: authTokens.hashToken(token), emailVerifyTokenExpiresAt: new Date(Date.now() + 24 * 3600000) } });
+        const sent = await mailer.sendMail({
+            to: user.email,
+            subject: 'Verify your Scanr email',
+            text: `Verify your Scanr email address:\\n${mailer.frontendBase()}/verify-email?token=${token}\\nThis link expires in 24 hours.`,
+        });
+        if (!sent.sent) return res.status(503).json({ error: 'Verification email could not be sent right now. Try again later.' });
+        res.json({ ok: true, message: 'Verification email sent.' });
+    } catch (e) { console.error('[resend-verification]', e.message); res.status(500).json({ error: 'Could not send verification email.' }); }
+});
+
+// MFA (TOTP): setup requires current password; enable verifies a live code
+// and returns one-time recovery codes exactly once.
+app.post('/api/auth/mfa/setup', requireAuth, async (req, res) => {
+    try {
+        const user = await User.findById(req.session.userId).lean();
+        if (!user) return res.status(401).json({ error: 'Not authenticated' });
+        if (!(await bcrypt.compare(String(req.body?.currentPassword || ''), user.password))) {
+            return res.status(400).json({ error: 'Current password is incorrect.' });
+        }
+        const secret = authTokens.generateTotpSecret();
+        await User.updateOne({ _id: user._id }, { $set: { totpPendingSecretEnc: credentials.encrypt(secret, credentials.aadFor(user._id, 'auth', 'totpSecret')) } });
+        res.json({ ok: true, secret, otpauthUrl: authTokens.otpauthUrl(secret, user.email) });
+    } catch (e) { console.error('[mfa/setup]', e.message); res.status(500).json({ error: 'Could not start MFA setup.' }); }
+});
+
+app.post('/api/auth/mfa/enable', requireAuth, async (req, res) => {
+    try {
+        const user = await User.findById(req.session.userId).lean();
+        if (!user?.totpPendingSecretEnc) return res.status(400).json({ error: 'Start MFA setup first.' });
+        const secret = credentials.decrypt(user.totpPendingSecretEnc, credentials.aadFor(user._id, 'auth', 'totpSecret'));
+        if (!secret || !authTokens.verifyTotp(secret, req.body?.code)) {
+            return res.status(400).json({ error: 'Invalid authenticator code.' });
+        }
+        const recoveryCodes = authTokens.generateRecoveryCodes(8);
+        await User.updateOne({ _id: user._id }, { $set: {
+            totpSecretEnc: user.totpPendingSecretEnc, totpPendingSecretEnc: null,
+            totpEnabledAt: new Date(), totpRecoveryHashes: recoveryCodes.map(authTokens.hashRecoveryCode),
+        } });
+        res.json({ ok: true, recoveryCodes });
+    } catch (e) { console.error('[mfa/enable]', e.message); res.status(500).json({ error: 'Could not enable MFA.' }); }
+});
+
+app.post('/api/auth/mfa/disable', requireAuth, async (req, res) => {
+    try {
+        const user = await User.findById(req.session.userId).lean();
+        if (!user) return res.status(401).json({ error: 'Not authenticated' });
+        if (!(await bcrypt.compare(String(req.body?.currentPassword || ''), user.password))) {
+            return res.status(400).json({ error: 'Current password is incorrect.' });
+        }
+        const secret = user.totpSecretEnc ? credentials.decrypt(user.totpSecretEnc, credentials.aadFor(user._id, 'auth', 'totpSecret')) : '';
+        const code = String(req.body?.code || '').trim();
+        const codeOk = (secret && authTokens.verifyTotp(secret, code))
+            || (user.totpRecoveryHashes || []).includes(authTokens.hashRecoveryCode(code));
+        if (user.totpEnabledAt && !codeOk) return res.status(400).json({ error: 'Invalid authenticator code.' });
+        await User.updateOne({ _id: user._id }, { $set: { totpSecretEnc: null, totpPendingSecretEnc: null, totpEnabledAt: null, totpRecoveryHashes: [] } });
+        res.json({ ok: true });
+    } catch (e) { console.error('[mfa/disable]', e.message); res.status(500).json({ error: 'Could not disable MFA.' }); }
+});
+
 app.get('/api/auth/session-check', async (req, res) => {
     const userId = req.session && req.session.userId;
     if (!userId) return res.status(401).json({ reason: 'no_session' });
     try {
-        const user = await User.findById(userId).select('activeSessionToken role').lean();
-        const problem = sessionTokenProblem(user, req.session.sessionToken);
+        const user = await User.findById(userId).select('activeSessionToken role sessionVersion').lean();
+        const problem = sessionTokenProblem(user, req.session.sessionToken) || sessionVersionProblem(user, req.session.sessionVersion);
         if (problem) return res.status(problem.status).json({ reason: problem.reason });
         res.json({ valid: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1015,7 +1222,7 @@ app.get('/api/admin/settings', requireAdmin, async (req, res) => {
         const obj  = {};
         docs.forEach(d => {
             // SYS-01: the Telegram bot token is a credential — return a masked value only.
-            obj[d.key] = d.key === 'telegramBotToken' && d.value ? secretBox.mask(d.value) : d.value;
+            obj[d.key] = d.key === 'telegramBotToken' && d.value ? secretBox.mask(d.value, credentials.aadFor('app', 'app-settings', 'telegramBotToken')) : d.value;
         });
         res.json(obj);
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1075,7 +1282,7 @@ app.post('/api/admin/settings', requireAdmin, async (req, res) => {
             if (key === 'telegramBotToken') {
                 const prev = await AppSettings.findOne({ key }).lean();
                 // Blank/masked input keeps the stored (encrypted) token; a new token is encrypted at rest.
-                toStore = secretBox.sealFieldUpdate(value, prev?.value || '');
+                toStore = secretBox.sealFieldUpdate(value, prev?.value || '', credentials.aadFor('app', 'app-settings', 'telegramBotToken'));
                 if ((prev?.value || '') !== toStore) restartTelegram = true;
             }
             await AppSettings.findOneAndUpdate({ key }, { key, value: toStore }, { upsert: true });
@@ -1244,13 +1451,10 @@ app.post('/api/settings', async (req, res) => {
         if (Object.keys(userUpdate).length) {
             await User.findByIdAndUpdate(req.appUserId, userUpdate);
         }
-        // Handle password change
+        // SYS-05: password changes must verify the current password — the
+        // settings path no longer accepts appPassword at all.
         if (appPassword) {
-            if (typeof appPassword !== 'string' || appPassword.length < 8 || appPassword.length > 128) {
-                return res.status(400).json({ error: 'Password must be 8–128 characters' });
-            }
-            const hash = await bcrypt.hash(appPassword, 10);
-            await User.findByIdAndUpdate(req.appUserId, { password: hash });
+            return res.status(400).json({ error: 'Use the Security section to change your password (current password required).' });
         }
         const currentSettings = await Settings.findOne({ userId: req.appUserId }).lean() || {};
         const incomingDiscordUrl = rest.discord && typeof rest.discord === 'object' ? rest.discord.webhookUrl : undefined;
@@ -1264,20 +1468,38 @@ app.post('/api/settings', async (req, res) => {
         for (const key of Object.keys(rest)) {
             if (SETTINGS_WHITELIST.has(key)) settingsBody[key] = rest[key];
         }
+        // DASH-29: activeAccount must be a known id; mirror into the
+        // per-mode slot so crypto/forex remember separate choices.
+        if (Object.prototype.hasOwnProperty.call(rest, 'activeAccount')) {
+            const { ACCOUNT_IDS, modeForAccount } = require('./utils/activeAccount');
+            const id = String(rest.activeAccount || '').trim().toLowerCase();
+            if (!ACCOUNT_IDS.has(id)) {
+                return res.status(400).json({ error: 'Unknown trading account id.' });
+            }
+            settingsBody.activeAccount = id;
+            const mode = String(rest.activeAccountMode || '').toLowerCase() === 'forex' ? 'forex'
+                : String(rest.activeAccountMode || '').toLowerCase() === 'crypto' ? 'crypto'
+                    : modeForAccount(id);
+            const current = currentSettings.activeAccounts || {};
+            const next = { crypto: current.crypto || '', forex: current.forex || '' };
+            if (id === 'demo:paper') { next.crypto = id; next.forex = id; }
+            else if (mode) next[mode] = id;
+            settingsBody.activeAccounts = next;
+        }
         // SYS-01: encrypt secret fields at rest. Blank or masked values keep the stored secret.
         if (Object.prototype.hasOwnProperty.call(rest, 'appPin')) {
             // appPin is a credential: encrypted at rest; blank/masked keeps the current one.
-            settingsBody.appPin = secretBox.sealFieldUpdate(rest.appPin, currentSettings.appPin);
+            settingsBody.appPin = secretBox.sealFieldUpdate(rest.appPin, currentSettings.appPin, credentials.aadFor(req.appUserId, 'settings', 'appPin'));
         }
         if (rest.discord && typeof rest.discord === 'object') {
             const cur = currentSettings.discord || {};
-            const stored = secretBox.sealFieldUpdate(incomingDiscordUrl, cur.webhookUrl);
+            const stored = secretBox.sealFieldUpdate(incomingDiscordUrl, cur.webhookUrl, credentials.aadFor(req.appUserId, 'settings', 'discord.webhookUrl'));
             settingsBody.discord = { ...rest.discord, webhookUrl: stored };
         }
         if (rest.ai && typeof rest.ai === 'object') {
             const cur = currentSettings.ai || {};
             const ai = { ...rest.ai };
-            for (const k of ['kimiApiKey', 'glmApiKey', 'claudeApiKey']) ai[k] = secretBox.sealFieldUpdate(rest.ai[k], cur[k]);
+            for (const k of ['kimiApiKey', 'glmApiKey', 'claudeApiKey']) ai[k] = secretBox.sealFieldUpdate(rest.ai[k], cur[k], credentials.aadFor(req.appUserId, 'settings', `ai.${k}`));
             settingsBody.ai = ai;
         }
         if (rest.telegram && typeof rest.telegram === 'object') {
@@ -1438,7 +1660,7 @@ app.get('/api/kimi-settings', async (req, res) => {
         const doc = await KimiSettings.findOne({ userId: req.appUserId }).lean();
         const d = doc || {};
         // SYS-01: return masked key + hasKey only.
-        res.json({ ...d, apiKey: secretBox.mask(d.apiKey), apiKeyMasked: secretBox.mask(d.apiKey), hasKey: Boolean(secretBox.open(d.apiKey)) });
+        res.json({ ...d, apiKey: secretBox.mask(d.apiKey, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey')), apiKeyMasked: secretBox.mask(d.apiKey, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey')), hasKey: Boolean(secretBox.open(d.apiKey, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey'))) });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.post('/api/kimi-settings', async (req, res) => {
@@ -1449,7 +1671,7 @@ app.post('/api/kimi-settings', async (req, res) => {
         for (const key of ['apiKey', 'model', 'baseUrl']) {
             if (typeof raw[key] === 'string') body[key] = raw[key].trim().slice(0, 500);
         }
-        if ('apiKey' in raw) body.apiKey = secretBox.sealFieldUpdate(raw.apiKey, current.apiKey);
+        if ('apiKey' in raw) body.apiKey = secretBox.sealFieldUpdate(raw.apiKey, current.apiKey, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey'));
         if (body.baseUrl) {
             if (/[?#\\]/.test(body.baseUrl)) return res.status(400).json({ error: 'Base URL must not contain a query, fragment or backslash.' });
             const check = await validateOutboundUrl(body.baseUrl, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
@@ -1462,9 +1684,9 @@ app.post('/api/kimi-settings', async (req, res) => {
 app.post('/api/kimi-settings/test', async (req, res) => {
     try {
         const doc = await KimiSettings.findOne({ userId: req.appUserId }).lean();
-        const storedKey = secretBox.open(doc?.apiKey || '');
+        const storedKey = secretBox.open(doc?.apiKey || '', credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey'));
         if (!storedKey) return res.json({ ok: false, error: 'No API key stored in database' });
-        const maskedKey = secretBox.mask(doc.apiKey);
+        const maskedKey = secretBox.mask(doc.apiKey, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey'));
         const base = (doc.baseUrl || 'https://api.moonshot.ai/v1').trim().replace(/\/+$/, '');
         const check = await validateOutboundUrl(base, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
         if (!check.ok) return res.json({ ok: false, error: check.error });
@@ -1542,7 +1764,7 @@ function normalizeBinanceScope(value, fallback = 'futures') {
 
 function binancePublicStatus(doc) {
     const masked = doc?.apiKeyMasked
-        || binanceApi.maskApiKey(credentials.decrypt(doc?.apiKey || ''));
+        || binanceApi.maskApiKey(credentials.decrypt(doc?.apiKey || '', credentials.aadFor(doc?.userId, 'binance', 'apiKey')));
     return {
         connected: Boolean(doc?.connected && doc?.apiKey && doc?.apiSecret),
         scope: doc?.scope || 'futures',
@@ -1591,8 +1813,8 @@ app.post('/api/settings/binance/save', async (req, res) => {
                 { userId: req.appUserId },
                 {
                     $set: {
-                        apiKey: credentials.encrypt(apiKey),
-                        apiSecret: credentials.encrypt(apiSecret),
+                        apiKey: credentials.encrypt(apiKey, credentials.aadFor(req.appUserId, 'binance', 'apiKey')),
+                        apiSecret: credentials.encrypt(apiSecret, credentials.aadFor(req.appUserId, 'binance', 'apiSecret')),
                         apiKeyMasked: binanceApi.maskApiKey(apiKey),
                         connected: true,
                         testnet,
@@ -1632,8 +1854,8 @@ app.post('/api/settings/binance/test', async (req, res) => {
             if (!savedDoc) {
                 return res.status(400).json({ ok: false, error: 'Enter a Binance API key and secret first.' });
             }
-            apiKey = credentials.decrypt(savedDoc.apiKey);
-            apiSecret = credentials.decrypt(savedDoc.apiSecret);
+            apiKey = credentials.decrypt(savedDoc.apiKey, credentials.aadFor(req.appUserId, 'binance', 'apiKey'));
+            apiSecret = credentials.decrypt(savedDoc.apiSecret, credentials.aadFor(req.appUserId, 'binance', 'apiSecret'));
             if (!apiKey || !apiSecret) {
                 return res.status(400).json({ ok: false, error: 'Saved Binance credentials could not be decrypted. Re-save them.' });
             }
@@ -1676,8 +1898,8 @@ async function getBinanceTerminalStore(userId) {
     if (!doc?.connected || !doc.apiKey || !doc.apiSecret) {
         throw new Error('Binance is not connected. Add Binance Spot/Futures credentials in Settings → Integrations.');
     }
-    const apiKey = credentials.decrypt(doc.apiKey);
-    const apiSecret = credentials.decrypt(doc.apiSecret);
+    const apiKey = credentials.decrypt(doc.apiKey, credentials.aadFor(userId, 'binance', 'apiKey'));
+    const apiSecret = credentials.decrypt(doc.apiSecret, credentials.aadFor(userId, 'binance', 'apiSecret'));
     if (!apiKey || !apiSecret) throw new Error('Saved Binance credentials could not be decrypted. Re-save them.');
     return { apiKey, apiSecret, testnet: false };
 }
@@ -1716,6 +1938,8 @@ function binanceTerminalOpsCtx(store) {
         dual: () => binanceTerminalDual(store),
         roundToTick: binanceApi.roundToTick,
         roundDownToStep: binanceApi.roundDownToStep,
+        roundUpToStep: binanceApi.roundUpToStep,
+        roundProtectionPrice: orderFilters.roundProtectionPrice,
     };
 }
 
@@ -1793,22 +2017,68 @@ app.get('/api/binance/terminal/orders', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
         await binanceTerminalTopUpLimitProtection(req.appUserId, store);
-        const orders = await binanceReadCached(req.appUserId, 'terminal-orders', 3000, async () => {
-            const data = await binanceTerminalRequest(store, 'GET', '/fapi/v1/openOrders');
-            return (Array.isArray(data) ? data : []).map((o) => ({
+        const payload = await binanceReadCached(req.appUserId, 'terminal-orders', 3000, async () => {
+            // TERM-16: futures regular + futures algo (SL/TP) + spot open orders,
+            // each labelled by market/kind so the UI can cancel via the right route.
+            // An unreadable algo list propagates (never shown as "no protection");
+            // a spot-permission failure is surfaced in errors.spot, not hidden.
+            const [futuresData, algos] = await Promise.all([
+                binanceTerminalRequest(store, 'GET', '/fapi/v1/openOrders'),
+                binanceTerminalAlgoOrders(store),
+            ]);
+            const errors = {};
+            let spotData = [];
+            try {
+                spotData = await binanceTerminalRequest(store, 'GET', '/api/v3/openOrders', {}, 'spot');
+            } catch (e) { errors.spot = e.message; }
+            const mapRegular = (o, market) => ({
                 orderId: String(o.orderId),
+                clientOrderId: o.clientOrderId || '',
                 symbol: o.symbol,
                 side: o.side === 'BUY' ? 'Buy' : 'Sell',
+                positionSide: o.positionSide || '',
                 orderType: o.type === 'LIMIT' ? 'Limit' : o.type === 'MARKET' ? 'Market' : o.type,
-                price: o.price,
-                qty: o.origQty,
+                price: Number(o.price) || 0,
+                qty: Number(o.origQty) || 0,
+                executedQty: Number(o.executedQty) || 0,
                 stopLoss: 0,
                 takeProfit: 0,
+                reduceOnly: o.reduceOnly === true || o.reduceOnly === 'true',
+                market,
+                kind: 'regular',
                 orderStatus: o.status,
                 createdTime: o.time,
-            }));
+            });
+            const orders = [
+                ...(Array.isArray(futuresData) ? futuresData : []).map((o) => mapRegular(o, 'futures')),
+                ...(Array.isArray(spotData) ? spotData : []).map((o) => mapRegular(o, 'spot')),
+                ...(algos || []).map((o) => {
+                    const type = String(o.type || o.orderType || '').toUpperCase();
+                    const trigger = Number(o.triggerPrice ?? o.stopPrice) || 0;
+                    return {
+                        orderId: String(o.algoId ?? o.orderId ?? ''),
+                        clientOrderId: o.clientAlgoId || o.clientOrderId || '',
+                        symbol: o.symbol,
+                        side: o.side === 'BUY' ? 'Buy' : 'Sell',
+                        positionSide: o.positionSide || '',
+                        orderType: type,
+                        price: Number(o.price) || 0,
+                        qty: Number(o.quantity ?? o.origQty) || 0,
+                        executedQty: Number(o.executedQty) || 0,
+                        stopLoss: type.includes('STOP') && !type.includes('TAKE_PROFIT') ? trigger : 0,
+                        takeProfit: type.includes('TAKE_PROFIT') ? trigger : 0,
+                        triggerPrice: trigger,
+                        reduceOnly: o.reduceOnly === true || o.reduceOnly === 'true' || o.closePosition === true,
+                        market: 'futures',
+                        kind: 'algo',
+                        orderStatus: o.algoStatus || o.status || 'NEW',
+                        createdTime: o.createTime || o.time || null,
+                    };
+                }),
+            ];
+            return { orders, errors };
         });
-        res.json({ ok: true, orders });
+        res.json({ ok: true, orders: payload.orders, errors: payload.errors });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
@@ -2084,28 +2354,123 @@ app.get('/api/binance/terminal/history', async (req, res) => {
     }
 });
 
-app.post('/api/binance/terminal/order', async (req, res) => {
+app.get('/api/binance/terminal/leverage-bracket', async (req, res) => {
     try {
         const store = await getBinanceTerminalStore(req.appUserId);
+        const symbol = String(req.query.symbol || '').trim().toUpperCase();
+        if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
+        const brackets = await binanceTerminalRequest(store, 'GET', '/fapi/v1/leverageBracket', { symbol });
+        const maxLeverage = leverageGuard.bracketMaxLeverage(brackets, symbol, 0);
+        if (maxLeverage == null) return res.status(400).json({ ok: false, error: `Could not read the leverage bracket for ${symbol}.` });
+        res.json({ ok: true, symbol, maxLeverage });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/binance/terminal/order', async (req, res) => {
+    let claimRecord = null;
+    let settingsChanged = null;
+    try {
         const body = req.body || {};
+        // TERM-18: the payload names its account; a stale/mismatched account id
+        // (account switched since the form was shown) is rejected, never executed
+        // against whichever account happens to be active now.
+        const acct = await verifyProtectionAccount(req, res, { mode: 'crypto', allowed: ['binance:mainnet'] });
+        if (!acct) return undefined;
+        const store = await getBinanceTerminalStore(req.appUserId);
         // TERM-09: strict allow-lists — an unknown side/type/mode or a negative SL/TP is
         // rejected with 400 BEFORE any venue call, never coerced to BUY / MARKET / 0.
-        let input;
-        try { input = terminalInput.parseTerminalOrderInput(body); }
-        catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        let input; let idemKey;
+        try {
+            input = terminalInput.parseTerminalOrderInput(body);
+            idemKey = idempotency.normalizeKey(body.idempotencyKey);
+            if (idemKey && idemKey.length > 36) throw new Error('idempotencyKey must be at most 36 characters for Binance (use a UUID).');
+        } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         const { symbol, side, orderType, qty, price, leverage, marginMode, sl, tp, market } = input;
         if (!symbol || !(qty > 0)) return res.status(400).json({ ok: false, error: 'Symbol and quantity are required.' });
         if (orderType === 'LIMIT' && !(price > 0)) return res.status(400).json({ ok: false, error: 'Limit price is required.' });
-
-        const filters = await binanceApi.getExchangeFilters(symbol, false, market);
-        const qtyStr = binanceApi.roundDownToStep(qty, filters.stepSize);
-        const finalQty = Number(qtyStr);
-        if (!(finalQty > 0) || finalQty < filters.minQty) {
-            return res.status(400).json({ ok: false, error: `Quantity is too small (min ${filters.minQty}).` });
+        // TERM-16: spot SL/TP is not implemented on this path — reject explicitly
+        // instead of silently discarding the protection the user asked for.
+        if (market === 'spot' && (sl > 0 || tp > 0)) {
+            return res.status(400).json({ ok: false, error: 'Stop-loss/take-profit is not supported for Binance Spot orders in Scanr yet. Clear SL/TP to place the spot order, or use Futures/Demo for protected trades. No order was sent.' });
         }
 
+        const filters = await binanceApi.getExchangeFilters(symbol, false, market);
+        const isMarketOrder = orderType !== 'LIMIT';
+        const qtyStep = isMarketOrder && Number(filters.marketStepSize) > 0 ? filters.marketStepSize : filters.stepSize;
+        const qtyStr = binanceApi.roundDownToStep(qty, qtyStep);
+        const finalQty = Number(qtyStr);
+        if (!(finalQty > 0)) {
+            return res.status(400).json({ ok: false, error: 'Quantity is too small after lot-size rounding.' });
+        }
+        // TERM-29: directional limit rounding (buy down / sell up).
+        const limitPrice = orderType === 'LIMIT'
+            ? Number(orderFilters.roundLimitPrice(price, filters.tickSize, side === 'BUY' ? 'buy' : 'sell')) : 0;
+
+        // TERM-11: validate SL/TP BEFORE entry, after tick rounding, against the
+        // limit price or a fresh executable quote. No reference = reject.
+        let referencePrice = orderType === 'LIMIT' ? limitPrice : 0;
+        if (market === 'futures' && (sl > 0 || tp > 0) && !(referencePrice > 0)) {
+            try {
+                const book = await binanceApi.publicRequest({
+                    testnet: false, market: 'futures', path: '/fapi/v1/ticker/bookTicker', params: { symbol },
+                });
+                referencePrice = side === 'BUY' ? Number(book?.askPrice) : Number(book?.bidPrice);
+            } catch (_) { referencePrice = 0; }
+            if (!(referencePrice > 0)) {
+                return res.status(400).json({ ok: false, error: 'Could not read a current Binance price to validate stop-loss/take-profit. No order was sent.' });
+            }
+        }
+        if (market === 'futures' && (sl > 0 || tp > 0)) {
+            try {
+                terminalOps.validateProtectionTriggers(
+                    { side: side === 'BUY' ? 'Buy' : 'Sell', markPrice: referencePrice },
+                    sl > 0 ? Number(orderFilters.roundProtectionPrice(sl, filters.tickSize, side === 'BUY' ? 'Buy' : 'Sell')) : 0,
+                    tp > 0 ? Number(orderFilters.roundProtectionPrice(tp, filters.tickSize, side === 'BUY' ? 'Buy' : 'Sell')) : 0,
+                    { tickSize: filters.tickSize },
+                );
+            } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        }
+
+        // TERM-30: full pre-send filter validation (min/max qty, market lot,
+        // min/max price, min-notional incl. futures, percent-price band).
+        try {
+            let ref = referencePrice;
+            if (!(ref > 0) && (isMarketOrder || Number(filters.percentPriceMultiplierUp) > 0)) {
+                try {
+                    const ticker = await binanceApi.publicRequest({
+                        testnet: false, market,
+                        path: market === 'spot' ? '/api/v3/ticker/price' : '/fapi/v1/ticker/price',
+                        params: { symbol },
+                    });
+                    ref = Number(ticker?.price) || 0;
+                } catch (_) { ref = 0; }
+            }
+            orderFilters.validateOrderFilters({
+                filters, qty: finalQty, price: limitPrice, referencePrice: ref,
+                symbol, market: isMarketOrder, requireNotionalPrice: true,
+            });
+        } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+
+        // TERM-07: claim the idempotency key before any venue mutation. A
+        // duplicate replays the original result; unknown outcome is a 409.
+        if (idemKey) {
+            const claim = await idempotency.claim({
+                userId: req.appUserId, key: idemKey, scope: 'binance-terminal-order',
+                payload: { symbol, side, orderType, qty: finalQty, price, leverage, marginMode, sl, tp, market, accountId: acct.active },
+            });
+            if (!claim.claimed) {
+                const outcome = idempotency.duplicateOutcome(claim.record);
+                if (outcome.kind === 'result') return res.json({ ...outcome.result, duplicate: true });
+                return res.status(outcome.statusCode).json({ ok: false, error: outcome.message, unknownOutcome: Boolean(outcome.unknownOutcome) });
+            }
+            claimRecord = claim.record;
+        }
+        const completeClaim = async (payload) => {
+            if (claimRecord) await idempotency.complete({ record: claimRecord, result: payload }).catch(() => {});
+        };
+
         if (market === 'spot') {
-            let refPrice = price;
+            let refPrice = limitPrice || price;
             if (!(refPrice > 0)) {
                 try {
                     const ticker = await binanceApi.publicRequest({
@@ -2117,25 +2482,34 @@ app.post('/api/binance/terminal/order', async (req, res) => {
                     refPrice = Number(ticker?.price) || 0;
                 } catch (_) { /* handled below */ }
             }
-            if (filters.minNotional > 0 && refPrice > 0 && finalQty * refPrice < filters.minNotional) {
+            if (filters.minNotional > 0 && !(refPrice > 0)) {
+                if (claimRecord) await idempotency.fail({ record: claimRecord, error: new Error('No spot reference price.') }).catch(() => {});
+                return res.status(400).json({ ok: false, error: 'Could not read a current Binance Spot price to validate the order size. No order was sent.' });
+            }
+            if (filters.minNotional > 0 && finalQty * refPrice < filters.minNotional) {
+                if (claimRecord) await idempotency.fail({ record: claimRecord, error: new Error('Below spot minimum notional.') }).catch(() => {});
                 return res.status(400).json({ ok: false, error: `Order is below Binance Spot's $${filters.minNotional} minimum.` });
             }
 
             const spotParams = {
                 symbol, side, type: orderType, quantity: qtyStr, newOrderRespType: 'RESULT',
             };
+            if (idemKey) spotParams.newClientOrderId = idemKey;
             if (orderType === 'LIMIT') {
-                spotParams.price = binanceApi.roundToTick(price, filters.tickSize);
+                spotParams.price = String(limitPrice);
                 spotParams.timeInForce = 'GTC';
             }
             const order = await binanceTerminalRequest(store, 'POST', '/api/v3/order', spotParams, 'spot');
-            const executedQty = Number(order.executedQty) || finalQty;
+            // TERM-08: report the venue fill verbatim — an unfilled limit reports
+            // executedQty 0, never the requested quantity.
+            const executedQty = Number(order.executedQty ?? 0) || 0;
             const quoteQty = Number(order.cummulativeQuoteQty) || 0;
             const avgPrice = executedQty > 0 && quoteQty > 0
                 ? quoteQty / executedQty
                 : (Number(order.price) || refPrice || 0);
-            notifications.notifyTrade(req.appUserId, {
-                title: `Spot order placed: ${side === 'BUY' ? 'Buy' : 'Sell'} ${notifications.displaySymbol(symbol)}`,
+            const status = String(order.status || '').toUpperCase();
+            if (executedQty > 0) notifications.notifyTrade(req.appUserId, {
+                title: `Spot order filled: ${side === 'BUY' ? 'Buy' : 'Sell'} ${notifications.displaySymbol(symbol)}`,
                 body: `${orderType} · qty ${executedQty} · price ${Number(avgPrice || 0).toLocaleString('en-US', { maximumFractionDigits: 6 })}`,
                 link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
                 data: { symbol, side, orderType, qty: executedQty, price: avgPrice, market: 'spot' },
@@ -2143,116 +2517,164 @@ app.post('/api/binance/terminal/order', async (req, res) => {
             // SYS-18: server-side receipt for the spot order summary notification.
             await orderReceipts.recordOrderReceipt(req.appUserId, {
                 orderId: order.orderId, symbol, side: side === 'BUY' ? 'Buy' : 'Sell', orderType: orderType === 'LIMIT' ? 'Limit' : 'Market',
-                qty: Number(order.executedQty) || 0, price: avgPrice, sl: 0, tp: 0, leverage: 1, market: 'spot',
+                qty: executedQty, price: avgPrice, sl: 0, tp: 0, leverage: 1, market: 'spot',
             }).catch(() => {});
-            return res.json({
-                ok: true, market: 'spot', orderId: order.orderId,
-                qty: executedQty, price: avgPrice, quoteQty,
-            });
-        }
-
-        try {
-            await binanceTerminalRequest(store, 'POST', '/fapi/v1/leverage', { symbol, leverage });
-        } catch (e) {
-            if (!/No need to change leverage/i.test(e.message)) throw e;
-        }
-        try {
-            await binanceTerminalRequest(store, 'POST', '/fapi/v1/marginType', { symbol, marginType: marginMode });
-        } catch (e) {
-            if (!/No need to change margin type/i.test(e.message)) throw e;
-        }
-
-        const dual = await binanceTerminalDual(store);
-        const positionSide = dual ? (side === 'BUY' ? 'LONG' : 'SHORT') : undefined;
-        const entryParams = {
-            symbol, side, type: orderType, quantity: qtyStr, newOrderRespType: 'RESULT',
-        };
-        if (orderType === 'LIMIT') {
-            entryParams.price = binanceApi.roundToTick(price, filters.tickSize);
-            entryParams.timeInForce = 'GTC';
-        }
-        if (positionSide) entryParams.positionSide = positionSide;
-
-        const entry = await binanceTerminalRequest(store, 'POST', '/fapi/v1/order', entryParams);
-        // TERM-01/02/03/08: never invent a fill. A limit order may still be resting;
-        // protection is only attached to the quantity the venue actually filled.
-        const entryStatus = String(entry.status || '').toUpperCase();
-        const entryExecuted = Number(entry.executedQty) || 0;
-        const entryFilled = entryStatus === 'FILLED' || entryExecuted > 0;
-        const entryPrice = entryFilled
-            ? (Number(entry.avgPrice) || Number(entry.price) || (orderType === 'LIMIT' ? Number(entryParams.price) : 0))
-            : (orderType === 'LIMIT' ? Number(entryParams.price) : 0);
-        const filledQty = entryFilled ? entryExecuted : 0;
-        let protection = [];
-        let protectionPending = false;
-        if ((sl > 0 || tp > 0) && !entryFilled) {
-            // Unfilled limit: never place pre-fill protection against an existing position,
-            // and never cancel the valid limit because of it. Protection attaches after fill.
-            protectionPending = true;
-        } else if ((sl > 0 || tp > 0) && entryFilled) {
-            const posSide = positionSide || (side === 'BUY' ? 'LONG' : 'SHORT');
-            const protectionPos = {
-                symbol, side: side === 'BUY' ? 'Buy' : 'Sell', positionSide: posSide,
-                size: filledQty, markPrice: entryPrice, avgPrice: entryPrice,
+            const spotPayload = {
+                ok: true, market: 'spot', orderId: order.orderId, status,
+                executedQty, qty: executedQty, price: avgPrice, quoteQty,
             };
-            try {
-                protection = await binanceTerminalPlaceProtection(store, protectionPos, sl, tp);
-            } catch (firstProtectionError) {
-                // Retry protection once before any rollback.
-                try {
-                    protection = await binanceTerminalPlaceProtection(store, protectionPos, sl, tp);
-                } catch (protError) {
-                    // Roll back ONLY the quantity this request filled, reduce-only. Existing
-                    // positions and their protection are not touched (cleanupProtection:false).
-                    let rollbackOk = false; let rollbackErr = '';
-                    try {
-                        const rb = await binanceTerminalClose(store, symbol, { side: protectionPos.side, quantity: filledQty, cleanupProtection: false });
-                        rollbackOk = rb.executedQty + 1e-12 >= filledQty;
-                    } catch (re) { rollbackErr = re.message; }
-                    if (rollbackOk) {
-                        throw new Error(`Binance protection order failed: ${protError.message}. The filled entry (${filledQty}) was closed again; no position was left open.${protError.strayOrderIds?.length ? ` Stray protection orders: ${protError.strayOrderIds.join(', ')}` : ''}`);
+            await completeClaim(spotPayload);
+            return res.json(spotPayload);
+        }
+
+        // TERM-10: leverage/margin are account settings, mutated only when the
+        // request explicitly asks AND they differ from current venue state,
+        // serialized per account+symbol with the entry itself. An order without
+        // leverage/margin fields makes zero settings calls.
+        const futuresResult = await leverageGuard.withSymbolLock(
+            leverageGuard.accountSymbolKey(store.apiKey, symbol),
+            async () => {
+                let currentLeverage = null;
+                let currentMarginMode = null;
+                if (leverage != null || marginMode != null) {
+                    const rows = await binanceTerminalRequest(store, 'GET', '/fapi/v2/positionRisk', { symbol });
+                    const mine = (Array.isArray(rows) ? rows : []).filter((r) => String(r.symbol).toUpperCase() === symbol);
+                    const open = mine.filter((r) => Number(r.positionAmt) !== 0);
+                    currentMarginMode = String((open[0] || mine[0])?.marginType || '').toUpperCase() || null;
+                    currentLeverage = Number((open[0] || mine[0])?.leverage) || null;
+                    if (leverage != null) {
+                        const plan = leverageGuard.planLeverageChange(rows, symbol, leverage);
+                        if (plan.action === 'set') {
+                            const brackets = await binanceTerminalRequest(store, 'GET', '/fapi/v1/leverageBracket', { symbol });
+                            const notional = finalQty * (referencePrice || price || 0);
+                            const max = leverageGuard.bracketMaxLeverage(brackets, symbol, notional);
+                            if (max == null) throw new Error(`Could not verify the Binance leverage bracket for ${symbol} — leverage was not changed and no order was sent.`);
+                            if (leverage > max) throw new Error(`Leverage ${leverage}x exceeds the Binance maximum of ${max}x for ${symbol}${notional > 0 ? ' at this order size' : ''}. No order was sent.`);
+                            await binanceTerminalRequest(store, 'POST', '/fapi/v1/leverage', { symbol, leverage });
+                            settingsChanged = { ...(settingsChanged || {}), leverage };
+                            currentLeverage = leverage;
+                        }
                     }
-                    const critical = `CRITICAL: entry filled ${filledQty} ${symbol} but protection failed (${protError.message}) AND rollback failed (${rollbackErr || 'unknown error'}). An UNPROTECTED position may be open — check Binance immediately.`;
-                    console.error('[terminal]', critical);
-                    return res.status(500).json({
-                        ok: false, code: 'entryFilledProtectionFailedRollbackFailed', unprotected: true,
-                        filledQty, symbol, error: critical, strayOrderIds: protError.strayOrderIds || [],
-                    });
+                    if (marginMode != null && currentMarginMode && marginMode !== currentMarginMode) {
+                        if (open.length) {
+                            throw new Error(`Refusing to change ${symbol} margin mode to ${marginMode}: an open position exists at ${currentMarginMode}, and changing it would move its liquidation price. Close the position first. No order was sent.`);
+                        }
+                        try {
+                            // TERM-48: {code:200,msg:'success'} is success (binanceResult).
+                            await binanceTerminalRequest(store, 'POST', '/fapi/v1/marginType', { symbol, marginType: marginMode });
+                            settingsChanged = { ...(settingsChanged || {}), marginMode };
+                        } catch (e) {
+                            if (!/No need to change margin type/i.test(e.message)) throw e;
+                        }
+                        currentMarginMode = marginMode;
+                    }
                 }
-            }
-        }
 
-        // TERM-01: a limit entry that is not fully filled still owes SL/TP for the
-        // quantity that fills later. Persist the intent (already-protected qty =
-        // what this request covered, 0 when the order is still resting unfilled);
-        // the reconciler tops up protection as fills arrive and closes the record.
-        const pendingProtectionIntent = pendingIntentForLimitEntrySafe({
-            userId: req.appUserId, orderId: entry.orderId, symbol,
-            side: side === 'BUY' ? 'Buy' : 'Sell', positionSide: positionSide || '',
-            sl, tp, orderedQty: finalQty, filledQty, status: entryStatus,
-            entryRef: Number(entryParams.price) || entryPrice,
-        });
-        if (pendingProtectionIntent) {
-            await limitProtection.recordPendingProtection(pendingProtectionIntent).catch(() => {});
-        }
+                const dual = await binanceTerminalDual(store);
+                const positionSide = dual ? (side === 'BUY' ? 'LONG' : 'SHORT') : undefined;
+                const entryParams = {
+                    symbol, side, type: orderType, quantity: qtyStr, newOrderRespType: 'RESULT',
+                };
+                if (idemKey) entryParams.newClientOrderId = idemKey;
+                if (orderType === 'LIMIT') {
+                    entryParams.price = String(limitPrice);
+                    entryParams.timeInForce = 'GTC';
+                }
+                if (positionSide) entryParams.positionSide = positionSide;
 
-        // SYS-18: write a short-lived server-side receipt so order-summary notifications
-        // are built from what the venue actually accepted, never from a client body.
-        await orderReceipts.recordOrderReceipt(req.appUserId, {
-            orderId: entry.orderId, symbol, side: side === 'BUY' ? 'Buy' : 'Sell', orderType: orderType === 'LIMIT' ? 'Limit' : 'Market',
-            qty: filledQty || finalQty, price: entryPrice, sl, tp, leverage, market: 'futures',
-        }).catch(() => {});
-        res.json({ ok: true, orderId: entry.orderId, status: entryStatus, executedQty: filledQty, qty: filledQty, price: entryPrice, sl, tp, protection: protection.length, protectionPending });
-        if (entryFilled) notifications.notifyTrade(req.appUserId, {
-            title: `Order placed: ${side === 'BUY' ? 'Long' : 'Short'} ${notifications.displaySymbol(symbol)}`,
-            body: `${orderType} · qty ${filledQty}${entryPrice ? ` · price ${entryPrice}` : ''}${leverage > 1 ? ` · ${leverage}×` : ''}${sl ? ` · SL ${sl}` : ''}${tp ? ` · TP ${tp}` : ''}${protectionPending ? ' · protection pending fill' : ''}`,
-            link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
-            data: { symbol, side, orderType, qty: filledQty, price: entryPrice, sl, tp, leverage, market: 'futures' },
-        }).catch(() => {});
-        // The terminal journals this order right after it gets the response;
-        // pick up the exchange's real average fill price and SL/TP shortly after.
-        setTimeout(() => { journalSync.syncUserJournal(req.appUserId).catch(() => {}); }, 3000);
-    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+                const entry = await binanceTerminalRequest(store, 'POST', '/fapi/v1/order', entryParams);
+                // TERM-01/02/03/08: never invent a fill. A limit order may still be resting;
+                // protection is only attached to the quantity the venue actually filled.
+                const entryStatus = String(entry.status || '').toUpperCase();
+                const entryExecuted = Number(entry.executedQty) || 0;
+                const entryFilled = entryStatus === 'FILLED' || entryExecuted > 0;
+                const entryPrice = entryFilled
+                    ? (Number(entry.avgPrice) || Number(entry.price) || (orderType === 'LIMIT' ? Number(entryParams.price) : 0))
+                    : (orderType === 'LIMIT' ? Number(entryParams.price) : 0);
+                const filledQty = entryFilled ? entryExecuted : 0;
+                let protection = [];
+                let protectionPending = false;
+                if ((sl > 0 || tp > 0) && !entryFilled) {
+                    protectionPending = true;
+                } else if ((sl > 0 || tp > 0) && entryFilled) {
+                    const posSide = positionSide || (side === 'BUY' ? 'LONG' : 'SHORT');
+                    const protectionPos = {
+                        symbol, side: side === 'BUY' ? 'Buy' : 'Sell', positionSide: posSide,
+                        size: filledQty, markPrice: entryPrice, avgPrice: entryPrice,
+                    };
+                    try {
+                        protection = await binanceTerminalPlaceProtection(store, protectionPos, sl, tp);
+                    } catch (firstProtectionError) {
+                        try {
+                            protection = await binanceTerminalPlaceProtection(store, protectionPos, sl, tp);
+                        } catch (protError) {
+                            let rollbackOk = false; let rollbackErr = '';
+                            try {
+                                const rb = await binanceTerminalClose(store, symbol, { side: protectionPos.side, quantity: filledQty, cleanupProtection: false });
+                                rollbackOk = rb.executedQty + 1e-12 >= filledQty;
+                            } catch (re) { rollbackErr = re.message; }
+                            if (rollbackOk) {
+                                throw new Error(`Binance protection order failed: ${protError.message}. The filled entry (${filledQty}) was closed again; no position was left open.${protError.strayOrderIds?.length ? ` Stray protection orders: ${protError.strayOrderIds.join(', ')}` : ''}`);
+                            }
+                            const critical = `CRITICAL: entry filled ${filledQty} ${symbol} but protection failed (${protError.message}) AND rollback failed (${rollbackErr || 'unknown error'}). An UNPROTECTED position may be open — check Binance immediately.`;
+                            console.error('[terminal]', critical);
+                            const err = new Error(critical);
+                            err.httpStatus = 500;
+                            err.payload = {
+                                ok: false, code: 'entryFilledProtectionFailedRollbackFailed', unprotected: true,
+                                filledQty, symbol, error: critical, strayOrderIds: protError.strayOrderIds || [],
+                            };
+                            throw err;
+                        }
+                    }
+                }
+
+                const pendingProtectionIntent = pendingIntentForLimitEntrySafe({
+                    userId: req.appUserId, orderId: entry.orderId, symbol,
+                    side: side === 'BUY' ? 'Buy' : 'Sell', positionSide: positionSide || '',
+                    sl, tp, orderedQty: finalQty, filledQty, status: entryStatus,
+                    entryRef: Number(entryParams.price) || entryPrice,
+                });
+                if (pendingProtectionIntent) {
+                    await limitProtection.recordPendingProtection(pendingProtectionIntent).catch(() => {});
+                }
+
+                await orderReceipts.recordOrderReceipt(req.appUserId, {
+                    orderId: entry.orderId, symbol, side: side === 'BUY' ? 'Buy' : 'Sell', orderType: orderType === 'LIMIT' ? 'Limit' : 'Market',
+                    qty: filledQty, price: entryPrice, sl, tp, leverage: leverage ?? currentLeverage ?? 1, market: 'futures',
+                }).catch(() => {});
+                const payload = {
+                    ok: true, orderId: entry.orderId, status: entryStatus,
+                    executedQty: filledQty, qty: filledQty, price: entryPrice, sl, tp,
+                    protection: protection.length, protectionPending,
+                    leverage: leverage ?? currentLeverage, marginMode: marginMode ?? currentMarginMode,
+                    settingsChanged,
+                };
+                if (entryFilled) notifications.notifyTrade(req.appUserId, {
+                    title: `Order filled: ${side === 'BUY' ? 'Long' : 'Short'} ${notifications.displaySymbol(symbol)}`,
+                    body: `${orderType} · qty ${filledQty}${entryPrice ? ` · price ${entryPrice}` : ''}${(leverage ?? currentLeverage) > 1 ? ` · ${leverage ?? currentLeverage}×` : ''}${sl ? ` · SL ${sl}` : ''}${tp ? ` · TP ${tp}` : ''}${protectionPending ? ' · protection pending fill' : ''}`,
+                    link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
+                    data: { symbol, side, orderType, qty: filledQty, price: entryPrice, sl, tp, leverage: leverage ?? currentLeverage ?? 1, market: 'futures' },
+                }).catch(() => {});
+                setTimeout(() => { journalSync.syncUserJournal(req.appUserId).catch(() => {}); }, 3000);
+                return payload;
+            },
+        );
+        await completeClaim(futuresResult);
+        return res.json(futuresResult);
+    } catch (e) {
+        if (claimRecord) {
+            const unknown = /timed out|timeout|network|fetch failed|ECONN|socket/i.test(String(e?.message || e));
+            await idempotency.fail({ record: claimRecord, error: e, unknown }).catch(() => {});
+        }
+        // TERM-10: if settings were changed before the entry failed, say so —
+        // the account setting does not silently revert.
+        const settingsNote = settingsChanged
+            ? ` Note: ${Object.entries(settingsChanged).map(([k, v]) => `${k} was changed to ${v}`).join(' and ')} on Binance before this failure; that setting remains in effect.`
+            : '';
+        if (e.payload) return res.status(e.httpStatus || 500).json({ ...e.payload, error: `${e.payload.error}${settingsNote}` });
+        return res.status(e.statusCode || 400).json({ ok: false, error: `${e.message}${settingsNote}` });
+    }
 });
 
 app.post('/api/binance/terminal/close', async (req, res) => {
@@ -2261,9 +2683,16 @@ app.post('/api/binance/terminal/close', async (req, res) => {
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
         const side = String(req.body?.side || req.body?.positionSide || '').trim();
-        const quantity = req.body?.quantity != null && req.body.quantity !== '' ? Number(req.body.quantity) : null;
+        // TERM-34: honour the forex-style `units` alias — ignoring it turned
+        // a partial close into a full close. Conflicting aliases reject.
+        const qRaw = req.body?.quantity != null && req.body.quantity !== '' ? Number(req.body.quantity) : null;
+        const uRaw = req.body?.units != null && req.body.units !== '' ? Number(req.body.units) : null;
+        if (qRaw != null && uRaw != null && Math.abs(qRaw - uRaw) > 1e-12) {
+            return res.status(400).json({ ok: false, error: 'quantity and units disagree — send only one close size.' });
+        }
+        const quantity = qRaw != null ? qRaw : uRaw;
         const result = await binanceTerminalClose(store, symbol, { side, quantity });
-        res.json({ ok: true, order: result.order, side: result.side, closedQty: result.executedQty, avgPrice: result.averagePrice, cleanupWarnings: result.cleanupWarnings || [] });
+        res.json({ ok: true, order: result.order, side: result.side, closedQty: result.executedQty, avgPrice: result.averagePrice, cleanupWarnings: result.cleanupWarnings || [], dustRemaining: result.dustRemaining || 0 });
         // Close the matching journal entry once the market order has filled.
         setTimeout(() => { journalSync.syncUserJournal(req.appUserId, { symbol }).catch(() => {}); }, 1800);
         setTimeout(() => { journalSync.syncUserJournal(req.appUserId, { symbol }).catch(() => {}); }, 6000);
@@ -2276,7 +2705,19 @@ app.post('/api/binance/terminal/cancel', async (req, res) => {
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
         const orderId = String(req.body?.orderId || '').trim();
         if (!symbol || !orderId) return res.status(400).json({ ok: false, error: 'Symbol and order ID are required.' });
-        await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/order', { symbol, orderId });
+        // TERM-16: cancel via the route that matches the order's market/kind.
+        const kind = String(req.body?.kind || 'regular').trim().toLowerCase();
+        const market = String(req.body?.market || 'futures').trim().toLowerCase();
+        if (!['regular', 'algo'].includes(kind)) return res.status(400).json({ ok: false, error: 'kind must be regular or algo.' });
+        if (!['futures', 'spot'].includes(market)) return res.status(400).json({ ok: false, error: 'market must be futures or spot.' });
+        if (kind === 'algo') {
+            if (market !== 'futures') return res.status(400).json({ ok: false, error: 'Algo orders exist on Binance Futures only.' });
+            await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/algoOrder', { symbol, algoId: orderId });
+        } else if (market === 'spot') {
+            await binanceTerminalRequest(store, 'DELETE', '/api/v3/order', { symbol, orderId }, 'spot');
+        } else {
+            await binanceTerminalRequest(store, 'DELETE', '/fapi/v1/order', { symbol, orderId });
+        }
         res.json({ ok: true });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
@@ -2300,8 +2741,9 @@ app.post('/api/binance/terminal/protection', async (req, res) => {
         if (result.stopLoss > 0) protectionUpdate.sl = result.stopLoss;
         if (result.takeProfit > 0) protectionUpdate.tp = result.takeProfit;
         if (Object.keys(protectionUpdate).length) {
+            // TERM-06: sync only the leg that was edited, never both hedge legs.
             await BotTrade.updateMany(
-                { userId: req.appUserId, symbol, status: 'open' },
+                { userId: req.appUserId, symbol, status: 'open', side: result.position?.side === 'Sell' ? 'short' : 'long' },
                 { $set: protectionUpdate },
             ).catch(() => {});
         }
@@ -2317,14 +2759,61 @@ app.post('/api/binance/terminal/amend', async (req, res) => {
         const store = await getBinanceTerminalStore(req.appUserId);
         const symbol = String(req.body?.symbol || '').trim().toUpperCase();
         const orderId = String(req.body?.orderId || '').trim();
-        const price = Number(req.body?.price) || 0;
-        const qty = Number(req.body?.qty) || 0;
         if (!symbol || !orderId) return res.status(400).json({ ok: false, error: 'Symbol and order ID are required.' });
+        const market = String(req.body?.market || 'futures').trim().toLowerCase();
+        if (market === 'spot') {
+            return res.status(400).json({ ok: false, error: 'Binance Spot orders cannot be amended in place. Cancel the order and place a new one.' });
+        }
+        if (market !== 'futures') return res.status(400).json({ ok: false, error: 'market must be futures or spot.' });
+        // TERM-11: SL/TP changes go through the protection endpoint, which
+        // validates side/distance against the live mark — never piggyback here.
+        if (req.body?.sl !== undefined || req.body?.tp !== undefined) {
+            return res.status(400).json({ ok: false, error: 'Change stop-loss/take-profit via the protection editor, not order amend.' });
+        }
+        const hasPrice = req.body?.price !== undefined && req.body?.price !== null && req.body?.price !== '';
+        const hasQty = req.body?.qty !== undefined && req.body?.qty !== null && req.body?.qty !== '';
+        if (!hasPrice && !hasQty) return res.status(400).json({ ok: false, error: 'Enter a new price and/or quantity to amend.' });
+        const price = hasPrice ? Number(req.body.price) : 0;
+        const qty = hasQty ? Number(req.body.qty) : 0;
+        if (hasPrice && !(price > 0)) return res.status(400).json({ ok: false, error: 'Amend price must be a positive number.' });
+        if (hasQty && !(qty > 0)) return res.status(400).json({ ok: false, error: 'Amend quantity must be a positive number.' });
+        // TERM-31: fetch the existing order first — amend must pass the same
+        // validation as entry, which needs the unchanged field, side and type.
+        const acct = await verifyProtectionAccount(req, res, { mode: 'crypto', allowed: ['binance:mainnet'] });
+        if (!acct) return undefined;
+        const existing = await binanceTerminalRequest(store, 'GET', '/fapi/v1/order', { symbol, orderId });
+        if (!existing || String(existing.symbol || '').toUpperCase() !== symbol) {
+            return res.status(404).json({ ok: false, error: 'Order not found on this account.' });
+        }
+        const oType = String(existing.type || existing.origType || '').toUpperCase();
+        const oStatus = String(existing.status || '').toUpperCase();
+        if (oType !== 'LIMIT' || !['NEW', 'PARTIALLY_FILLED'].includes(oStatus)) {
+            return res.status(400).json({ ok: false, error: `Only a resting LIMIT order can be amended (this order is ${oType || 'unknown'} / ${oStatus || 'unknown'}).` });
+        }
+        const oSide = String(existing.side || '').toUpperCase();
+        if (oSide !== 'BUY' && oSide !== 'SELL') {
+            return res.status(400).json({ ok: false, error: 'Existing order side could not be verified — amend refused.' });
+        }
+        const filters = await binanceApi.getExchangeFilters(symbol, false, 'futures');
+        const mergedPrice = hasPrice
+            ? Number(orderFilters.roundLimitPrice(price, filters.tickSize, oSide === 'BUY' ? 'buy' : 'sell'))
+            : Number(existing.price) || 0;
+        const mergedQty = hasQty
+            ? Number(binanceApi.roundDownToStep(qty, filters.stepSize))
+            : Number(existing.origQty) || 0;
+        let ref = 0;
+        try {
+            const ticker = await binanceApi.publicRequest({ testnet: false, market: 'futures', path: '/fapi/v1/ticker/price', params: { symbol } });
+            ref = Number(ticker?.price) || 0;
+        } catch (_) { ref = 0; }
+        try {
+            orderFilters.validateOrderFilters({ filters, qty: mergedQty, price: mergedPrice, referencePrice: ref, symbol });
+        } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         const params = { symbol, orderId };
-        if (price > 0) params.price = String(price);
-        if (qty > 0) params.quantity = String(qty);
+        if (hasPrice) params.price = String(mergedPrice);
+        if (hasQty) params.quantity = binanceApi.roundDownToStep(qty, filters.stepSize);
         await binanceTerminalRequest(store, 'PUT', '/fapi/v1/order', params);
-        res.json({ ok: true });
+        res.json({ ok: true, price: mergedPrice, quantity: mergedQty });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
@@ -2400,21 +2889,7 @@ async function dashBybitReq(creds, method, path, params = {}, body = null) {
     return r.json();
 }
 
-function dashCalcRSI(closes, period = 14) {
-    if (closes.length < period + 1) return 50;
-    let gains = 0, losses = 0;
-    for (let i = 1; i <= period; i++) {
-        const d = closes[i] - closes[i - 1];
-        if (d > 0) gains += d; else losses -= d;
-    }
-    let avgG = gains / period, avgL = losses / period;
-    for (let i = period + 1; i < closes.length; i++) {
-        const d = closes[i] - closes[i - 1];
-        avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
-        avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
-    }
-    return avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
-}
+// SCAN-14: dead dashCalcRSI removed (flat=100, no callers).
 
 // Legacy Bybit dashboard summary. Bybit is retired; the React dashboard uses
 // the Binance terminal endpoints. Keep the shape for older clients, but return
@@ -2621,9 +3096,85 @@ app.post('/api/dashboard/close-position', async (req, res) => {
             dual: () => binanceTerminalDual(store),
             roundToTick: binanceApi.roundToTick,
             roundDownToStep: binanceApi.roundDownToStep,
+            roundUpToStep: binanceApi.roundUpToStep,
+            roundProtectionPrice: orderFilters.roundProtectionPrice,
         };
-        const result = await terminalOps.closePositionScoped(opsCtx, { symbol, side: side === 'long' ? 'Buy' : 'Sell', quantity: qty, cleanupProtection: false });
+        const result = await terminalOps.closePositionScoped(opsCtx, { symbol, side: side === 'long' ? 'Buy' : 'Sell', quantity: qty, cleanupProtection: true });
         return res.json({ ok: true, symbol, exchange: 'binance', accountId: active, price: result.averagePrice || 0, qty: result.executedQty, cleanupWarnings: result.cleanupWarnings || [] });
+    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
+
+// DASH-15: server-side close-all. Fresh positions are fetched here (never a
+// stale client snapshot), each leg identity is closed exactly once at its
+// full current quantity, and the response reports every position's exact
+// outcome (closed / partial / failed). Retrying after a timeout is safe:
+// already-closed legs are absent from the fresh list.
+app.post('/api/dashboard/close-all', async (req, res) => {
+    try {
+        const body = req.body || {};
+        const mode = String(body.assetClass || '').toLowerCase() === 'forex' || String(body.venue || '').toLowerCase() === 'oanda' ? 'forex' : 'crypto';
+        const ctx = await demoRoutes.resolveTradingAccounts(req.appUserId, mode);
+        const active = String(ctx?.active || '');
+        if (!active) return res.status(400).json({ ok: false, error: 'No active trading account for this market.' });
+        const requested = String(body.accountId || body.account || '').trim().toLowerCase();
+        if (requested && requested !== active.toLowerCase()) {
+            return res.status(409).json({ ok: false, error: 'The active account changed since these positions were shown. Refresh the dashboard and try again.' });
+        }
+        const account = (ctx.accounts || []).find((a) => String(a.id).toLowerCase() === active.toLowerCase());
+        const kind = account?.kind || (active.toLowerCase().startsWith('demo') ? 'demo' : mode === 'forex' ? 'oanda' : 'binance');
+        let positions;
+        let closeOne;
+        let skippedBotPositions = 0;
+        if (kind === 'demo') {
+            const all = await demoBroker.listPositions(req.appUserId, mode);
+            // TERM-25 scope: a manual close-all never closes bot positions.
+            positions = all.filter((p) => p.source === 'terminal' || p.source === 'limit');
+            skippedBotPositions = all.length - positions.length;
+            // Aggregate duplicate manual rows per symbol+side: the demo close
+            // is FIFO-aggregate, so one attempt per leg identity.
+            const byLeg = new Map();
+            for (const p of positions) {
+                const key = `${p.symbol}|${p.side}`;
+                const prev = byLeg.get(key);
+                if (prev) prev.size += p.size;
+                else byLeg.set(key, { ...p });
+            }
+            positions = [...byLeg.values()];
+            closeOne = async (p) => {
+                const r = await demoBroker.closePosition(req.appUserId, { symbol: p.symbol, side: p.side, units: p.size, assetClass: mode });
+                return { executedQty: r.qty, price: r.price || 0, pnl: r.pnl || 0 };
+            };
+        } else if (mode === 'forex' || kind === 'oanda') {
+            const store = await strategyBot.getExecutionStore(req.appUserId, 'oanda', 'oanda:live');
+            if (!store) return res.status(400).json({ ok: false, error: 'OANDA credentials are not configured.' });
+            const oanda = require('./oanda');
+            positions = await oanda.getPositions(store);
+            closeOne = async (p) => {
+                const r = await oanda.closePosition(store, p.symbol, { side: p.side === 'Buy' ? 'buy' : 'sell', units: p.size });
+                return { executedQty: r.units, price: r.price || 0, pnl: r.pnl || 0 };
+            };
+        } else {
+            const store = await strategyBot.getExecutionStore(req.appUserId, 'binance', 'binance:mainnet');
+            if (!store) return res.status(400).json({ ok: false, error: 'Binance credentials are not configured.' });
+            const opsCtx = {
+                request: (method, path, params = {}) => binanceTerminalRequest(store, method, path, params),
+                getFilters: (sym) => binanceApi.getExchangeFilters(sym, false, 'futures'),
+                dual: () => binanceTerminalDual(store),
+                roundToTick: binanceApi.roundToTick,
+                roundDownToStep: binanceApi.roundDownToStep,
+                roundUpToStep: binanceApi.roundUpToStep,
+                roundProtectionPrice: orderFilters.roundProtectionPrice,
+            };
+            positions = await terminalOps.listPositions(opsCtx);
+            closeOne = async (p) => {
+                // cleanupProtection: the leg is gone, its algo SL/TP must not
+                // survive to fire on a future position.
+                const r = await terminalOps.closePositionScoped(opsCtx, { symbol: p.symbol, side: p.side, quantity: p.size, cleanupProtection: true });
+                return { executedQty: r.executedQty, price: r.averagePrice || 0, pnl: null, cleanupWarnings: r.cleanupWarnings || [] };
+            };
+        }
+        const outcome = await closeAllPositions(positions, closeOne);
+        return res.json({ ok: outcome.failed === 0 && outcome.partial === 0, exchange: kind, accountId: active, skippedBotPositions, ...outcome });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
@@ -2641,7 +3192,7 @@ app.get('/api/discord/config', requireActiveAuth, async (req, res) => {
         const doc = await Settings.findOne({ userId: req.appUserId }).lean();
         const d = doc?.discord || {};
         // SYS-01: never return the raw webhook URL (it is a bearer credential).
-        res.json({ ...d, alerts: d.alerts || {}, webhookUrl: secretBox.mask(d.webhookUrl), webhookUrlMasked: secretBox.mask(d.webhookUrl), hasWebhook: Boolean(secretBox.open(d.webhookUrl)) });
+        res.json({ ...d, alerts: d.alerts || {}, webhookUrl: secretBox.mask(d.webhookUrl, credentials.aadFor(req.appUserId, 'settings', 'discord.webhookUrl')), webhookUrlMasked: secretBox.mask(d.webhookUrl, credentials.aadFor(req.appUserId, 'settings', 'discord.webhookUrl')), hasWebhook: Boolean(secretBox.open(d.webhookUrl, credentials.aadFor(req.appUserId, 'settings', 'discord.webhookUrl'))) });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2656,7 +3207,7 @@ app.post('/api/discord/config', requireActiveAuth, async (req, res) => {
             return res.status(400).json({ error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/…).' });
         }
         // Blank/masked input keeps the stored (encrypted) webhook [SYS-01].
-        const stored = secretBox.sealFieldUpdate(incoming, cur.webhookUrl);
+        const stored = secretBox.sealFieldUpdate(incoming, cur.webhookUrl, credentials.aadFor(req.appUserId, 'settings', 'discord.webhookUrl'));
         await upsert(Settings, { discord: { ...cur, webhookUrl: stored, alerts: (alerts && typeof alerts === 'object') ? alerts : (cur.alerts || {}) } }, req.appUserId);
         res.json({ ok: true });
     } catch(e) { res.status(500).json({ error: 'Could not save Discord settings' }); }
@@ -2669,7 +3220,7 @@ app.post('/api/discord/test', requireActiveAuth, discordTestRateLimit, async (re
         if (body.useSaved || !webhookUrl || (typeof webhookUrl === 'string' && secretBox.isMaskedValue(webhookUrl))) {
             // Test the stored webhook without ever sending its raw URL back to the browser.
             const doc = await Settings.findOne({ userId: req.appUserId }).lean();
-            webhookUrl = secretBox.open(doc?.discord?.webhookUrl || '');
+            webhookUrl = secretBox.open(doc?.discord?.webhookUrl || '', credentials.aadFor(req.appUserId, 'settings', 'discord.webhookUrl'));
         }
         if (!webhookUrl || typeof webhookUrl !== 'string') return res.json({ ok: false, error: 'No webhook URL provided' });
         if (!isDiscordWebhookUrl(webhookUrl)) {
@@ -2706,7 +3257,7 @@ app.get('/api/telegram/config', requireActiveAuth, async (req, res) => {
         const botUsername = tgBot.getBotUsername();
         const t = doc?.telegram || {};
         // Never expose a stored bot token; alerts + chat linkage only.
-        res.json({ telegram: { ...t, botToken: secretBox.mask(t.botToken), hasBotToken: Boolean(secretBox.open(t.botToken)) }, botUsername });
+        res.json({ telegram: { ...t, botToken: secretBox.mask(t.botToken, credentials.aadFor(req.appUserId, 'settings', 'telegram.botToken')), hasBotToken: Boolean(secretBox.open(t.botToken, credentials.aadFor(req.appUserId, 'settings', 'telegram.botToken'))) }, botUsername });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2767,7 +3318,7 @@ app.post('/api/discord/notify/order', requireActiveAuth, async (req, res) => {
         res.json({ ok: true });
         try {
             const doc = await Settings.findOne({ userId: req.appUserId }).lean();
-            const orderDiscordUrl = secretBox.open(doc?.discord?.webhookUrl || '');
+            const orderDiscordUrl = secretBox.open(doc?.discord?.webhookUrl || '', credentials.aadFor(req.appUserId, 'settings', 'discord.webhookUrl'));
             if (orderDiscordUrl && doc?.discord?.alerts?.orderSummary !== false) {
                 sendDiscordAlert(orderDiscordUrl, orderSummaryEmbed(summary));
             }
@@ -2836,15 +3387,15 @@ app.get('/api/ai/settings', requireActiveAuth, async (req, res) => {
         const ai  = doc?.ai || {};
         // Migration: if no kimiApiKey yet, pull from legacy KimiSettings
         let kimiStored = ai.kimiApiKey || '';
-        if (!secretBox.open(kimiStored)) {
+        if (!secretBox.open(kimiStored, credentials.aadFor(req.appUserId, 'settings', 'ai.kimiApiKey'))) {
             const legacy = await KimiSettings.findOne({ userId: req.appUserId }).lean();
             if (legacy?.apiKey) kimiStored = legacy.apiKey;
         }
         // SYS-01: only masked keys + has* flags leave the server, never the raw key.
         res.json({
             provider: ai.provider === 'gemini' ? 'glm' : (ai.provider || 'glm'),
-            kimiApiKey: secretBox.mask(kimiStored), glmApiKey: secretBox.mask(ai.glmApiKey), claudeApiKey: secretBox.mask(ai.claudeApiKey),
-            hasKimiKey: Boolean(secretBox.open(kimiStored)), hasGlmKey: Boolean(secretBox.open(ai.glmApiKey)), hasClaudeKey: Boolean(secretBox.open(ai.claudeApiKey)),
+            kimiApiKey: secretBox.mask(kimiStored, credentials.aadFor(req.appUserId, 'settings', 'ai.kimiApiKey')) || secretBox.mask(kimiStored, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey')), glmApiKey: secretBox.mask(ai.glmApiKey, credentials.aadFor(req.appUserId, 'settings', 'ai.glmApiKey')), claudeApiKey: secretBox.mask(ai.claudeApiKey, credentials.aadFor(req.appUserId, 'settings', 'ai.claudeApiKey')),
+            hasKimiKey: Boolean(secretBox.open(kimiStored, credentials.aadFor(req.appUserId, 'settings', 'ai.kimiApiKey')) || secretBox.open(kimiStored, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey'))), hasGlmKey: Boolean(secretBox.open(ai.glmApiKey, credentials.aadFor(req.appUserId, 'settings', 'ai.glmApiKey'))), hasClaudeKey: Boolean(secretBox.open(ai.claudeApiKey, credentials.aadFor(req.appUserId, 'settings', 'ai.claudeApiKey'))),
         });
     } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -2855,16 +3406,18 @@ app.post('/api/ai/settings', requireActiveAuth, async (req, res) => {
         const current = await Settings.findOne({ userId: req.appUserId }).lean() || {};
         const cur = current.ai || {};
         let currentKimi = cur.kimiApiKey || '';
-        if (!secretBox.open(currentKimi)) {
+        if (!secretBox.open(currentKimi, credentials.aadFor(req.appUserId, 'settings', 'ai.kimiApiKey'))) {
             const legacy = await KimiSettings.findOne({ userId: req.appUserId }).lean();
-            if (legacy?.apiKey) currentKimi = legacy.apiKey;
+            // Decrypt under the legacy context; sealFieldUpdate re-seals the
+            // plaintext under the settings context (SYS-09 AAD migration).
+            if (legacy?.apiKey) currentKimi = secretBox.open(legacy.apiKey, credentials.aadFor(req.appUserId, 'kimi-settings', 'apiKey')) || legacy.apiKey;
         }
         // Blank or masked values keep the stored key; new values are encrypted before saving.
         const ai = {
             provider: provider || cur.provider || 'glm',
-            kimiApiKey: secretBox.sealFieldUpdate(kimiApiKey, currentKimi),
-            glmApiKey: secretBox.sealFieldUpdate(glmApiKey, cur.glmApiKey),
-            claudeApiKey: secretBox.sealFieldUpdate(claudeApiKey, cur.claudeApiKey),
+            kimiApiKey: secretBox.sealFieldUpdate(kimiApiKey, currentKimi, credentials.aadFor(req.appUserId, 'settings', 'ai.kimiApiKey')),
+            glmApiKey: secretBox.sealFieldUpdate(glmApiKey, cur.glmApiKey, credentials.aadFor(req.appUserId, 'settings', 'ai.glmApiKey')),
+            claudeApiKey: secretBox.sealFieldUpdate(claudeApiKey, cur.claudeApiKey, credentials.aadFor(req.appUserId, 'settings', 'ai.claudeApiKey')),
         };
         await upsert(Settings, { ai }, req.appUserId);
         res.json({ ok: true });
@@ -3040,8 +3593,8 @@ function publicProvider(doc) {
         maxTokens: doc.maxTokens,
         isDefault: !!doc.isDefault,
         isManaged: !!doc.isManaged,
-        hasKey: doc.isManaged ? !!doc.hasKey : Boolean(secretBox.open(doc.apiKey || '')),
-        apiKeyMasked: doc.isManaged ? (doc.hasKey ? 'server-managed' : '') : secretBox.mask(doc.apiKey),
+        hasKey: doc.isManaged ? !!doc.hasKey : Boolean(secretBox.open(doc.apiKey || '', credentials.aadFor(doc.userId, 'ai-provider', 'apiKey'))),
+        apiKeyMasked: doc.isManaged ? (doc.hasKey ? 'server-managed' : '') : secretBox.mask(doc.apiKey, credentials.aadFor(doc.userId, 'ai-provider', 'apiKey')),
         lastTestOk: doc.lastTestOk,
         lastTestMessage: doc.lastTestMessage,
         lastTestedAt: doc.lastTestedAt,
@@ -3130,7 +3683,7 @@ app.post('/api/ai/providers', requireActiveAuth, async (req, res) => {
         // Blank or masked apiKey on an update keeps the stored key; a new key is encrypted at rest [SYS-01].
         const incomingKey = req.body.apiKey;
         if (incomingKey === null || req.body.clearKey === true) payload.apiKey = '';
-        else if (typeof incomingKey === 'string' && incomingKey.trim() && !secretBox.isMaskedValue(incomingKey)) payload.apiKey = secretBox.seal(incomingKey.trim());
+        else if (typeof incomingKey === 'string' && incomingKey.trim() && !secretBox.isMaskedValue(incomingKey)) payload.apiKey = secretBox.seal(incomingKey.trim(), credentials.aadFor(req.appUserId, 'ai-provider', 'apiKey'));
 
         if (_id === FREE_PROVIDER_ID) {
             return res.status(400).json({ ok: false, error: 'The free provider is managed by the server.' });
@@ -3140,6 +3693,16 @@ app.post('/api/ai/providers', requireActiveAuth, async (req, res) => {
         if (_id) {
             doc = await AiProvider.findOne({ _id, userId: req.appUserId });
             if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
+            // AI-04: changing origin while keeping the stored key would send
+            // that secret to a new host on the next call. Require explicit
+            // key entry (or clearKey) when the origin changes.
+            if (payload.apiKey === undefined && doc.apiKey
+                && aiOriginOf(payload.baseUrl) !== aiOriginOf(doc.baseUrl)) {
+                return res.status(400).json({
+                    ok: false,
+                    error: 'Base URL origin changed — re-enter the API key for the new provider (or clear the stored key). The stored key is only sent to its configured origin.',
+                });
+            }
             const wasDefault = doc.isDefault;
             Object.assign(doc, payload);
             await doc.save();
@@ -3218,13 +3781,9 @@ app.post('/api/ai/providers/test', requireActiveAuth, async (req, res) => {
         if (id) {
             const doc = await AiProvider.findOne({ _id: id, userId: req.appUserId }).lean();
             if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
-            cfg = {
-                ...doc,
-                ...(baseUrl ? { baseUrl } : {}),
-                ...(model ? { model } : {}),
-                ...(apiStyle ? { apiStyle } : {}),
-                ...(apiKey ? { apiKey } : {}),
-            };
+            const resolved = resolveProviderConfig(doc, { baseUrl, model, apiStyle, apiKey });
+            if (resolved.error) return res.json({ ok: false, error: resolved.error });
+            cfg = resolved.cfg;
         } else {
             cfg = { baseUrl, apiKey, model, apiStyle };
         }
@@ -3259,10 +3818,13 @@ app.post('/api/ai/providers/models', requireActiveAuth, async (req, res) => {
         if (providerId) {
             const doc = await AiProvider.findOne({ _id: providerId, userId: req.appUserId }).lean();
             if (!doc) return res.status(404).json({ ok: false, error: 'Provider not found' });
+            const resolved = resolveProviderConfig(doc, { baseUrl, apiKey, apiStyle });
+            if (resolved.error) return res.json({ ok: false, error: resolved.error });
             cfg = {
-                baseUrl: baseUrl || doc.baseUrl,
-                apiKey: apiKey || doc.apiKey,
-                apiStyle: apiStyle || doc.apiStyle,
+                baseUrl: resolved.cfg.baseUrl,
+                apiKey: resolved.cfg.apiKey,
+                apiStyle: resolved.cfg.apiStyle,
+                userId: doc.userId,
             };
         }
         const urlCheck = await validateOutboundUrl(cfg.baseUrl, { allowLocalhost: !IS_PRODUCTION || process.env.ALLOW_LOCAL_AI_URLS === 'true' });
@@ -3485,7 +4047,7 @@ async function checkPriceAlerts() {
             // Send Discord notification
             try {
                 const settings = await Settings.findOne({ userId: alert.userId }).lean();
-                const alertDiscordUrl = secretBox.open(settings?.discord?.webhookUrl || '');
+                const alertDiscordUrl = secretBox.open(settings?.discord?.webhookUrl || '', credentials.aadFor(alert.userId, 'settings', 'discord.webhookUrl'));
                 if (alertDiscordUrl && settings?.discord?.alerts?.priceAlert !== false) {
                     sendDiscordAlert(alertDiscordUrl, priceAlertEmbed({ symbol: alert.symbol, targetPrice: alert.targetPrice, currentPrice, direction: alert.direction }));
                 }
@@ -3623,6 +4185,24 @@ connectDB()
             }
         };
         setInterval(sweepLimitProtection, 6000).unref?.();
+        // TERM-51: cancel sibling/orphan reduce-only protection whose position
+        // leg is gone (e.g. TP filled, SL left live for a reopened position).
+        const orphanSweepAt = new Map();
+        const sweepOrphanProtection = async () => {
+            try {
+                const userIds = await BinanceStore.distinct('userId', {});
+                for (const userId of userIds) {
+                    if (Date.now() - (orphanSweepAt.get(String(userId)) || 0) < 55000) continue;
+                    orphanSweepAt.set(String(userId), Date.now());
+                    try {
+                        const store = await getBinanceTerminalStore(userId);
+                        const r = await terminalOps.sweepOrphanProtection(binanceTerminalOpsCtx(store));
+                        if (r.cancelled.length) console.log(`[orphan-protection] user ${userId}: cancelled ${r.cancelled.join(', ')}`);
+                    } catch (_) { /* no usable Binance account / transient */ }
+                }
+            } catch (_) { /* DB hiccup — next sweep retries */ }
+        };
+        setInterval(sweepOrphanProtection, 60000).unref?.();
         // Economic Calendar Discord/Telegram alerts for watchlisted coins.
         const runCalendarAlerts = () => calendarRoutes.checkCalendarAlerts()
             .catch((e) => console.error('[CalendarAlerts] checker error:', e.message));

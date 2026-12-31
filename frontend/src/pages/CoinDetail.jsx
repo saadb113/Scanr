@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
+import { aiResultAppliesTo } from '../utils/aiTradeLevels';
 import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
 import CoinIcon from '../components/CoinIcon';
 import { fetchBinanceTicker24hr, TF_LABELS } from '../utils/bybit';
@@ -82,6 +83,9 @@ export default function CoinDetail() {
     const id = setInterval(load, 10000);
     return () => { cancelled = true; clearInterval(id); };
   }, [symbol]);
+
+  // AI-23: symbol/timeframe change invalidates prior AI levels.
+  useEffect(() => { ai.clear(); }, [symbol, aiTf]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function runAI() {
     try {
@@ -165,9 +169,23 @@ export default function CoinDetail() {
                 </div>
               </div>
               <div className="cdet-ai-reasoning"><div className="cdet-ai-reasoning-head">Reasoning</div>{ai.result.reasoning}</div>
-              {ai.result.direction !== 'NEUTRAL' && ai.result.entry && ai.result.sl && (
-                <Link to={`/terminal?symbol=${symbol}`} className="cdet-ai-apply-btn" style={{ textAlign: 'center', textDecoration: 'none', display: 'block' }}>
-                  ⚡ Open Terminal to trade
+              {ai.result.direction !== 'NEUTRAL' && ai.result.entry && ai.result.sl
+                && aiResultAppliesTo(ai.result, { symbol, timeframe: aiTf }) && (
+                <Link
+                  to={`/terminal?symbol=${symbol}`}
+                  className="cdet-ai-apply-btn"
+                  style={{ textAlign: 'center', textDecoration: 'none', display: 'block' }}
+                  onClick={() => {
+                    // AI-23: pass the validated levels explicitly via the
+                    // Terminal prefill instead of silently dropping them.
+                    try {
+                      sessionStorage.setItem('bybit_prefill', JSON.stringify({
+                        sym: symbol, entry: ai.result.entry, sl: ai.result.sl, tp: ai.result.tp, dir: ai.result.direction,
+                      }));
+                    } catch { /* Terminal opens without prefill */ }
+                  }}
+                >
+                  ⚡ Open Terminal with these levels
                 </Link>
               )}
             </>

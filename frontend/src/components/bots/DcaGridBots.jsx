@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
+import { validateDcaConfig } from '../../utils/wizardValidation';
+import { currencyForVenue, deployOutcomeMessage, priceIsStale, symbolValidForVenue } from '../../utils/dcaDeploy';
+import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome } from '../../utils/orderIntent';
 import './DcaGridBots.css';
 
 // ── formatting + pure preview math (mirrors backend/dcaBot.js & gridBot.js) ──
@@ -58,13 +61,28 @@ function dcaPreview(cfg, price) {
     let cost = p * baseQty; let qty = baseQty;
     for (const s of plan) { cost += s.triggerPrice * s.qty; qty += s.qty; }
     const avgAll = qty > 0 ? cost / qty : 0;
-    const tp = (a) => (dir === 'short' ? a * (1 - n(cfg.takeProfitPct) / 100) : a * (1 + n(cfg.takeProfitPct) / 100));
+    const feeRate = cfg.venue === 'oanda' ? 0.00005 : 0.0005;
+    const netTp = cfg.netTakeProfit !== false;
+    const tp = (a, feesPerQty = 0) => {
+        if (!netTp) return dir === 'short' ? a * (1 - n(cfg.takeProfitPct) / 100) : a * (1 + n(cfg.takeProfitPct) / 100);
+        return dir === 'short'
+            ? (a * (1 - n(cfg.takeProfitPct) / 100) - feesPerQty) / (1 + feeRate)
+            : (a * (1 + n(cfg.takeProfitPct) / 100) + feesPerQty) / (1 - feeRate);
+    };
     const sl = (a) => (n(cfg.stopLossPct) > 0 ? (dir === 'short' ? a * (1 + n(cfg.stopLossPct) / 100) : a * (1 - n(cfg.stopLossPct) / 100)) : 0);
     const totalCapital = baseSize + plan.reduce((s, x) => s + x.size, 0);
+    const lev = cfg.venue === 'oanda' ? 1 : Math.max(1, n(cfg.leverage) || 1);
+    const estimatedFees = totalCapital * feeRate * 2;
     return {
         dir, price: p, baseQty, plan, totalCapital, totalQty: qty, avgAll,
-        tpAll: tp(avgAll), slAll: sl(avgAll), tpBase: tp(p), slBase: sl(p),
-        maxLoss: n(cfg.stopLossPct) > 0 && qty > 0 ? (dir === 'long' ? (sl(avgAll) - avgAll) : (avgAll - sl(avgAll))) * qty : 0,
+        tpAll: tp(avgAll, qty > 0 ? (totalCapital * feeRate) / qty : 0), slAll: sl(avgAll),
+        tpBase: tp(p, baseQty > 0 ? (baseSize * feeRate) / baseQty : 0), slBase: sl(p),
+        marginRequired: totalCapital / lev + estimatedFees, estimatedFees, netTp,
+        liquidationEstimate: lev > 1 && avgAll > 0 ? (dir === 'long' ? avgAll * (1 - 0.9 / lev) : avgAll * (1 + 0.9 / lev)) : 0, // SYS-34: demo stop-out at 90% of margin
+        maxLoss: n(cfg.stopLossPct) > 0 && qty > 0 ? (dir === 'long' ? (sl(avgAll) - avgAll) : (avgAll - sl(avgAll))) * qty - estimatedFees : null,
+        unboundedLoss: !(n(cfg.stopLossPct) > 0),
+        estimatedFundingPerDay: totalCapital * 0.0003, estimatedSpreadSlippage: totalCapital * 0.0002,
+        priceBasis: cfg.venue === 'oanda' ? 'executable bid/ask (preview estimate)' : 'last price (preview estimate; accounting uses actual fills)',
         leverageX: baseSize > 0 ? totalCapital / baseSize : 1,
     };
 }
@@ -88,7 +106,8 @@ function gridPreviewCalc(cfg, price) {
     const perLevelQuote = count ? n(cfg.investmentAmount) / count : 0; const short = cfg.direction === 'short';
     const rows = levels.map((p, i) => ({ i, price: p, qty: p > 0 ? perLevelQuote / p : 0, side: (short ? p > px : p < px) ? (short ? 'sell' : 'buy') : '' }));
     let profit = 0; let cycles = 0;
-    for (let i = 0; i < count - 1; i += 1) { profit += (levels[i + 1] - levels[i]) * (perLevelQuote / levels[i]); cycles += 1; }
+    const feeRate = cfg.venue === 'oanda' ? 0.00005 : 0.0005;
+    for (let i = 0; i < count - 1; i += 1) { const gross = (levels[i + 1] - levels[i]) * (perLevelQuote / levels[i]); profit += gross - perLevelQuote * feeRate * 2; cycles += 1; }
     const lev = Math.max(1, n(cfg.leverage) || 1);
     return {
         levels: rows, count, spacing: count > 1 ? (levels[count - 1] - levels[0]) / (count - 1) : 0,
@@ -98,6 +117,7 @@ function gridPreviewCalc(cfg, price) {
         profitPct: cycles && perLevelQuote > 0 ? ((profit / cycles) / perLevelQuote) * 100 : 0,
         initialOrders: rows.filter((r) => r.side).length, totalCapital: n(cfg.investmentAmount), margin: n(cfg.investmentAmount) / lev,
         inRange: px > levels[0] && px < levels[count - 1], price: px, avgQty: count ? perLevelQuote / ((levels[0] + levels[count - 1]) / 2) : 0,
+        qtyMin: rows.length ? Math.min(...rows.map((r) => r.qty)) : 0, qtyMax: rows.length ? Math.max(...rows.map((r) => r.qty)) : 0,
     };
 }
 
@@ -125,19 +145,38 @@ function GridSpark({ candles, levels, price, mode }) {
 
 // ── DCA deploy modal ─────────────────────────────────────────────────────────
 function DcaDeployModal({ onClose, onDeployed, connections }) {
-    const [f, setF] = useState({ name: '', symbol: 'BTCUSDT', venue: 'binance', direction: 'long', baseOrderSize: 100, safetyOrderSize: 50, safetyOrderSizeScale: 1.5, maxSafetyOrders: 5, priceDeviationPct: 1.5, priceDeviationScale: 1.2, takeProfitPct: 1.5, stopLossPct: 0, cooldownAfterCloseMinutes: 15, leverage: 1 });
+    const [f, setF] = useState({ name: '', symbol: 'BTCUSDT', venue: 'binance', direction: 'long', baseOrderSize: 100, safetyOrderSize: 50, safetyOrderSizeScale: 1.5, maxSafetyOrders: 5, priceDeviationPct: 1.5, priceDeviationScale: 1.2, takeProfitPct: 1.5, stopLossPct: 0, cooldownAfterCloseMinutes: 15, leverage: 1, netTakeProfit: true, allowUnderfunded: false });
     const [price, setPrice] = useState(0); const [priceLoading, setPriceLoading] = useState(false);
+    const [priceAt, setPriceAt] = useState(0); const [priceManual, setPriceManual] = useState(false);
+    const [nowMs, setNowMs] = useState(() => Date.now());
     const [busy, setBusy] = useState(false); const [error, setError] = useState('');
     const priceTouchedRef = useRef(false); const lastSymRef = useRef('');
     const set = (k) => (e) => setF((p) => ({ ...p, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }));
+    // DCA-25: venue-correct live preview price (OANDA via market tickers),
+    // refreshed every 10s; manual edits are marked and stop auto-refresh.
     useEffect(() => {
         let alive = true;
         const sym = String(f.symbol || '').trim().toUpperCase();
-        if (lastSymRef.current !== sym) { lastSymRef.current = sym; priceTouchedRef.current = false; }
-        if (f.venue !== 'binance' || !sym) { setPrice(0); return undefined; }
-        setPriceLoading(true);
-        fetchTickerPrice(sym).then((p) => { if (alive) { if (p > 0 && !priceTouchedRef.current) setPrice(p); setPriceLoading(false); } });
-        return () => { alive = false; };
+        if (lastSymRef.current !== `${f.venue}:${sym}`) { lastSymRef.current = `${f.venue}:${sym}`; priceTouchedRef.current = false; setPriceManual(false); setPrice(0); setPriceAt(0); }
+        if (!sym || !symbolValidForVenue(sym, f.venue)) { setPrice(0); return undefined; }
+        const load = async () => {
+            setPriceLoading(true);
+            try {
+                let p = 0;
+                if (f.venue === 'oanda') {
+                    const tk = await api.get(`/api/market/tickers?symbols=${encodeURIComponent(sym)}`);
+                    p = n(tk?.tickers?.[0]?.price);
+                } else {
+                    p = await fetchTickerPrice(sym);
+                }
+                if (alive && p > 0 && !priceTouchedRef.current) { setPrice(p); setPriceAt(Date.now()); }
+            } catch { /* keep last price; staleness guard handles it */ }
+            if (alive) setPriceLoading(false);
+        };
+        load();
+        const id = setInterval(load, 10000);
+        const tickId = setInterval(() => setNowMs(Date.now()), 5000);
+        return () => { alive = false; clearInterval(id); clearInterval(tickId); };
     }, [f.symbol, f.venue]);
     const prev = useMemo(() => dcaPreview(f, price), [f, price]);
     const capitalMultiple = f.baseOrderSize > 0 ? prev.totalCapital / n(f.baseOrderSize) : 0;
@@ -145,8 +184,17 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
     const liveConnected = f.venue === 'oanda' ? !!connections?.oanda : !!connections?.binance;
     const useDemo = !liveConnected && !!connections?.demo;
     const venueConnected = liveConnected || !!connections?.demo;
+    const currency = currencyForVenue(f.venue);
+    const stale = priceIsStale(priceAt, nowMs, priceManual);
+    const validationErrors = validateDcaConfig(f);
+    const symbolOk = symbolValidForVenue(f.symbol, f.venue);
+    const deployBlocked = busy || !venueConnected || !symbolOk || Object.keys(validationErrors).length > 0 || !(price > 0) || stale;
     async function deploy() {
         if (busy) return;
+        if (!symbolOk) { setError(f.venue === 'oanda' ? 'OANDA symbols look like EUR_USD (USD-quoted).' : 'Choose a valid Binance symbol like BTCUSDT.'); return; }
+        const errs = validateDcaConfig(f);
+        if (Object.keys(errs).length) { setError(Object.values(errs)[0]); return; }
+        if (!(price > 0) || stale) { setError('Preview price is stale or unavailable — wait for a live price before deploying.'); return; }
         setBusy(true); setError('');
         try {
             const payload = {
@@ -154,12 +202,20 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
                 baseOrderSize: n(f.baseOrderSize), safetyOrderSize: n(f.safetyOrderSize), safetyOrderSizeScale: n(f.safetyOrderSizeScale),
                 maxSafetyOrders: Math.round(n(f.maxSafetyOrders)), priceDeviationPct: n(f.priceDeviationPct), priceDeviationScale: n(f.priceDeviationScale),
                 takeProfitPct: n(f.takeProfitPct), stopLossPct: n(f.stopLossPct), cooldownAfterCloseMinutes: Math.round(n(f.cooldownAfterCloseMinutes)),
-                leverage: Math.round(n(f.leverage) || 1), maxActiveDeals: 1,
+                leverage: f.venue === 'oanda' ? 1 : Math.round(n(f.leverage) || 1), maxActiveDeals: 1,
+                netTakeProfit: f.netTakeProfit !== false, allowUnderfunded: f.allowUnderfunded === true,
                 exchangeAccount: useDemo ? 'demo:paper' : (f.venue === 'oanda' ? 'oanda:live' : 'binance:mainnet'),
             };
-            await api.post('/api/dca', payload);
-            onDeployed(useDemo ? 'DCA bot deployed on Scanr Demo (paper) — base order filled and safety ladder armed.' : 'DCA bot deployed — base order sent and safety ladder armed.');
-        } catch (e) { setError(e.message || 'Could not deploy the DCA bot.'); } finally { setBusy(false); }
+            const res = await api.post('/api/dca', payload);
+            // DCA-25/30: message from the actual response outcome/account.
+            onDeployed(deployOutcomeMessage(res, payload.exchangeAccount));
+        } catch (e) {
+            const savedBot = e?.data?.bot;
+            setError(savedBot
+                ? `${e.message || 'Could not deploy the DCA bot.'} The bot was saved in error state — close this dialog to inspect or retry it.`
+                : (e.message || 'Could not deploy the DCA bot.'));
+            if (savedBot) onDeployed('', { keepOpen: true });
+        } finally { setBusy(false); }
     }
     return (
         <div className="bots-modal-bg dg-modal-bg" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
@@ -173,7 +229,7 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
                     <div className="dg-form-grid">
                         <label className="dg-field"><span>Bot name</span><input value={f.name} onChange={set('name')} placeholder={`${String(f.symbol || '').toUpperCase()} DCA`} /></label>
                         <label className="dg-field"><span>Symbol</span><input value={f.symbol} onChange={(e) => setF((p) => ({ ...p, symbol: String(e.target.value || '').toUpperCase() }))} placeholder="BTCUSDT" list="dg-symbols" /></label>
-                        <label className="dg-field"><span>Venue</span><select value={f.venue} onChange={set('venue')}><option value="binance">Binance Futures</option><option value="oanda">OANDA (forex)</option></select></label>
+                        <label className="dg-field"><span>Venue</span><select value={f.venue} onChange={(e) => { const venue = e.target.value; setF((p) => ({ ...p, venue, symbol: symbolValidForVenue(p.symbol, venue) ? p.symbol : (venue === 'oanda' ? 'EUR_USD' : 'BTCUSDT') })); }}><option value="binance">Binance Futures</option><option value="oanda">OANDA (forex)</option></select></label>
                         <label className="dg-field"><span>Direction</span>
                             <div className="dg-toggle-row">
                                 <button type="button" className={`dg-toggle${f.direction === 'long' ? ' on long' : ''}`} onClick={() => setF((p) => ({ ...p, direction: 'long' }))}>Long</button>
@@ -189,14 +245,16 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
                     )}
                     <div className="dg-subhead"><span>Base order</span></div>
                     <div className="dg-form-grid dg-grid-3">
-                        <label className="dg-field"><span>Base order size (USDT)</span><input type="number" min="1" step="any" value={f.baseOrderSize} onChange={set('baseOrderSize')} /></label>
-                        <label className="dg-field"><span>Leverage</span><input type="number" min="1" max="125" step="1" value={f.leverage} onChange={set('leverage')} /></label>
-                        <label className="dg-field"><span>Preview price {priceLoading ? '…' : ''}</span><input type="number" min="0" step="any" value={price || ''} placeholder="live price" onChange={(e) => { priceTouchedRef.current = true; setPrice(n(e.target.value)); }} /></label>
+                        <label className="dg-field"><span>Base order size ({currency})</span><input type="number" min="1" step="any" value={f.baseOrderSize} onChange={set('baseOrderSize')} /></label>
+                        {f.venue === 'oanda'
+                            ? <div className="dg-field dg-static"><span>Leverage</span><strong>OANDA account leverage <small>(set at broker)</small></strong></div>
+                            : <label className="dg-field"><span>Leverage</span><input type="number" min="1" max="125" step="1" value={f.leverage} onChange={set('leverage')} /></label>}
+                        <label className="dg-field"><span>Preview price {priceLoading ? '…' : priceManual ? '(manual)' : stale && price > 0 ? '(stale)' : '(live)'}</span><input type="number" min="0" step="any" value={price || ''} placeholder="live price" onChange={(e) => { priceTouchedRef.current = true; setPriceManual(true); setPrice(n(e.target.value)); }} /></label>
                     </div>
                     <div className="dg-subhead"><span>Safety orders</span><em>each fills at a wider gap and a larger size</em></div>
                     <div className="dg-form-grid dg-grid-3">
                         <label className="dg-field"><span>Max safety orders</span><input type="number" min="0" max="20" step="1" value={f.maxSafetyOrders} onChange={set('maxSafetyOrders')} /></label>
-                        <label className="dg-field"><span>First safety size (USDT)</span><input type="number" min="0" step="any" value={f.safetyOrderSize} onChange={set('safetyOrderSize')} /></label>
+                        <label className="dg-field"><span>First safety size ({currency})</span><input type="number" min="0" step="any" value={f.safetyOrderSize} onChange={set('safetyOrderSize')} /></label>
                         <label className="dg-field"><span>Size scale (× per level)</span><input type="number" min="1" max="20" step="0.1" value={f.safetyOrderSizeScale} onChange={set('safetyOrderSizeScale')} /></label>
                         <label className="dg-field"><span>Price deviation (%)</span><input type="number" min="0" max="90" step="0.1" value={f.priceDeviationPct} onChange={set('priceDeviationPct')} /></label>
                         <label className="dg-field"><span>Deviation scale (× per level)</span><input type="number" min="1" max="20" step="0.05" value={f.priceDeviationScale} onChange={set('priceDeviationScale')} /></label>
@@ -207,7 +265,11 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
                         <label className="dg-field"><span>Take profit (% from blended avg)</span><input type="number" min="0.1" step="0.1" value={f.takeProfitPct} onChange={set('takeProfitPct')} /></label>
                         <label className="dg-field"><span>Stop loss (% from blended avg, 0 = off)</span><input type="number" min="0" max="90" step="0.1" value={f.stopLossPct} onChange={set('stopLossPct')} /></label>
                         <div className="dg-field dg-static"><span>Max concurrent deals</span><strong>1 <small>(single-pair bot)</small></strong></div>
+                        <label className="dg-field"><span>Net take-profit (after fees)</span><input type="checkbox" checked={f.netTakeProfit !== false} onChange={set('netTakeProfit')} /></label>
+                        <label className="dg-field"><span>Allow underfunded ladder (override)</span><input type="checkbox" checked={f.allowUnderfunded === true} onChange={set('allowUnderfunded')} /></label>
                     </div>
+                    {f.allowUnderfunded && <div className="bots-modal-warn"><i className="fa-solid fa-triangle-exclamation" /><span>Override on: the bot may start even if your balance cannot fund the full ladder. Later safety orders can fail on margin.</span></div>}
+                    {(priceManual || stale) && price > 0 && <div className="bots-modal-warn"><i className="fa-solid fa-triangle-exclamation" /><span>{priceManual ? 'Preview price was edited manually — the bot still trades at live market price.' : 'Preview price is stale — deploy is disabled until a fresh live price arrives.'}</span></div>}
                     {/* live preview */}
                     <div className="dg-preview">
                         <div className="dg-preview-head">
@@ -218,13 +280,17 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
                             <div><span>Blended average entry</span><strong>{fmtPx(prev.avgAll)}</strong></div>
                             <div><span>Take profit target</span><strong className="up">{fmtPx(prev.tpAll)} ({pctSign(f.dir === 'short' ? -n(f.takeProfitPct) : n(f.takeProfitPct))})</strong></div>
                             <div><span>Stop loss {n(f.stopLossPct) > 0 ? `(−${fmtNum(f.stopLossPct, 1)}%)` : ''}</span><strong className={n(f.stopLossPct) > 0 ? 'down' : ''}>{n(f.stopLossPct) > 0 ? fmtPx(prev.slAll) : 'Off'}</strong></div>
-                            <div><span>Max loss at stop (all fills)</span><strong className={n(f.stopLossPct) > 0 ? 'down' : ''}>{n(f.stopLossPct) > 0 ? fmtSignedUsd(prev.maxLoss) : '—'}</strong></div>
+                            <div><span>Max loss at stop (all fills, incl. est. fees)</span><strong className="down">{n(f.stopLossPct) > 0 ? fmtSignedUsd(prev.maxLoss) : 'UNBOUNDED'}</strong></div>
                             <div><span>Total quantity if all fill</span><strong>{fmtNum(prev.totalQty, 6)}</strong></div>
-                            <div><span>TP at base price only</span><strong>{fmtPx(prev.tpBase)}</strong></div>
+                            <div><span>TP at base price only ({prev.netTp ? 'net' : 'gross'})</span><strong>{fmtPx(prev.tpBase)}</strong></div>
+                            <div><span>Margin required (incl. est. fees)</span><strong>{fmtUsd(prev.marginRequired)}</strong></div>
+                            <div><span>Estimated round-trip fees</span><strong>{fmtUsd(prev.estimatedFees)}</strong></div>
+                            <div><span>Liquidation estimate (all fills)</span><strong>{prev.liquidationEstimate > 0 ? fmtPx(prev.liquidationEstimate) : '—'}</strong></div>
+                            <div><span>Est. funding / day · spread+slippage</span><strong>{fmtUsd(prev.estimatedFundingPerDay)} · {fmtUsd(prev.estimatedSpreadSlippage)}</strong></div>
                         </div>
                         <div className="dg-plan-wrap">
                             <table className="dg-plan-table">
-                                <thead><tr><th>Order</th><th>Trigger price</th><th>Gap from previous</th><th>Size (USDT)</th><th>Est. qty</th><th>Cumulative capital</th></tr></thead>
+                                <thead><tr><th>Order</th><th>Trigger price</th><th>Gap from previous</th><th>Size ({currency})</th><th>Est. qty</th><th>Cumulative capital</th></tr></thead>
                                 <tbody>
                                     <tr><td>Base (market)</td><td>{fmtPx(prev.price)}</td><td>—</td><td>{fmtUsd(f.baseOrderSize)}</td><td>{fmtNum(prev.baseQty, 6)}</td><td>{fmtUsd(f.baseOrderSize)}</td></tr>
                                     {prev.plan.map((s, idx) => {
@@ -242,13 +308,14 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
                                 </tbody>
                             </table>
                         </div>
-                        <p className="dg-preview-note"><i className="fa-solid fa-circle-info" /> With size scale {fmtNum(f.safetyOrderSizeScale, 2)}× each safety order is larger than the last. Worst-case exposure is the full capital column — size the ladder so you are comfortable if price moves all the way through it.</p>
+                        {prev.unboundedLoss && <div className="bots-modal-warn"><i className="fa-solid fa-triangle-exclamation" /><span>No stop loss: worst-case loss is <strong>UNBOUNDED</strong> (liquidation only). The full ladder margin can be lost.</span></div>}
+                        <p className="dg-preview-note"><i className="fa-solid fa-circle-info" /> Price basis: {prev.priceBasis}. One safety order rests at a time; if price gaps through several levels, the engine catches up the crossed levels in order at market on the next poll, so the average moves as previewed (fill prices may differ). Take-profit is {prev.netTp ? 'net of known entry fees plus estimated exit fee' : 'gross (before fees)'}. Margin/fees/liquidation are estimates.</p>
                     </div>
                     {error && <div className="bots-modal-error dg-error">{error}</div>}
                 </div>
                 <div className="bots-modal-foot">
                     <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
-                    <button type="button" className="bots-btn primary dg-deploy-btn" onClick={deploy} disabled={busy || !(n(f.baseOrderSize) > 0) || !(n(f.takeProfitPct) > 0)}>
+                    <button type="button" className="bots-btn primary dg-deploy-btn" onClick={deploy} disabled={deployBlocked}>
                         <i className={`fa-solid ${busy ? 'fa-circle-notch fa-spin' : 'fa-bolt'}`} /> {busy ? 'Deploying…' : 'Deploy DCA Bot'}
                     </button>
                 </div>
@@ -261,8 +328,8 @@ function DcaDeployModal({ onClose, onDeployed, connections }) {
 // Used for OANDA forex grids (forexMode) and for legacy Binance Futures grids.
 function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }) {
     const [f, setF] = useState(() => (forexMode
-        ? { name: '', symbol: 'EUR_USD', venue: 'oanda', direction: 'neutral', lowerPrice: '', upperPrice: '', gridCount: 20, investmentAmount: 500, gridMode: 'arithmetic', leverage: 1, trailingUp: false, trailingDown: false }
-        : { name: '', symbol: 'BTCUSDT', venue: 'binance', direction: 'neutral', lowerPrice: '', upperPrice: '', gridCount: 20, investmentAmount: 500, gridMode: 'arithmetic', leverage: 1, trailingUp: false, trailingDown: false }));
+        ? { name: '', symbol: 'EUR_USD', venue: 'oanda', direction: 'long', lowerPrice: '', upperPrice: '', gridCount: 20, investmentAmount: 500, gridMode: 'arithmetic', leverage: 1, trailingUp: false, trailingDown: false, takeProfitEnabled: false, takeProfitPrice: '', stopLossEnabled: false, stopLossPrice: '', autoCloseEnabled: false, autoCloseHours: 24 }
+        : { name: '', symbol: 'BTCUSDT', venue: 'binance', direction: 'long', lowerPrice: '', upperPrice: '', gridCount: 20, investmentAmount: 500, gridMode: 'arithmetic', leverage: 1, trailingUp: false, trailingDown: false, takeProfitEnabled: false, takeProfitPrice: '', stopLossEnabled: false, stopLossPrice: '', autoCloseEnabled: false, autoCloseHours: 24 }));
     const [price, setPrice] = useState(0); const [candles, setCandles] = useState([]); const [suggestBusy, setSuggestBusy] = useState(false); const [suggestNote, setSuggestNote] = useState('');
     const [busy, setBusy] = useState(false); const [error, setError] = useState('');
     const set = (k) => (e) => setF((p) => ({ ...p, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }));
@@ -281,7 +348,7 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
         const sym = String(f.symbol || '').trim().toUpperCase();
         if (!sym) { setPrice(0); setCandles([]); return undefined; }
         if (f.venue === 'oanda') {
-            if (!/^[A-Z]{3}_[A-Z]{3}$/.test(sym)) { setPrice(0); setCandles([]); return undefined; }
+            if (!symbolValidForVenue(sym, 'oanda')) { setPrice(0); setCandles([]); return undefined; }
             (async () => {
                 try {
                     const [tk, cd] = await Promise.all([
@@ -295,7 +362,7 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
             })();
             return () => { alive = false; };
         }
-        if (f.venue !== 'binance') return undefined;
+        if (f.venue !== 'binance' || !symbolValidForVenue(sym, 'binance')) { setPrice(0); setCandles([]); return undefined; }
         (async () => {
             const [p, k] = await Promise.all([fetchTickerPrice(sym), fetchRecentKlines(sym)]);
             if (!alive) return;
@@ -311,15 +378,18 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
         setF((p) => ({ ...p, lowerPrice: Number((price * (1 - (isForexVenue ? 0.05 : 0.07))).toPrecision(step)), upperPrice: Number((price * (1 + (isForexVenue ? 0.05 : 0.07))).toPrecision(step)) }));
     }, [price]); // eslint-disable-line react-hooks/exhaustive-deps
     const prev = useMemo(() => gridPreviewCalc(f, price), [f, price]);
-    const venueConnected = isForexVenue ? connections?.oanda : (connections?.binance || connections?.demo);
-    const venueLabel = isForexVenue ? 'OANDA' : 'Binance Futures';
+    const liveConnected = isForexVenue ? !!connections?.oanda : !!connections?.binance;
+    const useDemo = !liveConnected && !!connections?.demo;
+    const venueConnected = liveConnected || useDemo;
+    const symbolOk = symbolValidForVenue(f.symbol, f.venue);
+    const venueLabel = useDemo ? 'Scanr Demo (paper)' : isForexVenue ? 'OANDA Live' : 'Binance Futures';
     async function suggestRange() {
         if (suggestBusy) return;
         setSuggestBusy(true); setSuggestNote(''); setError('');
         try {
             const sym = String(f.symbol || '').trim().toUpperCase();
             if (isForexVenue) {
-                if (!/^[A-Z]{3}_[A-Z]{3}$/.test(sym)) throw new Error('Enter a forex pair like EUR_USD.');
+                if (!symbolValidForVenue(sym, 'oanda')) throw new Error('Enter a supported USD-quoted forex pair like EUR_USD, GBP_USD or XAU_USD.');
                 const cd = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(sym)}&timeframe=1d&limit=35`);
                 const rows = cd?.candles || [];
                 if (!rows.length) throw new Error(`No candles returned for ${sym}.`);
@@ -338,19 +408,28 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
     }
     async function deploy() {
         if (busy) return;
+        if (!venueConnected) { setError(`Connect ${isForexVenue ? 'OANDA' : 'Binance'} or create a Scanr Demo account before deploying.`); return; }
+        if (!symbolOk) { setError(isForexVenue ? 'Choose a supported USD-quoted OANDA pair like EUR_USD, GBP_USD or XAU_USD.' : 'Choose a Binance USDT/USDC symbol like BTCUSDT.'); return; }
         setBusy(true); setError('');
+        let intentFp = '';
         try {
             const payload = {
                 ...f, symbol: String(f.symbol || '').trim().toUpperCase(), venue: f.venue,
+                direction: f.direction === 'short' ? 'short' : 'long',
                 lowerPrice: n(f.lowerPrice), upperPrice: n(f.upperPrice), gridCount: Math.round(n(f.gridCount)),
                 investmentAmount: n(f.investmentAmount), leverage: Math.round(n(f.leverage) || 1),
                 trailingUp: !!f.trailingUp, trailingDown: !!f.trailingDown,
-                exchangeAccount: isForexVenue ? 'oanda:live' : (connections?.binance ? 'binance:mainnet' : 'demo:paper'),
+                takeProfitEnabled: !!f.takeProfitEnabled, takeProfitPrice: f.takeProfitEnabled ? n(f.takeProfitPrice) : 0,
+                stopLossEnabled: !!f.stopLossEnabled, stopLossPrice: f.stopLossEnabled ? n(f.stopLossPrice) : 0,
+                autoCloseEnabled: !!f.autoCloseEnabled, autoCloseHours: n(f.autoCloseHours) || 24,
+                exchangeAccount: useDemo ? 'demo:paper' : (isForexVenue ? 'oanda:live' : 'binance:mainnet'),
             };
+            intentFp = intentFingerprint(payload);
+            payload.idempotencyKey = getOrCreateIntentKey('grid-create', intentFp);
             const res = await api.post('/api/grid', payload);
-            const gridDemo = payload.exchangeAccount === 'demo:paper';
-            onDeployed(isForexVenue ? 'OANDA grid bot deployed — ladder orders placed.' : (gridDemo ? 'Grid bot deployed on Scanr Demo (paper) — ladder orders placed.' : 'Grid bot deployed — ladder orders placed.'), res?.bot?._id ? String(res.bot._id) : '');
-        } catch (e) { setError(e.message || 'Could not deploy the grid bot.'); } finally { setBusy(false); }
+            clearIntentKey('grid-create', intentFp);
+            onDeployed(useDemo ? 'Grid bot deployed on Scanr Demo (paper) — ladder orders placed.' : (isForexVenue ? 'OANDA grid bot deployed — ladder orders placed.' : 'Grid bot deployed — ladder orders placed.'), res?.bot?._id ? String(res.bot._id) : '');
+        } catch (e) { if (intentFp && !isUnknownOutcome(e)) clearIntentKey('grid-create', intentFp); setError(e.message || 'Could not deploy the grid bot.'); } finally { setBusy(false); }
     }
     const rangeInvalid = !(n(f.lowerPrice) > 0) || !(n(f.upperPrice) > n(f.lowerPrice));
     const outOfRange = !rangeInvalid && price > 0 && !prev.inRange;
@@ -369,16 +448,21 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
                         <label className="dg-field"><span>Venue</span><select value={f.venue} onChange={(e) => changeVenue(e.target.value)}><option value="binance">Binance Futures</option><option value="oanda">OANDA (forex)</option></select></label>
                         <label className="dg-field"><span>Grid direction</span>
                             <select value={f.direction} onChange={set('direction')}>
-                                <option value="neutral">Neutral — spot-style long grid</option>
-                                <option value="long">Long — buy the dips, sell the bounce</option>
+                                <option value="long">Long — buy the dips, sell the bounce (formerly Neutral)</option>
                                 <option value="short">Short — sell the rallies, buy back lower</option>
                             </select>
                         </label>
                     </div>
                     {!venueConnected && (
-                        <div className="bots-modal-warn"><i className="fa-solid fa-triangle-exclamation" /><span>No {isForexVenue ? 'OANDA' : 'Binance'} account is connected. Connect one in Settings → Integrations before deploying; the preview below still works.</span></div>
+                        <div className="bots-modal-warn"><i className="fa-solid fa-triangle-exclamation" /><span>No {isForexVenue ? 'OANDA' : 'Binance'} account or Scanr Demo account is connected. Connect one in Settings → Integrations before deploying; the preview below still works.</span></div>
                     )}
-                    {isForexVenue && venueConnected && (
+                    {useDemo && (
+                        <div className="dg-demo-account"><i className="fa-solid fa-flask" /><span>No live {isForexVenue ? 'OANDA' : 'Binance'} account is connected — this grid will paper trade on your <strong>Scanr Demo</strong> account. No real funds are used.{isForexVenue ? ' Demo forex marks are Yahoo-derived, not OANDA pricing.' : ''}</span></div>
+                    )}
+                    {!symbolOk && (
+                        <div className="bots-modal-warn"><i className="fa-solid fa-triangle-exclamation" /><span>{isForexVenue ? 'Choose a supported USD-quoted OANDA pair like EUR_USD, GBP_USD or XAU_USD.' : 'Choose a Binance USDT/USDC symbol like BTCUSDT.'}</span></div>
+                    )}
+                    {isForexVenue && liveConnected && (
                         <div className="dg-demo-account"><i className="fa-solid fa-circle-info" /><span>Runs on your <strong>OANDA Live</strong> account in USD. Orders are placed in base-currency units (for example EUR for EUR_USD, ounces for XAU_USD). USD-quoted pairs only.</span></div>
                     )}
                     <div className="dg-subhead"><span>Price range</span><em>current price must sit inside the range</em></div>
@@ -387,7 +471,7 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
                         <label className="dg-field"><span>Upper price</span><input type="number" min="0" step="any" value={f.upperPrice} onChange={set('upperPrice')} /></label>
                         <div className="dg-field dg-static">
                             <span>30-day range suggestion</span>
-                            <button type="button" className="bots-btn dg-suggest-btn" onClick={suggestRange} disabled={suggestBusy || (isForexVenue && !/^[A-Z]{3}_[A-Z]{3}$/.test(String(f.symbol || '').trim().toUpperCase()))}>
+                            <button type="button" className="bots-btn dg-suggest-btn" onClick={suggestRange} disabled={suggestBusy || !symbolOk}>
                                 <i className={`fa-solid ${suggestBusy ? 'fa-circle-notch fa-spin' : 'fa-wand-magic-sparkles'}`} /> {suggestBusy ? 'Fetching…' : 'Fetch 30-day range'}
                             </button>
                         </div>
@@ -410,6 +494,12 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
                         </label>
                         <label className="dg-field dg-check"><input type="checkbox" checked={f.trailingUp} onChange={set('trailingUp')} /><span>Trail up when price breaks above the upper bound</span></label>
                         <label className="dg-field dg-check"><input type="checkbox" checked={f.trailingDown} onChange={set('trailingDown')} /><span>Trail down when price breaks below the lower bound</span></label>
+                        <label className="dg-field dg-check"><input type="checkbox" checked={f.takeProfitEnabled} onChange={set('takeProfitEnabled')} /><span>Take profit</span></label>
+                        <label className="dg-field"><span>Take-profit price</span><input type="number" min="0" step="any" value={f.takeProfitPrice} onChange={set('takeProfitPrice')} disabled={!f.takeProfitEnabled} /></label>
+                        <label className="dg-field dg-check"><input type="checkbox" checked={f.stopLossEnabled} onChange={set('stopLossEnabled')} /><span>Stop loss</span></label>
+                        <label className="dg-field"><span>Stop-loss price</span><input type="number" min="0" step="any" value={f.stopLossPrice} onChange={set('stopLossPrice')} disabled={!f.stopLossEnabled} /></label>
+                        <label className="dg-field dg-check"><input type="checkbox" checked={f.autoCloseEnabled} onChange={set('autoCloseEnabled')} /><span>Auto-close</span></label>
+                        <label className="dg-field"><span>Auto-close after (hours)</span><input type="number" min="1" step="1" value={f.autoCloseHours} onChange={set('autoCloseHours')} disabled={!f.autoCloseEnabled} /></label>
                     </div>
                     {outOfRange && <div className="bots-modal-warn"><i className="fa-solid fa-triangle-exclamation" /><span>Current price {fmtPx(price)} is outside {fmtPx(f.lowerPrice)}–{fmtPx(f.upperPrice)}. Widen the range (or use the 30-day suggestion) before deploying.</span></div>}
                     <div className="dg-preview dg-preview-grid">
@@ -422,15 +512,15 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
                                 <GridSpark candles={candles} levels={prev.levels} price={price} mode={f.gridMode} />
                                 <div className="dg-preview-stats dg-grid-stats">
                                     <div><span>{f.gridMode === 'geometric' ? 'Step (% per level)' : isForexVenue ? 'Spacing (price per level)' : 'Spacing ($ per level)'}</span><strong>{f.gridMode === 'geometric' ? `${fmtNum(prev.ratioPct, 3)}%` : fmtPx(prev.spacing)}</strong></div>
-                                    <div><span>Profit / completed cycle (avg)</span><strong className="up">{fmtUsd(prev.profitPerCycle)} ({fmtNum(prev.profitPct, 2)}% of level)</strong></div>
+                                    <div><span>Net profit / completed cycle (avg, after est. fees)</span><strong className="up">{fmtUsd(prev.profitPerCycle)} ({fmtNum(prev.profitPct, 2)}% of level)</strong></div>
                                     <div><span>Capital allocated</span><strong>{fmtUsd(prev.totalCapital)}</strong></div>
                                     {isForexVenue ? (
-                                        <div><span>Order units per level</span><strong>{fmtNum(Math.max(1, Math.round(prev.avgQty)), 0)} <small>base units</small></strong></div>
+                                        <div><span>Order units per level</span><strong>{fmtNum(prev.qtyMin, 0)}–{fmtNum(prev.qtyMax, 0)} <small>base units</small></strong></div>
                                     ) : (
                                         <div><span>Margin needed at {Math.max(1, n(f.leverage) || 1)}×</span><strong>{fmtUsd(prev.margin)}</strong></div>
                                     )}
                                     <div><span>Per-level order value</span><strong>{fmtUsd(prev.perLevelQuote)}</strong></div>
-                                    <div><span>Qty per level (avg)</span><strong>{fmtNum(prev.avgQty, 6)}</strong></div>
+                                    <div><span>Qty per level (range)</span><strong>{fmtNum(prev.qtyMin, 6)}–{fmtNum(prev.qtyMax, 6)}</strong></div>
                                 </div>
                             </div>
                             <div className="dg-plan-wrap dg-levels-wrap">
@@ -450,7 +540,7 @@ function GridDeployModal({ onClose, onDeployed, connections, forexMode = false }
                 </div>
                 <div className="bots-modal-foot">
                     <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
-                    <button type="button" className="bots-btn primary dg-deploy-btn" onClick={deploy} disabled={busy || rangeInvalid || !(n(f.investmentAmount) > 0) || outOfRange || !(price > 0)}>
+                    <button type="button" className="bots-btn primary dg-deploy-btn" onClick={deploy} disabled={busy || !venueConnected || !symbolOk || rangeInvalid || !(n(f.investmentAmount) > 0) || outOfRange || !(price > 0)}>
                         <i className={`fa-solid ${busy ? 'fa-circle-notch fa-spin' : 'fa-bolt'}`} /> {busy ? 'Deploying…' : (isForexVenue ? 'Deploy Forex Grid Bot' : 'Deploy Grid Bot')}
                     </button>
                 </div>
@@ -646,7 +736,7 @@ export default function DcaGridBots({ openRequest, onConsumed, focusBot = null }
                                                 <div><span>Safety orders filled</span><strong>{d.safetyOrdersFilled} <small>/ {b.maxSafetyOrders}</small></strong></div>
                                                 <div><span>Take profit</span><strong className="up">{fmtPx(d.takeProfitPrice)}</strong><small>{m.distTp != null ? `${pctSign(m.distTp)} away` : ''}</small></div>
                                                 <div><span>Next safety trigger</span><strong>{d.pendingSafety ? fmtPx(d.pendingSafety.price) : (d.safetyOrdersFilled >= b.maxSafetyOrders ? 'Ladder complete' : '—')}</strong><small>{m.distNext != null ? `${fmtNum(m.distNext, 2)}% ${m.distNext >= 0 ? 'above trigger' : 'past trigger'}` : ''}</small></div>
-                                                <div><span>Unrealized P&amp;L {m.price > 0 ? `@ ${fmtPx(m.price)}` : ''}</span><strong className={m.pnl >= 0 ? 'up' : 'down'}>{m.pnl != null ? fmtSignedUsd(m.pnl) : '—'}</strong></div>
+                                                <div><span>Unrealized P&amp;L (gross) {m.price > 0 ? `@ ${fmtPx(m.price)}` : ''}</span><strong className={m.pnl >= 0 ? 'up' : 'down'}>{m.pnl != null ? fmtSignedUsd(m.pnl) : '—'}</strong></div>
                                             </div>
                                             {d.safetyOrders?.length > 0 && (
                                                 <div className="dg-fill-row">{d.safetyOrders.map((s) => <span key={`${s.level}-${s.orderId}`} className="dg-fill-chip">SO{s.level} @ {fmtPx(s.price)} · {fmtNum(s.qty, 5)}</span>)}</div>
@@ -665,6 +755,7 @@ export default function DcaGridBots({ openRequest, onConsumed, focusBot = null }
                                             {b.status === 'stopped' && !d && <button type="button" className="bots-btn danger" disabled={!!actionBusy} onClick={() => askConfirm({ kind: 'dca-delete', bot: b, title: 'Delete this DCA bot?', text: 'Its configuration is removed. Closed deal history stays in the journal.', confirmLabel: 'Delete bot', done: 'DCA bot deleted.' })}><i className="fa-solid fa-trash" /> Delete</button>}
                                         </div>
                                     </div>
+                                    {b.health && b.health.state && b.health.state !== 'ok' && <div className="dg-error-line"><i className="fa-solid fa-heart-pulse" /> Health: {b.health.state}{b.health.reason ? ` — ${b.health.reason}` : ''}</div>}
                                     {b.lastError && <div className="dg-error-line"><i className="fa-solid fa-triangle-exclamation" /> {b.lastError}</div>}
                                     {logs.length > 0 && <div className="dg-logs">{logs.map((l) => <div key={l._id} className={`dg-logline ${l.level}`}><time>{fmtTime(l.timestamp)}</time><span>{l.message}</span></div>)}</div>}
                                 </article>
@@ -718,7 +809,7 @@ export default function DcaGridBots({ openRequest, onConsumed, focusBot = null }
                                         <div className="dg-fill-row">{fills.slice(0, 4).map((f) => <span key={f._id} className="dg-fill-chip">{(f.side === 'short' ? 'S→B' : 'B→S')} {fmtPx(f.buyPrice)}→{fmtPx(f.sellPrice)} · <b className={n(f.profit) >= 0 ? 'up' : 'down'}>{fmtSignedUsd(f.profit)}</b></span>)}</div>
                                     )}
                                     <div className="dg-card-foot">
-                                        <div className="dg-realized"><span>Started</span><strong className="dg-small-strong">{fmtTime(b.startedAt || b.createdAt)}</strong></div>
+                                        <div className="dg-realized"><span>Started</span><strong className="dg-small-strong">{fmtTime(b.lastStartedAt || b.startedAt || b.createdAt)}</strong></div>
                                         <div className="dg-actions">
                                             {b.status === 'running' && <button type="button" className="bots-btn" disabled={!!actionBusy} onClick={() => simpleAction('grid-pause', () => api.post(`/api/grid/${b._id}/pause`, {}), 'Grid paused — resting orders cancelled.')}><i className="fa-solid fa-pause" /> Pause</button>}
                                             {b.status === 'paused' && <button type="button" className="bots-btn primary" disabled={!!actionBusy} onClick={() => simpleAction('grid-resume', () => api.post(`/api/grid/${b._id}/resume`, {}), 'Grid resumed — ladder re-placed.')}><i className="fa-solid fa-play" /> Resume</button>}
@@ -736,7 +827,7 @@ export default function DcaGridBots({ openRequest, onConsumed, focusBot = null }
                 </div>
             )}
 
-            {modal === 'dca' && <DcaDeployModal connections={connections} onClose={() => setModal(null)} onDeployed={(msg) => { setModal(null); load(); showToast(msg); }} />}
+            {modal === 'dca' && <DcaDeployModal connections={connections} onClose={() => setModal(null)} onDeployed={(msg, opts) => { if (!opts?.keepOpen) setModal(null); load(); if (msg) showToast(msg); }} />}
             {modal === 'grid' && <GridDeployModal connections={connections} onClose={() => setModal(null)} onDeployed={(msg) => { setModal(null); load(); showToast(msg); }} />}
 
             {confirm && (

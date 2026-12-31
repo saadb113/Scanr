@@ -775,29 +775,34 @@ function DashboardDetailsInner() {
     if (!ok) return;
     setClosingPositions(true);
     setPositionMsg(null);
-    let closed = 0;
-    const errors = [];
-    for (const position of positions) {
-      try {
-        const result = await api.post('/api/dashboard/close-position', {
-          symbol: position.symbol,
-          side: position.side,
-          quantity: Math.abs(num(position.size ?? position.qty ?? position.units ?? position.amount)),
-          accountId: activeAccountId || undefined,
-          exchange: isDemo ? 'demo' : oandaConnected ? 'oanda' : binanceConnected ? 'binance' : 'bybit',
-          venue: isDemo ? 'demo' : oandaConnected ? 'oanda' : undefined,
-          assetClass: isDemo ? (oandaConnected ? 'forex' : 'crypto') : oandaConnected ? 'forex' : undefined,
-        });
-        if (result?.ok === false) throw new Error(result?.error || 'Close failed');
-        closed += 1;
-      } catch (error) {
-        errors.push(`${position.symbol}: ${error.message}`);
+    // DASH-15: one server-side close-all over fresh positions with an exact
+    // per-position report — no client loop over a stale snapshot.
+    try {
+      const result = await api.post('/api/dashboard/close-all', {
+        accountId: activeAccountId || undefined,
+        venue: isDemo ? 'demo' : oandaConnected ? 'oanda' : undefined,
+        assetClass: isDemo ? (oandaConnected ? 'forex' : 'crypto') : oandaConnected ? 'forex' : undefined,
+      });
+      const rows = Array.isArray(result?.results) ? result.results : [];
+      const problems = rows
+        .filter((r) => r.status === 'failed' || r.status === 'partial')
+        .map((r) => `${r.symbol} ${r.side}: ${r.error || r.status}`);
+      const closed = result?.closed ?? rows.filter((r) => r.status === 'closed').length;
+      const botNote = result?.skippedBotPositions
+        ? ` ${result.skippedBotPositions} bot position${result.skippedBotPositions === 1 ? '' : 's'} left open (manual close-all does not close bot positions).`
+        : '';
+      if (problems.length) {
+        setPositionMsg({ tone: 'bad', text: `Closed ${closed} of ${rows.length}. ${problems.join(' · ')}${botNote}` });
+      } else if (result?.ok === false && !rows.length) {
+        throw new Error(result?.error || 'Close-all failed');
+      } else {
+        setPositionMsg({ tone: 'ok', text: `Closed ${closed} position${closed === 1 ? '' : 's'}.${botNote}` });
       }
+    } catch (error) {
+      setPositionMsg({ tone: 'bad', text: error.message || 'Close-all failed' });
+    } finally {
+      setClosingPositions(false);
     }
-    setClosingPositions(false);
-    setPositionMsg(errors.length
-      ? { tone: 'bad', text: `Closed ${closed}. ${errors.join(' · ')}` }
-      : { tone: 'ok', text: `Close orders sent for ${closed} position${closed === 1 ? '' : 's'}` });
     await refreshPositions();
   }
 
@@ -1396,7 +1401,7 @@ function DashboardDetailsInner() {
                   // quote-currency notional (avgPrice × units) is wrong on JPY/cross pairs.
                   // Show the return on the position's own price instead (e.g. USD/JPY short
                   // 161.50 → 161.20 = +0.19%), which is currency-consistent for every pair.
-                  const pnlPct = isFxPos
+                  const pnlPct = p.pricingStale ? null : isFxPos
                     ? (fxEntry > 0 && fxMark > 0 ? (isLong ? 1 : -1) * ((fxMark - fxEntry) / fxEntry) * 100 : null)
                     : (p.pnlPercent != null
                       ? num(p.pnlPercent)
@@ -1419,7 +1424,7 @@ function DashboardDetailsInner() {
                         ? Number(p.size).toLocaleString('en-US', { maximumFractionDigits: 2 })
                         : parseFloat(p.size).toFixed(3)}</td>
                       <td className="r mono muted">{isFxPos ? fmtFxPrice(p.avgPrice, p.symbol) : fmtPrice(p.avgPrice)}</td>
-                      <td className="r mono">{isFxPos ? fmtFxPrice(p.markPrice, p.symbol) : fmtPrice(p.markPrice)}</td>
+                      <td className="r mono">{p.pricingStale ? 'stale' : isFxPos ? fmtFxPrice(p.markPrice, p.symbol) : fmtPrice(p.markPrice)}</td>
                       <td className={`r mono ${pnl >= 0 ? 'up' : 'down'}`}>
                         {fmtAcctPnl(pnl)}
                         <span className={`delta ${pnl >= 0 ? 'up' : 'down'}`} style={{ display: 'block', fontSize: 10 }}>
@@ -1427,10 +1432,10 @@ function DashboardDetailsInner() {
                         </span>
                       </td>
                       <td className="r mono dim">{isFxPos
-                        ? ((p.stopLoss || p.takeProfit)
-                          ? `${p.stopLoss ? fmtFxPrice(p.stopLoss, p.symbol) : '—'} / ${p.takeProfit ? fmtFxPrice(p.takeProfit, p.symbol) : '—'}`
+                        ? ((p.stopLoss || p.takeProfit || p.stopLossMixed || p.takeProfitMixed)
+                          ? `${p.stopLossMixed ? 'Mixed' : p.stopLoss ? fmtFxPrice(p.stopLoss, p.symbol) : '—'} / ${p.takeProfitMixed ? 'Mixed' : p.takeProfit ? fmtFxPrice(p.takeProfit, p.symbol) : '—'}`
                           : '—')
-                        : (p.liqPrice ? fmtPrice(p.liqPrice) : '—')}</td>
+                        : ((p.liquidationPrice || p.liqPrice) ? fmtPrice(p.liquidationPrice || p.liqPrice) : '—')}</td>
                       <td className="r">
                         <button
                           type="button"
@@ -1487,7 +1492,7 @@ function DashboardDetailsInner() {
           <div className="card-head">
             <div>
               <div className="card-title">{isForex ? 'FX pairs' : 'Coins'}</div>
-              <div className="card-sub">{isForex ? 'Live OANDA pricing · bid / ask' : 'Top 10 · 24h change'}</div>
+              <div className="card-sub">{isForex ? 'Free forex feed · estimated bid / ask' : 'Top 10 · 24h change'}</div>
             </div>
             {!isForex && (
             <div className="seg coins-seg" role="group" aria-label="Coin movers">
@@ -1503,12 +1508,12 @@ function DashboardDetailsInner() {
                 <span className="coin-main">
                   <strong>{coinBase(row.symbol)}</strong>
                   <small>{isForex
-                    ? `OANDA · ${fmtFxPrice(row.bid, row.symbol)} / ${fmtFxPrice(row.ask, row.symbol)}`
+                    ? `Est. bid/ask · ${fmtFxPrice(row.bid, row.symbol)} / ${fmtFxPrice(row.ask, row.symbol)}`
                     : `USDT · Vol ${fmtAcctCompact(row.volume)}`}</small>
                 </span>
                 <span className="coin-price">{isForex ? fmtFxPrice(row.price, row.symbol) : fmtPrice(row.price)}</span>
                 {isForex
-                  ? <span className="coin-chg">{row.spreadPips != null ? `${Number(row.spreadPips).toFixed(1)}p` : '—'}</span>
+                  ? <span className="coin-chg">{row.spreadPips != null ? `${Number(row.spreadPips).toFixed(1)}p est.` : '—'}</span>
                   : <span className={`coin-chg ${row.change >= 0 ? 'up' : 'down'}`}>{fmtPct(row.change)}</span>}
               </Link>
             )) : (

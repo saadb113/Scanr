@@ -33,7 +33,7 @@ function inputRole(type, params, key, blocks) {
 function roleCompatible(role, produces) {
   if (role === 'zone') return produces === 'zone';
   if (role === 'structure') return produces === 'structure';
-  return produces !== 'zone';
+  return produces !== 'zone' && produces !== 'structure';
 }
 function compatiblePriorSteps(type, params, key, priorSteps, blocks) {
   const role = inputRole(type, params, key, blocks);
@@ -54,6 +54,8 @@ function isOutputParamActive(key, style) {
   const s = style || 'line';
   if (key === 'min' || key === 'max') return s === 'oscillator';
   if (key === 'fillOpacity') return s === 'band' || s === 'zone';
+  if (key === 'projection') return s === 'zone';
+  if (key === 'bandRead') return s === 'band';
   if ((key === 'thickness' || key === 'lineStyle') && s === 'zone') return false;
   return true;
 }
@@ -311,6 +313,13 @@ function buildSyntheticCandles(tf) {
   return out;
 }
 
+function closedOnly(list, tf) {
+  const tfMs = TF_MS[tf] || 900000;
+  const now = Date.now();
+  const closed = (list || []).filter((c) => c.time + tfMs <= now);
+  return closed.length > 10 ? closed : list;
+}
+
 async function loadSampleCandles(symbol, tf, isForex = false) {
   try {
     if (isForex) {
@@ -319,7 +328,7 @@ async function loadSampleCandles(symbol, tf, isForex = false) {
         time: Number(c.time), open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close),
         volume: Number(c.volume) || 0,
       })).filter((c) => c.time > 0 && c.close > 0 && Number.isFinite(c.close));
-      if (list.length > 10) return { list, source: 'Yahoo Finance · forex data' };
+      if (list.length > 10) return { list: closedOnly(list, tf), source: 'Yahoo Finance · forex data · closed candles only' };
       return { list: buildSyntheticCandles(tf), source: 'Sample data (offline fallback)' };
     }
     const rows = await fetchBinanceKlines(symbol, tf, 180);
@@ -328,7 +337,7 @@ async function loadSampleCandles(symbol, tf, isForex = false) {
       open: Number(r[1]), high: Number(r[2]), low: Number(r[3]), close: Number(r[4]),
       volume: Number(r[5]) || 0,
     })).filter((c) => c.time > 0 && Number.isFinite(c.close));
-    if (list.length > 10) return { list, source: 'Binance Futures · sample data' };
+    if (list.length > 10) return { list: closedOnly(list, tf), source: 'Binance Futures · sample data · closed candles only' };
   } catch { /* fall through to synthetic */ }
   return { list: buildSyntheticCandles(tf), source: 'Sample data (offline fallback)' };
 }
@@ -340,6 +349,19 @@ function stepSummary(step, blocks) {
   if (step.type === 'OUTPUT') {
     const style = params.style || 'line';
     return `${def.label} · ${style}${params.label ? ` · ${params.label}` : ''}`;
+  }
+  if (step.type === 'BUILTIN') {
+    const ind = params.indicator || 'RSI';
+    if (ind === 'BB') return `BB ${params.bbOutput || 'upper'}(${params.period ?? 14},${params.mult ?? 2})`;
+    if (ind === 'MACD') return `MACD ${params.macdOutput || 'histogram'}(${params.fast ?? 12},${params.slow ?? 26},${params.signal ?? 9})`;
+    if (ind === 'Stochastic') return `Stochastic %${String(params.stochOutput || 'd').toUpperCase()}(lookback ${params.k ?? 14}, %K smooth ${params.kSmooth ?? 1}, %D ${params.d ?? 3})`;
+    if (ind === 'Stoch RSI') return `StochRSI %${String(params.stochRsiOutput || 'd').toUpperCase()}(${params.rsiPeriod ?? 14}, ${params.stochPeriod ?? 14}, ${params.k ?? 14}, ${params.d ?? 3})`;
+    if (ind === 'Supertrend') return `Supertrend(${params.period ?? 14},${params.mult ?? 2})`;
+    if (ind === 'OBV') return 'OBV';
+    if (ind === 'PSAR') return `PSAR(${params.step ?? 0.02}, ${params.max ?? 0.2})`;
+    if (ind === 'Ichimoku') return `Ichimoku ${params.ichimokuLine || 'tenkan'}`;
+    if (ind === 'DMI') return `DMI ${params.dmiLine === 'minus' ? '−DI' : '+DI'}(${params.period ?? 14})`;
+    return `${ind}(${params.period ?? 14})`;
   }
   try {
     return typeof def.summary === 'function' ? def.summary(params) : def.label;
@@ -515,7 +537,7 @@ function PreviewChart({ candles, result }) {
   const timeIndex = new Map(candles.map((c, i) => [c.time, i]));
   const barPx = (W - padL - padR) / Math.max(1, n - 1);
   const zoneRects = (result?.zones || []).map((z, zi) => {
-    const iStart = timeIndex.get(z.startTime);
+    const iStart = timeIndex.get(z.createdTime ?? z.startTime); // IND-22: never before knowable
     if (iStart == null) return null;
     const endTime = z.mitigatedAtTime ?? z.expiredAtTime ?? candles[n - 1].time;
     const iEnd = timeIndex.has(endTime) ? timeIndex.get(endTime) : n - 1;
@@ -861,7 +883,7 @@ export default function IndicatorBuilder() {
     setSteps((prev) => prev.map((step) => (step.id === id ? updater(step) : step)));
   }, []);
 
-  const insertStep = useCallback((type) => {
+  const insertStep = useCallback((type, atIndex = null) => {
     if (!blocks?.[type]) return;
     const prev = steps;
     const outIdx = prev.findIndex((s) => s.type === 'OUTPUT');
@@ -875,22 +897,33 @@ export default function IndicatorBuilder() {
       setExpandedStepId(step.id);
       return;
     }
-    const before = outIdx >= 0 ? prev.slice(0, outIdx) : prev;
-    const after = outIdx >= 0 ? prev.slice(outIdx) : [];
+    const insertAt = atIndex == null ? (outIdx >= 0 ? outIdx : prev.length)
+      : Math.max(0, Math.min(atIndex, outIdx >= 0 ? outIdx : prev.length));
+    const before = prev.slice(0, insertAt);
+    const after = prev.slice(insertAt);
     const step = makeStep(type, blocks, before);
-    // Auto-wire the newly added step as the Output's input (sequential UX).
-    if (after.length) {
-      const outStep = after[0];
+    // IND-29: auto-wire into Output only when roles are compatible and the
+    // slot is free/sequential; otherwise leave wiring unchanged and prompt.
+    const outPos = after.findIndex((s) => s.type === 'OUTPUT');
+    if (outPos >= 0 && insertAt === (outIdx >= 0 ? outIdx : prev.length)) {
+      const outStep = after[outPos];
       const outParams = { ...(blocks.OUTPUT?.defaults || {}), ...(outStep.params || {}) };
       const style = outParams.style || 'line';
       const inputs = { ...(outStep.inputs || {}) };
+      const produces = outputProduces(type, blocks);
+      let wired = false;
       if (style === 'band') {
-        if (!inputs.upper || inputs.upper === step.id) inputs.upper = step.id;
-        else inputs.lower = step.id;
-      } else {
+        if (roleCompatible('series', produces)) {
+          if (!inputs.upper) { inputs.upper = step.id; wired = true; }
+          else if (!inputs.lower) { inputs.lower = step.id; wired = true; }
+          else { inputs.lower = step.id; wired = true; }
+        }
+      } else if (roleCompatible(inputRole('OUTPUT', outParams, 'input', blocks), produces)) {
         inputs.input = step.id;
+        wired = true;
       }
-      after[0] = { ...outStep, inputs };
+      if (wired) after[outPos] = { ...outStep, inputs };
+      else showToast('Step added but not auto-wired: it does not match the Output style. Wire it manually or change the Output style.');
     }
     setSteps([...before, step, ...after]);
     setExpandedStepId(step.id);
@@ -932,9 +965,10 @@ export default function IndicatorBuilder() {
       const inputs = {};
       req.forEach((key, ki) => {
         const existing = step.inputs?.[key];
-        if (existing && prior.some((c) => c.id === existing)) inputs[key] = existing;
+        const cands = compatiblePriorSteps(type, params, key, prior, blocks);
+        if (existing && cands.some((c) => c.id === existing)) inputs[key] = existing;
         else {
-          const cand = prior[prior.length - 1 - ki] || prior[prior.length - 1];
+          const cand = cands[cands.length - 1 - ki] || cands[cands.length - 1];
           if (cand) inputs[key] = cand.id;
         }
       });
@@ -952,15 +986,32 @@ export default function IndicatorBuilder() {
       if ((step.type === 'OUTPUT' && key === 'style') || (step.type === 'BUILTIN' && key === 'indicator')) {
         params = pruneHiddenParams(def, params);
       }
+      if (step.type === 'BUILTIN' && key === 'indicator') {
+        // Standard defaults for newly selected builtins (IND-07/11); saved
+        // indicators keep their stored params untouched.
+        const perIndicator = {
+          Supertrend: { period: 10, mult: 3 },
+          BB: { period: 20, mult: 2, bbOutput: 'upper' },
+          'Stoch RSI': { k: 3, d: 3, stochRsiOutput: 'd' },
+          Stochastic: { k: 14, kSmooth: 3, d: 3, stochOutput: 'd' },
+          MACD: { macdOutput: 'histogram' },
+        }[value];
+        if (perIndicator) params = { ...params, ...perIndicator };
+      }
       let inputs = { ...(step.inputs || {}) };
       if (step.type === 'OUTPUT' && key === 'style') {
         const prior = prev.slice(0, idx).filter((s) => s.type !== 'OUTPUT');
+        const seriesPrior = prior.filter((c) => roleCompatible('series', outputProduces(c.type, blocks)));
         if (value === 'band') {
-          if (!inputs.upper) inputs.upper = (prior[prior.length - 2] || prior[prior.length - 1])?.id || '';
-          if (!inputs.lower) inputs.lower = prior[prior.length - 1]?.id || '';
+          if (!inputs.upper) inputs.upper = (seriesPrior[seriesPrior.length - 2] || seriesPrior[seriesPrior.length - 1])?.id || '';
+          if (!inputs.lower) inputs.lower = seriesPrior[seriesPrior.length - 1]?.id || '';
           delete inputs.input;
+        } else if (value === 'zone') {
+          const zonePrior = prior.filter((c) => outputProduces(c.type, blocks) === 'zone');
+          inputs.input = zonePrior[zonePrior.length - 1]?.id || '';
+          delete inputs.upper; delete inputs.lower;
         } else {
-          if (!inputs.input) inputs.input = prior[prior.length - 1]?.id || '';
+          if (!inputs.input || !seriesPrior.some((c) => c.id === inputs.input)) inputs.input = seriesPrior[seriesPrior.length - 1]?.id || '';
           delete inputs.upper; delete inputs.lower;
         }
       }
@@ -994,18 +1045,22 @@ export default function IndicatorBuilder() {
     const blockType = e.dataTransfer.getData('ind-block-type');
     setDragStepId(null);
     if (stepId) {
+      const moving = steps.find((s) => s.id === stepId);
+      if (moving?.type === 'OUTPUT') { showToast('The Output block must stay last.'); return; }
       setSteps((prev) => {
         const from = prev.findIndex((s) => s.id === stepId);
         if (from < 0) return prev;
         const next = [...prev];
         const [moved] = next.splice(from, 1);
-        const target = Math.max(0, Math.min(next.length, index));
+        const outAt = next.findIndex((s) => s.type === 'OUTPUT');
+        const cap = outAt >= 0 ? outAt : next.length;
+        const target = Math.max(0, Math.min(cap, index));
         next.splice(target, 0, moved);
         return next;
       });
       return;
     }
-    if (blockType && blocks?.[blockType]) insertStep(blockType);
+    if (blockType && blocks?.[blockType]) insertStep(blockType, index);
   }, [blocks, insertStep]);
 
   const onDropAtEnd = useCallback((e) => {
@@ -1015,12 +1070,15 @@ export default function IndicatorBuilder() {
     const blockType = e.dataTransfer.getData('ind-block-type');
     setDragStepId(null);
     if (stepId) {
+      const moving = steps.find((s) => s.id === stepId);
+      if (moving?.type === 'OUTPUT') { showToast('The Output block must stay last.'); return; }
       setSteps((prev) => {
         const from = prev.findIndex((s) => s.id === stepId);
         if (from < 0) return prev;
         const next = [...prev];
         const [moved] = next.splice(from, 1);
-        next.push(moved);
+        const outAt = next.findIndex((s) => s.type === 'OUTPUT');
+        next.splice(outAt >= 0 ? outAt : next.length, 0, moved);
         return next;
       });
     } else if (blockType && blocks?.[blockType]) {
@@ -1584,6 +1642,11 @@ export default function IndicatorBuilder() {
                         <code>{Number(latestValue).toLocaleString('en-US', { maximumFractionDigits: 4 })}</code>
                       )}
                     </div>
+                    {result.volumeWarning && (
+                      <div className="ind-preview-note" role="status">
+                        <i className="fa-solid fa-circle-info" aria-hidden="true" /> {result.volumeWarning}
+                      </div>
+                    )}
                     {plottedCount === 0 && (
                       <div className="ind-preview-note" role="status">
                         <i className="fa-solid fa-circle-info" aria-hidden="true" /> No plotted values on this {candles.length}-candle sample — the period may be longer than the sample. Try a shorter period.

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import CoinIcon from '../CoinIcon';
 import { drawCell, drawPlaceholder } from './cellCanvas';
 import { SCAN_CANDLE_STEPS, clampCandles } from './zoom';
+import { changeBasisLabel } from './scannerState';
 
 function formatPrice(value, isForex = false, symbol = '') {
   if (!Number.isFinite(value)) return '—';
@@ -45,14 +46,14 @@ export default function CoinCell({
 
   const closes = data?.ohlc?.map((candle) => candle[3]) || [];
   const price = liveQuote?.price ?? data?.price ?? closes[closes.length - 1] ?? null;
-  const prev = closes.length > 1 ? closes[closes.length - 2] : null;
-// forex displaySymbol is handled by the caller; for crypto the % change uses
-// the 24h ticker or the last two visible closes.
-  const pct = isForex && Number.isFinite(liveQuote?.changePct)
+  // SCAN-03: one labelled definition per source — crypto rolling 24h,
+  // forex session (vs previous close), forex candle fallback 24h≈.
+  // No previous-candle fallback: that was a timeframe-dependent metric
+  // presented as the same number. Missing data shows —.
+  const pct = Number.isFinite(liveQuote?.changePct)
     ? liveQuote.changePct
-    : (Number.isFinite(liveQuote?.change24h)
-      ? liveQuote.change24h
-      : (price != null && prev ? ((price - prev) / prev) * 100 : null));
+    : (Number.isFinite(liveQuote?.change24h) ? liveQuote.change24h : null);
+  const pctBasis = pct == null ? '' : changeBasisLabel(liveQuote?.changeBasis || (isForex ? 'session' : '24h'));
 
   const isDragSrc = dragState?.src === cardId;
   const isDragOver = dragState?.over === cardId;
@@ -146,8 +147,10 @@ export default function CoinCell({
             </button>
           )}
         </span>
-        <span className={`cell-chg ${pct == null ? '' : pct >= 0 ? 'text-bull' : 'text-bear'}`}>
+        <span className={`cell-chg ${pct == null ? '' : pct >= 0 ? 'text-bull' : 'text-bear'}`} title={pctBasis ? `% change basis: ${pctBasis}` : undefined}>
           {pct == null ? '—' : `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`}
+          {pctBasis && <small style={{ opacity: 0.65, marginLeft: 4 }}>{pctBasis}</small>}
+          {data?.stale && <small title={data.asOf ? `Market closed / stale since ${new Date(data.asOf).toLocaleString()}` : 'Stale data'} style={{ opacity: 0.65, marginLeft: 4 }}>stale</small>}
         </span>
       </div>
 

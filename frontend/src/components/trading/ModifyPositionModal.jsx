@@ -10,24 +10,33 @@ export default function ModifyPositionModal({ open, position, exchange = 'bybit'
   const [msg, setMsg] = useState(null);
   const [busy, setBusy] = useState(false);
   const boxRef = useRef(null);
+  // DASH-35: success timer + instance guard — a stale timer must never
+  // close a newly opened modal, and busy stays locked until close fires.
+  const timerRef = useRef(null);
+  const instanceRef = useRef(0);
   // Tab stays inside the dialog and focus returns to "Modify SL/TP" on close.
   useFocusTrap(boxRef, Boolean(open && position));
 
   useEffect(() => {
     if (open && position) {
+      instanceRef.current += 1;
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
       setSl(parseFloat(position.stopLoss) > 0 ? parseFloat(position.stopLoss) : '');
       setTp(parseFloat(position.takeProfit) > 0 ? parseFloat(position.takeProfit) : '');
       setMsg(null);
       setBusy(false);
     }
+    return () => {
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    };
   }, [open, position]);
 
   useEffect(() => {
     if (!open) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape') onClose?.(); };
+    const onKey = (e) => { if (e.key === 'Escape' && !busy) onClose?.(); };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, onClose, busy]);
 
   if (!open || !position) return null;
 
@@ -54,16 +63,23 @@ export default function ModifyPositionModal({ open, position, exchange = 'bybit'
         if (!res?.ok) throw new Error(res?.error || 'Update failed');
       }
       setMsg({ text: '✓ Updated!', color: 'var(--accent-bull)' });
-      setTimeout(() => { onSaved?.(); onClose(); }, 900);
+      const instance = instanceRef.current;
+      // Keep busy locked through the success window (no double-submit).
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        if (instanceRef.current !== instance) return; // reopened: not ours
+        setBusy(false);
+        onSaved?.();
+        onClose();
+      }, 900);
     } catch (e) {
       setMsg({ text: `✗ ${e.message}`, color: 'var(--accent-red)' });
-    } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="trd-modal-overlay" onClick={onClose}>
+    <div className="trd-modal-overlay" onClick={() => { if (!busy) onClose?.(); }}>
       <div className="trd-modal-box" ref={boxRef} role="dialog" aria-modal="true" aria-labelledby="modify-position-title" onClick={(e) => e.stopPropagation()}>
         <div className="trd-modal-head">
           <div className="trd-modal-title" id="modify-position-title">Modify {position.symbol} {position.side === 'Buy' ? 'LONG' : 'SHORT'}</div>

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../api/client';
+import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome, UNKNOWN_OUTCOME_MESSAGE } from '../../utils/orderIntent';
 import './ForexTerminal.css';
+import { forexPreview, quoteToAccountRate, pipProtectionPrice } from '../../utils/forexPreview';
 
 const fmtMoney = (v, cur = 'USD') => {
   const n = Number(v);
@@ -28,14 +30,21 @@ export default function ForexOrderForm({
   applySignal = null,
   onPlaceOrder,
   onToast,
+  accountId = '',
+  switching = false,
 }) {
   const inst = useMemo(() => instruments.find((i) => i.symbol === symbol) || null, [instruments, symbol]);
   const cur = account?.currency || store?.currency || 'USD';
   const quote = inst?.quote || symbol.split('_')[1] || '';
   const base = inst?.base || symbol.split('_')[0] || '';
-  const pipSize = Number(inst?.pipSize) || (quote === 'JPY' ? 0.01 : 0.0001);
-  const marginRate = Number(inst?.marginRate) || (Number(inst?.maxLeverage) > 0 ? 1 / Number(inst.maxLeverage) : 0.02);
-  const lotUnits = Number(inst?.contractSize) > 0 ? Number(inst.contractSize) : 100000;
+  // TERM-32: never invent pip size (XAU pip is 0.1, not 0.0001) or margin
+  // rate. Until the instrument loads, pip mode and margin preview are off.
+  const pipSize = Number(inst?.pipSize) > 0 ? Number(inst.pipSize) : null;
+  const marginRate = Number(inst?.marginRate) > 0 ? Number(inst.marginRate)
+    : (Number(inst?.maxLeverage) > 0 ? 1 / Number(inst.maxLeverage) : null);
+  // TERM-19: never invent a contract size (XAU=100, not 100000). Until the
+  // instrument loads, lots mode is disabled.
+  const lotUnits = Number(inst?.contractSize) > 0 ? Number(inst.contractSize) : null;
   const displayPair = inst?.displaySymbol || symbol.replace('_', '/');
 
   const [side, setSide] = useState('Buy');
@@ -49,13 +58,42 @@ export default function ForexOrderForm({
   const [tpInput, setTpInput] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
+  // TERM-32: pip-mode stops freeze at the anchor price when entered; ticker
+  // ticks must not drift the absolute stop while reviewing. Explicit
+  // refresh re-anchors.
+  const [slAnchor, setSlAnchor] = useState(0);
+  const [tpAnchor, setTpAnchor] = useState(0);
+  const [crossPrices, setCrossPrices] = useState({});
 
   useEffect(() => {
     setLimitPrice('');
     setSlInput('');
     setTpInput('');
+    setSlAnchor(0);
+    setTpAnchor(0);
     setShowAdvanced(false);
   }, [symbol]);
+
+  // TERM-32: cross pairs (EUR_GBP on USD) need a quote->account rate.
+  useEffect(() => {
+    if (!quote || !cur || quote === cur || base === cur) return undefined;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const syms = [`${quote}_${cur}`, `${cur}_${quote}`].join(',');
+        const res = await api.get(`/api/market/tickers?symbols=${encodeURIComponent(syms)}`);
+        if (cancelled) return;
+        const next = {};
+        for (const t of res?.tickers || []) {
+          if (t?.symbol && Number(t.price) > 0) next[t.symbol] = Number(t.price);
+        }
+        if (Object.keys(next).length) setCrossPrices(next);
+      } catch { /* preview stays — until rate loads */ }
+    };
+    load();
+    const id = setInterval(load, 15000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [quote, base, cur]);
 
   useEffect(() => {
     if (!applySignal) return;
@@ -71,43 +109,57 @@ export default function ForexOrderForm({
   const units = useMemo(() => {
     const raw = Number(sizeValue);
     if (!Number.isFinite(raw) || raw <= 0) return 0;
-    return Math.floor(sizeMode === 'lots' ? raw * lotUnits : raw);
+    if (sizeMode === 'lots') return lotUnits ? Math.floor(raw * lotUnits) : 0;
+    return Math.floor(raw);
   }, [sizeValue, sizeMode, lotUnits]);
 
   const refPrice = orderType === 'Limit' ? Number(limitPrice) || 0 : Number(ticker?.price) || 0;
   const computedSl = useMemo(() => {
     if (slInput === '' || slInput === null) return 0;
     if (slMode === 'price') return Number(slInput) || 0;
-    const pips = Number(slInput); if (!Number.isFinite(pips) || pips <= 0 || !(refPrice > 0)) return 0;
-    return side === 'Buy' ? refPrice - pips * pipSize : refPrice + pips * pipSize;
-  }, [slInput, slMode, refPrice, side, pipSize]);
+    if (!pipSize) return 0;
+    return pipProtectionPrice({ anchor: slAnchor || refPrice, pips: slInput, pipSize, side, leg: 'sl' });
+  }, [slInput, slMode, refPrice, side, pipSize, slAnchor]);
   const computedTp = useMemo(() => {
     if (tpInput === '' || tpInput === null) return 0;
     if (tpMode === 'price') return Number(tpInput) || 0;
-    const pips = Number(tpInput); if (!Number.isFinite(pips) || pips <= 0 || !(refPrice > 0)) return 0;
-    return side === 'Buy' ? refPrice + pips * pipSize : refPrice - pips * pipSize;
-  }, [tpInput, tpMode, refPrice, side, pipSize]);
+    if (!pipSize) return 0;
+    return pipProtectionPrice({ anchor: tpAnchor || refPrice, pips: tpInput, pipSize, side, leg: 'tp' });
+  }, [tpInput, tpMode, refPrice, side, pipSize, tpAnchor]);
 
   const preview = useMemo(() => {
-    const price = refPrice;
-    if (!(units > 0) || !(price > 0)) return null;
-    let margin = null;
-    if (quote === cur) margin = units * price * marginRate;
-    else if (base === cur) margin = units * marginRate;
-    let pipVal = null;
-    if (quote === cur) pipVal = pipSize * units;
-    else if (base === cur) pipVal = pipSize * units / price;
-    const stopDist = computedSl > 0 ? Math.abs(price - computedSl) : 0;
-    const risk = stopDist > 0 && quote === cur ? stopDist * units : (stopDist > 0 && base === cur ? stopDist * units / price : null);
-    return { margin, pipVal, risk };
-  }, [units, refPrice, quote, base, cur, marginRate, pipSize, computedSl]);
+    if (!(units > 0) || !(refPrice > 0)) return null;
+    const prices = { ...crossPrices, [`${base}_${quote}`]: refPrice };
+    const rate = quoteToAccountRate(quote, cur, prices);
+    return forexPreview({
+      units, price: refPrice, pipSize: pipSize || 0,
+      marginRate: marginRate || 0, quoteToAccount: rate, slPrice: computedSl,
+    });
+  }, [units, refPrice, quote, base, cur, marginRate, pipSize, computedSl, crossPrices]);
 
   const toast = (text, ok = true) => onToast?.(text, ok);
 
   async function placeOrder() {
     if (busy) return;
+    if (switching) { toast('Account switch in progress — wait for it to confirm before placing an order.', false); return; }
+    if (!accountId) { toast('No active trading account selected. Choose an account first.', false); return; }
+    if (sizeMode === 'lots' && !lotUnits) { toast('Instrument contract size is still loading. Wait a moment or enter size in units.', false); return; }
+    // TERM-17: market orders need a fresh ticket price.
+    if (orderType === 'Market' && ticker?.fetchedAt && Date.now() - ticker.fetchedAt > 5000) {
+      toast('Price is stale — wait for the next price update before placing a market order.', false);
+      return;
+    }
     if (!store?.connected && !demo) { toast('Connect OANDA Live in Settings to place trades, or use the Scanr demo account.', false); return; }
     if (!(units > 0)) { toast('Enter a valid trade size.', false); return; }
+    const minUnits = Number(inst?.minSize) > 0 ? Number(inst.minSize) : 1;
+    if (units < minUnits) { toast(`Minimum trade size is ${minUnits} units.`, false); return; }
+    if ((slMode === 'pips' && slInput !== '' || tpMode === 'pips' && tpInput !== '') && !pipSize) {
+      toast('Instrument pip size is still loading — pip-mode SL/TP is unavailable. Wait or use price mode.', false); return;
+    }
+    const availMargin = Number(account?.marginAvailable ?? account?.availableMargin);
+    if (preview?.margin != null && Number.isFinite(availMargin) && availMargin > 0 && preview.margin > availMargin) {
+      toast(`Margin required (${fmtMoney(preview.margin, cur)}) exceeds available margin (${fmtMoney(availMargin, cur)}).`, false); return;
+    }
     if (orderType === 'Limit' && !(Number(limitPrice) > 0)) { toast('Enter a limit price.', false); return; }
     if (slInput !== '' && !(computedSl > 0)) { toast('Enter a valid stop loss.', false); return; }
     if (tpInput !== '' && !(computedTp > 0)) { toast('Enter a valid take profit.', false); return; }
@@ -119,12 +171,21 @@ export default function ForexOrderForm({
     }
     setBusy(true);
     try {
-      const payload = { symbol, side, orderType, units };
+      const fingerprint = intentFingerprint({ accountId, symbol, side, orderType, units, price: orderType === 'Limit' ? Number(limitPrice) : '', sl: computedSl, tp: computedTp });
+      const payload = { symbol, side, orderType, units, accountId, idempotencyKey: getOrCreateIntentKey('forex', fingerprint) };
       if (orderType === 'Limit') payload.price = Number(limitPrice);
       if (computedSl > 0) payload.sl = computedSl;
       if (computedTp > 0) payload.tp = computedTp;
       const res = await api.post(demo ? '/api/demo/terminal/order' : '/api/oanda/terminal/order', payload);
-      if (!res?.ok) throw new Error(res?.error || 'Order failed.');
+      // TERM-49: filled but protection rejected is a partial failure — the
+      // fill is real (journal it) and the user must act on the warning.
+      const protectionFailed = Boolean(res?.order?.protectionFailed);
+      if (!res?.ok && !protectionFailed) throw new Error(res?.error || 'Order failed.');
+      clearIntentKey('forex', fingerprint);
+      if (res.duplicate) {
+        toast('This order was already placed (duplicate submission ignored).');
+        return;
+      }
       const o = res.order || {};
       const filled = o.status === 'FILLED';
       const price = Number(o.price) || Number(limitPrice) || Number(ticker?.price) || 0;
@@ -136,7 +197,11 @@ export default function ForexOrderForm({
         exchange: 'oanda', venue: demo ? 'demo' : 'live', orderId: o.orderId || '', tradeId: o.tradeId || '',
         openedAt: o.time || new Date().toISOString(), pnl: 0, fees: 0, setup: demo ? 'Demo terminal order' : 'Terminal order',
       }).catch(() => {});
-      toast(`${demo ? 'Demo: ' : ''}${side} ${fmtNum(units, 0)} ${symbol} ${filled ? `filled at ${fmtPrice(price, inst)}` : `limit order placed at ${fmtPrice(o.price || limitPrice, inst)}`}${o.tradeId ? ` · trade ${o.tradeId}` : ''}`);
+      if (protectionFailed) {
+        toast(res.error || 'Order filled but SL/TP was rejected — the position is UNPROTECTED. Set SL/TP now.', false);
+      } else {
+        toast(`${demo ? 'Demo: ' : ''}${side} ${fmtNum(units, 0)} ${symbol} ${filled ? `filled at ${fmtPrice(price, inst)}` : `limit order placed at ${fmtPrice(o.price || limitPrice, inst)}`}${o.tradeId ? ` · trade ${o.tradeId}` : ''}`);
+      }
       setSlInput(''); setTpInput('');
       onPlaceOrder?.({
         ok: true,
@@ -155,7 +220,8 @@ export default function ForexOrderForm({
         venue: demo ? 'demo' : 'live',
       });
     } catch (e) {
-      toast(e.message || 'Order failed.', false);
+      if (isUnknownOutcome(e)) toast(UNKNOWN_OUTCOME_MESSAGE, false);
+      else toast(e.message || 'Order failed.', false);
     } finally {
       setBusy(false);
     }
@@ -188,7 +254,7 @@ export default function ForexOrderForm({
               className={sizeMode === 'lots' ? 'active' : ''}
               onClick={() => {
                 if (sizeMode === 'lots') return;
-                const lots = (Number(sizeValue) || 0) / lotUnits;
+                const lots = lotUnits ? (Number(sizeValue) || 0) / lotUnits : 0;
                 setSizeMode('lots');
                 setSizeValue(lots > 0 ? String(Math.round(lots * 1e6) / 1e6) : '');
               }}
@@ -198,7 +264,7 @@ export default function ForexOrderForm({
               className={sizeMode === 'units' ? 'active' : ''}
               onClick={() => {
                 if (sizeMode === 'units') return;
-                const u = Math.floor((Number(sizeValue) || 0) * lotUnits);
+                const u = lotUnits ? Math.floor((Number(sizeValue) || 0) * lotUnits) : 0;
                 setSizeMode('units');
                 setSizeValue(u > 0 ? String(u) : '');
               }}
@@ -211,7 +277,7 @@ export default function ForexOrderForm({
             <button key={v} type="button" onClick={() => setSizeValue(String(v))}>{sizeMode === 'lots' ? `${v} lot${v === 1 ? '' : 's'}` : `${fmtNum(v, 0)}`}</button>
           ))}
         </div>
-        <small className="fx-hint">≈ {fmtNum(units, 0)} units{sizeMode === 'lots' ? ` (1 lot = ${fmtNum(lotUnits, 0)})` : ''}</small>
+        <small className="fx-hint">{lotUnits ? <>≈ {fmtNum(units, 0)} units{sizeMode === 'lots' ? ` (1 lot = ${fmtNum(lotUnits, 0)})` : ''}</> : 'Loading instrument contract size…'}</small>
       </div>
 
       <button type="button" className="fx-adv-toggle" onClick={() => setShowAdvanced((v) => !v)}>
@@ -222,16 +288,16 @@ export default function ForexOrderForm({
           <label className="fx-field"><span>Stop loss {slMode === 'price' ? `(${quote} price)` : '(pips)'}</span>
             <div className="fx-size-row">
               <div className="fx-size-toggle"><button type="button" className={slMode === 'price' ? 'active' : ''} onClick={() => setSlMode('price')}>Price</button><button type="button" className={slMode === 'pips' ? 'active' : ''} onClick={() => setSlMode('pips')}>Pips</button></div>
-              <input className="fx-input" type="number" step="any" min="0" placeholder={slMode === 'pips' ? 'e.g. 20' : 'Optional'} value={slInput} onChange={(e) => setSlInput(e.target.value)} />
+              <input className="fx-input" type="number" step="any" min="0" placeholder={slMode === 'pips' ? 'e.g. 20' : 'Optional'} value={slInput} onChange={(e) => { setSlInput(e.target.value); if (slMode === 'pips') setSlAnchor(refPrice); }} />
             </div>
-            {computedSl > 0 && <small className="fx-hint">Price: {fmtPrice(computedSl, inst)}</small>}
+            {computedSl > 0 && <small className="fx-hint">Price: {fmtPrice(computedSl, inst)}{slMode === 'pips' ? ' (frozen — re-enter pips to re-anchor)' : ''}</small>}
           </label>
           <label className="fx-field"><span>Take profit {tpMode === 'price' ? `(${quote} price)` : '(pips)'}</span>
             <div className="fx-size-row">
               <div className="fx-size-toggle"><button type="button" className={tpMode === 'price' ? 'active' : ''} onClick={() => setTpMode('price')}>Price</button><button type="button" className={tpMode === 'pips' ? 'active' : ''} onClick={() => setTpMode('pips')}>Pips</button></div>
-              <input className="fx-input" type="number" step="any" min="0" placeholder={tpMode === 'pips' ? 'e.g. 40' : 'Optional'} value={tpInput} onChange={(e) => setTpInput(e.target.value)} />
+              <input className="fx-input" type="number" step="any" min="0" placeholder={tpMode === 'pips' ? 'e.g. 40' : 'Optional'} value={tpInput} onChange={(e) => { setTpInput(e.target.value); if (tpMode === 'pips') setTpAnchor(refPrice); }} />
             </div>
-            {computedTp > 0 && <small className="fx-hint">Price: {fmtPrice(computedTp, inst)}</small>}
+            {computedTp > 0 && <small className="fx-hint">Price: {fmtPrice(computedTp, inst)}{tpMode === 'pips' ? ' (frozen — re-enter pips to re-anchor)' : ''}</small>}
           </label>
         </div>
       )}
@@ -242,8 +308,8 @@ export default function ForexOrderForm({
         <div><span>Margin required (est.)</span><b>{preview?.margin != null ? fmtMoney(preview.margin, cur) : '—'}</b></div>
         <div><span>Risk to SL (est.)</span><b className="down">{preview?.risk != null && preview.risk > 0 ? fmtMoney(preview.risk, cur) : '—'}</b></div>
       </div>
-      <button type="button" className={`fx-place ${side === 'Sell' ? 'sell' : 'buy'}`} disabled={busy || (!store?.connected && !demo)} title={(store?.connected || demo) ? undefined : 'Connect OANDA Live in Settings to place trades'} onClick={placeOrder}>
-        {busy ? <><i className="fa-solid fa-spinner fa-spin" /> Placing…</> : `${side === 'Buy' ? 'Buy / Long' : 'Sell / Short'} ${displayPair}${demo ? ' · Demo' : ''}`}
+      <button type="button" className={`fx-place ${side === 'Sell' ? 'sell' : 'buy'}`} disabled={busy || switching || (sizeMode === 'lots' && !lotUnits) || (!store?.connected && !demo)} title={(store?.connected || demo) ? undefined : 'Connect OANDA Live in Settings to place trades'} onClick={placeOrder}>
+        {busy ? <><i className="fa-solid fa-spinner fa-spin" /> Placing…</> : switching ? 'Switching account…' : `${side === 'Buy' ? 'Buy / Long' : 'Sell / Short'} ${displayPair}${demo ? ' · Demo' : ''}`}
       </button>
       <p className="fx-disclaimer">
         {demo

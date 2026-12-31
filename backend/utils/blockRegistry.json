@@ -1,18 +1,28 @@
 {
   "RSI": {
+    "label": "RSI Value",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 14,
+      "condition": "<",
+      "value": 30
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 500
       },
       {
         "key": "condition",
+        "label": "Condition (= within 0.5%)",
         "type": "select",
         "options": [
           "<",
@@ -24,6 +34,7 @@
       },
       {
         "key": "value",
+        "label": "Value",
         "type": "number",
         "min": 0,
         "max": 100
@@ -31,24 +42,35 @@
     ]
   },
   "RSI_CROSS": {
+    "label": "RSI Cross",
+    "category": "INDICATORS",
     "zones": [
       "conditions"
     ],
+    "defaults": {
+      "period": 14,
+      "level": 50,
+      "direction": "cross_above"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 500
       },
       {
         "key": "level",
+        "label": "Level",
         "type": "number",
         "min": 0,
         "max": 100
       },
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           "cross_above",
@@ -58,43 +80,116 @@
     ]
   },
   "MACD_CROSS": {
+    "label": "MACD Cross",
+    "category": "INDICATORS",
     "zones": [
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "fastPeriod": 12,
+      "slowPeriod": 26,
+      "signalPeriod": 9
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           "bullish",
           "bearish"
         ]
+      },
+      {
+        "key": "fastPeriod",
+        "label": "Fast Period",
+        "type": "number",
+        "min": 1,
+        "max": 200
+      },
+      {
+        "key": "slowPeriod",
+        "label": "Slow Period",
+        "type": "number",
+        "min": 2,
+        "max": 500
+      },
+      {
+        "key": "signalPeriod",
+        "label": "Signal Period",
+        "type": "number",
+        "min": 1,
+        "max": 200
       }
     ]
   },
   "MACD_HIST": {
+    "label": "MACD Histogram",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "condition": "above",
+      "fastPeriod": 12,
+      "slowPeriod": 26,
+      "signalPeriod": 9
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "condition",
+        "label": "Histogram",
         "type": "select",
         "options": [
           "above",
           "below"
         ]
+      },
+      {
+        "key": "fastPeriod",
+        "label": "Fast Period",
+        "type": "number",
+        "min": 1,
+        "max": 200
+      },
+      {
+        "key": "slowPeriod",
+        "label": "Slow Period",
+        "type": "number",
+        "min": 2,
+        "max": 500
+      },
+      {
+        "key": "signalPeriod",
+        "label": "Signal Period",
+        "type": "number",
+        "min": 1,
+        "max": 200
       }
     ]
   },
   "EMA_CROSS": {
+    "label": "MA Cross",
+    "category": "INDICATORS",
     "zones": [
       "conditions"
     ],
+    "defaults": {
+      "maType": "EMA",
+      "fastPeriod": 12,
+      "slowPeriod": 26,
+      "direction": "above",
+      "mode": "state"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "maType",
+        "label": "MA Type",
         "type": "select",
         "options": [
           "EMA",
@@ -103,34 +198,62 @@
       },
       {
         "key": "fastPeriod",
+        "label": "Fast Period",
         "type": "number",
         "min": 1,
         "max": 500
       },
       {
         "key": "slowPeriod",
+        "label": "Slow Period",
         "type": "number",
         "min": 1,
         "max": 500
       },
       {
         "key": "direction",
+        "label": "Fast MA is",
         "type": "select",
         "options": [
           "above",
           "below"
         ]
+      },
+      {
+        "key": "mode",
+        "label": "Trigger",
+        "type": "select",
+        "options": [
+          {
+            "value": "state",
+            "label": "State (is above/below)"
+          },
+          {
+            "value": "cross",
+            "label": "Cross event (this candle only)"
+          }
+        ]
       }
     ]
   },
   "PRICE_EMA": {
+    "label": "Price vs MA",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "maType": "EMA",
+      "period": 200,
+      "direction": "above",
+      "mode": "state"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "maType",
+        "label": "MA Type",
         "type": "select",
         "options": [
           "EMA",
@@ -139,39 +262,68 @@
       },
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 1,
         "max": 500
       },
       {
         "key": "direction",
+        "label": "Price is",
         "type": "select",
         "options": [
           "above",
           "below"
         ]
+      },
+      {
+        "key": "mode",
+        "label": "Trigger",
+        "type": "select",
+        "options": [
+          {
+            "value": "state",
+            "label": "State (is above/below)"
+          },
+          {
+            "value": "cross",
+            "label": "Cross event (this candle only)"
+          }
+        ]
       }
     ]
   },
   "BB": {
+    "label": "Bollinger Band",
+    "category": "INDICATORS",
     "zones": [
       "conditions"
     ],
+    "defaults": {
+      "period": 20,
+      "mult": 2,
+      "condition": "below_lower"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "mult",
+        "label": "Std-dev multiplier (σ)",
         "type": "number",
         "min": 0.1,
-        "max": 20
+        "max": 20,
+        "step": 0.1
       },
       {
         "key": "condition",
+        "label": "Price",
         "type": "select",
         "options": [
           "above_upper",
@@ -181,19 +333,29 @@
     ]
   },
   "DONCHIAN": {
+    "label": "Donchian Breakout",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 55,
+      "condition": "breakout_high",
+      "confirm": "wick"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Lookback (bars)",
         "type": "number",
         "min": 2,
         "max": 300
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           {
@@ -205,17 +367,39 @@
             "label": "Breaks below N-bar low"
           }
         ]
+      },
+      {
+        "key": "confirm",
+        "label": "Confirmation",
+        "type": "select",
+        "options": [
+          {
+            "value": "wick",
+            "label": "Wick break"
+          },
+          {
+            "value": "close",
+            "label": "Close beyond level"
+          }
+        ]
       }
     ]
   },
   "VOLUME_SPIKE": {
+    "label": "Volume Spike",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "multiplier": 2
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "multiplier",
+        "label": "X times avg",
         "type": "number",
         "min": 1,
         "max": 20
@@ -223,19 +407,45 @@
     ]
   },
   "ATR": {
+    "label": "ATR Value",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 14,
+      "condition": ">",
+      "value": 0.5,
+      "mode": "absolute"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 1,
         "max": 100
       },
       {
+        "key": "mode",
+        "label": "Compare as",
+        "type": "select",
+        "options": [
+          {
+            "value": "absolute",
+            "label": "Absolute ATR"
+          },
+          {
+            "value": "pct",
+            "label": "ATR % of price"
+          }
+        ]
+      },
+      {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           ">",
@@ -246,6 +456,7 @@
       },
       {
         "key": "value",
+        "label": "Value",
         "type": "number",
         "min": 0,
         "max": 9999999
@@ -253,25 +464,37 @@
     ]
   },
   "STOCHASTIC": {
+    "label": "Stochastic",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "kPeriod": 14,
+      "dPeriod": 3,
+      "condition": "k_below",
+      "value": 20
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "kPeriod",
+        "label": "K Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "dPeriod",
+        "label": "D Period",
         "type": "number",
         "min": 1,
         "max": 50
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "k_cross_above_d",
@@ -284,6 +507,7 @@
       },
       {
         "key": "value",
+        "label": "Level (for threshold conditions)",
         "type": "number",
         "min": 0,
         "max": 100
@@ -291,19 +515,29 @@
     ]
   },
   "ADX": {
+    "label": "ADX (trend strength)",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 14,
+      "condition": ">",
+      "value": 25
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           ">",
@@ -314,6 +548,7 @@
       },
       {
         "key": "value",
+        "label": "ADX level",
         "type": "number",
         "min": 0,
         "max": 100
@@ -321,19 +556,28 @@
     ]
   },
   "DMI": {
+    "label": "DMI (+DI / −DI)",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 14,
+      "direction": "bullish"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           "bullish",
@@ -343,25 +587,37 @@
     ]
   },
   "SUPERTREND": {
+    "label": "Supertrend",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 10,
+      "multiplier": 3,
+      "condition": "bullish"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "ATR Period",
         "type": "number",
         "min": 1,
         "max": 100
       },
       {
         "key": "multiplier",
+        "label": "Multiplier",
         "type": "number",
         "min": 0.5,
-        "max": 10
+        "max": 10,
+        "step": 0.1
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "bullish",
@@ -373,31 +629,44 @@
     ]
   },
   "ICHIMOKU": {
+    "label": "Ichimoku Cloud",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "tenkan": 9,
+      "kijun": 26,
+      "senkouB": 52,
+      "condition": "above_cloud"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "tenkan",
+        "label": "Tenkan Period",
         "type": "number",
         "min": 2,
         "max": 100
       },
       {
         "key": "kijun",
+        "label": "Kijun Period",
         "type": "number",
         "min": 2,
         "max": 100
       },
       {
         "key": "senkouB",
+        "label": "Senkou B Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "above_cloud",
@@ -410,19 +679,44 @@
     ]
   },
   "VWAP": {
+    "label": "VWAP",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 20,
+      "condition": "above",
+      "vwapType": "rolling"
+    },
+    "pineSupported": true,
     "params": [
       {
+        "key": "vwapType",
+        "label": "VWAP type",
+        "type": "select",
+        "options": [
+          {
+            "value": "rolling",
+            "label": "Rolling (period)"
+          },
+          {
+            "value": "session",
+            "label": "Session (UTC day)"
+          }
+        ]
+      },
+      {
         "key": "period",
+        "label": "Period (rolling)",
         "type": "number",
         "min": 2,
         "max": 500
       },
       {
         "key": "condition",
+        "label": "Price",
         "type": "select",
         "options": [
           "above",
@@ -434,37 +728,53 @@
     ]
   },
   "STOCH_RSI": {
+    "label": "Stochastic RSI",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "rsiPeriod": 14,
+      "stochPeriod": 14,
+      "kPeriod": 3,
+      "dPeriod": 3,
+      "condition": "k_below",
+      "value": 20
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "rsiPeriod",
+        "label": "RSI Period",
         "type": "number",
         "min": 2,
         "max": 100
       },
       {
         "key": "stochPeriod",
+        "label": "Stoch Period",
         "type": "number",
         "min": 2,
         "max": 100
       },
       {
         "key": "kPeriod",
+        "label": "K Smoothing",
         "type": "number",
         "min": 1,
         "max": 50
       },
       {
         "key": "dPeriod",
+        "label": "D Smoothing",
         "type": "number",
         "min": 1,
         "max": 50
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "k_cross_above_d",
@@ -477,6 +787,7 @@
       },
       {
         "key": "value",
+        "label": "Level",
         "type": "number",
         "min": 0,
         "max": 100
@@ -484,19 +795,29 @@
     ]
   },
   "CCI": {
+    "label": "CCI",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 20,
+      "condition": "above",
+      "value": 100
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "above",
@@ -507,6 +828,7 @@
       },
       {
         "key": "value",
+        "label": "Level",
         "type": "number",
         "min": -500,
         "max": 500
@@ -514,19 +836,29 @@
     ]
   },
   "WILLIAMS_R": {
+    "label": "Williams %R",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 14,
+      "condition": "below",
+      "value": -80
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "above",
@@ -535,6 +867,7 @@
       },
       {
         "key": "value",
+        "label": "Level",
         "type": "number",
         "min": -100,
         "max": 0
@@ -542,19 +875,29 @@
     ]
   },
   "MFI": {
+    "label": "MFI (money flow)",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "period": 14,
+      "condition": "above",
+      "value": 80
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "period",
+        "label": "Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "above",
@@ -563,6 +906,7 @@
       },
       {
         "key": "value",
+        "label": "Level",
         "type": "number",
         "min": 0,
         "max": 100
@@ -570,19 +914,28 @@
     ]
   },
   "OBV": {
+    "label": "OBV (on-balance volume)",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "emaPeriod": 20,
+      "condition": "above_ema"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "emaPeriod",
+        "label": "OBV EMA Period",
         "type": "number",
         "min": 2,
         "max": 200
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "above_ema",
@@ -594,25 +947,38 @@
     ]
   },
   "PSAR": {
+    "label": "Parabolic SAR",
+    "category": "INDICATORS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "step": 0.02,
+      "max": 0.2,
+      "condition": "bullish"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "step",
+        "label": "Step",
         "type": "number",
         "min": 0.001,
-        "max": 1
+        "max": 1,
+        "step": 0.001
       },
       {
         "key": "max",
+        "label": "Max",
         "type": "number",
         "min": 0.01,
-        "max": 2
+        "max": 2,
+        "step": 0.01
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           "bullish",
@@ -624,12 +990,20 @@
     ]
   },
   "CANDLE_PATTERN": {
+    "label": "Candle Pattern",
+    "category": "PRICE ACTION",
     "zones": [
       "conditions"
     ],
+    "defaults": {
+      "pattern": "hammer",
+      "direction": "any"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "pattern",
+        "label": "Pattern",
         "type": "select",
         "options": [
           "hammer",
@@ -641,16 +1015,42 @@
           "evening_star",
           "pinbar"
         ]
+      },
+      {
+        "key": "direction",
+        "label": "Pinbar direction",
+        "type": "select",
+        "options": [
+          {
+            "value": "any",
+            "label": "Any pinbar"
+          },
+          {
+            "value": "bullish",
+            "label": "Bullish (long lower wick)"
+          },
+          {
+            "value": "bearish",
+            "label": "Bearish (long upper wick)"
+          }
+        ]
       }
     ]
   },
   "NEAR_SUPPORT": {
+    "label": "Price near Support",
+    "category": "PRICE ACTION",
     "zones": [
       "conditions"
     ],
+    "defaults": {
+      "pct": 1.5
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "pct",
+        "label": "Within % of swing low",
         "type": "number",
         "min": 0.1,
         "max": 20
@@ -658,12 +1058,19 @@
     ]
   },
   "NEAR_RESISTANCE": {
+    "label": "Price near Resistance",
+    "category": "PRICE ACTION",
     "zones": [
       "conditions"
     ],
+    "defaults": {
+      "pct": 1.5
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "pct",
+        "label": "Within % of swing high",
         "type": "number",
         "min": 0.1,
         "max": 20
@@ -671,25 +1078,40 @@
     ]
   },
   "HIGHER_HIGH": {
+    "label": "Higher High formed",
+    "category": "PRICE ACTION",
     "zones": [
       "conditions"
     ],
+    "defaults": {},
+    "pineSupported": true,
     "params": []
   },
   "LOWER_LOW": {
+    "label": "Lower Low formed",
+    "category": "PRICE ACTION",
     "zones": [
       "conditions"
     ],
+    "defaults": {},
+    "pineSupported": true,
     "params": []
   },
   "TREND_4H": {
+    "label": "4H Trend",
+    "category": "TREND",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish"
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           "bullish",
@@ -700,13 +1122,20 @@
     ]
   },
   "TREND_1H": {
+    "label": "1H Trend",
+    "category": "TREND",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish"
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           "bullish",
@@ -717,13 +1146,21 @@
     ]
   },
   "TREND_MTF": {
+    "label": "Trend (Multi-TF)",
+    "category": "TREND",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "timeframe": "4h",
+      "direction": "bullish"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "timeframe",
+        "label": "Timeframe",
         "type": "select",
         "options": [
           "15m",
@@ -737,6 +1174,7 @@
       },
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           "bullish",
@@ -747,13 +1185,22 @@
     ]
   },
   "TREND_ALIGN": {
+    "label": "Trend Alignment",
+    "category": "TREND",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "tfA": "1h",
+      "tfB": "4h",
+      "alignment": "full"
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "tfA",
+        "label": "Timeframe A",
         "type": "select",
         "options": [
           "15m",
@@ -767,6 +1214,7 @@
       },
       {
         "key": "tfB",
+        "label": "Timeframe B",
         "type": "select",
         "options": [
           "15m",
@@ -780,6 +1228,7 @@
       },
       {
         "key": "alignment",
+        "label": "Alignment",
         "type": "select",
         "options": [
           "full",
@@ -789,12 +1238,23 @@
     ]
   },
   "TRADING_HOURS": {
+    "label": "Trading Hours",
+    "category": "TIME",
     "zones": [
       "filters"
     ],
+    "defaults": {
+      "timezone": "Asia/Karachi",
+      "startHour": 8,
+      "startMinute": 0,
+      "endHour": 18,
+      "endMinute": 0
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "timezone",
+        "label": "Timezone",
         "type": "select",
         "options": [
           {
@@ -849,41 +1309,130 @@
       },
       {
         "key": "startHour",
+        "label": "Start hour (0-23)",
         "type": "number",
         "min": 0,
         "max": 23
       },
       {
+        "key": "startMinute",
+        "label": "Start minute (0-59)",
+        "type": "number",
+        "min": 0,
+        "max": 59
+      },
+      {
         "key": "endHour",
+        "label": "End hour (0-23, exclusive)",
         "type": "number",
         "min": 0,
         "max": 23
+      },
+      {
+        "key": "endMinute",
+        "label": "End minute (0-59)",
+        "type": "number",
+        "min": 0,
+        "max": 59
       }
     ]
   },
   "DAY_OF_WEEK": {
+    "label": "Day of Week",
+    "category": "TIME",
     "zones": [
       "filters"
     ],
+    "defaults": {
+      "days": "Mon,Tue,Wed,Thu,Fri",
+      "timezone": "Asia/Karachi"
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "days",
+        "label": "Days (comma sep)",
         "type": "text"
+      },
+      {
+        "key": "timezone",
+        "label": "Timezone",
+        "type": "select",
+        "options": [
+          {
+            "value": "UTC",
+            "label": "UTC"
+          },
+          {
+            "value": "Asia/Karachi",
+            "label": "Karachi · PKT"
+          },
+          {
+            "value": "Asia/Dubai",
+            "label": "Dubai · GST"
+          },
+          {
+            "value": "Asia/Kolkata",
+            "label": "Kolkata · IST"
+          },
+          {
+            "value": "Asia/Singapore",
+            "label": "Singapore · SGT"
+          },
+          {
+            "value": "Asia/Tokyo",
+            "label": "Tokyo · JST"
+          },
+          {
+            "value": "Europe/London",
+            "label": "London · GMT/BST"
+          },
+          {
+            "value": "Europe/Berlin",
+            "label": "Berlin · CET"
+          },
+          {
+            "value": "America/New_York",
+            "label": "New York · ET"
+          },
+          {
+            "value": "America/Chicago",
+            "label": "Chicago · CT"
+          },
+          {
+            "value": "America/Los_Angeles",
+            "label": "Los Angeles · PT"
+          },
+          {
+            "value": "Australia/Sydney",
+            "label": "Sydney · AET"
+          }
+        ]
       }
     ]
   },
   "TRADINGVIEW_SIGNAL": {
+    "label": "TradingView Signal",
+    "category": "SIGNALS",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "signal": "",
+      "direction": "buy",
+      "maxAge": 10
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "signal",
+        "label": "Alert name (blank = any)",
         "type": "text"
       },
       {
         "key": "direction",
+        "label": "Signal",
         "type": "select",
         "options": [
           "buy",
@@ -894,6 +1443,7 @@
       },
       {
         "key": "maxAge",
+        "label": "Max age (minutes, ≤10)",
         "type": "number",
         "min": 1,
         "max": 10
@@ -901,12 +1451,32 @@
     ]
   },
   "ENTER_POSITION": {
+    "label": "Enter Position",
+    "category": "ACTIONS",
     "zones": [
       "actions"
     ],
+    "defaults": {
+      "direction": "long",
+      "sizeType": "pct_capital",
+      "sizeValue": 2,
+      "leverage": 1,
+      "stopMode": "pnl",
+      "slPnl": 50,
+      "slPct": 1,
+      "atrPeriod": 20,
+      "atrMult": 2,
+      "tpMode": "pnl",
+      "tpPnl": 100,
+      "tpRr": 2,
+      "tpAtrMult": 2,
+      "timeExitBars": 0
+    },
+    "pineSupported": true,
     "params": [
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           {
@@ -921,6 +1491,7 @@
       },
       {
         "key": "sizeType",
+        "label": "Position size mode",
         "type": "select",
         "options": [
           {
@@ -939,18 +1510,23 @@
       },
       {
         "key": "sizeValue",
+        "label": "Position size / Risk %",
         "type": "number",
         "min": 0.01,
-        "max": 10000000
+        "max": 10000000,
+        "step": 0.01
       },
       {
         "key": "leverage",
+        "label": "Leverage (futures)",
         "type": "number",
         "min": 1,
-        "max": 125
+        "max": 125,
+        "step": 1
       },
       {
         "key": "stopMode",
+        "label": "Stop loss mode",
         "type": "select",
         "options": [
           {
@@ -969,30 +1545,38 @@
       },
       {
         "key": "slPnl",
+        "label": "Stop loss (PnL, USDT)",
         "type": "number",
         "min": 0,
-        "max": 10000000
+        "max": 10000000,
+        "step": 0.01
       },
       {
         "key": "slPct",
+        "label": "Stop distance % from entry",
         "type": "number",
         "min": 0.01,
-        "max": 50
+        "max": 50,
+        "step": 0.01
       },
       {
         "key": "atrPeriod",
+        "label": "ATR period",
         "type": "number",
         "min": 1,
         "max": 100
       },
       {
         "key": "atrMult",
+        "label": "ATR multiple",
         "type": "number",
         "min": 0.1,
-        "max": 10
+        "max": 10,
+        "step": 0.1
       },
       {
         "key": "tpMode",
+        "label": "Take profit mode",
         "type": "select",
         "options": [
           {
@@ -1011,38 +1595,56 @@
       },
       {
         "key": "tpPnl",
+        "label": "Take profit (PnL, USDT)",
         "type": "number",
         "min": 0,
-        "max": 10000000
+        "max": 10000000,
+        "step": 0.01
       },
       {
         "key": "tpRr",
+        "label": "Risk : Reward multiple",
         "type": "number",
         "min": 0.1,
-        "max": 100
+        "max": 100,
+        "step": 0.1
       },
       {
         "key": "tpAtrMult",
+        "label": "Take profit ATR multiple",
         "type": "number",
         "min": 0.1,
-        "max": 20
+        "max": 20,
+        "step": 0.1
       },
       {
         "key": "timeExitBars",
+        "label": "Exit after N bars (0 = off)",
         "type": "number",
         "min": 0,
-        "max": 10000
+        "max": 10000,
+        "step": 1
       }
     ]
   },
   "SMC_FVG_PRICE": {
+    "label": "Price in FVG Zone",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "minGapMode": "atr",
+      "minGap": 0.1,
+      "fillPct": 100
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Zone direction",
         "type": "select",
         "options": [
           {
@@ -1057,6 +1659,7 @@
       },
       {
         "key": "minGapMode",
+        "label": "Measure min gap as",
         "type": "select",
         "options": [
           {
@@ -1071,12 +1674,14 @@
       },
       {
         "key": "minGap",
+        "label": "Min gap size (0 = any)",
         "type": "number",
         "min": 0,
         "max": 50
       },
       {
         "key": "fillPct",
+        "label": "Fill threshold %",
         "type": "number",
         "min": 1,
         "max": 100
@@ -1084,13 +1689,23 @@
     ]
   },
   "SMC_FVG_MITIGATED": {
+    "label": "FVG Zone Mitigated",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "minGapMode": "atr",
+      "minGap": 0.1,
+      "fillPct": 100
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Zone direction",
         "type": "select",
         "options": [
           {
@@ -1105,6 +1720,7 @@
       },
       {
         "key": "minGapMode",
+        "label": "Measure min gap as",
         "type": "select",
         "options": [
           {
@@ -1119,12 +1735,14 @@
       },
       {
         "key": "minGap",
+        "label": "Min gap size (0 = any)",
         "type": "number",
         "min": 0,
         "max": 50
       },
       {
         "key": "fillPct",
+        "label": "Fill threshold %",
         "type": "number",
         "min": 1,
         "max": 100
@@ -1132,13 +1750,25 @@
     ]
   },
   "SMC_FVG_COUNT": {
+    "label": "Active FVG Zones",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "both",
+      "condition": ">=",
+      "count": 1,
+      "minGapMode": "atr",
+      "minGap": 0.1,
+      "fillPct": 100
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Zone direction",
         "type": "select",
         "options": [
           {
@@ -1157,6 +1787,7 @@
       },
       {
         "key": "condition",
+        "label": "Condition",
         "type": "select",
         "options": [
           ">=",
@@ -1168,12 +1799,14 @@
       },
       {
         "key": "count",
+        "label": "Count",
         "type": "number",
         "min": 0,
         "max": 100
       },
       {
         "key": "minGapMode",
+        "label": "Measure min gap as",
         "type": "select",
         "options": [
           {
@@ -1188,12 +1821,14 @@
       },
       {
         "key": "minGap",
+        "label": "Min gap size (0 = any)",
         "type": "number",
         "min": 0,
         "max": 50
       },
       {
         "key": "fillPct",
+        "label": "Fill threshold %",
         "type": "number",
         "min": 1,
         "max": 100
@@ -1201,13 +1836,23 @@
     ]
   },
   "SMC_PRICE_IN_OB": {
+    "label": "Price in Order Block",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "impulseMult": 1.5,
+      "confirmBars": 2,
+      "mitigationMode": "wick"
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Zone direction",
         "type": "select",
         "options": [
           {
@@ -1222,18 +1867,21 @@
       },
       {
         "key": "impulseMult",
+        "label": "Impulse multiplier (ATR ×)",
         "type": "number",
         "min": 0.1,
         "max": 20
       },
       {
         "key": "confirmBars",
+        "label": "Confirmation bars (delay)",
         "type": "number",
         "min": 1,
         "max": 10
       },
       {
         "key": "mitigationMode",
+        "label": "Mitigation mode",
         "type": "select",
         "options": [
           {
@@ -1249,13 +1897,23 @@
     ]
   },
   "SMC_OB_MITIGATED": {
+    "label": "Order Block Mitigated",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "impulseMult": 1.5,
+      "confirmBars": 2,
+      "mitigationMode": "wick"
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Zone direction",
         "type": "select",
         "options": [
           {
@@ -1270,18 +1928,21 @@
       },
       {
         "key": "impulseMult",
+        "label": "Impulse multiplier (ATR ×)",
         "type": "number",
         "min": 0.1,
         "max": 20
       },
       {
         "key": "confirmBars",
+        "label": "Confirmation bars (delay)",
         "type": "number",
         "min": 1,
         "max": 10
       },
       {
         "key": "mitigationMode",
+        "label": "Mitigation mode",
         "type": "select",
         "options": [
           {
@@ -1297,13 +1958,22 @@
     ]
   },
   "SMC_OB_CONFIRMED": {
+    "label": "Order Block Confirmed",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "impulseMult": 1.5,
+      "confirmBars": 2
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Zone direction",
         "type": "select",
         "options": [
           {
@@ -1318,12 +1988,14 @@
       },
       {
         "key": "impulseMult",
+        "label": "Impulse multiplier (ATR ×)",
         "type": "number",
         "min": 0.1,
         "max": 20
       },
       {
         "key": "confirmBars",
+        "label": "Confirmation bars (delay)",
         "type": "number",
         "min": 1,
         "max": 10
@@ -1331,13 +2003,21 @@
     ]
   },
   "SMC_BOS": {
+    "label": "Break of Structure (BOS)",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "strength": 2
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           {
@@ -1352,6 +2032,7 @@
       },
       {
         "key": "strength",
+        "label": "Swing strength (bars each side)",
         "type": "number",
         "min": 1,
         "max": 10
@@ -1359,13 +2040,21 @@
     ]
   },
   "SMC_CHOCH": {
+    "label": "Change of Character (CHoCH)",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "strength": 2
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Direction",
         "type": "select",
         "options": [
           {
@@ -1380,6 +2069,7 @@
       },
       {
         "key": "strength",
+        "label": "Swing strength (bars each side)",
         "type": "number",
         "min": 1,
         "max": 10
@@ -1387,13 +2077,21 @@
     ]
   },
   "SMC_STRUCTURE_BIAS": {
+    "label": "Structure Bias",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "bias": "bullish",
+      "strength": 2
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "bias",
+        "label": "Bias is",
         "type": "select",
         "options": [
           {
@@ -1412,6 +2110,7 @@
       },
       {
         "key": "strength",
+        "label": "Swing strength (bars each side)",
         "type": "number",
         "min": 1,
         "max": 10
@@ -1419,13 +2118,21 @@
     ]
   },
   "SMC_LIQUIDITY_SWEEP": {
+    "label": "Liquidity Sweep",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "direction": "bullish",
+      "strength": 2
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "direction",
+        "label": "Sweep direction",
         "type": "select",
         "options": [
           {
@@ -1435,11 +2142,16 @@
           {
             "value": "bearish",
             "label": "Bearish sweep (takes highs, closes back below)"
+          },
+          {
+            "value": "both",
+            "label": "Either side"
           }
         ]
       },
       {
         "key": "strength",
+        "label": "Swing strength (bars each side)",
         "type": "number",
         "min": 1,
         "max": 10
@@ -1447,13 +2159,22 @@
     ]
   },
   "SMC_PREMIUM_DISCOUNT": {
+    "label": "Premium / Discount Zone",
+    "category": "SMC",
     "zones": [
       "filters",
       "conditions"
     ],
+    "defaults": {
+      "zone": "premium",
+      "strength": 2,
+      "equilibriumBand": 5
+    },
+    "pineSupported": false,
     "params": [
       {
         "key": "zone",
+        "label": "Price in zone",
         "type": "select",
         "options": [
           {
@@ -1472,12 +2193,14 @@
       },
       {
         "key": "strength",
+        "label": "Swing strength (bars each side)",
         "type": "number",
         "min": 1,
         "max": 10
       },
       {
         "key": "equilibriumBand",
+        "label": "Equilibrium band (% of range)",
         "type": "number",
         "min": 0,
         "max": 50
@@ -1485,33 +2208,53 @@
     ]
   },
   "EXIT_POSITION": {
+    "label": "Exit Position",
+    "category": "ACTIONS",
     "zones": [
       "actions"
     ],
+    "defaults": {},
+    "pineSupported": true,
     "params": []
   },
   "ALERT_ONLY": {
+    "label": "Send Alert Only",
+    "category": "ACTIONS",
     "zones": [
       "actions"
     ],
+    "defaults": {},
+    "pineSupported": true,
     "params": []
   },
   "IF": {
+    "label": "IF Block",
+    "category": "LOGIC",
     "zones": [
       "actions"
     ],
+    "defaults": {},
+    "pineSupported": true,
     "params": []
   },
   "ELSE_IF": {
+    "label": "ELSE IF Block",
+    "category": "LOGIC",
     "zones": [
       "actions"
     ],
+    "defaults": {},
+    "pineSupported": true,
     "params": []
   },
   "ELSE": {
+    "label": "ELSE Block",
+    "category": "LOGIC",
     "zones": [
       "actions"
     ],
+    "defaults": {},
+    "pineSupported": true,
     "params": []
   }
 }

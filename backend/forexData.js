@@ -138,7 +138,14 @@ function aggregateCandles(bars, tfMs) {
 }
 
 function compactBars(bars) {
-    return bars.map(({ time, open, high, low, close, volume }) => ({ time, open, high, low, close, volume }));
+    // SCAN-16: provenance flags survive compaction (synthetic/stale/asOf).
+    return bars.map((b) => {
+        const out = { time: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume };
+        if (b.synthetic) out.synthetic = true;
+        if (b.stale) out.stale = true;
+        if (b.asOf != null) out.asOf = b.asOf;
+        return out;
+    });
 }
 
 // -- HTTP with host fallback + small in-memory caches ----------------------
@@ -214,7 +221,7 @@ function fetchChartCached(ticker, interval, opts = {}) {
 
 // -- Candles ---------------------------------------------------------------
 
-async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 20000 } = {}) {
+async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 20000, onMeta = null } = {}) {
     const ticker = yahooTicker(symbol);
     const tf = normalizeTf(timeframe);
     if (!tf) throw new Error(`Unsupported forex timeframe "${timeframe}". Use 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d or 1w.`);
@@ -228,8 +235,9 @@ async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 2000
     if (spec.lookbackDays) start = Math.max(start, now - spec.lookbackDays * DAY_MS);
     if (end <= start) return [];
 
-    const spanBucket = Math.floor(step);
-    const cacheKey = `${ticker}|${tf}|${Math.floor(start / spanBucket)}|${Math.floor(end / spanBucket)}|${Number(maxBars) || 0}`;
+    // SCAN-16: exact-range cache key — bucketed keys served one range's
+    // filtered result for a different exact range in the same bucket.
+    const cacheKey = `${ticker}|${tf}|${Math.floor(start)}|${Math.floor(end)}|${Number(maxBars) || 0}`;
     const hit = rangeCache.get(cacheKey);
     if (hit && Date.now() - hit.at < hit.ttl) return hit.value;
     if (inflight.has(cacheKey)) return inflight.get(cacheKey);
@@ -242,6 +250,7 @@ async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 2000
         let cursor = start;
         let guard = 0;
         let lastError = null;
+        let failedChunks = 0;
         while (cursor < end && guard < 80) {
             guard += 1;
             const chunkEnd = Math.min(end, cursor + chunkMs);
@@ -252,8 +261,10 @@ async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 2000
                 const result = await fetchChartCached(ticker, spec.interval, { period1: p1, period2: p2 });
                 for (const b of rawBarsFromChart(result, tf)) rawByTime.set(b.time, b);
             } catch (e) {
+                // SCAN-16: keep trying later chunks; partial data is labelled
+                // via onMeta and never cached as complete (below).
                 lastError = e;
-                if (!rawByTime.size) break; // try later chunks; fail fully if nothing loaded
+                failedChunks += 1;
             }
             cursor = chunkEnd;
         }
@@ -262,14 +273,28 @@ async function getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 2000
         if (spec.aggregate > 1) bars = aggregateCandles(bars, step);
         const bucketFloor = bucketStart(start, step, tf);
         let out = bars.filter((c) => c.time + step > Math.max(start, bucketFloor) && c.time <= end);
-        if (out.length > maxBars) out = out.slice(0, Math.max(1, Number(maxBars) || out.length));
-        return compactBars(out);
+        const cap = Math.max(1, Number(maxBars) || out.length);
+        const droppedBars = Math.max(0, out.length - cap);
+        // SCAN-16: truncate keeping the NEWEST bars, and say so.
+        if (droppedBars > 0) out = out.slice(-cap);
+        const meta = {
+            truncated: droppedBars > 0,
+            droppedBars,
+            partial: failedChunks > 0,
+            failedChunks,
+            bucketAlignment: 'UTC', // epoch-UTC buckets, not NY-17:00 (labelled, SCAN-16)
+        };
+        if (typeof onMeta === 'function') onMeta(meta);
+        const compact = compactBars(out);
+        compact._meta = meta;
+        return compact;
     })();
 
     inflight.set(cacheKey, p);
     try {
         const value = await p;
-        putCache(rangeCache, cacheKey, { at: Date.now(), ttl, value });
+        // SCAN-16: partial (failed-chunk) results are never cached as complete.
+        if (!value._meta?.partial) putCache(rangeCache, cacheKey, { at: Date.now(), ttl, value });
         return value;
     } finally {
         inflight.delete(cacheKey);
@@ -300,7 +325,13 @@ async function getCandles(symbol, timeframe, { limit = 500 } = {}) {
         const last = out[out.length - 1];
         const curBucket = bucketStart(Date.now(), step, tf);
         if (bucketStart(last.time, step, tf) < curBucket) {
-            out.push({ time: last.time + step, open: last.close, high: last.close, low: last.close, close: last.close, volume: 0 });
+            // SCAN-16: synthetic live bar stamped at the CURRENT bucket
+            // (not last.time+step, which read as a Saturday live candle
+            // after Friday close) and flagged synthetic/stale with asOf.
+            out.push({
+                time: curBucket, open: last.close, high: last.close, low: last.close, close: last.close, volume: 0,
+                synthetic: true, stale: true, asOf: last.time,
+            });
             if (out.length > want) out.shift();
         }
     }
@@ -341,8 +372,11 @@ async function mapSparkRow(symbol, resp) {
         time,
         timestamp: time,
         previousClose: prev > 0 ? prev : null,
+        // SCAN-03: this is vs the previous session close, NOT rolling 24h.
+        // Named + basis-tagged so no consumer can present it as 24h change.
+        sessionChangePct: changePct,
         changePct,
-        change24h: changePct,
+        changeBasis: 'session',
         currency: meta.currency || inst?.quote || 'USD',
         source: 'yahoo',
     };
@@ -374,7 +408,7 @@ async function fetchTickersChunk(symbols) {
             if (!resp) resp = await fetchChartCached(ticker, '5m', { range: '1d' });
             const row = await mapSparkRow(symbol, resp);
             if (row) {
-                tickerCache.set(symbol, { at: Date.now(), value: row });
+                putCache(tickerCache, symbol, { at: Date.now(), value: row }); // SCAN-16 bounded cache
                 out.push(row);
             }
         } catch (_) { /* skip this symbol; others still load */ }
@@ -384,7 +418,7 @@ async function fetchTickersChunk(symbols) {
 
 const TICKER_TTL = 5000;
 
-async function getTickers(symbolList) {
+async function getTickers(symbolList, { allowStale = false } = {}) {
     const input = Array.isArray(symbolList) ? symbolList : String(symbolList || '').split(',');
     const symbols = [...new Set(input.map((s) => instruments.normalizeForexSymbol(s) || String(s || '').trim().toUpperCase()).filter(Boolean))];
     const now = Date.now();
@@ -399,6 +433,15 @@ async function getTickers(symbolList) {
         const chunk = missing.slice(i, i + 20);
         const rows = await fetchTickersChunk(chunk).catch(() => []);
         for (const r of rows) found.set(r.symbol, r);
+    }
+    // SCAN-16: stale-on-error only when the caller opts in (display paths).
+    // Execution paths use getTicker(), which never serves stale.
+    if (allowStale) {
+        for (const s of symbols) {
+            if (found.has(s)) continue;
+            const hit = tickerCache.get(s);
+            if (hit) found.set(s, { ...hit.value, stale: true, asOf: hit.at });
+        }
     }
     return symbols.map((s) => found.get(s)).filter(Boolean);
 }

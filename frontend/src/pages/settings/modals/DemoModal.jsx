@@ -106,6 +106,11 @@ export default function DemoModal({ open, onClose, onSaved }) {
               live market prices, place market and limit orders, set stop loss / take profit, and run strategy bots —
               all simulated inside Scanr. Only your account can see or use it.
             </p>
+            <p className="demo-account-copy">
+              Demo model: leveraged positions are stopped out at about 90% of posted margin (isolated);
+              fills are simulated at sampled prices with modelled spread, fees and funding.
+              Live liquidation prices and fills will differ.
+            </p>
 
             {loading && !demo ? (
               <div className="binance-loading">Checking your demo account…</div>

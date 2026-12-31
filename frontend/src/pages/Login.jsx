@@ -19,6 +19,8 @@ export default function Login() {
   const [forcedChange, setForcedChange] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
 
   const kicked = params.get('kicked') === 'true';
   const next = params.get('next');
@@ -38,7 +40,7 @@ export default function Login() {
     setSubmitting(true);
     setError('');
     try {
-      const result = await login(email.trim(), password, getDeviceFingerprint());
+      const result = await login(email.trim(), password, getDeviceFingerprint(), mfaRequired ? totpCode.trim() : undefined);
       if (result?.mustChangePassword) {
         setForcedChange(true);
         return;
@@ -49,6 +51,7 @@ export default function Login() {
       }
       navigate(redirectTarget, { replace: true });
     } catch (err) {
+      if (err.data?.mfaRequired) setMfaRequired(true);
       setError(err.message || 'Login failed.');
     } finally {
       setSubmitting(false);
@@ -159,6 +162,12 @@ export default function Login() {
               </div>
             </div>
 
+            {mfaRequired && (
+              <div className="field">
+                <label className="field-label" htmlFor="totp-code">Authenticator code</label>
+                <input id="totp-code" className="input" inputMode="numeric" autoComplete="one-time-code" placeholder="6-digit code or recovery code" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} />
+              </div>
+            )}
             <button className="btn btn-primary btn-lg btn-block" type="submit" disabled={submitting}>
               {submitting ? 'Signing in…' : 'Sign In'}
             </button>
@@ -166,6 +175,9 @@ export default function Login() {
           </form>
           )}
 
+          <div className="auth-footer-link">
+            Forgot your password? <Link to="/forgot-password">Reset it</Link>
+          </div>
           <div className="auth-footer-link">
             Don't have an account? <Link to="/register?plan=free">Register</Link>
           </div>

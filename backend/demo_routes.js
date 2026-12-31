@@ -5,6 +5,7 @@ const router = express.Router();
 const demo = require('./demo_broker');
 const notifications = require('./notifications');
 const { BinanceStore, OandaStore, DemoAccount, Settings } = require('./models');
+const { resolveActiveAccount } = require('./utils/activeAccount');
 
 const DEMO_ACCOUNT_ID = 'demo:paper';
 
@@ -13,7 +14,7 @@ const DEMO_ACCOUNT_ID = 'demo:paper';
 // wins when it exists, otherwise a connected live exchange wins over demo.
 async function resolveTradingAccounts(userId, mode = 'crypto') {
     const [settings, binanceDoc, oandaDoc, demoExists] = await Promise.all([
-        Settings.findOne({ userId }).select('activeAccount').lean().catch(() => null),
+        Settings.findOne({ userId }).select('activeAccount activeAccounts').lean().catch(() => null),
         BinanceStore.findOne({ userId }).select('connected apiKey apiSecret').lean().catch(() => null),
         OandaStore.findOne({ userId }).select('connected accountId apiToken').lean().catch(() => null),
         DemoAccount.exists({ userId }).catch(() => null),
@@ -31,11 +32,21 @@ async function resolveTradingAccounts(userId, mode = 'crypto') {
     if (demoExists) {
         accounts.push({ id: DEMO_ACCOUNT_ID, kind: 'demo', exchange: 'demo', env: 'paper', label: 'Scanr Demo', badge: 'DEMO' });
     }
-    const preferred = String(settings?.activeAccount || '').trim().toLowerCase();
-    const active = accounts.some((account) => account.id === preferred)
-        ? preferred
-        : (accounts.find((account) => account.kind === 'live')?.id || accounts[0]?.id || '');
-    return { mode: mode === 'forex' ? 'forex' : 'crypto', active, accounts, connections: { binance: binanceConnected, oanda: oandaConnected, demo: Boolean(demoExists) } };
+    // DASH-29: per-mode preference; live is never a silent fallback.
+    const resolved = resolveActiveAccount({
+        accounts,
+        activeAccounts: settings?.activeAccounts || {},
+        legacyPreferred: settings?.activeAccount || '',
+        mode: mode === 'forex' ? 'forex' : 'crypto',
+    });
+    return {
+        mode: mode === 'forex' ? 'forex' : 'crypto',
+        active: resolved.active,
+        needsSelection: resolved.needsSelection,
+        selectionReason: resolved.reason || '',
+        accounts,
+        connections: { binance: binanceConnected, oanda: oandaConnected, demo: Boolean(demoExists) },
+    };
 }
 
 async function publicDemoStatus(userId) {
@@ -71,7 +82,7 @@ router.post('/demo/account', async (req, res) => {
         await demo.createOrReset(userId, { reset: hadAccount && reset });
         await Settings.findOneAndUpdate(
             { userId },
-            { $set: { activeAccount: DEMO_ACCOUNT_ID } },
+            { $set: { activeAccount: DEMO_ACCOUNT_ID, 'activeAccounts.crypto': DEMO_ACCOUNT_ID, 'activeAccounts.forex': DEMO_ACCOUNT_ID } },
             { upsert: true, setDefaultsOnInsert: true },
         ).catch(() => {});
         const status = await publicDemoStatus(userId);
@@ -129,7 +140,12 @@ router.get('/demo/terminal/history', async (req, res) => {
 
 router.post('/demo/terminal/order', async (req, res) => {
     try {
+        // TERM-18: payload names its account; stale/mismatched id is rejected.
+        const mode = String(req.body?.assetClass || req.body?.market || '').toLowerCase().includes('forex') ? 'forex' : 'crypto';
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode, allowed: ['demo:paper'] });
+        if (!acct) return undefined;
         const result = await demo.placeOrder(req.appUserId || req.session.userId, req.body || {});
+        if (result?.duplicate) return res.json(result); // TERM-07: no re-notify/re-journal
         try {
             const uid = String(req.appUserId || req.session.userId || '');
             const sym = String(result?.symbol || req.body?.symbol || '');
@@ -156,7 +172,7 @@ router.post('/demo/terminal/order', async (req, res) => {
             }).catch(() => {});
         } catch (_) { /* never block the order response */ }
         res.json(result);
-    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+    } catch (e) { res.status(e.statusCode || 400).json({ ok: false, error: e.message, unknownOutcome: Boolean(e.unknownOutcome) }); }
 });
 
 router.post('/demo/terminal/close', async (req, res) => {

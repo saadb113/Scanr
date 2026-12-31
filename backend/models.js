@@ -92,6 +92,12 @@ const SettingsSchema = new mongoose.Schema({
     // exchange when connected, otherwise the Scanr demo account),
     // 'binance:mainnet' | 'oanda:live' | 'demo:paper'.
     activeAccount: { type: String, default: '' },
+    // DASH-29: per-mode active account (crypto/forex remember separately;
+    // demo:paper is valid in both). Legacy activeAccount is migrated on read.
+    activeAccounts: {
+        crypto: { type: String, default: '' },
+        forex: { type: String, default: '' },
+    },
     // Crypto Economic Calendar alert subscription (uses the Discord/Telegram
     // channels configured above).
     calendarAlerts: {
@@ -327,6 +333,7 @@ const DcaBotSchema = new mongoose.Schema({
     cooldownAfterCloseMinutes: { type: Number, default: 15, min: 0, max: 10080 },        // wait before the next deal after a close
     status:                  { type: String, enum: ['running', 'paused', 'stopped', 'error'], default: 'stopped', index: true },
     startedAt:               { type: Date, default: null },
+    lastStartedAt:           { type: Date, default: null }, // DCA-30: most recent start/resume
     stoppedAt:               { type: Date, default: null },
     nextDealAt:              { type: Date, default: null },
     lastPollAt:              { type: Date, default: null },
@@ -335,6 +342,11 @@ const DcaBotSchema = new mongoose.Schema({
     realizedPnl:             { type: Number, default: 0 },
     feesPaid:                { type: Number, default: 0, min: 0 },
     leverage:                { type: Number, default: 1, min: 1, max: 125 },
+    allowUnderfunded:        { type: Boolean, default: false }, // DCA-14: explicit override to start a ladder the balance cannot fully fund
+    netTakeProfit:           { type: Boolean, default: true },  // DCA-15: TP % is net of known entry fees + estimated exit fee
+    feeRatePct:              { type: Number, default: 0, min: 0, max: 5 }, // DCA-15: 0 = venue default estimate
+    health:                  { type: mongoose.Schema.Types.Mixed, default: null }, // DCA-28: {state: ok|unprotected|degraded|error, reason, since}
+    activeSlot:              { type: String, default: null }, // DCA-18: "userId:SYMBOL:account" while running/paused/error
     // Entry trigger: 'immediate' opens a deal whenever the bot is idle;
     // 'indicator' waits until entryConditions become true on entryTimeframe.
     // Conditions are Strategy-Builder style blocks ({ id, type, params }) and
@@ -351,6 +363,12 @@ const DcaBotSchema = new mongoose.Schema({
 }, { timestamps: true });
 DcaBotSchema.index({ status: 1, venue: 1 });
 DcaBotSchema.index({ userId: 1, createdAt: -1 });
+// DCA-18: one active DCA bot per user+symbol+account, enforced by the DB so
+// concurrent deploys cannot both win the check-then-act race.
+DcaBotSchema.index(
+    { activeSlot: 1 },
+    { unique: true, partialFilterExpression: { activeSlot: { $type: 'string' } }, name: 'dca_active_slot_unique' },
+);
 
 const DcaOrderSchema = new mongoose.Schema({
     orderId:   { type: String, default: '' },
@@ -381,6 +399,7 @@ const DcaDealSchema = new mongoose.Schema({
     safetyOrders:        { type: [DcaOrderSchema], default: [], validate: cappedArray(20, 'safetyOrders') },    // filled safety orders only
     pendingSafety:       { type: mongoose.Schema.Types.Mixed, default: null }, // { orderId, price, qty, level }
     safetySkippedLevel:  { type: Number, default: 0, min: 0 }, // set when a safety level is below the exchange minimum (self-heal must not retry it)
+    placementError:      { type: mongoose.Schema.Types.Mixed, default: null }, // DCA-13: {key,message,at} persistent invalid-price placement error
     averageEntryPrice:   { type: Number, default: 0, min: 0 },
     totalQty:            { type: Number, default: 0, min: 0 },
     // Partial-exit ledger: totalQty is the gross opened quantity; closedQty is what
@@ -400,6 +419,20 @@ const DcaDealSchema = new mongoose.Schema({
     slOrderPrice:        { type: Number, default: 0, min: 0 },
     realizedPnl:         { type: Number, default: 0 },
     fees:                { type: Number, default: 0, min: 0 },
+    fundingFees:         { type: Number, default: 0 }, // DCA-15: signed, positive = paid by user, negative = received
+    feesByAsset:         { type: mongoose.Schema.Types.Mixed, default: null }, // DCA-15: commission by actual asset
+    exitEstimated:       { type: Boolean, default: false }, // DCA-17: external close priced from mark, no venue fill found
+    statsApplied:        { type: Boolean, default: false }, // DCA-36: bot counters incremented exactly once
+    protectionDisabledByUser: { type: Boolean, default: false }, // DCA-34: explicit user removal; self-heal must not fight it
+    spreadCost:          { type: Number, default: 0, min: 0 }, // DCA-38: estimated entry spread cost (informational; fill price already reflects it)
+    orphanOrderIds:      { type: [String], default: [] }, // DCA-50: sibling orders whose cancel could not be verified
+    dealVersion:         { type: Number, default: 0, min: 0 }, // DCA-18: optimistic-concurrency version for deal writes
+    // DCA-24: snapshot at deal open so journal mirroring survives bot deletion/edits.
+    venue:               { type: String, default: '' },
+    exchangeAccount:     { type: String, default: '' },
+    leverage:            { type: Number, default: 1, min: 1 },
+    entryTimeframe:      { type: String, default: '' },
+    botName:             { type: String, default: '' },
     exitPrice:           { type: Number, default: 0, min: 0 },
     closeReason:         { type: String, default: '' },               // TP | SL | manual | cancelled
     openedAt:            { type: Date, default: Date.now },
@@ -458,6 +491,8 @@ const GridBotSchema = new mongoose.Schema({
     autoCloseEnabled:   { type: Boolean, default: false },
     autoCloseHours:     { type: Number, default: 24, min: 0, max: 8760 },
     autoCloseAt:        { type: Date, default: null },
+    pausedAt:           { type: Date, default: null }, // GRID-15: auto-close clock pauses with the bot
+    costBasisPrice:     { type: Number, default: 0, min: 0 }, // GRID-43: user-declared basis for both/base funding (0 = vs start price, labelled)
     autoTopUpFees:      { type: Boolean, default: false },
     feeRate:            { type: Number, default: 0.001, min: 0, max: 0.05 },
     feeTopUps:          { type: Number, default: 0, min: 0 },
@@ -468,6 +503,10 @@ const GridBotSchema = new mongoose.Schema({
     initialBaseQty:     { type: Number, default: 0, min: 0 },
     initialBaseBudget:  { type: Number, default: 0, min: 0 },
     quoteBudget:        { type: Number, default: 0, min: 0 },
+    // GRID-31: quantities this bot owns/reserved in the shared wallet. Sells and
+    // liquidation are capped to these; manual/other-bot assets are never consumed.
+    reservedBaseQty:    { type: Number, default: 0, min: 0 },
+    reservedQuoteQty:   { type: Number, default: 0, min: 0 },
     closeReason:        { type: String, default: '' },
     closedAt:           { type: Date, default: null },
     pnlHistory:         { type: [{ t: Number, v: Number }], default: [], validate: cappedArray(10000, 'pnlHistory') },
@@ -503,6 +542,13 @@ const GridLevelSchema = new mongoose.Schema({
     lotQty:         { type: Number, default: 0, min: 0 },
     lotPrice:       { type: Number, default: 0, min: 0 },
     lotAt:          { type: Date, default: null },
+    // GRID-06: lot held here still needs its paired exit placed (target was
+    // occupied). Poll retries placement until it rests; polls counter drives
+    // the warning log. GRID-32/34: pendingBuybackQty is the explicit
+    // buy-back/re-entry quantity still owed after an edge/partial fill.
+    pendingExit:    { type: Boolean, default: false },
+    pendingExitPolls: { type: Number, default: 0, min: 0 },
+    pendingBuybackQty: { type: Number, default: 0, min: 0 },
 }, { timestamps: true });
 GridLevelSchema.index({ gridBotId: 1, levelIndex: 1 }, { unique: true });
 GridLevelSchema.index({ gridBotId: 1, orderId: 1 });
@@ -521,8 +567,17 @@ const GridFillSchema = new mongoose.Schema({
     side:         { type: String, enum: ['long', 'short'], default: 'long' },                  // cycle opened by buy (long) or sell (short)
     buyAt:        { type: Date, default: null },                      // when the base lot was bought (arrow anchor)
     filledAt:     { type: Date, default: Date.now },                  // when the sell closed the cycle
+    // GRID-08: exchange order that closed the cycle. Unique per bot so a
+    // crash/retry reprocessing the same fill can never double-count it.
+    // Legacy fills without an orderId keep working (partial index).
+    orderId:      { type: String, default: null },
+    clientId:     { type: String, default: '' },
 }, { timestamps: true });
 GridFillSchema.index({ gridBotId: 1, filledAt: -1 });
+GridFillSchema.index(
+    { gridBotId: 1, orderId: 1 },
+    { unique: true, partialFilterExpression: { orderId: { $type: 'string' } }, name: 'grid_fill_order_unique' },
+);
 GridFillSchema.index({ userId: 1, filledAt: -1 });
 
 // ── Agent settings (user config) ──
@@ -715,6 +770,21 @@ const UserSchema = new mongoose.Schema({
     // SYS-28: env-seeded admin must rotate the bootstrap password at first sign-in.
     mustChangePassword:  { type: Boolean, default: false },
     passwordChangedAt:   { type: Date, default: null },
+    // SYS-05 account lifecycle. Legacy users have no emailVerificationRequired
+    // flag (grandfathered); new registrations must verify. Token fields store
+    // SHA-256 digests only. sessionVersion is bumped on password change/reset
+    // to revoke every other session (including admin sessions).
+    sessionVersion:      { type: Number, default: 0 },
+    emailVerifiedAt:     { type: Date, default: null },
+    emailVerificationRequired: { type: Boolean, default: false },
+    emailVerifyTokenHash:      { type: String, default: null },
+    emailVerifyTokenExpiresAt: { type: Date, default: null },
+    passwordResetTokenHash:      { type: String, default: null },
+    passwordResetTokenExpiresAt: { type: Date, default: null },
+    totpSecretEnc:       { type: String, default: null },
+    totpPendingSecretEnc:{ type: String, default: null },
+    totpEnabledAt:       { type: Date, default: null },
+    totpRecoveryHashes:  { type: [String], default: [] },
     phone:               { type: String, default: '' },
     role:                { type: String, enum: ['user', 'admin'], default: 'user' },
     // SYS-01: SHA-256 hex of the licence key (legacy plaintext rows are migrated at boot).
@@ -1004,6 +1074,8 @@ const DemoPositionSchema = new mongoose.Schema({
     botTradeId:          { type: String, default: '' },
     // BOT-02: deterministic client order id of the bot entry that opened this position.
     clientOrderId:       { type: String, default: '' },
+    // TERM-22: simulated trading costs actually charged on this position.
+    entryFee:            { type: Number, default: 0, min: 0 },
     openedAt:            { type: Date, default: Date.now },
 }, { timestamps: true });
 DemoPositionSchema.index({ userId: 1, symbol: 1, openedAt: -1 });
@@ -1025,7 +1097,12 @@ const DemoOrderSchema = new mongoose.Schema({
     tp:          { type: Number, default: 0 },
     source:      { type: String, default: 'terminal' },
     strategyId:  { type: String, default: '' },
-    status:      { type: String, default: 'open' },
+    status:      { type: String, default: 'open' }, // open | rejected (TERM-24)
+    // TERM-24: margin reserved while the limit rests; released on fill/cancel/reject.
+    reservedMargin: { type: Number, default: 0, min: 0 },
+    // TERM-07: client idempotency key of the submission that created this order.
+    clientOrderId: { type: String, default: '' },
+    rejectReason: { type: String, default: '' },
     createdAt:   { type: Date, default: Date.now },
 }, { timestamps: true });
 DemoOrderSchema.index({ userId: 1, orderId: 1 }, { unique: true });
@@ -1045,6 +1122,7 @@ const DemoTradeSchema = new mongoose.Schema({
     exitPrice:          { type: Number, required: true, min: 0 },
     pnl:                { type: Number, default: 0 },
     fee:                { type: Number, default: 0, min: 0 },
+    funding:            { type: Number, default: 0 },
     leverage:           { type: Number, default: 1 },
     quoteToAccountRate: { type: Number, default: 1 },
     closeReason:        { type: String, default: 'manual' }, // manual | sl | tp | limit | liquidation
@@ -1167,7 +1245,16 @@ const ChartPrefsSchema = new mongoose.Schema({
 }, { timestamps: true });
 ChartPrefsSchema.index({ userId: 1 }, { unique: true });
 
+// DCA-18: distributed leader lock so a second backend instance cannot
+// double-poll bot engines. One document per engine key.
+const EngineLockSchema = new mongoose.Schema({
+    key:       { type: String, required: true, unique: true, index: true },
+    owner:     { type: String, default: '' },
+    expiresAt: { type: Date, default: null },
+}, { timestamps: true });
+
 module.exports = {
+    EngineLock:     mongoose.model('EngineLock',     EngineLockSchema),
     Settings:       mongoose.model('Settings',       SettingsSchema),
     Watchlist:      mongoose.model('Watchlist',      WatchlistSchema),
     FilterVis:      mongoose.model('FilterVis',      FilterVisSchema),
@@ -1559,4 +1646,35 @@ module.exports = {
         lastError:    { type: String, default: '' },
         completedAt:  { type: Date, default: null },
     }, { timestamps: true }).index({ userId: 1, orderId: 1 }, { unique: true }).index({ status: 1, createdAt: 1 })),
+
+    // TERM-07: one claimed record per (user, scope, idempotency key). The unique
+    // index is the atomic claim that makes concurrent duplicate submissions
+    // place exactly one venue order; the stored result is replayed on retry.
+    // TERM-28: single-leader lease for in-process engines (demo trigger loop).
+    // Only the lease holder runs the loop; a second instance stays passive
+    // instead of double-processing triggers.
+    InstanceLease: mongoose.model('InstanceLease', new mongoose.Schema({
+        name:      { type: String, required: true, unique: true },
+        owner:     { type: String, required: true },
+        expiresAt: { type: Date, required: true },
+    }, { timestamps: true }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 })),
+
+    IdempotencyKey: mongoose.model('IdempotencyKey', new mongoose.Schema({
+        userId:      { type: String, required: true, index: true },
+        key:         { type: String, required: true },
+        scope:       { type: String, required: true },
+        fingerprint: { type: String, required: true },
+        status:      { type: String, enum: ['pending', 'completed', 'failed', 'unknown'], default: 'pending' },
+        result:      { type: mongoose.Schema.Types.Mixed, default: null },
+        error:       { type: String, default: '' },
+        expiresAt:   { type: Date, required: true },
+    }, { timestamps: true }).index({ userId: 1, scope: 1, key: 1 }, { unique: true }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 })),
+
+    // SYS-05: shared login-throttle counters (hashed ip/account keys, TTL window).
+    AuthAttempt: mongoose.model('AuthAttempt', new mongoose.Schema({
+        key:         { type: String, required: true, unique: true },
+        count:       { type: Number, default: 0 },
+        windowStart: { type: Date, required: true },
+        expiresAt:   { type: Date, required: true },
+    }, { timestamps: true }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 })),
 };

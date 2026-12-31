@@ -111,8 +111,8 @@ class ForexMarketDataProvider {
         return forexData.getTicker(symbol);
     }
 
-    async getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 20000 } = {}) {
-        return forexData.getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars });
+    async getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars = 20000, onMeta = null } = {}) {
+        return forexData.getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars, onMeta });
     }
 
     async getTradingSessions() { return null; }

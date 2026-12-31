@@ -3,6 +3,8 @@
 const { AiProvider } = require('./models');
 const { chatCompletion } = require('./aiProviders');
 const secretBox = require('./utils/secretBox');
+const credentials = require('./utils/credentials');
+const aiAad = (settings, field) => credentials.aadFor(settings?.userId, 'settings', `ai.${field}`);
 
 const TRADING_SYSTEM_PROMPT = `You are an expert crypto trader analyzing chart data. You MUST respond ONLY with valid JSON, no markdown, no explanation outside JSON.
 Response format:
@@ -18,7 +20,7 @@ Response format:
 }`;
 
 async function callKimi(prompt, settings) {
-    const apiKey = secretBox.open(settings?.ai?.kimiApiKey || '').trim();
+    const apiKey = secretBox.open(settings?.ai?.kimiApiKey || '', aiAad(settings, 'kimiApiKey')).trim();
     if (!apiKey) throw new Error('No Kimi API key found. Go to Settings → Integrations → AI Analysis to add your API key.');
 
     const maskedKey = apiKey.length > 8 ? apiKey.slice(0, 4) + '***' + apiKey.slice(-4) : '***';
@@ -49,7 +51,7 @@ async function callKimi(prompt, settings) {
 }
 
 async function callGLM(prompt, settings) {
-    const apiKey = secretBox.open(settings?.ai?.glmApiKey || '').trim();
+    const apiKey = secretBox.open(settings?.ai?.glmApiKey || '', aiAad(settings, 'glmApiKey')).trim();
     if (!apiKey) throw new Error('No GLM API key found. Go to Settings → Integrations → AI Analysis to add your API key.');
 
     const systemPrompt = settings?.systemPrompt || TRADING_SYSTEM_PROMPT;
@@ -79,7 +81,7 @@ async function callGLM(prompt, settings) {
 }
 
 async function callClaude(prompt, settings) {
-    const apiKey = secretBox.open(settings?.ai?.claudeApiKey || '').trim();
+    const apiKey = secretBox.open(settings?.ai?.claudeApiKey || '', aiAad(settings, 'claudeApiKey')).trim();
     if (!apiKey) throw new Error('Anthropic API key not set. Add it in Settings → Integrations → AI Analysis.');
 
     const systemPrompt = settings?.systemPrompt || TRADING_SYSTEM_PROMPT;
@@ -159,7 +161,7 @@ async function testAIProvider(settings) {
     try {
         switch (provider) {
             case 'claude': {
-                const apiKey = secretBox.open(settings?.ai?.claudeApiKey || '').trim();
+                const apiKey = secretBox.open(settings?.ai?.claudeApiKey || '', aiAad(settings, 'claudeApiKey')).trim();
                 if (!apiKey) throw new Error('No Anthropic API key set');
                 const res = await fetch('https://api.anthropic.com/v1/messages', {
                     method:  'POST',
@@ -171,7 +173,7 @@ async function testAIProvider(settings) {
                 return { ok: true, provider: 'claude', message: 'Connected to Claude Sonnet' };
             }
             case 'kimi': {
-                const apiKey = secretBox.open(settings?.ai?.kimiApiKey || '').trim();
+                const apiKey = secretBox.open(settings?.ai?.kimiApiKey || '', aiAad(settings, 'kimiApiKey')).trim();
                 if (!apiKey) throw new Error('No Kimi API key set');
                 const maskedKey = apiKey.length > 8 ? apiKey.slice(0, 4) + '***' + apiKey.slice(-4) : '***';
                 console.log('[Kimi test] key:', maskedKey);
@@ -186,7 +188,7 @@ async function testAIProvider(settings) {
             }
             case 'glm':
             default: {
-                const apiKey = secretBox.open(settings?.ai?.glmApiKey || '').trim();
+                const apiKey = secretBox.open(settings?.ai?.glmApiKey || '', aiAad(settings, 'glmApiKey')).trim();
                 if (!apiKey) throw new Error('No GLM API key set');
                 const res = await fetch('https://open.bigmodel.cn/api/paas/v4/chat/completions', {
                     method: 'POST',

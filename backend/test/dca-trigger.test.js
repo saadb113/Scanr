@@ -49,7 +49,7 @@ test('normalizeEntryTriggerConfig: accepts indicator conditions with timeframe, 
         entryTrigger: 'indicator',
         entryTimeframe: '1h',
         entryConditions: [
-            { id: 'c1', type: 'RSI', params: { period: 14, condition: '<', value: 30, junk: { nested: true }, badKey: 'x' }, label: 'RSI Value', summary: 'RSI(14) is below 30' },
+            { id: 'c1', type: 'RSI', params: { period: 14, condition: '<', value: 30 }, label: 'RSI Value', summary: 'forged summary' },
             { type: 'CUSTOM:ABCDEF0123456789ABCDEF01', params: { condition: 'cross_above', value: 12.5 } },
             { type: 'SMC_BOS', params: { direction: 'bullish', strength: 2 } },
             { type: 'PRICE_EMA', params: { maType: 'EMA', period: 200, direction: 'above' } },
@@ -58,7 +58,7 @@ test('normalizeEntryTriggerConfig: accepts indicator conditions with timeframe, 
     assert.equal(cfg.entryTrigger, 'indicator');
     assert.equal(cfg.entryTimeframe, '1h');
     assert.equal(cfg.entryConditions.length, 4);
-    assert.deepEqual(cfg.entryConditions[0], { id: 'c1', type: 'RSI', params: { period: 14, condition: '<', value: 30, badKey: 'x' }, label: 'RSI Value', summary: 'RSI(14) is below 30' });
+    assert.deepEqual(cfg.entryConditions[0], { id: 'c1', type: 'RSI', params: { period: 14, condition: '<', value: 30 }, label: '', summary: 'RSI (period=14, condition=<, value=30)' }); // DCA-41 server-generated summary
     assert.equal(cfg.entryConditions[1].type, 'CUSTOM:ABCDEF0123456789ABCDEF01');
     assert.equal(cfg.entryConditions[1].id, 'cond_2');
     assert.equal(cfg.entryConditions[2].type, 'SMC_BOS');

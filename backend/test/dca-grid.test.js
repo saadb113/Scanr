@@ -49,7 +49,11 @@ test('DCA preview reports worst-case capital when every safety order fills', () 
     assert.equal(preview.safetyOrders.length, 3);
     const qty = 1 + 50 / 95 + 100 / 89.3 + 200 / 82.8704;
     assert.ok(Math.abs(preview.averageEntryIfAllFilled - 450 / qty) < 1e-6);
-    assert.ok(Math.abs(preview.takeProfitIfAllFilled - preview.averageEntryIfAllFilled * 1.02) < 1e-6);
+    // DCA-37: net take-profit is the engine default, so preview TP sits
+    // above the gross +2% level (fees grossed up), not exactly at it.
+    assert.equal(preview.netTakeProfit, true);
+    assert.ok(preview.takeProfitIfAllFilled > preview.averageEntryIfAllFilled * 1.02);
+    assert.ok(preview.takeProfitIfAllFilled < preview.averageEntryIfAllFilled * 1.03);
     assert.ok(preview.stopLossIfAllFilled < preview.averageEntryIfAllFilled);
     assert.ok(preview.maxLossAtStopIfAllFilled < 0);
 });

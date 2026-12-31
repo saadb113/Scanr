@@ -92,7 +92,7 @@ async function startTelegramPolling() {
     try { doc = await AppSettings.findOne({ key: 'telegramBotToken' }).lean(); } catch (_) { return; }
     const secretBox = require('./utils/secretBox');
     // Stored tokens are encrypted at rest; legacy plaintext values still open correctly.
-    const token = String(doc?.value ? secretBox.open(doc.value) : (process.env.TELEGRAM_BOT_TOKEN || '')).trim();
+    const token = String(doc?.value ? secretBox.open(doc.value, require('./utils/credentials').aadFor('app', 'app-settings', 'telegramBotToken')) : (process.env.TELEGRAM_BOT_TOKEN || '')).trim();
     if (!token) {
         if (isPolling) stopTelegramPolling();
         console.log('[Telegram] No Bot Token configured in AppSettings or .env');

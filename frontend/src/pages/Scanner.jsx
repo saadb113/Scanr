@@ -6,6 +6,7 @@ import { fetchBinanceKlines } from '../utils/bybit';
 import { UNIVERSE } from './settings/constants';
 import CoinCell from '../components/scanner/CoinCell';
 import { stepCandles } from '../components/scanner/zoom';
+import { canPersistScannerDoc, isValidSettingsDoc, isValidWatchlistDoc, approx24hChange } from '../components/scanner/scannerState';
 import './Scanner.css';
 
 const CoinChartModal = lazy(() => import('../components/scanner/CoinChartModal'));
@@ -50,7 +51,7 @@ const DEFAULT_SCANNER_CARDS = MAIN_SCANNER_SYMBOLS.map((symbol, index) => ({
   symbol,
   timeframe: DEFAULT_ADD_TF,
 }));
-const DEFAULT_COLORS = { rsi: '#2b7fff', rsiOB: '#f4495f', rsiOS: '#22c585', macd: '#5598ff', signal: '#f0a93d', bull: '#22c585', bear: '#f4495f', lw: 2, price: '#e5e9f2' };
+const DEFAULT_COLORS = { bull: '#22c585', bear: '#f4495f', lw: 2, price: '#e5e9f2' }; // SCAN-04: no RSI/MACD card colours (cards show price+volume)
 const cardKey = (card) => `${card.symbol}:${card.timeframe}`;
 const newCardId = () => `card_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -161,10 +162,15 @@ function ScannerBoard({ isForex }) {
   const [dragState, setDragState] = useState({ src: null, over: null });
   const [resizeTick, setResizeTick] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  // SCAN-01: per-document load status. A failed load must never be treated
+  // as an empty board — persistence stays off until that document loads.
+  const [loadStatus, setLoadStatus] = useState({ settings: 'loading', watchlist: 'loading' });
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [calendarEvents, setCalendarEvents] = useState([]);
 
   const cardsRef = useRef(cards);
   const settingsLoadedRef = useRef(false);
+  const watchlistLoadedRef = useRef(false);
   const noticeTimerRef = useRef(null);
   const searchInputRef = useRef(null);
   const dragOriginRef = useRef(null);
@@ -186,12 +192,14 @@ function ScannerBoard({ isForex }) {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [s, wl, instRes] = await Promise.all([
-        api.get('/api/settings').catch(() => ({})),
-        api.get('/api/watchlist').catch(() => []),
+      const [settingsRes, watchlistRes, instRes] = await Promise.all([
+        api.get('/api/settings').then((v) => ({ ok: isValidSettingsDoc(v), value: v })).catch(() => ({ ok: false, value: null })),
+        api.get('/api/watchlist').then((v) => ({ ok: isValidWatchlistDoc(v), value: v })).catch(() => ({ ok: false, value: null })),
         isForex ? api.get('/api/instruments?assetClass=forex').catch(() => ({ instruments: [] })) : Promise.resolve(null),
       ]);
       if (cancelled) return;
+      const s = settingsRes.ok ? settingsRes.value : {};
+      const wl = watchlistRes.ok ? watchlistRes.value : null;
       const list = Array.isArray(instRes?.instruments) ? instRes.instruments : [];
       const bySymbol = Object.fromEntries(list.map((i) => [i.symbol, i]));
       if (isForex) {
@@ -220,12 +228,19 @@ function ScannerBoard({ isForex }) {
         : defaultCards.map((card) => withSavedZoom({ ...card })));
       if (Array.isArray(wl)) setWatchlist(wl);
 
-      settingsLoadedRef.current = true;
+      // Only a successful settings load enables board persistence; only a
+      // successful watchlist load enables star writes (SCAN-01).
+      settingsLoadedRef.current = settingsRes.ok;
+      watchlistLoadedRef.current = watchlistRes.ok;
+      setLoadStatus({
+        settings: settingsRes.ok ? 'ok' : 'error',
+        watchlist: watchlistRes.ok ? 'ok' : 'error',
+      });
       setLoaded(true);
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isForex, TF_OPTIONS, defaultCards]);
+  }, [isForex, TF_OPTIONS, defaultCards, reloadNonce]);
 
   // ── Live prices ───────────────────────────────────────────────────
   // One lightweight 24h-ticker request every 3s, filtered to the symbols on
@@ -280,10 +295,12 @@ function ScannerBoard({ isForex }) {
                 bid: row.bid,
                 ask: row.ask,
                 spreadPips: row.spreadPips,
-                changePct: Number.isFinite(Number(row.changePct)) ? Number(row.changePct) : undefined,
-                change24h: Number.isFinite(Number(row.changePct)) ? Number(row.changePct) : undefined,
+                // SCAN-03: forex ticker change is vs previous session close,
+                // not rolling 24h — carry the basis, never alias to change24h.
+                changePct: Number.isFinite(Number(row.sessionChangePct ?? row.changePct)) ? Number(row.sessionChangePct ?? row.changePct) : undefined,
+                changeBasis: row.changeBasis || 'session',
               };
-              if (!old || old.price !== q.price || old.change24h !== q.change24h || old.spreadPips !== q.spreadPips) {
+              if (!old || old.price !== q.price || old.changePct !== q.changePct || old.spreadPips !== q.spreadPips) {
                 next[row.symbol] = q;
                 changed = true;
               }
@@ -330,6 +347,7 @@ function ScannerBoard({ isForex }) {
               next[row.symbol] = {
                 price,
                 change24h: Number.isFinite(change24h) ? change24h : undefined,
+                changeBasis: '24h',
               };
               changed = true;
             }
@@ -423,15 +441,18 @@ function ScannerBoard({ isForex }) {
     try {
       let klines;
       let change24h;
+      let staleInfo = null;
       if (isForex) {
         const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}&limit=200`);
         const rows = Array.isArray(res?.candles) ? res.candles : [];
         klines = rows.map((c) => [c.time, c.open, c.high, c.low, c.close, c.volume]);
-        const last = rows[rows.length - 1];
-        const dayAgo = Date.now() - 86400000;
-        const ref = rows.find((c) => c.time >= dayAgo) || rows[0];
-        if (last && ref && ref.close > 0) change24h = ((last.close - ref.close) / ref.close) * 100;
+        // SCAN-03: approximate rolling-24h from candles (TF <= 1h only,
+        // labelled 24h≈); never a session/intraweek change in disguise.
+        const approx = approx24hChange(rows, tf);
+        if (approx != null) change24h = approx;
         if (rows.length) setDataError('');
+        const lastRow = rows[rows.length - 1];
+        if (lastRow?.stale) staleInfo = { stale: true, asOf: lastRow.asOf ?? null };
       } else {
         klines = await fetchBinanceKlines(sym, tf, 200);
       }
@@ -447,7 +468,8 @@ function ScannerBoard({ isForex }) {
         ohlc: ohlcFull.slice(-N), volume: volumes.slice(-N), times: times.slice(-N),
         ohlcFull, volumeFull: volumes, timesFull: times,
       };
-      if (Number.isFinite(change24h)) entry.change24h = change24h;
+      if (Number.isFinite(change24h)) { entry.change24h = change24h; entry.changeBasis = '24h-approx'; }
+      if (staleInfo) { entry.stale = true; entry.asOf = staleInfo.asOf; }
       setDataMap((prev) => ({ ...prev, [key]: entry }));
     } catch (e) {
       /* silent — the error banner (forex) or legacy catch-all (crypto) */
@@ -557,10 +579,16 @@ function ScannerBoard({ isForex }) {
   }
 
   function toggleWatchlist(sym) {
-    setWatchlist((prev) => {
-      const next = prev.includes(sym) ? prev.filter((s) => s !== sym) : [...prev, sym];
-      api.post('/api/watchlist', { symbols: next }).catch(() => {});
-      return next;
+    // SCAN-01: never write a watchlist we failed to load — a 1-item list
+    // would overwrite the saved one.
+    if (!canPersistScannerDoc(watchlistLoadedRef.current ? 'ok' : loadStatus.watchlist)) {
+      showNotice('Watchlist failed to load — retry before editing it');
+      return;
+    }
+    const next = watchlist.includes(sym) ? watchlist.filter((s) => s !== sym) : [...watchlist, sym];
+    setWatchlist(next);
+    api.post('/api/watchlist', { symbols: next }).catch(() => {
+      showNotice('Watchlist save failed');
     });
   }
 
@@ -748,6 +776,29 @@ function ScannerBoard({ isForex }) {
           <span className="tiny dim">Pairs, prices and charts use free forex data; OANDA is only needed for trading.</span>
         </div>
       )}
+      {(loadStatus.settings === 'error' || loadStatus.watchlist === 'error') && (
+        <div className="card" style={{ padding: '14px 18px', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <span>
+            <i className="fa-solid fa-triangle-exclamation" style={{ marginRight: 8, color: 'var(--warn-500, #f59e0b)' }} />
+            {loadStatus.settings === 'error' && loadStatus.watchlist === 'error'
+              ? 'Your saved board and watchlist could not be loaded.'
+              : loadStatus.settings === 'error'
+                ? 'Your saved board could not be loaded.'
+                : 'Your watchlist could not be loaded.'}
+            {' '}Showing defaults locally — changes will not be saved until loading succeeds, so your saved data stays safe.
+          </span>
+          <button
+            className="btn"
+            type="button"
+            onClick={() => {
+              setLoadStatus({ settings: 'loading', watchlist: 'loading' });
+              setReloadNonce((n) => n + 1);
+            }}
+          >
+            Retry load
+          </button>
+        </div>
+      )}
       <div className="scn-toolbar">
         <div className="scn-search" onClick={(event) => event.stopPropagation()}>
           <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
@@ -893,7 +944,7 @@ function ScannerBoard({ isForex }) {
             timeframeOptions={TF_OPTIONS}
             instrument={isForex ? (fxInstruments[card.symbol] || { assetClass: 'forex', symbol: card.symbol }) : null}
             data={dataMap[cardKey(card)]}
-            liveQuote={liveQuotes[card.symbol] || (isForex && dataMap[cardKey(card)]?.change24h != null ? { change24h: dataMap[cardKey(card)].change24h } : undefined)}
+            liveQuote={liveQuotes[card.symbol] || (isForex && dataMap[cardKey(card)]?.change24h != null ? { change24h: dataMap[cardKey(card)].change24h, changeBasis: dataMap[cardKey(card)].changeBasis } : undefined)}
             colors={colors}
             priceType={priceType}
             starred={watchlist.includes(card.symbol)}

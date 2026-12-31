@@ -5,6 +5,7 @@ import ScanrChart from '../chart/ScanrChart';
 import {
   n, fmtNum, fmtUsdt, fmtSignedPct, fmtPrice, roundTick, defaultTpSl, previewSpot, FEE_RATE,
 } from '../../utils/spotGridMath';
+import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome } from '../../utils/orderIntent';
 import './GridSetupPage.css';
 
 const MARKETS = ['SOLUSDT', 'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'ADAUSDT', 'LINKUSDT', 'AVAXUSDT', 'SUIUSDT', 'LTCUSDT', 'DOTUSDT', 'NEARUSDT', 'APTUSDT', 'ARBUSDT', 'OPUSDT', 'PEPEUSDT', 'WIFUSDT', 'TONUSDT', 'TRXUSDT'];
@@ -43,7 +44,7 @@ export default function GridSetupPage({ onClose, onDeployed }) {
 
   // account / context
   const [account, setAccount] = useState({ connected: false, balances: null });
-  const [ctx, setCtx] = useState({ price: 0, filters: { tickSize: 0.01, minInvestment: 5, minNotional: 5, stepSize: 0.001 }, connected: false, balances: null });
+  const [ctx, setCtx] = useState({ price: 0, filters: null, connected: false, balances: null });
 
   // Select market
   const [marketTab, setMarketTab] = useState('picks');
@@ -152,7 +153,7 @@ export default function GridSetupPage({ onClose, onDeployed }) {
   const price = n(ctx.price);
   const tick = n(ctx.filters?.tickSize) || 0.01;
   const prev = useMemo(() => (cfg ? previewSpot(cfg, price, ctx.filters || {}) : null), [cfg, price, ctx.filters]);
-  const fmtT = (v) => fmtPrice(roundTick(v, tick));
+  const fmtT = useCallback((v) => fmtPrice(roundTick(v, tick)), [tick]);
 
   function setC(field, value) { setCfg((p) => ({ ...p, [field]: value })); setDeployErr(''); }
   function toggleField(field) { setCfg((p) => { const next = !p[field]; const q = { ...p, [field]: next }; if (field === 'autoCloseEnabled' && next && !(n(q.autoCloseHours) > 0)) q.autoCloseHours = 24; if (next && (field === 'trailingUp' || field === 'trailingDown') && n(q.lowerPrice) > 0 && n(q.upperPrice) > 0 && n(ctx.price) > 0 && (n(q.takeProfitPrice) === 0 || n(q.stopLossPrice) === 0)) { const d = defaultTpSl({ lowerPrice: q.lowerPrice, upperPrice: q.upperPrice, price: n(ctx.price), tickSize: tick }); if (n(q.takeProfitPrice) === 0) q.takeProfitPrice = d.takeProfitPrice; if (n(q.stopLossPrice) === 0) q.stopLossPrice = d.stopLossPrice; } return q; }); setDeployErr(''); }
@@ -198,11 +199,27 @@ export default function GridSetupPage({ onClose, onDeployed }) {
     }
     if (cfg.takeProfitEnabled && cfg.stopLossEnabled && n(cfg.takeProfitPrice) > 0 && n(cfg.stopLossPrice) > 0 && n(cfg.takeProfitPrice) <= n(cfg.stopLossPrice)) out.push('Take profit must be above stop loss.');
     if (cfg.autoCloseEnabled && !(n(cfg.autoCloseHours) >= 1)) out.push('Auto-close hours must be at least 1.');
+    if (!ctx.filters || prev?.specsMissing) out.push('Market filters are unavailable for this symbol — deployment is blocked until tick/lot/minimum specs load.');
+    if (prev?.duplicateLevels) out.push('Grid levels collapse to the same tick-rounded price. Widen the range or reduce the grid quantity.');
     if (prev && lo > 0 && hi > lo && N >= 2 && N <= 100) {
       if (inv > 0 && inv < prev.minInvestment - 1e-9) out.push(`Investment below minimum — this grid needs at least ${fmtNum(prev.minInvestment)} USDT with ${Math.round(N)} grids, but your investment is ${fmtNum(inv)} USDT.`);
+      // GRID-11: final tick-rounded levels must not collapse (backend rejects too).
+      const rounded = prev.levels.map((l) => Math.round(n(l.price) / tick) * tick);
+      for (let i = 1; i < rounded.length; i += 1) {
+        if (!(rounded[i] > rounded[i - 1])) { out.push('Grid levels collapse to the same tick-rounded price. Widen the range or reduce the grid quantity.'); break; }
+      }
+    }
+    // GRID-12/45: an execution account is required and the quote side must be funded.
+    const acctModeNow = account.activeKind || (account.connected ? 'live' : (account.demoAvailable ? 'demo' : 'none'));
+    if (acctModeNow === 'none') out.push('Connect Binance or create a Scanr Demo account before deploying — no execution account is selected.');
+    else if (!account.balances) out.push('Could not verify your account balance — deployment is blocked until balances load.');
+    else if (prev) {
+      const needQuote = cfg.fundingMode === 'both' ? n(prev.quoteBudget) : inv;
+      if (needQuote > n(account.balances.quoteFree) + 0.01) out.push(`Not enough available quote balance: this grid needs ${fmtNum(needQuote, 2)} USDT for the buy side, but ${fmtNum(n(account.balances.quoteFree), 2)} USDT is available.`);
+      if (cfg.fundingMode === 'both' && n(prev.baseQty) > n(account.balances.baseFree) + 1e-9) out.push(`This grid needs ${fmtNum(n(prev.baseQty), 4)} ${splitSym(symbol).base} already in your wallet for the sell side, but only ${fmtNum(n(account.balances.baseFree), 4)} is available.`);
     }
     return out;
-  }, [cfg, price, prev, symbol, tick]);
+  }, [cfg, price, prev, symbol, tick, account, ctx.filters, fmtT]);
   const valid = !!cfg && price > 0 && n(cfg.investmentAmount) > 0 && errors.length === 0 && prev && n(cfg.lowerPrice) < n(cfg.upperPrice);
 
   async function runBt(d = btDays) {
@@ -228,7 +245,19 @@ export default function GridSetupPage({ onClose, onDeployed }) {
 
   async function confirmStart() {
     if (deploying || !cfg) return; setDeploying(true); setDeployErr('');
+    let intentFp = '';
     try {
+      // GRID-67: re-fetch price/filters/balances and re-validate at confirm.
+      const fresh = await fetchSymbolContext(symbol);
+      const freshPrice = n(fresh?.price);
+      const freshPrev = previewSpot(cfg, freshPrice, fresh?.filters || {});
+      const freshMode = fresh?.activeKind || (fresh?.connected ? 'live' : (fresh?.demoAvailable ? 'demo' : 'none'));
+      if (!(freshPrice > 0) || !(freshPrice > n(cfg.lowerPrice) && freshPrice < n(cfg.upperPrice))) throw new Error('Price moved outside the grid range — review the range before deploying.');
+      if (!fresh?.filters || freshPrev.specsMissing || freshPrev.duplicateLevels) throw new Error('Market filters are unavailable or levels collapse at the current tick — deployment blocked.');
+      if (freshMode === 'none' || !fresh?.balances) throw new Error('Could not verify your execution account balance — deployment blocked.');
+      const needQuote = cfg.fundingMode === 'both' ? n(freshPrev.quoteBudget) : n(cfg.investmentAmount);
+      if (needQuote > n(fresh.balances.quoteFree) + 0.01) throw new Error('Available quote balance changed and no longer covers this grid.');
+      if (cfg.fundingMode === 'both' && n(freshPrev.baseQty) > n(fresh.balances.baseFree) + 1e-9) throw new Error('Available base balance changed and no longer covers the sell side.');
       const payload = {
         spotGrid: true, symbol, lowerPrice: n(cfg.lowerPrice), upperPrice: n(cfg.upperPrice), gridCount: Math.round(n(cfg.gridCount)), gridMode: cfg.gridMode,
         investmentAmount: n(cfg.investmentAmount), feeRate: FEE_RATE, fundingMode: cfg.fundingMode,
@@ -237,11 +266,14 @@ export default function GridSetupPage({ onClose, onDeployed }) {
         autoCloseEnabled: !!cfg.autoCloseEnabled, autoCloseHours: n(cfg.autoCloseHours) || 24, autoTopUpFees: !!cfg.autoTopUpFees,
         trailingUp: !!cfg.trailingUp, trailingDown: !!cfg.trailingDown,
         behaviorOnTp: cfg.behaviorOnTp, behaviorOnSl: cfg.behaviorOnSl, behaviorOnAutoClose: cfg.behaviorOnAutoClose,
-        exchangeAccount: isDemoAcct ? 'demo:paper' : 'binance:mainnet',
+        exchangeAccount: freshMode === 'demo' ? 'demo:paper' : 'binance:mainnet',
       };
+      intentFp = intentFingerprint(payload);
+      payload.idempotencyKey = getOrCreateIntentKey('grid-create', intentFp);
       const res = await api.post('/api/grid', payload);
+      clearIntentKey('grid-create', intentFp);
       if (aliveRef.current) { setLiveBot(res.bot || null); setStep('live'); window.scrollTo({ top: 0, behavior: 'smooth' }); }
-    } catch (e) { if (aliveRef.current) setDeployErr(e.message || 'Could not start the grid bot.'); }
+    } catch (e) { if (intentFp && !isUnknownOutcome(e)) clearIntentKey('grid-create', intentFp); if (aliveRef.current) setDeployErr(e.message || 'Could not start the grid bot.'); }
     if (aliveRef.current) setDeploying(false);
   }
   function goBackFromConfigure() { if (review) { setReview(false); return; } if (editing) { setEditing(false); setPickTarget(null); return; } setStep('market'); setDeployErr(''); }
@@ -508,6 +540,9 @@ export default function GridSetupPage({ onClose, onDeployed }) {
               <label className="gs-select-row"><span>Behavior on Auto close</span>
                 <select value={cfg.behaviorOnAutoClose} onChange={(e) => setC('behaviorOnAutoClose', e.target.value)} aria-label="Behavior on Auto close"><option value="convert_quote">Convert to {cs.quote}</option><option value="convert_base">Convert to {cs.base}</option><option value="cancel">Cancel all orders</option></select>
               </label>
+            )}
+            {[cfg.behaviorOnTp, cfg.behaviorOnSl, cfg.behaviorOnAutoClose].some((b) => b === 'convert_base' || b === 'cancel') && (
+              <p className="gs-inline-hint"><i className="fa-solid fa-triangle-exclamation" /> Kept base inventory becomes unmanaged after the bot stops; restarting or deleting may be blocked until you sell or move it.</p>
             )}
           </div>
         )}

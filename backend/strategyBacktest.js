@@ -233,27 +233,32 @@ function buildIndicatorSnapshot(candles, opts = {}) {
     const closes = candles.map((c) => c.close);
     const price = closes[closes.length - 1] ?? 0;
 
-    const emas = {};
+    const emas = {}; const emasPrev = {};
     for (const period of opts.emaPeriods || []) {
         const series = calcEMASeries(closes, Number(period));
-        emas[period] = series[series.length - 1];
+        emas[period] = closes.length >= Number(period) ? series[series.length - 1] : null;
+        emasPrev[period] = closes.length - 1 >= Number(period) ? series[series.length - 2] : null;
     }
-    const smas = {};
+    const smas = {}; const smasPrev = {};
     for (const period of opts.smaPeriods || []) {
         const series = calcSMASeries(closes, Number(period));
-        smas[period] = series[series.length - 1];
+        smas[period] = series[series.length - 1] ?? null;
+        smasPrev[period] = series[series.length - 2] ?? null;
     }
 
     return {
+        symbol: opts.symbol || null,
         price,
         now: opts.now,
         rsi: calcRSI(closes, ip.rsiPeriod),
         prevRsi: calcRSI(closes.slice(0, -1), ip.rsiPeriod),
-        macd: calcMACD(closes),
+        macd: calcMACD(closes, ip.macdFast ?? 12, ip.macdSlow ?? 26, ip.macdSignal ?? 9),
         atr: calcATR(candles, ip.atrPeriod),
         volumeRatio: calcVolumeRatio(candles),
         emas,
+        emasPrev,
         smas,
+        smasPrev,
         stoch: calcStochastic(candles, ip.stochKPeriod, ip.stochDPeriod),
         bb: calcBollingerBands(closes, ip.bbPeriod, ip.bbStdDev),
         adx: calcADX(candles, ip.adxPeriod),
@@ -283,6 +288,7 @@ function buildTrendSeries(candles) {
     const ema12 = calcEMASeries(closes, 12);
     const ema26 = calcEMASeries(closes, 26);
     return candles.map((_, i) => {
+        if (i < 77) return 'neutral'; // STRAT-12 EMA26 warmup
         const a = ema12[i];
         const b = ema26[i];
         if (a == null || b == null || b === 0) return 'neutral';
@@ -342,6 +348,7 @@ function getSnapshot(data, time, ctx) {
         trendMtf[tf] = trendAt(series, time);
     }
     const snapshot = buildIndicatorSnapshot(window, {
+        symbol: ctx.symbol,
         emaPeriods: ctx.emaPeriods,
         smaPeriods: ctx.smaPeriods,
         indicatorParams: ctx.indicatorParams,
@@ -371,8 +378,8 @@ function getSnapshot(data, time, ctx) {
         snapshot.price = hist.closes[idx];
         const rsiNow = hist.rsi[idx];
         const rsiPrev = idx > 0 ? hist.rsi[idx - 1] : null;
-        snapshot.rsi = rsiNow == null ? 50 : rsiNow;
-        snapshot.prevRsi = rsiPrev == null ? 50 : rsiPrev;
+        snapshot.rsi = rsiNow == null ? null : rsiNow;
+        snapshot.prevRsi = rsiPrev == null ? null : rsiPrev;
         snapshot.rsiByPeriod = {};
         for (const [period, series] of Object.entries(hist.rsiByPeriod || {})) {
             snapshot.rsiByPeriod[period] = {
@@ -382,11 +389,17 @@ function getSnapshot(data, time, ctx) {
         }
         for (const period of Object.keys(snapshot.emas || {})) {
             const series = hist.emas[period];
-            if (series && series[idx] != null) snapshot.emas[period] = series[idx];
+            if (series) {
+                snapshot.emas[period] = idx + 1 >= Number(period) ? series[idx] : null;
+                snapshot.emasPrev[period] = idx >= Number(period) ? series[idx - 1] : null;
+            }
         }
         for (const period of Object.keys(snapshot.smas || {})) {
             const series = hist.smas[period];
-            if (series && series[idx] != null) snapshot.smas[period] = series[idx];
+            if (series) {
+                snapshot.smas[period] = series[idx] ?? null;
+                snapshot.smasPrev[period] = idx > 0 ? (series[idx - 1] ?? null) : null;
+            }
         }
     }
 
@@ -751,9 +764,11 @@ async function simulate(prepared, strategy, config, hooks = {}) {
     const slippageRate = clamp(Number(config.slippageRate) || 0, 0, 0.02);
     const fxRate = Number(quoteToAccountRate) > 0 ? Number(quoteToAccountRate) : 1;
     const fx = isForex ? { instrument, accountCurrency, quoteToAccountRate: fxRate } : null;
-    const fxLeverage = isForex && instrument ? Math.max(1, Math.round(1 / forexMath.marginRateFor(instrument))) : 1;
+    const fxMarginRate = isForex && instrument ? forexMath.marginRateFor(instrument) : null;
+    const fxLeverage = fxMarginRate > 0 ? Math.max(1, Math.round(1 / fxMarginRate)) : 1;
     const spreadPips = isForex ? clamp(Number(config.spreadPips) || 0, 0, 1000) : 0;
-    const halfSpread = isForex ? (spreadPips * forexMath.pipSizeFor(instrument)) / 2 : 0;
+    const fxPipSize = isForex && instrument ? forexMath.pipSizeFor(instrument) : null;
+    const halfSpread = fxPipSize > 0 ? (spreadPips * fxPipSize) / 2 : 0;
     const bothPolicy = ['worst', 'best', 'nearest'].includes(config.bothPolicy) ? config.bothPolicy : 'worst';
     const skipEntryCandleStops = config.skipEntryCandleStops === true;
     const maxTradesPerDay = Number(config.maxTradesPerDay) > 0
@@ -768,7 +783,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
 
     const candles = primary.candles;
     const lastIndex = candles.length - 1;
-    const ctx = { trendSeries, emaPeriods, smaPeriods, indicatorParams };
+    const ctx = { trendSeries, emaPeriods, smaPeriods, indicatorParams, symbol: prepared.symbol };
     const warnings = new Set(prepared.warnings || []);
     if (isForex && spreadPips > 0) warnings.add(`Forex fills use a ${spreadPips.toFixed(2)} pip spread (${instrument?.symbol || 'pair'}): buys fill at ask, sells at bid.`);
     const trades = [];
@@ -950,7 +965,7 @@ async function simulate(prepared, strategy, config, hooks = {}) {
                         const actions = matched.ifBlock.actions || [];
                         const entryBlock = getEntryBlock(actions);
                         const alertOnly = actions.some((b) => b.type === 'ALERT_ONLY');
-                        if (entryBlock && !alertOnly) {
+                        if (entryBlock && !alertOnly && getEntryDirection(entryBlock)) {
                             const entryDir = getEntryDirection(entryBlock);
                             const side = entryDir === 'bearish' ? 'Sell' : 'Buy';
                             const direction = entryDir === 'bearish' ? 'SHORT' : 'LONG';

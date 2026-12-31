@@ -31,6 +31,8 @@ import {
   CHART_TIMEFRAMES, timeframeSpec, fetchInitialCandles, pollLatestCandles, mergeCandleSets,
   INITIAL_HISTORY, OLDER_PAGE, MAX_HISTORY,
 } from './chartData';
+import { chartIdentityKey, createGenerationGuard } from './chartIdentity';
+import { clampDragLevel, pnlAtPrice } from '../../utils/chartProtection';
 import {
   CHART_INDICATORS, CHART_INDICATOR_IDS, CHART_INDICATOR_GROUPS, DEFAULT_INDICATORS,
   buildChartIndicator, withAlpha, createZonePrimitive, numericRange, candlePriceRange, overlapsPriceRange,
@@ -197,6 +199,7 @@ export default function ScanrChart({
   testnet = false,
   position = null,
   onUpdateProtection = null,
+  onProtectionNotice = null,
   gridOverlay = null,
   onGridLevelChange = null,
   pickPrice = false,
@@ -236,6 +239,13 @@ export default function ScanrChart({
   const loadingOlderRef = useRef(false);
   const loadOlderRef = useRef(null);
   const rangeLoadingRef = useRef(false);
+  // CHART-01/02: identity generation guard + poll sequencing.
+  const generationGuardRef = useRef(null);
+  if (generationGuardRef.current === null) generationGuardRef.current = createGenerationGuard();
+  const initialLoadedGenRef = useRef(-1);
+  const pollInFlightRef = useRef(false);
+  const seriesVersionRef = useRef(0);
+  const [seriesVersion, setSeriesVersion] = useState(0);
   const autoLoadArmedRef = useRef(false);
   const armTimerRef = useRef(null);
   const panesCollapsedRef = useRef(false);
@@ -318,6 +328,12 @@ export default function ScanrChart({
   const clock = tzMode === 'utc' ? clockUtc : clockLocal;
   // Header quick timeframes = starred favourites ∪ the active timeframe, in the
   // standard Altrady order (1m 5m 15m 30m 1h 4h 1d).
+  // CHART-10: a forced timeframe is authoritative — prefs and clicks
+  // cannot move the chart off it (grid setup analysis must match bot TF).
+  useEffect(() => {
+    if (forcedTf && timeframe !== forcedTf) setTimeframe(forcedTf);
+  }, [forcedTf, timeframe]);
+
   const quickTfs = useMemo(() => {
     const labels = CHART_TIMEFRAMES.map((t) => t.label);
     const favs = normalizeTfFavorites(tfFavorites).filter((l) => labels.includes(l));
@@ -478,14 +494,23 @@ export default function ScanrChart({
     const old = candlesSeriesRef.current;
     let prevPriceFormat = null;
     try { prevPriceFormat = old?.options?.().priceFormat || null; } catch { /* ignore */ }
+    // CHART-08: create the new series BEFORE removing the old one; if
+    // creation throws, the old series (and its ENTRY/SL/TP lines) stays
+    // live and the failure is surfaced instead of stranding dead refs.
+    let next = null;
+    try { next = createMainSeries(chart, type); } catch { next = null; }
+    if (!next) {
+      setChartError('Could not switch chart type — keeping the previous chart.');
+      setChartType(mainTypeRef.current);
+      return;
+    }
+    priceLinesRef.current = [];
+    gridLinesRef.current = [];
     if (lastPriceLineRef.current && old) {
       try { old.removePriceLine(lastPriceLineRef.current); } catch { /* already gone */ }
       lastPriceLineRef.current = null;
     }
     try { if (old) chart.removeSeries(old); } catch { /* already gone */ }
-    let next = null;
-    try { next = createMainSeries(chart, type); } catch { next = null; }
-    if (!next) return;
     if (prevPriceFormat) { try { next.applyOptions({ priceFormat: prevPriceFormat }); } catch { /* ignore */ } }
     candlesSeriesRef.current = next;
     mainTypeRef.current = type;
@@ -502,6 +527,10 @@ export default function ScanrChart({
       }
     }
     setHoverCandle(null);
+    // CHART-08: bump series version so price-line effects (ENTRY/SL/TP and
+    // grid overlays) re-attach to the recreated series.
+    seriesVersionRef.current += 1;
+    setSeriesVersion(seriesVersionRef.current);
     // Re-run indicator effects (re-attaches custom indicator zones to the new
     // series) and re-read the legend for Heikin Ashi values.
     setCandlesRev((v) => v + 1);
@@ -918,6 +947,24 @@ export default function ScanrChart({
   useEffect(() => {
     if (!symbol) return undefined;
     let cancelled = false;
+    // CHART-01/02: bump identity generation; stale async completions for
+    // the previous symbol/timeframe are discarded, and old candles are
+    // cleared synchronously so the poll can never merge into them.
+    const guard = generationGuardRef.current;
+    const gen = guard.bump(chartIdentityKey({ exchange, category, testnet, symbol, timeframe }));
+    candlesDataRef.current = [];
+    customCandlesRef.current = [];
+    setHoverCandle(null);
+    try { candlesSeriesRef.current?.setData([]); } catch { /* series not ready */ }
+    try { volumeRef.current?.setData([]); } catch { /* ignore */ }
+    // Old-symbol indicator series must not linger under the new label.
+    for (const entry of builtinSeriesRef.current.values()) {
+      try { entry?.series?.setData([]); } catch { /* ignore */ }
+    }
+    for (const entry of customSeriesRef.current.values()) {
+      try { (entry?.series || entry)?.setData?.([]); } catch { /* ignore */ }
+    }
+    setHistoryStats({ count: 0, oldest: null, newest: null });
     setLoading(true);
     setChartError('');
     setActiveRange(null);
@@ -932,7 +979,8 @@ export default function ScanrChart({
         const { candles, hasMore: more } = await fetchInitialCandles({
           exchange, category, testnet, symbol, timeframe, count: INITIAL_HISTORY,
         });
-        if (cancelled || !candlesSeriesRef.current) return;
+        if (cancelled || !guard.isCurrent(gen) || !candlesSeriesRef.current) return;
+        initialLoadedGenRef.current = gen;
         hasMoreRef.current = !!more;
         if (isForex) {
           candlesSeriesRef.current.applyOptions({ priceFormat: { type: 'price', precision: fxPrecision, minMove: 10 ** -fxPrecision } });
@@ -941,17 +989,21 @@ export default function ScanrChart({
         setLoading(false);
         setChartError('');
       } catch (error) {
-        if (cancelled) return;
+        if (cancelled || !guard.isCurrent(gen)) return;
         setLoading(false);
         setChartError(error.message || 'Chart unavailable');
       }
     })();
 
     const timer = setInterval(async () => {
+      // CHART-01/02: poll only after this generation's initial load, and
+      // never overlap polls (out-of-order responses cannot regress data).
       if (cancelled || loadingOlderRef.current || rangeLoadingRef.current) return;
+      if (initialLoadedGenRef.current !== gen || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
       try {
         const latest = await pollLatestCandles({ exchange, category, testnet, symbol, timeframe, limit: 300 });
-        if (cancelled || !latest.length || !candlesSeriesRef.current) return;
+        if (cancelled || !guard.isCurrent(gen) || !latest.length || !candlesSeriesRef.current) return;
         const existing = candlesDataRef.current;
         const lastExisting = existing[existing.length - 1];
         const lastNew = latest[latest.length - 1];
@@ -964,7 +1016,9 @@ export default function ScanrChart({
           && lastExisting.time === lastNew.time && lastExisting.close === lastNew.close
           && lastExisting.high === lastNew.high && lastExisting.low === lastNew.low) return;
         applyCandles(merged);
-      } catch { /* keep showing the last good candles */ }
+      } catch { /* keep showing the last good candles */ } finally {
+        pollInFlightRef.current = false;
+      }
     }, 6000);
 
     return () => { cancelled = true; clearInterval(timer); };
@@ -975,6 +1029,8 @@ export default function ScanrChart({
   const loadOlderHistory = useCallback(async () => {
     const chart = chartRef.current;
     const current = candlesDataRef.current;
+    const guard = generationGuardRef.current;
+    const gen = guard.current();
     if (loadingOlderRef.current || !hasMoreRef.current || current.length >= MAX_HISTORY || !chart) return 0;
     const wantCount = Math.min(OLDER_PAGE, MAX_HISTORY - current.length);
     loadingOlderRef.current = true;
@@ -984,6 +1040,8 @@ export default function ScanrChart({
       const { candles: olderRaw, hasMore: morePage } = await fetchInitialCandles({
         exchange, category, testnet, symbol, timeframe, count: wantCount, before: oldest.time,
       });
+      // CHART-01/02: identity changed mid-flight — discard, touch nothing.
+      if (!guard.isCurrent(gen)) return 0;
       const older = (olderRaw || []).filter((c) => c.time < oldest.time);
       if (!older.length) {
         hasMoreRef.current = false;
@@ -991,15 +1049,18 @@ export default function ScanrChart({
       }
       const range = chart.timeScale().getVisibleLogicalRange();
       const merged = mergeCandleSets(older, candlesDataRef.current);
-      const added = merged.length - current.length;
+      const added = merged.length - candlesDataRef.current.length;
       if (added <= 0) { hasMoreRef.current = false; return 0; }
       applyCandles(merged);
       if (range) chart.timeScale().setVisibleLogicalRange({ from: range.from + added, to: range.to + added });
       hasMoreRef.current = !!morePage && merged.length < MAX_HISTORY && older.length >= 10;
       return added;
     } catch { return 0; } finally {
-      loadingOlderRef.current = false;
-      setOlderBusy(false);
+      // Only the current generation owns the busy flags.
+      if (guard.isCurrent(gen)) {
+        loadingOlderRef.current = false;
+        setOlderBusy(false);
+      }
     }
   }, [symbol, timeframe, exchange, category, testnet, applyCandles]);
   loadOlderRef.current = loadOlderHistory;
@@ -1009,6 +1070,8 @@ export default function ScanrChart({
   async function applyRange(key) {
     const chart = chartRef.current;
     if (!chart || !candlesDataRef.current.length || rangeLoadingRef.current) return;
+    const genGuard = generationGuardRef.current;
+    const gen = genGuard.current();
     setActiveRange(key);
     rangeLoadingRef.current = true;
     try {
@@ -1020,6 +1083,7 @@ export default function ScanrChart({
           guard += 1;
           if (!added) break;
         }
+        if (!genGuard.isCurrent(gen)) return; // CHART-01/02 stale range load
         const n = candlesDataRef.current.length;
         chart.timeScale().setVisibleLogicalRange({ from: 0, to: n + 2 });
         return;
@@ -1038,10 +1102,11 @@ export default function ScanrChart({
         guard += 1;
         if (!added) break;
       }
+      if (!genGuard.isCurrent(gen)) return;
       const n = candlesDataRef.current.length;
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - bars), to: n + 6 });
     } finally {
-      rangeLoadingRef.current = false;
+      if (genGuard.isCurrent(gen)) rangeLoadingRef.current = false;
     }
   }
 
@@ -1061,7 +1126,7 @@ export default function ScanrChart({
     addLine(entry, '#2b7fff', 'ENTRY', LineStyle.Solid);
     addLine(levels.sl, '#ef5350', 'SL', LineStyle.Dashed);
     addLine(levels.tp, '#26a69a', 'TP', LineStyle.Dashed);
-  }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp]);
+  }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp, seriesVersion]); // CHART-08 re-attach after series recreation
 
   // ── Spot Grid overlays (buy/sell levels + TP/SL) on top of the Terminal chart ──
   const gridOverlayKey = useMemo(() => {
@@ -1188,10 +1253,15 @@ export default function ScanrChart({
     let price = series.coordinateToPrice(y);
     if (price == null) return;
     const entry = Number(position.avgPrice ?? position.entryPrice) || 0;
-    const long = /buy|long/i.test(String(position.side || ''));
-    const eps = Math.max(Math.abs(entry) * 0.000005, 0.000001);
-    if (drag.type === 'sl') price = long ? Math.min(price, entry - eps) : Math.max(price, entry + eps);
-    else price = long ? Math.max(price, entry + eps) : Math.min(price, entry - eps);
+    // TERM-38: clamp against executable mark, not just entry — a long SL
+    // dragged above mark (but below entry) would close immediately on save.
+    const mark = Number(position.markPrice) || 0;
+    const clamped = clampDragLevel({
+      type: drag.type, side: position.side, price, entry, mark,
+      tick: Math.max(Math.abs(entry) * 0.000005, 0.000001),
+    });
+    price = clamped.price;
+    drag.clampMessage = clamped.message;
     drag.price = price;
     drag.node.style.transform = `translateY(${Math.round(y - drag.node.offsetHeight / 2)}px)`;
     setLevels((current) => ({ ...current, [drag.type]: price }));
@@ -1202,12 +1272,17 @@ export default function ScanrChart({
     levelDragRef.current = null;
     drag.node.classList.remove('dragging');
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
-    const next = { sl: drag.type === 'sl' ? drag.price : levelsRef.current.sl, tp: drag.type === 'tp' ? drag.price : levelsRef.current.tp };
-    if (!(next.sl > 0) && !(next.tp > 0)) return;
+    // TERM-38: save only the dragged leg; absent = keep the other leg.
+    const next = drag.type === 'sl' ? { sl: drag.price } : { tp: drag.price };
+    if (!(drag.price > 0)) return;
     if (!onUpdateProtection) return;
     setSavingProtection(true);
-    try { await onUpdateProtection(next); } catch {
+    try {
+      await onUpdateProtection(next);
+      if (drag.clampMessage) onProtectionNotice?.(drag.clampMessage, false);
+    } catch (e) {
       setLevels({ sl: Number(position?.stopLoss ?? position?.sl) || 0, tp: Number(position?.takeProfit ?? position?.tp) || 0 });
+      onProtectionNotice?.(e?.message || 'Could not update SL/TP — level restored.', true);
     } finally { setSavingProtection(false); }
   }
   function cancelLevelDrag(event) {
@@ -1226,7 +1301,7 @@ export default function ScanrChart({
       ...t, idx, key: `${idx}:${String(t.side || 'sell')}:${Number(t.time) || 0}`,
       side: String(t.side || 'sell') === 'buy' ? 'buy' : 'sell',
     }))
-  ), [gridOverlayKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  ), [gridOverlayKey, seriesVersion]); // CHART-08 re-attach after series recreation
   useEffect(() => {
     if (!gridTradeArrows.length) return undefined;
     let frame;
@@ -1480,7 +1555,10 @@ export default function ScanrChart({
   const margin = Number(position?.positionIM) || (entry * size / leverage) || 0;
   const roe = margin > 0 ? (pnl / margin) * 100 : null;
   const isLong = /buy|long/i.test(String(position?.side || ''));
-  const pnlAt = (price) => (isLong ? (price - entry) : (entry - price)) * size;
+  const pnlAt = (price) => pnlAtPrice({
+    entry, price, size, side: position?.side,
+    quoteToAccount: position?.quoteToAccountRate === undefined ? 1 : position.quoteToAccountRate,
+  });
   const fmtLevel = (value) => fmtSmartPrice(value, isForex, fxPrecision);
 
   // Last-bar legend readout follows the chart type (Heikin Ashi shows its HA values).
@@ -1603,7 +1681,9 @@ export default function ScanrChart({
                 data-tf={tf}
                 className={`sc-tf-btn${timeframe === tf ? ' active' : ''}`}
                 aria-pressed={timeframe === tf}
-                onClick={() => { setTimeframe(tf); setTfMenuOpen(false); }}
+                disabled={!!forcedTf}
+                title={forcedTf ? `Timeframe fixed at ${forcedTf} for this setup` : undefined}
+                onClick={() => { if (!forcedTf) { setTimeframe(tf); setTfMenuOpen(false); } }}
               >
                 {tf}
               </button>
@@ -1617,6 +1697,8 @@ export default function ScanrChart({
               title="Change Period"
               aria-haspopup="listbox"
               aria-expanded={tfMenuOpen}
+              disabled={!!forcedTf}
+              title={forcedTf ? `Timeframe fixed at ${forcedTf} for this setup` : 'Change Period'}
               onClick={toggleTfMenu}
             >
               <AdcIcon name="caret" />
@@ -1639,7 +1721,8 @@ export default function ScanrChart({
                             aria-checked={active}
                             data-tf={label}
                             className={`sc-tf-pick${active ? ' active' : ''}`}
-                            onClick={() => { setTimeframe(label); setTfMenuOpen(false); }}
+                            disabled={!!forcedTf}
+                            onClick={() => { if (!forcedTf) { setTimeframe(label); setTfMenuOpen(false); } }}
                           >
                             {label}
                           </button>
@@ -2301,7 +2384,7 @@ export default function ScanrChart({
                 onPointerCancel={cancelLevelDrag}
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="term-level-pill sl"><span className="k">SL</span><b>{fmtLevel(levels.sl)}</b><small className={pnlAt(levels.sl) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.sl)).toFixed(2)}</small></div>
+                <div className="term-level-pill sl"><span className="k">SL</span><b>{fmtLevel(levels.sl)}</b>{pnlAt(levels.sl) == null ? <small>—</small> : <small className={pnlAt(levels.sl) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.sl)).toFixed(2)}</small>}</div>
               </div>
             )}
             {position && levels.tp > 0 && (
@@ -2315,7 +2398,7 @@ export default function ScanrChart({
                 onPointerCancel={cancelLevelDrag}
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="term-level-pill tp"><span className="k">TP</span><b>{fmtLevel(levels.tp)}</b><small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small></div>
+                <div className="term-level-pill tp"><span className="k">TP</span><b>{fmtLevel(levels.tp)}</b>{pnlAt(levels.tp) == null ? <small>—</small> : <small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small>}</div>
               </div>
             )}
             {position && (

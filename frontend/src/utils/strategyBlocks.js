@@ -30,7 +30,7 @@ export const BLOCK_DEFS = {
     defaults: { period: 14, condition: '<', value: 30 },
     params: [
       { key: 'period', label: 'Period', type: 'number', min: 2, max: 500 },
-      { key: 'condition', label: 'Condition', type: 'select', options: ['<', '>', '=', '<=', '>='] },
+      { key: 'condition', label: 'Condition (= within 0.5%)', type: 'select', options: ['<', '>', '=', '<=', '>='] },
       { key: 'value', label: 'Value', type: 'number', min: 0, max: 100 },
     ],
     summary: (p) => `RSI(${p.period}) ${p.condition} ${p.value}`,
@@ -47,36 +47,48 @@ export const BLOCK_DEFS = {
   },
   MACD_CROSS: {
     label: 'MACD Cross', icon: '📊', category: 'INDICATORS', zones: ['conditions'],
-    defaults: { direction: 'bullish' },
-    params: [{ key: 'direction', label: 'Direction', type: 'select', options: ['bullish', 'bearish'] }],
-    summary: (p) => `MACD Cross ${p.direction}`,
+    defaults: { direction: 'bullish', fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 },
+    params: [
+      { key: 'direction', label: 'Direction', type: 'select', options: ['bullish', 'bearish'] },
+      { key: 'fastPeriod', label: 'Fast Period', type: 'number', min: 1, max: 200 },
+      { key: 'slowPeriod', label: 'Slow Period', type: 'number', min: 2, max: 500 },
+      { key: 'signalPeriod', label: 'Signal Period', type: 'number', min: 1, max: 200 },
+    ],
+    summary: (p) => `MACD(${p.fastPeriod ?? 12},${p.slowPeriod ?? 26},${p.signalPeriod ?? 9}) Cross ${p.direction}`,
   },
   MACD_HIST: {
     label: 'MACD Histogram', icon: '📊', category: 'INDICATORS', zones: ['filters', 'conditions'],
-    defaults: { condition: 'above' },
-    params: [{ key: 'condition', label: 'Histogram', type: 'select', options: ['above', 'below'] }],
-    summary: (p) => `MACD Hist ${p.condition} zero`,
+    defaults: { condition: 'above', fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 },
+    params: [
+      { key: 'condition', label: 'Histogram', type: 'select', options: ['above', 'below'] },
+      { key: 'fastPeriod', label: 'Fast Period', type: 'number', min: 1, max: 200 },
+      { key: 'slowPeriod', label: 'Slow Period', type: 'number', min: 2, max: 500 },
+      { key: 'signalPeriod', label: 'Signal Period', type: 'number', min: 1, max: 200 },
+    ],
+    summary: (p) => `MACD(${p.fastPeriod ?? 12},${p.slowPeriod ?? 26},${p.signalPeriod ?? 9}) Hist ${p.condition} zero`,
   },
   EMA_CROSS: {
     label: 'MA Cross', icon: '〰', category: 'INDICATORS', zones: ['conditions'],
-    defaults: { maType: 'EMA', fastPeriod: 12, slowPeriod: 26, direction: 'above' },
+    defaults: { maType: 'EMA', fastPeriod: 12, slowPeriod: 26, direction: 'above', mode: 'state' },
     params: [
       { key: 'maType', label: 'MA Type', type: 'select', options: ['EMA', 'SMA'] },
       { key: 'fastPeriod', label: 'Fast Period', type: 'number', min: 1, max: 500 },
       { key: 'slowPeriod', label: 'Slow Period', type: 'number', min: 1, max: 500 },
       { key: 'direction', label: 'Fast MA is', type: 'select', options: ['above', 'below'] },
+      { key: 'mode', label: 'Trigger', type: 'select', options: [{ value: 'state', label: 'State (is above/below)' }, { value: 'cross', label: 'Cross event (this candle only)' }] },
     ],
-    summary: (p) => `${p.maType || 'EMA'}(${p.fastPeriod}) ${p.direction} ${p.maType || 'EMA'}(${p.slowPeriod})`,
+    summary: (p) => `${p.maType || 'EMA'}(${p.fastPeriod}) ${p.mode === 'cross' ? 'crosses' : 'is'} ${p.direction} ${p.maType || 'EMA'}(${p.slowPeriod})`,
   },
   PRICE_EMA: {
     label: 'Price vs MA', icon: '〰', category: 'INDICATORS', zones: ['filters', 'conditions'],
-    defaults: { maType: 'EMA', period: 200, direction: 'above' },
+    defaults: { maType: 'EMA', period: 200, direction: 'above', mode: 'state' },
     params: [
       { key: 'maType', label: 'MA Type', type: 'select', options: ['EMA', 'SMA'] },
       { key: 'period', label: 'Period', type: 'number', min: 1, max: 500 },
       { key: 'direction', label: 'Price is', type: 'select', options: ['above', 'below'] },
+      { key: 'mode', label: 'Trigger', type: 'select', options: [{ value: 'state', label: 'State (is above/below)' }, { value: 'cross', label: 'Cross event (this candle only)' }] },
     ],
-    summary: (p) => `Price ${p.direction} ${p.maType || 'EMA'}(${p.period})`,
+    summary: (p) => `Price ${p.mode === 'cross' ? 'crosses' : 'is'} ${p.direction} ${p.maType || 'EMA'}(${p.period})`,
   },
   BB: {
     label: 'Bollinger Band', icon: '🎯', category: 'INDICATORS', zones: ['conditions'],
@@ -90,7 +102,7 @@ export const BLOCK_DEFS = {
   },
   DONCHIAN: {
     label: 'Donchian Breakout', icon: '📐', category: 'INDICATORS', zones: ['filters', 'conditions'],
-    defaults: { period: 55, condition: 'breakout_high' },
+    defaults: { period: 55, condition: 'breakout_high', confirm: 'wick' },
     params: [
       { key: 'period', label: 'Lookback (bars)', type: 'number', min: 2, max: 300 },
       {
@@ -102,6 +114,7 @@ export const BLOCK_DEFS = {
           { value: 'breakout_low', label: 'Breaks below N-bar low' },
         ],
       },
+      { key: 'confirm', label: 'Confirmation', type: 'select', options: [{ value: 'wick', label: 'Wick break' }, { value: 'close', label: 'Close beyond level' }] },
     ],
     summary: (p) => (p.condition === 'breakout_low'
       ? `Donchian ${p.period}-bar low break`
@@ -115,13 +128,14 @@ export const BLOCK_DEFS = {
   },
   ATR: {
     label: 'ATR Value', icon: '📏', category: 'INDICATORS', zones: ['filters', 'conditions'],
-    defaults: { period: 14, condition: '>', value: 0.5 },
+    defaults: { period: 14, condition: '>', value: 0.5, mode: 'absolute' },
     params: [
       { key: 'period', label: 'Period', type: 'number', min: 1, max: 100 },
+      { key: 'mode', label: 'Compare as', type: 'select', options: [{ value: 'absolute', label: 'Absolute ATR' }, { value: 'pct', label: 'ATR % of price' }] },
       { key: 'condition', label: 'Condition', type: 'select', options: ['>', '<', '>=', '<='] },
       { key: 'value', label: 'Value', type: 'number', min: 0, max: 9999999 },
     ],
-    summary: (p) => `ATR(${p.period}) ${p.condition} ${p.value}`,
+    summary: (p) => `ATR(${p.period})${p.mode === 'pct' ? ' %' : ''} ${p.condition} ${p.value}`,
   },
   STOCHASTIC: {
     label: 'Stochastic', icon: '〽', category: 'INDICATORS', zones: ['filters', 'conditions'],
@@ -175,13 +189,14 @@ export const BLOCK_DEFS = {
     summary: (p) => `Ichimoku ${(p.condition || 'above_cloud').replace(/_/g, ' ')}`,
   },
   VWAP: {
-    label: 'VWAP (rolling)', icon: '💧', category: 'INDICATORS', zones: ['filters', 'conditions'],
-    defaults: { period: 20, condition: 'above' },
+    label: 'VWAP', icon: '💧', category: 'INDICATORS', zones: ['filters', 'conditions'],
+    defaults: { period: 20, condition: 'above', vwapType: 'rolling' },
     params: [
-      { key: 'period', label: 'Period', type: 'number', min: 2, max: 500 },
+      { key: 'vwapType', label: 'VWAP type', type: 'select', options: [{ value: 'rolling', label: 'Rolling (period)' }, { value: 'session', label: 'Session (UTC day)' }] },
+      { key: 'period', label: 'Period (rolling)', type: 'number', min: 2, max: 500 },
       { key: 'condition', label: 'Price', type: 'select', options: ['above', 'below', 'cross_above', 'cross_below'] },
     ],
-    summary: (p) => `Price ${(p.condition || 'above').replace(/_/g, ' ')} VWAP(${p.period})`,
+    summary: (p) => `Price ${(p.condition || 'above').replace(/_/g, ' ')} ${p.vwapType === 'session' ? 'session VWAP' : `rolling VWAP(${p.period})`}`,
   },
   STOCH_RSI: {
     label: 'Stochastic RSI', icon: '〽', category: 'INDICATORS', zones: ['filters', 'conditions'],
@@ -247,12 +262,15 @@ export const BLOCK_DEFS = {
   },
   CANDLE_PATTERN: {
     label: 'Candle Pattern', icon: '🕯', category: 'PRICE ACTION', zones: ['conditions'],
-    defaults: { pattern: 'hammer' },
-    params: [{ key: 'pattern', label: 'Pattern', type: 'select', options: [
-      'hammer', 'shooting_star', 'doji', 'bullish_engulfing', 'bearish_engulfing',
-      'morning_star', 'evening_star', 'pinbar',
-    ] }],
-    summary: (p) => `Candle: ${p.pattern.replace(/_/g, ' ')}`,
+    defaults: { pattern: 'hammer', direction: 'any' },
+    params: [
+      { key: 'pattern', label: 'Pattern', type: 'select', options: [
+        'hammer', 'shooting_star', 'doji', 'bullish_engulfing', 'bearish_engulfing',
+        'morning_star', 'evening_star', 'pinbar',
+      ] },
+      { key: 'direction', label: 'Pinbar direction', type: 'select', options: [{ value: 'any', label: 'Any pinbar' }, { value: 'bullish', label: 'Bullish (long lower wick)' }, { value: 'bearish', label: 'Bearish (long upper wick)' }] },
+    ],
+    summary: (p) => `Candle: ${p.pattern === 'pinbar' && p.direction && p.direction !== 'any' ? `${p.direction} ` : ''}${p.pattern.replace(/_/g, ' ')}`,
   },
   NEAR_SUPPORT: {
     label: 'Price near Support', icon: '🔽', category: 'PRICE ACTION', zones: ['conditions'],
@@ -307,19 +325,24 @@ export const BLOCK_DEFS = {
   },
   TRADING_HOURS: {
     label: 'Trading Hours', icon: '🕐', category: 'TIME', zones: ['filters'],
-    defaults: { timezone: 'Asia/Karachi', startHour: 8, endHour: 18 },
+    defaults: { timezone: 'Asia/Karachi', startHour: 8, startMinute: 0, endHour: 18, endMinute: 0 },
     params: [
       { key: 'timezone', label: 'Timezone', type: 'select', options: TIMEZONE_OPTIONS },
       { key: 'startHour', label: 'Start hour (0-23)', type: 'number', min: 0, max: 23 },
-      { key: 'endHour', label: 'End hour (0-23)', type: 'number', min: 0, max: 23 },
+      { key: 'startMinute', label: 'Start minute (0-59)', type: 'number', min: 0, max: 59 },
+      { key: 'endHour', label: 'End hour (0-23, exclusive)', type: 'number', min: 0, max: 23 },
+      { key: 'endMinute', label: 'End minute (0-59)', type: 'number', min: 0, max: 59 },
     ],
-    summary: (p) => `${p.startHour}:00–${p.endHour}:00 · ${timezoneLabel(p.timezone)}`,
+    summary: (p) => `${p.startHour}:${String(p.startMinute ?? 0).padStart(2, '0')}–${p.endHour}:${String(p.endMinute ?? 0).padStart(2, '0')} · ${timezoneLabel(p.timezone)}`,
   },
   DAY_OF_WEEK: {
     label: 'Day of Week', icon: '📅', category: 'TIME', zones: ['filters'],
-    defaults: { days: 'Mon,Tue,Wed,Thu,Fri' },
-    params: [{ key: 'days', label: 'Days (comma sep)', type: 'text', placeholder: 'Mon,Tue,Wed,Thu,Fri' }],
-    summary: (p) => `Days: ${p.days}`,
+    defaults: { days: 'Mon,Tue,Wed,Thu,Fri', timezone: 'Asia/Karachi' },
+    params: [
+      { key: 'days', label: 'Days (comma sep)', type: 'text', placeholder: 'Mon,Tue,Wed,Thu,Fri' },
+      { key: 'timezone', label: 'Timezone', type: 'select', options: TIMEZONE_OPTIONS },
+    ],
+    summary: (p) => `Days: ${p.days} · ${timezoneLabel(p.timezone)}`,
   },
   TRADINGVIEW_SIGNAL: {
     label: 'TradingView Signal', icon: '📡', category: 'SIGNALS', zones: ['filters', 'conditions'],
@@ -602,10 +625,10 @@ export const BLOCK_DEFS = {
     label: 'Liquidity Sweep', icon: '🌊', category: 'SMC', zones: ['filters', 'conditions'],
     defaults: { direction: 'bullish', strength: 2 },
     params: [
-      { key: 'direction', label: 'Sweep direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish sweep (takes lows, closes back above)' }, { value: 'bearish', label: 'Bearish sweep (takes highs, closes back below)' }] },
+      { key: 'direction', label: 'Sweep direction', type: 'select', options: [{ value: 'bullish', label: 'Bullish sweep (takes lows, closes back above)' }, { value: 'bearish', label: 'Bearish sweep (takes highs, closes back below)' }, { value: 'both', label: 'Either side' }] },
       { key: 'strength', label: 'Swing strength (bars each side)', type: 'number', min: 1, max: 10 },
     ],
-    summary: (p) => `Liquidity sweep ${p.direction === 'bearish' ? 'bearish' : 'bullish'}`,
+    summary: (p) => `Liquidity sweep ${p.direction === 'both' ? 'either side' : p.direction === 'bearish' ? 'bearish' : 'bullish'}`,
   },
   SMC_PREMIUM_DISCOUNT: {
     label: 'Premium / Discount Zone', icon: '⚖️', category: 'SMC', zones: ['filters', 'conditions'],
@@ -638,3 +661,77 @@ export const BLOCK_DEFS = {
     defaults: {}, params: [], summary: () => 'ELSE block',
   },
 };
+
+// ── Single source of truth helpers [STRAT-18/20] ─────────────────────────
+// BLOCK_DEFS above is the canonical catalogue. The backend registry JSON is
+// generated from it (backend/scripts/generate-block-registry.js), the AI
+// Copilot vocabulary/sanitiser is derived from it, and Pine export support is
+// declared here so unsupported blocks can never silently export as `true`.
+export const PINE_UNSUPPORTED_BLOCKS = [
+  'TREND_1H', 'TREND_4H', 'TRADING_HOURS', 'DAY_OF_WEEK', 'TRADINGVIEW_SIGNAL',
+  'SMC_FVG_PRICE', 'SMC_FVG_MITIGATED', 'SMC_FVG_COUNT', 'SMC_PRICE_IN_OB',
+  'SMC_OB_MITIGATED', 'SMC_OB_CONFIRMED', 'SMC_BOS', 'SMC_CHOCH',
+  'SMC_STRUCTURE_BIAS', 'SMC_LIQUIDITY_SWEEP', 'SMC_PREMIUM_DISCOUNT',
+];
+
+const optionValue = (option) => (option && typeof option === 'object' ? option.value : option);
+
+// AI Copilot may use every non-LOGIC block (branch structure is separate).
+// Custom-indicator blocks are user-specific and intentionally excluded; the
+// Copilot prompt states that explicitly instead of inventing ids.
+export function aiBlockTypes() {
+  return Object.entries(BLOCK_DEFS)
+    .filter(([type, def]) => def.category !== 'LOGIC' && def.category !== 'CUSTOM' && !type.startsWith('CUSTOM:'))
+    .map(([type]) => type);
+}
+
+export function aiBlockSpec() {
+  const lines = aiBlockTypes().map((type) => {
+    const def = BLOCK_DEFS[type];
+    const params = (def.params || []).map((param) => {
+      if (param.type === 'select') {
+        return `${param.key} ${(param.options || []).map((o) => JSON.stringify(String(optionValue(o)))).join('|')}`;
+      }
+      if (param.type === 'number') return `${param.key} ${param.min ?? ''}..${param.max ?? ''}`;
+      return `${param.key} text`;
+    }).join(', ');
+    return `  ${type} { ${params} } // ${def.label || type}; zones: ${(def.zones || []).join('/')}; defaults: ${JSON.stringify(def.defaults || {})}`;
+  });
+  const branchLines = Object.entries(BLOCK_DEFS)
+    .filter(([, def]) => def.category === 'LOGIC')
+    .map(([type, def]) => `  ${type.toLowerCase()} // ${def.label || type}; branch structure only, never a condition/action block`);
+  return [
+    'BLOCKS (exact vocabulary; zones say where each block may appear)',
+    ...lines,
+    'BRANCHES (structure only)',
+    ...branchLines,
+    '  Custom-indicator blocks (CUSTOM:<id>) exist in the builder but you cannot create or reference them; if the user asks for one, say so and offer the closest built-in block or a custom-indicator proposal instead.',
+  ].join('\n');
+}
+
+export function aiBlockRules() {
+  const rules = {};
+  for (const type of aiBlockTypes()) {
+    const def = BLOCK_DEFS[type];
+    rules[type] = {};
+    for (const param of def.params || []) {
+      const fallback = def.defaults?.[param.key];
+      if (param.type === 'number') {
+        rules[type][param.key] = { kind: 'number', def: fallback ?? param.min ?? 0, min: param.min, max: param.max };
+      } else if (param.type === 'select') {
+        rules[type][param.key] = {
+          kind: 'enum',
+          def: fallback ?? optionValue((param.options || [])[0]),
+          options: (param.options || []).map((o) => String(optionValue(o))),
+        };
+      } else {
+        rules[type][param.key] = { kind: 'string', def: fallback ?? '', maxLength: 200 };
+      }
+    }
+  }
+  return rules;
+}
+
+export function aiBlockLabels() {
+  return Object.fromEntries(aiBlockTypes().map((type) => [type, BLOCK_DEFS[type].label]));
+}

@@ -245,8 +245,9 @@ test('BOT-45/DCA-04/BOT-44: demo reduce-only cannot open/flip, and concurrent wa
         const p2 = await b2.getPosition('BTCUSDT');
         const bal = await b2.getBalance();
         assert.ok(Math.abs(p2.size - n * 0.01) < 1e-9, `expected ${n * 0.01} BTC, got ${p2.size}`);
-        // each fill pays 0.01*100*0.001 = 0.001 fee → total 0.025
-        assert.ok(Math.abs(bal - (10000 - n * 0.001)) < 1e-6, `wallet lost updates: balance ${bal}`);
+        // DCA-45: market buy fills at mark+1bp slippage = 100.01; fee per
+        // fill = 0.01*100.01*0.001 = 0.0010001 → total 0.0250025.
+        assert.ok(Math.abs(bal - (10000 - n * 0.0010001)) < 1e-6, `wallet lost updates: balance ${bal}`);
         assert.ok(price > 0);
     } finally {
         demoBroker.getPrice = originalPrice;

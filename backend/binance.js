@@ -22,18 +22,33 @@ function baseUrl(testnet, market) {
 }
 
 function stepDecimals(step) {
-    const text = String(step);
-    return text.includes('.') ? text.split('.')[1].length : 0;
+    // DCA-52: String(1e-7) === '1e-7' has no '.', so naive parsing gave 0
+    // decimals and rounded tiny-price quantities/prices to integers/zero.
+    // Decimals = mantissa fractional digits - exponent (2.5e-7 needs 8dp).
+    const text = String(step).trim().toLowerCase();
+    const [mantissa, expText] = text.split('e');
+    const exp = expText !== undefined ? parseInt(expText, 10) || 0 : 0;
+    const frac = mantissa.includes('.') ? mantissa.split('.')[1].length : 0;
+    return Math.max(0, Math.min(18, frac - exp));
 }
 
 function roundDownToStep(value, step) {
     const number = Number(value);
     const size = Number(step);
     if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
-    // A tiny epsilon stops 0.0251 / 0.0001 = 250.999… from rounding down to
-    // 0.025 and leaving an uncloseable dust position on the exchange.
-    const steps = Math.floor(number / size + 1e-9);
+    // TERM-29: epsilon scaled to the quotient magnitude — an absolute 1e-9
+    // is wrong at very large qty/step ratios (float error grows with q).
+    const q = number / size;
+    const steps = Math.floor(q + Math.max(1e-9, Math.abs(q) * 1e-12));
     return (steps * size).toFixed(stepDecimals(size));
+}
+
+function roundUpToStep(value, step) {
+    const number = Number(value);
+    const size = Number(step);
+    if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
+    const q = number / size;
+    return (Math.ceil(q - Math.max(1e-9, Math.abs(q) * 1e-12)) * size).toFixed(stepDecimals(size));
 }
 
 function roundToTick(value, tick) {
@@ -49,14 +64,16 @@ function roundDownToTick(value, tick) {
     const number = Number(value);
     const size = Number(tick);
     if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
-    return (Math.floor(number / size + 1e-9) * size).toFixed(stepDecimals(size));
+    const q = number / size;
+    return (Math.floor(q + Math.max(1e-9, Math.abs(q) * 1e-12)) * size).toFixed(stepDecimals(size));
 }
 
 function roundUpToTick(value, tick) {
     const number = Number(value);
     const size = Number(tick);
     if (!Number.isFinite(number) || !Number.isFinite(size) || size <= 0) return '0';
-    return (Math.ceil(number / size - 1e-9) * size).toFixed(stepDecimals(size));
+    const q = number / size;
+    return (Math.ceil(q - Math.max(1e-9, Math.abs(q) * 1e-12)) * size).toFixed(stepDecimals(size));
 }
 
 const _filterCache = new Map();
@@ -99,7 +116,7 @@ async function getExchangeFilters(symbol, testnet = false, market = 'futures') {
         path: market === 'spot' ? '/api/v3/exchangeInfo' : '/fapi/v1/exchangeInfo',
         params: { symbol },
     });
-    const info = data.symbols?.find((item) => item.symbol === symbol) || data.symbols?.[0];
+    const info = data.symbols?.find((item) => item.symbol === symbol); // GRID-50: never fall back to another symbol's filters
     if (!info) throw new Error(`Binance symbol ${symbol} not found.`);
     const lot = info.filters.find((filter) => filter.filterType === 'LOT_SIZE') || {};
     const marketLot = info.filters.find((filter) => filter.filterType === 'MARKET_LOT_SIZE') || {};
@@ -110,19 +127,23 @@ async function getExchangeFilters(symbol, testnet = false, market = 'futures') {
     const percent = info.filters.find((filter) => filter.filterType === 'PERCENT_PRICE_BY_SIDE')
         || info.filters.find((filter) => filter.filterType === 'PERCENT_PRICE')
         || {};
-    // BOT-55: expose the full filter set so orders can be validated pre-send.
-    // Absent optional filters stay 0/null (not invented) and are not enforced.
+    // TERM-30: fail closed — never round/validate against invented
+    // constraints. LOT_SIZE and PRICE_FILTER are mandatory venue metadata;
+    // absent optional filters stay 0 (not invented) and are not enforced.
+    if (!(Number(lot.stepSize) > 0) || !(Number(price.tickSize) > 0)) {
+        throw new Error(`Binance exchange filters for ${symbol} are unavailable (missing LOT_SIZE/PRICE_FILTER) — refusing to trade against invented constraints.`);
+    }
     const value = {
-        stepSize: Number(lot.stepSize) || 0.001,
-        minQty: Number(lot.minQty) || Number(lot.stepSize) || 0.001,
+        stepSize: Number(lot.stepSize),
+        minQty: Number(lot.minQty) || Number(lot.stepSize),
         maxQty: Number(lot.maxQty) || 0,
         marketStepSize: Number(marketLot.stepSize) || 0,
         marketMinQty: Number(marketLot.minQty) || 0,
         marketMaxQty: Number(marketLot.maxQty) || 0,
-        tickSize: Number(price.tickSize) || 0.1,
+        tickSize: Number(price.tickSize),
         minPrice: Number(price.minPrice) || 0,
         maxPrice: Number(price.maxPrice) || 0,
-        minNotional: Number(notional.minNotional ?? notional.notional) || 5,
+        minNotional: Number(notional.minNotional ?? notional.notional) || 0,
         percentPriceMultiplierUp: Number(percent.multiplierUp ?? percent.bidMultiplierUp) || 0,
         percentPriceMultiplierDown: Number(percent.multiplierDown ?? percent.askMultiplierDown) || 0,
     };
@@ -311,6 +332,8 @@ module.exports = {
     publicRequest,
     getExchangeFilters,
     roundDownToStep,
+    roundUpToStep,
+    stepDecimals,
     roundToTick,
     roundDownToTick,
     roundUpToTick,

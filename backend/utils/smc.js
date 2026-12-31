@@ -40,16 +40,28 @@ function clampInt(v, min, max, fallback) {
 }
 
 function normCandles(rawCandles) {
-  return (Array.isArray(rawCandles) ? rawCandles : [])
-    .map((c) => ({
-      time: Number(c.time),
-      open: Number(c.open),
-      high: Number(c.high),
-      low: Number(c.low),
-      close: Number(c.close),
-      volume: Number(c.volume) || 0,
-    }))
-    .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.high) && Number.isFinite(c.low) && Number.isFinite(c.close));
+  // IND-23: never filter-and-shift (that misaligns every series/zone index).
+  // Invalid candles throw; strategy evaluation catches and fails closed.
+  const list = (Array.isArray(rawCandles) ? rawCandles : []).map((c) => ({
+    time: Number(c.time),
+    open: Number(c.open),
+    high: Number(c.high),
+    low: Number(c.low),
+    close: Number(c.close),
+    volume: Number(c.volume) || 0,
+  }));
+  for (let i = 0; i < list.length; i += 1) {
+    const c = list[i];
+    if (![c.time, c.open, c.high, c.low, c.close].every(Number.isFinite)
+      || c.high < Math.max(c.open, c.close) || c.low > Math.min(c.open, c.close)
+      || (i > 0 && !(c.time > list[i - 1].time))) {
+      const err = new Error(`Invalid candle at index ${i} for SMC detection.`);
+      err.code = 'BAD_CANDLES';
+      err.candleIndex = i;
+      throw err;
+    }
+  }
+  return list;
 }
 
 // Wilder ATR aligned to bars (null until `period` bars of range exist).
@@ -100,6 +112,11 @@ function detectFVG(rawCandles, params = {}) {
   const zones = [];
   const active = [];
   let seq = 0;
+  // IND-02: detector output is unknown until gaps can be judged: bar 2 in
+  // percent/no-minimum mode, first ATR-valid bar in ATR mode.
+  const knownFrom = mode === 'atr' && minGap > 0
+    ? Math.max(2, atr.findIndex((v) => v != null) === -1 ? n : atr.findIndex((v) => v != null))
+    : 2;
   for (let i = 0; i < n; i += 1) {
     const bar = c[i];
     // 1) Existing zones react to this bar.
@@ -153,8 +170,10 @@ function detectFVG(rawCandles, params = {}) {
             direction: bullGap ? 'bullish' : 'bearish',
             topPrice: top,
             bottomPrice: bottom,
-            startBar: i - 1,
+            startBar: i - 1, // origin candle (metadata only; IND-22 draw from created*)
             startTime: mid.time,
+            originBar: i - 1,
+            originTime: mid.time,
             createdBar: i,
             createdTime: bar.time,
             status: 'active',
@@ -168,6 +187,11 @@ function detectFVG(rawCandles, params = {}) {
           active.push(z);
           if (bullGap) series.createdBull[i] = 1;
           else series.createdBear[i] = 1;
+          // IND-21: price is at the zone edge on the confirmation bar itself.
+          if (bar.low <= z.topPrice && bar.high >= z.bottomPrice) {
+            if (z.direction === 'bullish') series.enterBull[i] = 1;
+            else series.enterBear[i] = 1;
+          }
           while (active.length > maxZones) {
             const old = active.shift();
             old.status = 'expired';
@@ -183,7 +207,7 @@ function detectFVG(rawCandles, params = {}) {
     series.activeBull[i] = ab;
     series.activeBear[i] = ae;
   }
-  return { candles: c, zones, series };
+  return { candles: c, zones, series, knownFrom };
 }
 
 // ── Order Blocks ────────────────────────────────────────────────────────
@@ -206,7 +230,8 @@ function detectOrderBlocks(rawCandles, params = {}) {
   const zones = [];
   const active = [];
   let seq = 0;
-
+  const firstAtr = atr.findIndex((v) => v != null);
+  const knownFrom = firstAtr === -1 ? n : firstAtr + L; // IND-02 warmup
   const mitigatedAt = (z, j) => {
     const bar = c[j];
     if (z.direction === 'bullish') return mode === 'close' ? bar.close < z.bottomPrice : bar.low <= z.topPrice;
@@ -241,8 +266,19 @@ function detectOrderBlocks(rawCandles, params = {}) {
         const bearCandle = k.close < k.open;
         const bullCandle = k.close > k.open;
         let dir = null;
-        if (bearCandle && move >= threshold) dir = 'bullish';
-        else if (bullCandle && -move >= threshold) dir = 'bearish';
+        // IND-20: displacement must break the candidate extreme, and only the
+        // LAST opposing candle before the impulse qualifies.
+        if (bearCandle && move >= threshold && bar.close > k.high) dir = 'bullish';
+        else if (bullCandle && -move >= threshold && bar.close < k.low) dir = 'bearish';
+        if (dir) {
+          for (let j = ci + 1; j < i; j += 1) {
+            const mid = c[j];
+            if ((dir === 'bullish' && mid.close < mid.open) || (dir === 'bearish' && mid.close > mid.open)) { dir = null; break; }
+          }
+        }
+        if (dir && zones.some((z) => z.direction === dir
+          && Math.abs(z.startBar - ci) <= L
+          && z.bottomPrice <= k.high && k.low <= z.topPrice)) dir = null; // dedupe same impulse
         if (dir) {
           const z = {
             id: `ob-${(seq += 1)}`,
@@ -250,8 +286,10 @@ function detectOrderBlocks(rawCandles, params = {}) {
             direction: dir,
             topPrice: k.high,
             bottomPrice: k.low,
-            startBar: ci,
+            startBar: ci, // origin candle (metadata only; IND-22 draw from created*)
             startTime: k.time,
+            originBar: ci,
+            originTime: k.time,
             createdBar: i,
             createdTime: bar.time,
             status: 'active',
@@ -267,6 +305,12 @@ function detectOrderBlocks(rawCandles, params = {}) {
           zones.push(z);
           if (dir === 'bullish') series.confirmedBull[i] += 1;
           else series.confirmedBear[i] += 1;
+          // IND-21: enter can fire on the confirmation bar; mitigation starts
+          // next bar (the impulse leaving the zone is not a return into it).
+          if (bar.low <= z.topPrice && bar.high >= z.bottomPrice) {
+            if (z.direction === 'bullish') series.enterBull[i] = 1;
+            else series.enterBear[i] = 1;
+          }
           active.push(z);
           while (active.length > maxZones) {
             const old = active.shift();
@@ -283,7 +327,7 @@ function detectOrderBlocks(rawCandles, params = {}) {
     series.activeBull[i] = ab;
     series.activeBear[i] = ae;
   }
-  return { candles: c, zones, series };
+  return { candles: c, zones, series, knownFrom };
 }
 
 // ── Swing Structure (BOS / CHoCH / bias) ────────────────────────────────
@@ -295,6 +339,7 @@ function detectSwingStructure(rawCandles, params = {}) {
   const lookback = clampInt(p.structureLookback, 1, 50, 5);
   const series = {
     bias: new Array(n).fill('neutral'),
+    biasKnown: new Array(n).fill(false),
     biasValue: zeros(n),
     lastHigh: new Array(n).fill(null),
     lastLow: new Array(n).fill(null),
@@ -302,11 +347,18 @@ function detectSwingStructure(rawCandles, params = {}) {
     swingLow: new Array(n).fill(null),
     bosBull: zeros(n), bosBear: zeros(n),
     chochBull: zeros(n), chochBear: zeros(n),
+    sweepBull: zeros(n), sweepBear: zeros(n),
   };
   const swings = [];
   let lastHigh = null;
   let lastLow = null;
   let bias = 'neutral';
+  let biasKnown = false;
+  // IND-19: a swing fires BOS/CHoCH and sweep at most once (consumed by
+  // identity); the reference level itself remains for premium/discount
+  // until it expires via structureLookback.
+  const consumedBreak = new Set();
+  const consumedSweep = new Set();
   for (let i = 0; i < n; i += 1) {
     // 1) Confirm a pivot `strength` bars back (its right side is now closed).
     const j = i - strength;
@@ -324,30 +376,51 @@ function detectSwingStructure(rawCandles, params = {}) {
         lastHigh = { barIndex: j, time: pivot.time, price: pivot.high };
         swings.push({ kind: 'high', ...lastHigh });
         series.swingHigh[i] = pivot.high;
+        biasKnown = true;
       }
       if (isLow) {
         lastLow = { barIndex: j, time: pivot.time, price: pivot.low };
         swings.push({ kind: 'low', ...lastLow });
         series.swingLow[i] = pivot.low;
+        biasKnown = true;
       }
-      while (swings.length > lookback) swings.shift();
+      // IND-19: structureLookback expires reference swings, not just storage.
+      while (swings.length > lookback) {
+        const evicted = swings.shift();
+        if (evicted.kind === 'high' && lastHigh && lastHigh.barIndex === evicted.barIndex) lastHigh = null;
+        if (evicted.kind === 'low' && lastLow && lastLow.barIndex === evicted.barIndex) lastLow = null;
+      }
     }
-    // 2) Close breaking the most recent confirmed swing = BOS (continuation) or CHoCH (flip).
+    // 2) Liquidity sweep consumes the swept swing (IND-19: one event per swing).
+    if (lastLow && !consumedSweep.has(`low:${lastLow.barIndex}`) && c[i].low < lastLow.price && c[i].close > lastLow.price) {
+      series.sweepBull[i] = 1;
+      consumedSweep.add(`low:${lastLow.barIndex}`);
+    }
+    if (lastHigh && !consumedSweep.has(`high:${lastHigh.barIndex}`) && c[i].high > lastHigh.price && c[i].close < lastHigh.price) {
+      series.sweepBear[i] = 1;
+      consumedSweep.add(`high:${lastHigh.barIndex}`);
+    }
+    // 3) Close breaking the most recent confirmed swing = BOS (continuation),
+    // CHoCH (against bias, or first break from neutral — IND-19), then the
+    // swing is consumed so re-crosses cannot re-fire.
     if (i > 0) {
       const prevClose = c[i - 1].close;
       const close = c[i].close;
-      if (lastHigh && prevClose <= lastHigh.price && close > lastHigh.price) {
-        if (bias === 'bearish') series.chochBull[i] = 1;
-        else series.bosBull[i] = 1;
+      if (lastHigh && !consumedBreak.has(`high:${lastHigh.barIndex}`) && prevClose <= lastHigh.price && close > lastHigh.price) {
+        if (bias === 'bullish') series.bosBull[i] = 1;
+        else series.chochBull[i] = 1;
         bias = 'bullish';
+        consumedBreak.add(`high:${lastHigh.barIndex}`);
       }
-      if (lastLow && prevClose >= lastLow.price && close < lastLow.price) {
-        if (bias === 'bullish') series.chochBear[i] = 1;
-        else series.bosBear[i] = 1;
+      if (lastLow && !consumedBreak.has(`low:${lastLow.barIndex}`) && prevClose >= lastLow.price && close < lastLow.price) {
+        if (bias === 'bearish') series.bosBear[i] = 1;
+        else series.chochBear[i] = 1;
         bias = 'bearish';
+        consumedBreak.add(`low:${lastLow.barIndex}`);
       }
     }
     series.bias[i] = bias;
+    series.biasKnown[i] = biasKnown;
     series.biasValue[i] = bias === 'bullish' ? 1 : bias === 'bearish' ? -1 : 0;
     series.lastHigh[i] = lastHigh ? lastHigh.price : null;
     series.lastLow[i] = lastLow ? lastLow.price : null;
@@ -360,6 +433,14 @@ function detectLiquiditySweep(candles, structure, _params = {}) {
   const c = candles || [];
   const n = c.length;
   const s = structure?.series || {};
+  if (Array.isArray(s.sweepBull) && Array.isArray(s.sweepBear)) {
+    // IND-19: structure pass already consumed swept swings.
+    const bull = s.sweepBull.map((v, i) => (s.biasKnown?.[i] ? v : null));
+    const bear = s.sweepBear.map((v, i) => (s.biasKnown?.[i] ? v : null));
+    // Direction-specific unknown: null until that side's swing ever existed
+    // is approximated by biasKnown (first confirmed swing either side).
+    return { candles: c, series: { sweepBull: bull, sweepBear: bear } };
+  }
   const sweepBull = zeros(n);
   const sweepBear = zeros(n);
   for (let i = 0; i < n; i += 1) {
@@ -415,27 +496,45 @@ function fnv(parts) {
 }
 
 function candlesSignature(c) {
-  const n = c.length;
-  const parts = [n, c[0]?.time, c[n - 1]?.time, c[n - 1]?.close, c[n - 1]?.high, c[n - 1]?.low];
-  let acc = 0;
-  for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 24))) acc = (acc * 31 + (Number(c[i].close) || 0)) % 1e12;
-  parts.push(acc.toFixed(4));
+  // STRAT-16: fingerprint every bar's OHLC. The previous sampled-close
+  // signature could collide across symbols/timeframes sharing timestamps,
+  // returning another market's zones from the cache.
+  const parts = [c.length, c[0]?.time, c[c.length - 1]?.time];
+  let acc = 2166136261;
+  for (const bar of c) {
+    for (const v of [bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume]) {
+      const text = String(Number(v) || 0);
+      for (let i = 0; i < text.length; i += 1) {
+        acc ^= text.charCodeAt(i);
+        acc = Math.imul(acc, 16777619);
+      }
+      acc ^= 31;
+      acc = Math.imul(acc, 16777619);
+    }
+  }
+  parts.push((acc >>> 0).toString(36));
   return fnv(parts);
 }
 
 const detectCache = new Map();
 const DETECT_CACHE_MAX = 120;
+const DETECT_CACHE_TTL_MS = 60_000; // IND-10
 
 function cachedDetect(kind, c, params) {
   const key = `${kind}|${candlesSignature(c)}|${JSON.stringify(params)}`;
   const hit = detectCache.get(key);
-  if (hit) return hit;
+  if (hit && Date.now() - hit.at < DETECT_CACHE_TTL_MS) {
+    detectCache.delete(key); // LRU refresh
+    detectCache.set(key, hit);
+    return structuredClone(hit.value);
+  }
+  if (hit) detectCache.delete(key);
   let value;
   if (kind === 'fvg') value = detectFVG(c, params);
   else if (kind === 'ob') value = detectOrderBlocks(c, params);
   else if (kind === 'swing') value = detectSwingStructure(c, params);
   else value = null;
-  detectCache.set(key, value);
+  detectCache.set(key, { at: Date.now(), value: structuredClone(value) });
   if (detectCache.size > DETECT_CACHE_MAX) {
     const oldest = detectCache.keys().next().value;
     detectCache.delete(oldest);
@@ -485,11 +584,13 @@ function countCompare(value, condition, count) {
 
 function dirPick(direction, bull, bear) {
   if (direction === 'bearish') return Boolean(bear);
-  return Boolean(bull);
+  if (direction === 'bullish') return Boolean(bull);
+  if (direction === 'both') return Boolean(bull || bear);
+  return false; // invalid direction fails closed, never defaults bullish
 }
 
 function dirLabel(direction) {
-  return direction === 'bearish' ? 'bearish' : direction === 'bullish' ? 'bullish' : 'both';
+  return direction === 'bearish' ? 'bearish' : direction === 'bullish' ? 'bullish' : direction === 'both' ? 'both' : 'invalid';
 }
 
 /**
@@ -502,7 +603,7 @@ function evaluateStrategyBlock(block, rawCandles) {
   const p = block?.params || {};
   if (n < 3) return { result: false, detail: 'not enough candles' };
   const last = n - 1;
-  const direction = p.direction || 'bullish';
+  const direction = p.direction === undefined ? 'bullish' : p.direction;
   try {
     switch (block.type) {
       case 'SMC_FVG_PRICE':
@@ -520,7 +621,8 @@ function evaluateStrategyBlock(block, rawCandles) {
         }
         const activeBull = d.series.activeBull[last] || 0;
         const activeBear = d.series.activeBear[last] || 0;
-        const count = direction === 'both' ? activeBull + activeBear : direction === 'bearish' ? activeBear : activeBull;
+        const count = direction === 'both' ? activeBull + activeBear : direction === 'bearish' ? activeBear : direction === 'bullish' ? activeBull : null;
+        if (count == null) return { result: false, detail: 'invalid direction' };
         const want = Math.max(0, Math.round(Number(p.count ?? 1)));
         const ok = countCompare(count, p.condition || '>=', want);
         return { result: ok, detail: `${count} active ${dirLabel(direction)} FVG zone(s) ${p.condition || '>='} ${want}` };
@@ -559,7 +661,8 @@ function evaluateStrategyBlock(block, rawCandles) {
         if (block.type === 'SMC_STRUCTURE_BIAS') {
           const want = ['bullish', 'bearish', 'neutral'].includes(p.bias) ? p.bias : 'bullish';
           const now = s.series.bias[last] || 'neutral';
-          return { result: now === want, detail: `structure bias ${now} (want ${want})` };
+          const known = s.series.biasKnown?.[last];
+          return { result: Boolean(known) && now === want, detail: known ? `structure bias ${now} (want ${want})` : 'structure bias unknown (warmup)' };
         }
         if (block.type === 'SMC_LIQUIDITY_SWEEP') {
           const sw = detectLiquiditySweep(c, s).series;

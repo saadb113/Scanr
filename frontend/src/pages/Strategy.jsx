@@ -5,7 +5,7 @@ import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
 import useFocusTrap from '../utils/useFocusTrap';
-import { TIMEZONE_OPTIONS, timezoneLabel, BLOCK_DEFS } from '../utils/strategyBlocks';
+import { BLOCK_DEFS, PINE_UNSUPPORTED_BLOCKS } from '../utils/strategyBlocks';
 import './Strategy.css';
 
 // ── Custom Indicator Builder blocks ─────────────────────────────────────
@@ -14,11 +14,13 @@ import './Strategy.css';
 // and exit conditions just like built-in RSI / MACD blocks.
 const CUSTOM_BLOCK_PREFIX = 'CUSTOM:';
 const customIndicatorMeta = {};
+// STRAT-15: pristine built-in catalogue. Custom blocks are rebuilt from this
+// snapshot on every load so registrations never leak across users/sessions.
+const BUILTIN_BLOCK_DEFS = { ...BLOCK_DEFS };
 
 function registerCustomIndicatorBlocks(indicators) {
-  Object.keys(BLOCK_DEFS).forEach((key) => {
-    if (key.startsWith(CUSTOM_BLOCK_PREFIX)) delete BLOCK_DEFS[key];
-  });
+  Object.keys(BLOCK_DEFS).forEach((key) => { delete BLOCK_DEFS[key]; });
+  Object.assign(BLOCK_DEFS, BUILTIN_BLOCK_DEFS);
   Object.keys(customIndicatorMeta).forEach((key) => { delete customIndicatorMeta[key]; });
   (indicators || []).forEach((ind) => {
     const id = String(ind._id || '');
@@ -61,7 +63,7 @@ function registerCustomIndicatorBlocks(indicators) {
         },
         { key: 'value', label: 'Compare Value', type: 'number', min: -1000000000, max: 1000000000, step: 'any' },
       ],
-      summary: (p) => `${label} ${p?.condition || '>'} ${p?.value ?? 0}`,
+      summary: (p) => `${label}${ind.output?.style === 'band' ? ' (band upper)' : ''} ${p?.condition || '>'} ${p?.value ?? 0}`,
     };
   });
 }
@@ -101,8 +103,10 @@ function emptyIfBlocks() {
   return [{ id: 'if_main', type: 'if', timeframe: '5m', conditions: [], actions: [], children: [] }];
 }
 
+const LEGACY_CONDITION_ALIASES = { MA_CROSS: 'EMA_CROSS', PRICE_MA: 'PRICE_EMA', ATR_FILTER: 'ATR', VOLUME: 'VOLUME_SPIKE' };
 function normalizeBlock(b) {
   const out = { ...b };
+  if (LEGACY_CONDITION_ALIASES[out.type]) out.type = LEGACY_CONDITION_ALIASES[out.type];
   if (!out.id) out.id = newId('blk');
   out.params = { ...(BLOCK_DEFS[out.type]?.defaults || {}), ...(out.params || {}) };
   if (!out.operator) out.operator = 'AND';
@@ -147,62 +151,82 @@ function parseCoins(text, isForex = false) {
 const LEGACY_ACTION_TYPES = new Set(['ENTER_LONG', 'ENTER_SHORT', 'STOP_LOSS', 'TAKE_PROFIT', 'POSITION_SIZE']);
 
 function migrateLegacyActions(actions) {
-  if (!Array.isArray(actions) || actions.length === 0) return { actions: actions || [], migrated: false };
+  if (!Array.isArray(actions) || actions.length === 0) return { actions: actions || [], migrated: false, warnings: [] };
   const legacy = actions.filter((block) => LEGACY_ACTION_TYPES.has(block.type));
-  if (legacy.length === 0) return { actions, migrated: false };
+  if (legacy.length === 0) return { actions, migrated: false, warnings: [] };
 
+  const warnings = [];
   const withoutLegacy = actions.filter((block) => !LEGACY_ACTION_TYPES.has(block.type));
   if (actions.some((block) => block.type === 'ENTER_POSITION')) {
-    return { actions: withoutLegacy, migrated: true };
+    warnings.push('Legacy SL/TP/size blocks sat beside an Enter Position block and were removed; the Enter Position risk settings were kept unchanged. Review them before saving.');
+    return { actions: withoutLegacy, migrated: true, warnings };
   }
 
   const dir = actions.find((block) => block.type === 'ENTER_LONG' || block.type === 'ENTER_SHORT');
   const size = actions.find((block) => block.type === 'POSITION_SIZE');
   const legacySl = actions.find((block) => block.type === 'STOP_LOSS');
   const legacyTp = actions.find((block) => block.type === 'TAKE_PROFIT');
-  if (!dir && !size) return { actions: withoutLegacy, migrated: true };
+  if (!dir && !size) {
+    warnings.push('Legacy risk blocks had no entry block and were removed. Add an Enter Position block with explicit stop/target before saving.');
+    return { actions: withoutLegacy, migrated: true, warnings };
+  }
 
+  // STRAT-06: lossless mapping only. Points stops cannot be converted to PnL
+  // without the live price/quantity, RR needs an anchor distance, and signal
+  // levels have no Enter Position equivalent — none of these are invented.
+  // Unmappable risk is flagged for explicit review instead of fabricated.
   const anchor = dir || size;
   const sizeValue = Number(size?.params?.value) > 0 ? Number(size.params.value) : 2;
   const sizeType = size?.params?.type === 'fixed_usdt' ? 'fixed_usdt' : 'pct_capital';
-  // Old RR stops were anchored to ATR at execution. Use a conservative 5% of
-  // the fixed margin as the base risk so migrated strategies keep protection;
-  // percentage-sized strategies fall back to a $25 base. The banner asks the
-  // user to review these PnL targets.
-  const baseRisk = sizeType === 'fixed_usdt' ? Math.max(1, sizeValue * 0.05) : 25;
-  const slPnl = legacySl?.params?.type === 'rr'
-    ? Number((baseRisk * (Number(legacySl.params.value) || 1)).toFixed(2))
-    : 0;
-  const tpPnl = legacyTp?.params?.type === 'rr'
-    ? Number((baseRisk * (Number(legacyTp.params.value) || 2)).toFixed(2))
-    : 0;
+  const params = {
+    ...(BLOCK_DEFS.ENTER_POSITION?.defaults || {}),
+    direction: dir?.type === 'ENTER_SHORT' ? 'short' : 'long',
+    sizeType,
+    sizeValue,
+    leverage: 1,
+    slPnl: 0,
+    tpPnl: 0,
+  };
+  const slType = legacySl?.params?.type;
+  const tpType = legacyTp?.params?.type;
+  if (legacySl && slType === 'points' && Number(legacySl.params.value) > 0) {
+    warnings.push(`Legacy stop was ${legacySl.params.value} price points from entry. Enter Position stops are PnL/%/ATR based, so set the stop explicitly — it was not converted or invented.`);
+  } else if (legacySl && slType === 'signal') {
+    warnings.push('Legacy stop came from the TradingView alert level, which Enter Position does not reproduce. Set an explicit stop before saving.');
+  } else if (legacySl && slType === 'rr') {
+    warnings.push('Legacy stop was an RR multiple with no anchor distance in the new model. Set the stop (and TP RR multiple) explicitly before saving.');
+  }
+  if (legacyTp && tpType === 'rr' && Number(legacyTp.params.value) > 0) {
+    params.tpMode = 'rr';
+    params.tpRr = Number(legacyTp.params.value);
+  } else if (legacyTp && tpType === 'points' && Number(legacyTp.params.value) > 0) {
+    warnings.push(`Legacy target was ${legacyTp.params.value} price points from entry. Set the target explicitly — it was not converted or invented.`);
+  } else if (legacyTp && tpType === 'signal') {
+    warnings.push('Legacy target came from the TradingView alert level, which Enter Position does not reproduce. Set an explicit target before saving.');
+  }
+  if (!legacySl) warnings.push('Migrated entry has no stop-loss. Add one before saving, especially if you use leverage.');
 
   const entry = {
     id: anchor.id || newId('blk'),
     type: 'ENTER_POSITION',
     operator: anchor.operator || 'AND',
-    params: {
-      direction: dir?.type === 'ENTER_SHORT' ? 'short' : 'long',
-      sizeType,
-      sizeValue,
-      leverage: 1,
-      slPnl,
-      tpPnl,
-    },
+    params,
   };
   const index = Math.min(actions.indexOf(anchor), withoutLegacy.length);
   withoutLegacy.splice(index, 0, entry);
-  return { actions: withoutLegacy, migrated: true };
+  return { actions: withoutLegacy, migrated: true, warnings };
 }
 
 function migrateLegacyCanvas(canvas) {
   let migrated = false;
+  const warnings = [];
   const walk = (chain) => (chain || []).map((ifBlock) => {
     const result = migrateLegacyActions(ifBlock.actions);
     if (result.migrated) migrated = true;
+    warnings.push(...(result.warnings || []));
     return { ...ifBlock, actions: result.actions, children: walk(ifBlock.children) };
   });
-  return { canvas: { ...canvas, ifBlocks: walk(canvas.ifBlocks) }, migrated };
+  return { canvas: { ...canvas, ifBlocks: walk(canvas.ifBlocks) }, migrated, warnings };
 }
 
 function collectIfTimeframes(chain, set = new Set()) {
@@ -400,6 +424,9 @@ function blockToPine(block) {
     if (op === 'falling') return `${varName} < ${varName}[1]`;
     return `${varName} ${pineOp(op)} ${value}`;
   }
+  if (PINE_UNSUPPORTED_BLOCKS.includes(block.type)) {
+    return `false // UNSUPPORTED in Pine export: ${BLOCK_DEFS[block.type]?.label || block.type} (Scanr-only; remove or replace before relying on this export)`;
+  }
   const mt = p.maType || 'EMA';
   const pfx = mt === 'SMA' ? 'sma' : 'ema';
   switch (block.type) {
@@ -410,20 +437,27 @@ function blockToPine(block) {
     case 'MACD_CROSS': return p.direction === 'bullish' ? '(histLine > 0 and histPrev <= 0)' : '(histLine < 0 and histPrev >= 0)';
     case 'MACD_HIST': return p.condition === 'above' ? 'histLine > 0' : 'histLine < 0';
     case 'EMA_CROSS':
-    case 'MA_CROSS': return p.direction === 'above'
-      ? `${pfx}${p.fastPeriod} > ${pfx}${p.slowPeriod}`
-      : `${pfx}${p.fastPeriod} < ${pfx}${p.slowPeriod}`;
+    case 'MA_CROSS': return p.mode === 'cross'
+      ? (p.direction === 'above' ? `ta.crossover(${pfx}${p.fastPeriod}, ${pfx}${p.slowPeriod})` : `ta.crossunder(${pfx}${p.fastPeriod}, ${pfx}${p.slowPeriod})`)
+      : (p.direction === 'above' ? `${pfx}${p.fastPeriod} > ${pfx}${p.slowPeriod}` : `${pfx}${p.fastPeriod} < ${pfx}${p.slowPeriod}`);
     case 'PRICE_EMA':
-    case 'PRICE_MA': return p.direction === 'above' ? `close > ${pfx}${p.period}` : `close < ${pfx}${p.period}`;
+    case 'PRICE_MA': return p.mode === 'cross'
+      ? (p.direction === 'above' ? `ta.crossover(close, ${pfx}${p.period})` : `ta.crossunder(close, ${pfx}${p.period})`)
+      : (p.direction === 'above' ? `close > ${pfx}${p.period}` : `close < ${pfx}${p.period}`);
     case 'BB': return p.condition === 'above_upper' ? 'close > bbUpper' : 'close < bbLower';
     case 'DONCHIAN': {
       const period = Math.max(2, Math.round(+(p.period ?? 55)));
+      if (p.confirm === 'close') {
+        return p.condition === 'breakout_low'
+          ? `close < ta.lowest(low, ${period})[1]`
+          : `close > ta.highest(high, ${period})[1]`;
+      }
       return p.condition === 'breakout_low'
         ? `low < ta.lowest(low, ${period})[1]`
         : `high > ta.highest(high, ${period})[1]`;
     }
     case 'VOLUME_SPIKE': return `volRatio >= ${p.multiplier}`;
-    case 'ATR': return `atrVal ${pineOp(p.condition)} ${p.value}`;
+    case 'ATR': return p.mode === 'pct' ? `(atrVal / close * 100) ${pineOp(p.condition)} ${p.value}` : `atrVal ${pineOp(p.condition)} ${p.value}`;
     case 'STOCHASTIC': {
       const cond = p.condition || 'k_below';
       const val = p.value ?? 20;
@@ -499,13 +533,15 @@ function blockToPine(block) {
       if (pat === 'shooting_star') return '(high - math.max(open,close) >= math.abs(close-open)*2) and (math.min(open,close) - low <= math.abs(close-open)*0.5)';
       if (pat === 'bullish_engulfing') return '(close > open) and (close[1] < open[1]) and (close > open[1]) and (open < close[1])';
       if (pat === 'bearish_engulfing') return '(close < open) and (close[1] > open[1]) and (open > close[1]) and (close < open[1])';
+      if (pat === 'pinbar' && p.direction === 'bullish') return '(math.min(open,close)-low >= math.abs(close-open)*2.5) and (math.min(open,close)-low > high-math.max(open,close))';
+      if (pat === 'pinbar' && p.direction === 'bearish') return '(high-math.max(open,close) >= math.abs(close-open)*2.5) and (high-math.max(open,close) > math.min(open,close)-low)';
       if (pat === 'pinbar') return 'math.max(high-math.max(open,close), math.min(open,close)-low) >= math.abs(close-open)*2.5';
       if (pat === 'morning_star') return '(close[2] < open[2]) and (math.abs(close[1]-open[1]) <= (high[1]-low[1])*0.4) and (close > open) and (close > (open[2] + close[2]) / 2)';
       if (pat === 'evening_star') return '(close[2] > open[2]) and (math.abs(close[1]-open[1]) <= (high[1]-low[1])*0.4) and (close < open) and (close < (open[2] + close[2]) / 2)';
       return `true // candle pattern: ${pat}`;
     }
-    case 'NEAR_SUPPORT': return `(close >= ta.lowest(low, 50) and close <= ta.lowest(low, 50) * (1 + ${+(p.pct ?? 1)} / 100))`;
-    case 'NEAR_RESISTANCE': return `(close <= ta.highest(high, 50) and close >= ta.highest(high, 50) * (1 - ${+(p.pct ?? 1)} / 100))`;
+    case 'NEAR_SUPPORT': return `(close >= ta.lowest(low, 50)[1] and close <= ta.lowest(low, 50)[1] * (1 + ${+(p.pct ?? p.tolerance ?? 1.5)} / 100))`;
+    case 'NEAR_RESISTANCE': return `(close <= ta.highest(high, 50)[1] and close >= ta.highest(high, 50)[1] * (1 - ${+(p.pct ?? p.tolerance ?? 1.5)} / 100))`;
     case 'HIGHER_HIGH': return '(not na(ta.pivothigh(high, 2, 2)) and not na(ta.pivothigh(high[1], 2, 2)) and ta.pivothigh(high, 2, 2) > ta.pivothigh(high[1], 2, 2))';
     case 'LOWER_LOW': return '(not na(ta.pivotlow(low, 2, 2)) and not na(ta.pivotlow(low[1], 2, 2)) and ta.pivotlow(low, 2, 2) < ta.pivotlow(low[1], 2, 2))';
     case 'TREND_MTF': {
@@ -519,8 +555,7 @@ function blockToPine(block) {
       if ((p.alignment || 'full') === 'partial') return `(${vA}Close > ${vA}Ema50 or ${vB}Close > ${vB}Ema50)`;
       return `((${vA}Close > ${vA}Ema50 and ${vB}Close > ${vB}Ema50) or (${vA}Close < ${vA}Ema50 and ${vB}Close < ${vB}Ema50))`;
     }
-    case 'TRADINGVIEW_SIGNAL': return `true // TradingView webhook signal${p.signal ? `: ${p.signal}` : ''}`;
-    default: return `true // ${BLOCK_DEFS[block.type]?.summary(p) || block.type}`;
+    default: return `false // UNSUPPORTED in Pine export: ${block.type}`;
   }
 }
 
@@ -606,7 +641,11 @@ function generatePineScript(name, canvas) {
   });
 
   const L = [];
+  const unsupportedUsed = [...new Set(allCondBlocks.map((b) => b.type).filter((t) => PINE_UNSUPPORTED_BLOCKS.includes(t)))];
   L.push('//@version=5');
+  if (unsupportedUsed.length) {
+    L.push(`// WARNING: unsupported in Pine export (exported as false): ${unsupportedUsed.join(', ')}. This script will NOT match Scanr until those blocks are removed/replaced.`);
+  }
   L.push(`strategy("${name}", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=1)`);
   L.push('');
   L.push('// ── Indicators ──');
@@ -625,15 +664,21 @@ function generatePineScript(name, canvas) {
     if (usesRSICross) L.push('rsiPrev = rsiVal[1]');
   }
   if (usesMACD) {
-    L.push('[macdLine, signalLine, histLine] = ta.macd(close, 12, 26, 9)');
+    const macdBlock = allCondBlocks.find((b) => ['MACD_CROSS', 'MACD_HIST'].includes(b.type));
+    const mf = Math.max(1, Math.round(+(macdBlock?.params.fastPeriod ?? 12)) || 12);
+    const ms = Math.max(2, Math.round(+(macdBlock?.params.slowPeriod ?? 26)) || 26);
+    const mg = Math.max(1, Math.round(+(macdBlock?.params.signalPeriod ?? 9)) || 9);
+    L.push(`[macdLine, signalLine, histLine] = ta.macd(close, ${mf}, ${ms}, ${mg})`);
     L.push('histPrev = histLine[1]');
   }
   if (usesATR) L.push('atrVal = ta.atr(14)');
   [...emaPeriods].forEach((p) => L.push(`ema${p} = ta.ema(close, ${p})`));
   [...smaPeriods].forEach((p) => L.push(`sma${p} = ta.sma(close, ${p})`));
   if (usesBB) {
-    const p = allCondBlocks.find((b) => b.type === 'BB')?.params.period || 20;
-    L.push(`[bbMid, bbUpper, bbLower] = ta.bb(close, ${p}, 2.0)`);
+    const bbBlock = allCondBlocks.find((b) => b.type === 'BB');
+    const p = bbBlock?.params.period || 20;
+    const mult = Number(bbBlock?.params.mult) > 0 ? Number(bbBlock.params.mult) : 2;
+    L.push(`[bbMid, bbUpper, bbLower] = ta.bb(close, ${p}, ${mult})`);
   }
   if (usesVol) {
     L.push('volAvg = ta.sma(volume, 20)');
@@ -664,7 +709,8 @@ function generatePineScript(name, canvas) {
     L.push(`ichiCloudB = ichiSenkouB[${ichimokuKijun}]`);
   }
   if (usesVWAP) {
-    L.push(`vwapVal = math.sum(hlc3 * volume, ${vwapPeriod}) / math.sum(volume, ${vwapPeriod})`);
+    if (vwapBlock?.params.vwapType === 'session') L.push('vwapVal = ta.vwap(hlc3)');
+    else L.push(`vwapVal = math.sum(hlc3 * volume, ${vwapPeriod}) / math.sum(volume, ${vwapPeriod})`);
   }
   if (usesStochRsi) {
     L.push(`stochRsiBase = ta.rsi(close, ${stochRsiRsiPeriod})`);
@@ -1093,8 +1139,15 @@ function StrategyContent() {
   const [defaultExchange, setDefaultExchange] = useState(isForex ? 'oanda' : 'binance');
   const [maxTrades, setMaxTrades] = useState('3');
   const [drawdownLimit, setDrawdownLimit] = useState('50');
+  // STRAT-05: risk/account fields set outside this builder (Deploy wizard)
+  // are loaded and round-tripped verbatim; saving here must never erase them.
+  const [maxDrawdownLimit, setMaxDrawdownLimit] = useState(0);
+  const [maxConcurrentPositions, setMaxConcurrentPositions] = useState(1);
+  const [extraTimeframes, setExtraTimeframes] = useState([]);
+  const [tradingHours, setTradingHours] = useState({ from: '', to: '' });
   const [canvas, setCanvas] = useState(freshCanvas);
   const [legacyNotice, setLegacyNotice] = useState(false);
+  const [legacyWarnings, setLegacyWarnings] = useState([]);
   const [currentStrategyId, setCurrentStrategyId] = useState(null);
   const [strategies, setStrategies] = useState([]);
   const [customIndicators, setCustomIndicators] = useState([]);
@@ -1211,7 +1264,11 @@ function StrategyContent() {
     setTimeframe(s.timeframe || defaultTf);
     setScanInterval(String(s.scanInterval || 30));
     setExchange(isForex ? 'oanda' : 'binance');
-    setExchangeAccount(isForex ? (s.exchangeAccount || '') : '');
+    setExchangeAccount(s.exchangeAccount || '');
+    setMaxDrawdownLimit(Number(s.maxDrawdownLimit) || 0);
+    setMaxConcurrentPositions(Math.max(1, Number(s.maxConcurrentPositions) || 1));
+    setExtraTimeframes(Array.isArray(s.extraTimeframes) ? s.extraTimeframes : []);
+    setTradingHours({ from: s.tradingHoursFrom || '', to: s.tradingHoursTo || '' });
     setMaxTrades(String(s.maxTradesPerDay || 3));
     // BOT-33: preserve an explicit 0 (guardrail off) instead of replacing it with 50.
     setDrawdownLimit(s.dailyDrawdownLimit != null && s.dailyDrawdownLimit !== '' ? String(s.dailyDrawdownLimit) : '50');
@@ -1236,6 +1293,7 @@ function StrategyContent() {
     const migrated = migrateLegacyCanvas(nextCanvas);
     setCanvas(migrated.canvas);
     setLegacyNotice(migrated.migrated);
+    setLegacyWarnings(migrated.warnings || []);
   }, [defaultTf, isForex]);
 
   const stratLoad = useCallback((id) => {
@@ -1262,6 +1320,11 @@ function StrategyContent() {
     setCurrentStrategyId(null);
     setCanvas({ filters: [], ifBlocks: [{ ...emptyIfBlocks()[0], timeframe: defaultTf }], exitConditions: [] });
     setLegacyNotice(false);
+    setLegacyWarnings([]);
+    setMaxDrawdownLimit(0);
+    setMaxConcurrentPositions(1);
+    setExtraTimeframes([]);
+    setTradingHours({ from: '', to: '' });
     setStratName('Untitled Strategy');
     setCoinsText(isForex ? 'EUR_USD' : '');
     setTimeframe(defaultTf);
@@ -1309,12 +1372,16 @@ function StrategyContent() {
       coins: parsedCoins,
       // The hidden primary is only a fallback for filters/exit conditions.
       timeframe: ifTimeframes[0] || timeframe || defaultTf,
-      extraTimeframes: [],
+      extraTimeframes,
+      maxDrawdownLimit,
+      maxConcurrentPositions,
+      tradingHoursFrom: tradingHours.from,
+      tradingHoursTo: tradingHours.to,
       scanInterval: parseInt(scanInterval, 10) || 30,
       exchange: isForex ? 'oanda' : exchange,
       venue: isForex ? 'oanda' : 'binance',
       assetClass: isForex ? 'forex' : 'crypto',
-      exchangeAccount: isForex ? exchangeAccount : '',
+      exchangeAccount,
       maxTradesPerDay: parseInt(maxTrades, 10) || 3,
       // BOT-33: 0 means off and must round-trip; an empty/invalid field falls back to 50.
       dailyDrawdownLimit: String(drawdownLimit ?? '').trim() === '' ? 50 : Number(drawdownLimit),
@@ -1337,7 +1404,7 @@ function StrategyContent() {
         return await doPostStrategy(body);
       }
     } catch (e) { notify({ title: 'Save failed', message: e.message }); return null; }
-  }, [stratName, canvas, coinsText, timeframe, scanInterval, exchange, exchangeAccount, maxTrades, drawdownLimit, currentStrategyId, strategies, doPostStrategy, loadStrategies, notify, showToast, isForex, defaultTf]);
+  }, [stratName, canvas, coinsText, timeframe, scanInterval, exchange, exchangeAccount, maxTrades, drawdownLimit, maxDrawdownLimit, maxConcurrentPositions, extraTimeframes, tradingHours, currentStrategyId, strategies, doPostStrategy, loadStrategies, notify, showToast, isForex, defaultTf]);
 
   const openBacktest = useCallback(async () => {
     const id = await stratSave();
@@ -2035,12 +2102,26 @@ function StrategyContent() {
       {legacyNotice && (
         <div className="strat-legacy-notice" role="status">
           <span>
-            <strong>Block model updated.</strong> Legacy entry / SL / TP / size blocks were merged into
-            {' '}<b>Enter Position</b>. Set your stop and target in PnL ({isForex ? 'account currency' : 'USDT'}), then save.
+            <strong>Block model updated — review before saving.</strong> Legacy entry / SL / TP / size blocks were merged into
+            {' '}<b>Enter Position</b> without inventing risk values.
+            {legacyWarnings.length > 0 && (
+              <ul>{legacyWarnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+            )}
           </span>
           <button type="button" onClick={() => setLegacyNotice(false)} aria-label="Dismiss">✕</button>
         </div>
       )}
+      {(() => {
+        const known = new Set(customIndicators.map((ind) => `CUSTOM:${ind._id}`));
+        const all = [...canvas.filters, ...canvas.exitConditions,
+          ...canvas.ifBlocks.flatMap(function walk(b) { return [...(b.conditions || []), ...(b.children || []).flatMap(walk)]; })];
+        const stale = [...new Set(all.map((b) => b.type).filter((t) => String(t).startsWith('CUSTOM:') && !known.has(t)))];
+        return stale.length ? (
+          <div className="strat-legacy-notice" role="alert">
+            <span><strong>Missing custom indicator.</strong> {stale.length} condition(s) reference a deleted indicator and cannot fire. Remove or replace them before saving.</span>
+          </div>
+        ) : null;
+      })()}
 
       {/* ── 3-column builder ── */}
       <div className="strat-builder">

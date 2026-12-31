@@ -47,14 +47,16 @@ function parseTerminalOrderInput(body = {}) {
     const price = (body.price === undefined || body.price === null || body.price === '') ? 0 : Number(body.price);
     if (!Number.isFinite(price) || price < 0) throw new Error('Price must be a positive number.');
     if (orderTypeLabel === 'Limit' && !(price > 0)) throw new Error('Limit price is required.');
-    let leverage = 1;
+    // TERM-10: absent leverage/marginMode means "do not touch the venue
+    // setting" (null), never a default that mutates the account on every entry.
+    let leverage = null;
     if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '') {
         const rawLev = Number(body.leverage);
         if (!Number.isFinite(rawLev) || rawLev < 1 || rawLev > 125) throw new Error('Leverage must be between 1 and 125.');
         leverage = Math.max(1, Math.min(125, Math.round(rawLev)));
     }
     const marginMode = (body.marginMode === undefined || body.marginMode === null || body.marginMode === '')
-        ? 'ISOLATED'
+        ? null
         : parseMarginMode(body.marginMode);
     const sl = parseProtectionValue(body.sl, 'Stop loss');
     const tp = parseProtectionValue(body.tp, 'Take profit');

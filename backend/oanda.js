@@ -7,6 +7,7 @@
 // so this module only ever sees { accountId, apiToken, practice }.
 
 const { FX_WEEK } = require('./instruments');
+const { selfQuoteToAccountRate } = require('./utils/forexMath');
 
 const HOSTS = {
     practice: {
@@ -152,9 +153,11 @@ function normalizeOandaInstrument(raw, existing = null) {
         minSize: Number(raw?.minimumTradeSize) > 0 ? Number(raw.minimumTradeSize) : 1,
         // Preserve the real contract size from the existing/seed instrument record
         // (XAU=100, XAG=5000, FX pair=100000) instead of overwriting it on every sync.
-        contractSize: Number(existing?.contractSize) > 0
-            ? Number(existing.contractSize)
-            : (baseC === 'XAU' ? 100 : baseC === 'XAG' ? 5000 : 100000),
+        // TERM-19: metals contract sizes are authoritative (XAU=100, XAG=5000) so a
+        // previously poisoned stored row (100000) heals on the next sync instead of
+        // being preserved forever; other instruments keep existing/seed value.
+        contractSize: baseC === 'XAU' ? 100 : baseC === 'XAG' ? 5000
+            : (Number(existing?.contractSize) > 0 ? Number(existing.contractSize) : 100000),
         maxLeverage: Math.max(1, Math.round(1 / marginRate)),
         marginRate,
         spreadPips: existing?.spreadPips != null ? Number(existing.spreadPips) : null,
@@ -181,7 +184,7 @@ async function syncInstruments(store) {
         if (!symbol) continue;
         const existing = await Instrument.findOne({ symbol }).lean();
         const seed = getSeedInstrument(symbol);
-        const mapped = normalizeOandaInstrument(raw, existing || seed);
+        const mapped = normalizeOandaInstrument(raw, seed || existing); // TERM-19: seed metadata wins over a poisoned stored row
         if (mapped.spreadPips == null && seed?.spreadPips != null) mapped.spreadPips = seed.spreadPips;
         await Instrument.updateOne({ symbol }, { $set: mapped }, { upsert: true });
         symbols.push(symbol);
@@ -192,21 +195,55 @@ async function syncInstruments(store) {
 
 // ── Pricing / candles ────────────────────────────────────────────────────
 function normalizePrice(p, instrument = null) {
-    const bid = Number(p?.bid);
-    const ask = Number(p?.ask);
-    const price = Number.isFinite(bid) && Number.isFinite(ask) ? (bid + ask) / 2 : (Number.isFinite(Number(p?.closeoutBid)) && Number.isFinite(Number(p?.closeoutAsk)) ? (Number(p.closeoutBid) + Number(p.closeoutAsk)) / 2 : null);
+    // TERM-20: OANDA pricing returns bids[]/asks[]/closeoutBid/closeoutAsk, never
+    // scalar bid/ask. Parse the real shape first; legacy scalar fields are only
+    // the internal stream-caller shape. Closeout values are executable bid/ask
+    // fallbacks, not just a mid.
+    const posNum = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+    const bid = posNum(p?.bids?.[0]?.price) ?? posNum(p?.closeoutBid) ?? posNum(p?.bid);
+    const ask = posNum(p?.asks?.[0]?.price) ?? posNum(p?.closeoutAsk) ?? posNum(p?.ask);
+    const price = bid != null && ask != null ? (bid + ask) / 2 : (bid ?? ask);
     const pip = Number(instrument?.pipSize) > 0 ? Number(instrument.pipSize) : 0.0001;
+    const spread = bid != null && ask != null && ask >= bid ? ask - bid : null;
     return {
         symbol: String(p?.instrument || '').toUpperCase(),
-        bid: Number.isFinite(bid) ? bid : price,
-        ask: Number.isFinite(ask) ? ask : price,
+        bid,
+        ask,
         price,
         time: p?.time || new Date().toISOString(),
         tradeable: p?.tradeable !== false,
         status: p?.status || '',
-        spread: Number.isFinite(bid) && Number.isFinite(ask) ? Math.max(0, ask - bid) : null,
-        spreadPips: Number.isFinite(bid) && Number.isFinite(ask) ? Math.max(0, ask - bid) / pip : null,
+        spread,
+        spreadPips: spread != null ? spread / pip : null,
     };
+}
+
+// TERM-11: shared SL/TP validation. Caller rounds first (formatPrice), then this
+// validates side + minimum distance against the EXECUTABLE reference (long exit
+// = bid, short exit = ask; entry reference supplied by caller). No reference =
+// reject, never skip.
+function validateProtectionSide({ side, sl = 0, tp = 0, reference, tickSize = 0 }) {
+    const raw = String(side || '').trim().toLowerCase();
+    const isLong = raw === 'buy' || raw === 'long';
+    const isShort = raw === 'sell' || raw === 'short';
+    if (!isLong && !isShort) throw new Error('Protection validation requires side buy/long or sell/short.');
+    const ref = Number(reference);
+    if ((Number(sl) > 0 || Number(tp) > 0) && !(ref > 0)) {
+        throw new Error('Cannot validate stop-loss/take-profit: no current executable price is available. Order not sent.');
+    }
+    const tick = Number(tickSize) > 0 ? Number(tickSize) : 0;
+    const check = (value, label, isStop) => {
+        const v = Number(value) || 0;
+        if (!(v > 0)) return;
+        const okSide = isLong ? (isStop ? v < ref : v > ref) : (isStop ? v > ref : v < ref);
+        if (!okSide) throw new Error(`${label} must be ${isLong === isStop ? 'below' : 'above'} the current executable price (${ref}) after rounding.`);
+        if (tick > 0 && Math.abs(v - ref) <= tick + 1e-12) throw new Error(`${label} is within one tick of the current price (${ref}) and would trigger immediately.`);
+    };
+    check(sl, 'Stop-loss', true);
+    check(tp, 'Take-profit', false);
+    if (Number(sl) > 0 && Number(tp) > 0 && (isLong ? !(Number(sl) < Number(tp)) : !(Number(sl) > Number(tp)))) {
+        throw new Error('Stop-loss and take-profit are crossed for this position side.');
+    }
 }
 
 async function getPricing(store, symbols) {
@@ -367,6 +404,10 @@ function groupOpenTrades(store, trades, pricing = []) {
                 marginUsed: 0,
                 stopLoss: 0,
                 takeProfit: 0,
+                slValues: new Set(),
+                tpValues: new Set(),
+                slMissing: 0,
+                tpMissing: 0,
                 tradeIDs: [],
                 openedAt: null,
             };
@@ -381,13 +422,24 @@ function groupOpenTrades(store, trades, pricing = []) {
         if (g.openedAt == null && t.openTime) g.openedAt = t.openTime;
         const sl = Number(t.stopLossOrder?.price);
         const tp = Number(t.takeProfitOrder?.price);
-        if (g.stopLoss === 0 && Number.isFinite(sl) && sl > 0) g.stopLoss = sl;
-        if (g.takeProfit === 0 && Number.isFinite(tp) && tp > 0) g.takeProfit = tp;
+        // DASH-26: track every trade's protection — first-trade SL/TP must
+        // not be displayed as if it covered the whole group.
+        if (Number.isFinite(sl) && sl > 0) { g.slValues.add(sl); if (g.stopLoss === 0) g.stopLoss = sl; } else g.slMissing += 1;
+        if (Number.isFinite(tp) && tp > 0) { g.tpValues.add(tp); if (g.takeProfit === 0) g.takeProfit = tp; } else g.tpMissing += 1;
     }
     return [...groups.values()].map((g) => {
         const p = priceBy.get(g.symbol);
-        const mark = p?.price ?? (g.size > 0 ? g.weightedPrice / g.size : 0);
+        // DASH-26: pricing failure is stale/unknown — never invent mark=entry
+        // (which paired real PnL with a fake 0.00% move).
+        const pricingStale = !(Number(p?.price) > 0);
+        const mark = pricingStale ? null : Number(p.price);
         const entry = g.size > 0 ? g.weightedPrice / g.size : 0;
+        const [base, quote] = String(g.symbol || '').split('_');
+        // TERM-38: chart PnL-at-level conversion. Null for crosses needing a
+        // third-currency rate; never invent 1.
+        const quoteToAccountRate = selfQuoteToAccountRate({
+            base, quote, accountCurrency: store?.currency || 'USD', price: mark ?? entry,
+        });
         const leverage = 1; // not meaningful for OANDA spot FX; exposed as 1 by default
         return {
             symbol: g.symbol,
@@ -402,10 +454,16 @@ function groupOpenTrades(store, trades, pricing = []) {
             unrealisedPnl: g.unrealisedPnl,
             unrealizedPL: g.unrealisedPnl,
             marginUsed: g.marginUsed,
-            positionValue: g.size * mark,
+            quoteToAccountRate,
+            positionValue: mark != null ? g.size * mark : null,
+            pricingStale,
             leverage,
             stopLoss: g.stopLoss,
             takeProfit: g.takeProfit,
+            stopLossMixed: g.slValues.size > 1 || (g.slValues.size >= 1 && g.slMissing > 0),
+            takeProfitMixed: g.tpValues.size > 1 || (g.tpValues.size >= 1 && g.tpMissing > 0),
+            stopLossValues: [...g.slValues],
+            takeProfitValues: [...g.tpValues],
             tradeIDs: g.tradeIDs,
             assetClass: 'forex',
             exchange: 'oanda',
@@ -414,22 +472,40 @@ function groupOpenTrades(store, trades, pricing = []) {
     });
 }
 
+// TERM-54: dependent protection orders (attached SL/TP/trailing) are not
+// pending entries — classify them so the UI labels them and the generic
+// cancel path cannot strip protection unknowingly.
+const DEPENDENT_ORDER_TYPES = new Set(['STOP_LOSS', 'TAKE_PROFIT', 'TRAILING_STOP_LOSS', 'GUARANTEED_STOP_LOSS']);
+function classifyOandaOrder(o) {
+    const type = String(o?.type || '').toUpperCase();
+    const isProtection = DEPENDENT_ORDER_TYPES.has(type) || Boolean(o?.tradeID && !o?.units);
+    return { type, isProtection, kind: isProtection ? 'protection' : 'entry' };
+}
+
 async function getOpenOrders(store) {
     const orders = await getOpenOrdersRaw(store);
     return orders.map((o) => {
         const units = Number(o.units) || 0;
+        const { type, isProtection, kind } = classifyOandaOrder(o);
+        const depPrice = Number(o.price) || 0;
         return {
             orderId: String(o.id),
             id: String(o.id),
             symbol: o.instrument,
-            side: units > 0 ? 'Buy' : 'Sell',
-            orderType: String(o.type || 'LIMIT').replace('_ORDER', ''),
-            price: Number(o.price) || 0,
+            // Dependent orders carry no units; side is unknown here, never
+            // invented as Sell.
+            side: units > 0 ? 'Buy' : units < 0 ? 'Sell' : '',
+            orderType: type.replace('_ORDER', ''),
+            kind,
+            isProtection,
+            tradeID: o.tradeID ? String(o.tradeID) : null,
+            price: depPrice,
+            distance: Number(o.distance) || 0,
             qty: Math.abs(units),
             units: Math.abs(units),
             signedUnits: units,
-            stopLoss: Number(o.stopLossOnFill?.price) || 0,
-            takeProfit: Number(o.takeProfitOnFill?.price) || 0,
+            stopLoss: isProtection && type.includes('STOP') ? depPrice : (Number(o.stopLossOnFill?.price) || 0),
+            takeProfit: isProtection && type === 'TAKE_PROFIT' ? depPrice : (Number(o.takeProfitOnFill?.price) || 0),
             orderStatus: o.state || 'PENDING',
             clientOrderId: String(o.clientExtensions?.id || ''),
             clientExtensions: o.clientExtensions || null,
@@ -439,36 +515,73 @@ async function getOpenOrders(store) {
     });
 }
 
+function rejectTransactions(data) {
+    const out = [];
+    for (const [key, value] of Object.entries(data || {})) {
+        if (/RejectTransaction$/.test(key) && value) out.push({ key, value });
+    }
+    return out;
+}
+function isProtectionRejectKey(key) {
+    return /stopLoss|takeProfit|trailingStop|guaranteedStop/i.test(key);
+}
 function orderFillError(data) {
-    if (data?.orderCancelTransaction) throw oandaError({ errorMessage: data.orderCancelTransaction.reason || 'OANDA cancelled the order.' }, 400);
-    if (data?.orderRejectTransaction) throw oandaError({ orderRejectTransaction: data.orderRejectTransaction }, 400);
+    // TERM-49: long/short close rejects and every other *RejectTransaction are
+    // failures, not silent success. Protection-on-fill rejects are handled by
+    // parseFillResult as an explicit partial failure (the fill still happened),
+    // so they are not thrown away here.
+    for (const { key, value } of rejectTransactions(data)) {
+        if (isProtectionRejectKey(key)) continue;
+        throw oandaError({ errorMessage: value.reason || value.rejectReason || `OANDA rejected the order (${key}).` }, 400);
+    }
+    const cancels = ['orderCancelTransaction', 'longOrderCancelTransaction', 'shortOrderCancelTransaction']
+        .map((k) => data?.[k]).filter(Boolean);
+    const hasFill = Boolean(data?.orderFillTransaction || data?.longOrderFillTransaction || data?.shortOrderFillTransaction);
+    if (cancels.length && !hasFill) {
+        throw oandaError({ errorMessage: cancels[0].reason || 'OANDA cancelled the order.' }, 400);
+    }
     if (data?.errorMessage || Array.isArray(data?.errorList)) throw oandaError(data, 400);
 }
 
 function parseFillResult(data, { fallbackPrice = 0, fallbackUnits = 0 } = {}) {
-    const create = data?.orderCreateTransaction || {};
-    const fill = data?.orderFillTransaction || null;
-    if (fill) {
-        const opened = fill.tradeOpened || null;
-        const closed = Array.isArray(fill.tradesClosed) && fill.tradesClosed.length ? fill.tradesClosed : null;
-        const reduced = fill.tradeReduced || null;
-        const tradeId = opened?.tradeID || closed?.[0]?.tradeID || reduced?.tradeID || null;
+    const create = data?.orderCreateTransaction || data?.longOrderCreateTransaction || data?.shortOrderCreateTransaction || {};
+    // TERM-49: position close returns long/short fill transactions, not the
+    // generic one. Aggregate every fill present (hedge close can return both).
+    const fills = [data?.orderFillTransaction, data?.longOrderFillTransaction, data?.shortOrderFillTransaction].filter(Boolean);
+    const protectionRejects = rejectTransactions(data).filter(({ key }) => isProtectionRejectKey(key));
+    if (fills.length) {
+        let units = 0; let notional = 0; let pnl = 0; let commission = 0; let financing = 0;
+        const tradesClosed = []; let tradeReduced = null; let opened = null;
+        for (const fill of fills) {
+            const u = Math.abs(Number(fill.units) || 0);
+            units += u;
+            notional += u * (Number(fill.price) || 0);
+            pnl += Number(fill.pl) || 0;
+            commission += Number(fill.commission) || 0;
+            financing += Number(fill.financing) || 0;
+            if (Array.isArray(fill.tradesClosed)) tradesClosed.push(...fill.tradesClosed);
+            if (fill.tradeReduced) tradeReduced = fill.tradeReduced;
+            if (fill.tradeOpened) opened = fill.tradeOpened;
+        }
+        const first = fills[0];
+        const tradeId = opened?.tradeID || tradesClosed[0]?.tradeID || tradeReduced?.tradeID || null;
+        const protectionFailed = protectionRejects.length > 0;
         return {
-            status: 'FILLED',
-            orderId: String(fill.orderID || create.id || ''),
-            transactionId: String(fill.id || ''),
+            status: protectionFailed ? 'FILLED_PROTECTION_REJECTED' : 'FILLED',
+            orderId: String(first.orderID || create.id || ''),
+            transactionId: String(first.id || ''),
             tradeId: tradeId ? String(tradeId) : null,
-            price: Number(fill.price) || Number(fallbackPrice) || 0,
-            units: Math.abs(Number(fill.units) || Number(fallbackUnits) || 0),
-            pnl: Number(fill.pl) || 0,
-            commission: Number(fill.commission) || 0,
-            financing: Number(fill.financing) || 0,
-            balance: Number(fill.accountBalance) || null,
-            time: fill.time || create.time || new Date().toISOString(),
+            price: units > 0 && notional > 0 ? notional / units : (Number(first.price) || Number(fallbackPrice) || 0),
+            units: units || Math.abs(Number(fallbackUnits) || 0),
+            pnl, commission, financing,
+            balance: Number(first.accountBalance) || null,
+            time: first.time || create.time || new Date().toISOString(),
             tradeOpened: opened,
-            tradesClosed: closed,
-            tradeReduced: reduced,
+            tradesClosed: tradesClosed.length ? tradesClosed : null,
+            tradeReduced,
             filled: true,
+            protectionFailed,
+            protectionRejects: protectionRejects.map(({ key, value }) => ({ key, reason: value.reason || value.rejectReason || '' })),
             raw: data,
         };
     }
@@ -483,6 +596,8 @@ function parseFillResult(data, { fallbackPrice = 0, fallbackUnits = 0 } = {}) {
         units: Math.abs(Number(create.units) || Number(fallbackUnits) || 0),
         pnl: 0,
         filled: false,
+        protectionFailed: protectionRejects.length > 0,
+        protectionRejects: protectionRejects.map(({ key, value }) => ({ key, reason: value.reason || value.rejectReason || '' })),
         time: create.time || new Date().toISOString(),
         raw: data,
     };
@@ -506,7 +621,7 @@ function formatPrice(value, instrument, symbol = '') {
     return Number(value).toFixed(Math.max(0, Math.min(10, decimals)));
 }
 
-async function placeOrder(store, { symbol, side, type = 'MARKET', units, price = null, sl = null, tp = null, instrument = null, reduceOnly = false, clientOrderId = '' }) {
+async function placeOrder(store, { symbol, side, type = 'MARKET', units, price = null, sl = null, tp = null, instrument = null, reduceOnly = false, clientOrderId = '', priceBound = null, referencePrice = null, triggerCondition = null }) {
     // Fail closed on unknown side/type: never coerce a typo into a BUY or MARKET order.
     const rawSide = String(side == null ? '' : side).trim().toLowerCase();
     const dir = rawSide === 'buy' || rawSide === 'long' ? 1 : rawSide === 'sell' || rawSide === 'short' ? -1 : 0;
@@ -534,9 +649,33 @@ async function placeOrder(store, { symbol, side, type = 'MARKET', units, price =
     if (orderType === 'LIMIT' || orderType === 'STOP') {
         if (!(Number(price) > 0)) throw new Error(orderType === 'STOP' ? 'Stop price is required.' : 'Limit price is required.');
         order.price = formatPrice(price, instrument, symbol);
+        // DCA-51: explicit trigger side so the effective stop matches the
+        // configured level (sell stop triggers on BID, buy stop on ASK)
+        // instead of the venue default shifting it by the spread.
+        const tc = String(triggerCondition || (orderType === 'STOP' ? (dir < 0 ? 'BID' : 'ASK') : '')).toUpperCase();
+        if (tc) {
+            if (!['BID', 'ASK', 'MID', 'DEFAULT', 'INVERSE'].includes(tc)) throw new Error(`Unknown OANDA triggerCondition "${triggerCondition}".`);
+            order.triggerCondition = tc;
+        }
     }
-    if (Number(sl) > 0) order.stopLossOnFill = { price: formatPrice(sl, instrument, symbol), timeInForce: 'GTC' };
-    if (Number(tp) > 0) order.takeProfitOnFill = { price: formatPrice(tp, instrument, symbol), timeInForce: 'GTC' };
+    // TERM-11: round first, then validate side/distance vs the reference (order
+    // price for limit/stop, executable quote for market when supplied).
+    const roundedSl = Number(sl) > 0 ? Number(formatPrice(sl, instrument, symbol)) : 0;
+    const roundedTp = Number(tp) > 0 ? Number(formatPrice(tp, instrument, symbol)) : 0;
+    const validationRef = orderType === 'MARKET' ? Number(referencePrice) : Number(price);
+    if ((roundedSl > 0 || roundedTp > 0) && validationRef > 0) {
+        validateProtectionSide({
+            side, sl: roundedSl, tp: roundedTp, reference: validationRef,
+            tickSize: Number(instrument?.tickSize) > 0 ? Number(instrument.tickSize) : 10 ** -inferredDecimals(symbol),
+        });
+    }
+    if (roundedSl > 0) order.stopLossOnFill = { price: formatPrice(roundedSl, instrument, symbol), timeInForce: 'GTC' };
+    if (roundedTp > 0) order.takeProfitOnFill = { price: formatPrice(roundedTp, instrument, symbol), timeInForce: 'GTC' };
+    // TERM-07: bound market-order slippage when the caller supplies a bound
+    // computed from a fresh executable quote.
+    if (orderType === 'MARKET' && Number(priceBound) > 0) {
+        order.priceBound = formatPrice(priceBound, instrument, symbol);
+    }
     const data = await request(store, 'POST', accountPath(store, '/orders'), { body: { order } });
     orderFillError(data);
     const parsed = parseFillResult(data, { fallbackPrice: price, fallbackUnits: Math.abs(signed) });
@@ -632,7 +771,20 @@ async function findOpenOrderByClientId(store, clientOrderId) {
     return (rows || []).find((o) => String(o?.clientExtensions?.id || o?.clientOrderId || '') === cid) || null;
 }
 
-async function cancelOrder(store, orderId) {
+async function cancelOrder(store, orderId, { confirmProtection = false } = {}) {
+    // TERM-54: generic cancel must not strip dependent protection. The
+    // order is fetched and classified first; protection requires explicit
+    // confirmation. A fetch failure fails closed (no blind cancel).
+    if (!confirmProtection) {
+        const existingData = await request(store, 'GET', accountPath(store, `/orders/${encodeURIComponent(orderId)}`));
+        const existing = existingData?.order;
+        if (existing && classifyOandaOrder(existing).isProtection) {
+            const e = new Error(`Order ${orderId} is dependent ${String(existing.type || 'protection')} protection for trade ${existing.tradeID || '?'} — cancelling it would strip the position's protection. Confirm explicitly to cancel protection.`);
+            e.code = 'PROTECTION_CANCEL_CONFIRMATION_REQUIRED';
+            e.isProtection = true;
+            throw e;
+        }
+    }
     const data = await request(store, 'PUT', accountPath(store, `/orders/${encodeURIComponent(orderId)}/cancel`));
     if (data?.orderCancelRejectTransaction) throw oandaError({ errorMessage: data.orderCancelRejectTransaction.reason || 'Cancel rejected.' }, 400);
     return { ok: true, orderId: String(orderId) };
@@ -649,6 +801,11 @@ async function amendOrder(store, orderId, { price, units } = {}) {
     const existingData = await request(store, 'GET', accountPath(store, `/orders/${encodeURIComponent(orderId)}`));
     const existing = existingData.order;
     if (!existing) throw new Error('OANDA order not found.');
+    // TERM-54: dependent protection is edited via setTradeProtection, never
+    // through the entry amend path.
+    if (classifyOandaOrder(existing).isProtection) {
+        throw new Error(`Order ${orderId} is dependent ${String(existing.type || 'protection')} protection — edit it via the protection editor, not order amend.`);
+    }
     const inst = await require('./instruments').getInstrument(existing.instrument);
 
     const next = {
@@ -682,8 +839,66 @@ async function amendOrder(store, orderId, { price, units } = {}) {
     if (!next.price && (String(existing.type).includes('LIMIT') || String(existing.type).includes('STOP'))) {
         throw new Error('A limit/stop price is required.');
     }
+    // TERM-11: carried SL/TP must stay on the correct side of the effective
+    // (possibly amended) order price; amending across them is rejected here,
+    // not left for the venue to reject/trigger.
+    if (next.price && (next.stopLossOnFill?.price || next.takeProfitOnFill?.price)) {
+        validateProtectionSide({
+            side: Number(next.units) < 0 ? 'sell' : 'buy',
+            sl: Number(next.stopLossOnFill?.price) || 0,
+            tp: Number(next.takeProfitOnFill?.price) || 0,
+            reference: Number(next.price),
+            tickSize: Number(inst?.tickSize) > 0 ? Number(inst.tickSize) : 10 ** -inferredDecimals(existing.instrument),
+        });
+    }
 
-    const data = await request(store, 'PUT', accountPath(store, `/orders/${encodeURIComponent(orderId)}`), { body: { order: next } });
+    // TERM-52: exact original spec, captured before any mutation, so a
+    // replace that cancels the original then rejects can be restored.
+    const originalSpec = JSON.parse(JSON.stringify(next));
+    if (existing.price != null) originalSpec.price = formatPrice(existing.price, inst, existing.instrument);
+    originalSpec.units = existing.units;
+    let data;
+    try {
+        data = await request(store, 'PUT', accountPath(store, `/orders/${encodeURIComponent(orderId)}`), { body: { order: next } });
+    } catch (putError) {
+        data = { __putError: putError };
+    }
+    const replaceFailed = Boolean(data?.__putError || data?.orderRejectTransaction || data?.errorMessage || Array.isArray(data?.errorList)
+        || (!data?.orderCreateTransaction && data?.orderCancelTransaction));
+    if (replaceFailed) {
+        const reason = data.__putError?.message
+            || data.orderRejectTransaction?.rejectReason
+            || data.errorMessage
+            || data.orderCancelTransaction?.reason
+            || 'OANDA rejected the order replacement.';
+        // Did the original survive? Only restore if it is actually gone —
+        // re-posting a live original would duplicate the pending order.
+        let originalAlive = false;
+        try {
+            const check = await request(store, 'GET', accountPath(store, `/orders/${encodeURIComponent(orderId)}`));
+            originalAlive = String(check?.order?.state || '').toUpperCase() === 'PENDING';
+        } catch (_) { originalAlive = false; }
+        if (originalAlive) {
+            throw oandaError({ errorMessage: `${reason} The original order is still live and unchanged.` }, 400);
+        }
+        try {
+            const restored = await request(store, 'POST', accountPath(store, '/orders'), { body: { order: originalSpec } });
+            if (restored?.orderRejectTransaction || restored?.errorMessage) {
+                throw new Error(restored.orderRejectTransaction?.rejectReason || restored.errorMessage);
+            }
+            const restoredId = restored?.orderCreateTransaction?.id || restored?.orderCreateTransaction?.orderID || '';
+            const e = oandaError({ errorMessage: `${reason} The original pending order was restored${restoredId ? ` as order ${restoredId}` : ''} with its original price, units and on-fill protection.` }, 400);
+            e.restored = true; e.restoredOrderId = String(restoredId || '');
+            throw e;
+        } catch (restoreError) {
+            if (restoreError.restored) throw restoreError;
+            const e = oandaError({
+                errorMessage: `${reason} CRITICAL: the original pending order could not be restored (${restoreError.message}). Original parameters: ${JSON.stringify(originalSpec)} — re-place it manually if still wanted.`,
+            }, 400);
+            e.restored = false; e.originalSpec = originalSpec;
+            throw e;
+        }
+    }
     // A replace is successful when the replacement order was created. A cancel
     // transaction with reason REPLACED is the old order being taken off the book.
     if (data?.orderRejectTransaction) {
@@ -704,11 +919,18 @@ async function amendOrder(store, orderId, { price, units } = {}) {
 }
 
 async function closeTrade(store, tradeId, units = 'ALL') {
+    // TERM-50: strict units — 'ALL' or a positive whole number, never abs()/NaN.
+    const closeUnits = units === 'ALL' || units === '' || units == null ? 'ALL' : Number(units);
+    if (closeUnits !== 'ALL' && (!Number.isInteger(closeUnits) || closeUnits <= 0)) {
+        throw new Error('Close units must be ALL or a positive whole number.');
+    }
     const data = await request(store, 'PUT', accountPath(store, `/trades/${encodeURIComponent(tradeId)}/close`), {
-        body: { units: String(units) },
+        body: { units: String(closeUnits) },
     });
     orderFillError(data);
     const parsed = parseFillResult(data);
+    // TERM-49: no fill transaction = outcome unknown, never closed:true with zeros.
+    if (!parsed.filled) throw new Error('OANDA did not confirm the trade close (no fill transaction returned). Check the position before retrying.');
     const closedRow = parsed.tradesClosed?.[0] || parsed.tradeReduced || null;
     return {
         closed: true,
@@ -722,26 +944,40 @@ async function closeTrade(store, tradeId, units = 'ALL') {
 }
 
 async function closePosition(store, symbol, { side = '', units = 'ALL' } = {}) {
-    const body = {};
-    const closeUnits = units && units !== 'ALL' ? String(Math.abs(Number(units))) : 'ALL';
+    const sym = String(symbol || '').trim().toUpperCase();
+    if (!sym) throw new Error('Symbol is required.');
+    // TERM-50: strict units and side existence. The payload must never include
+    // a non-existent side, and a partial close never exceeds the leg it targets.
+    const closeUnits = units === 'ALL' || units === '' || units == null ? 'ALL' : Number(units);
+    if (closeUnits !== 'ALL' && (!Number.isInteger(closeUnits) || closeUnits <= 0)) {
+        throw new Error('Close units must be ALL or a positive whole number.');
+    }
+    const open = (await getOpenTradesRaw(store)).filter((t) => String(t.instrument).toUpperCase() === sym && Number(t.currentUnits ?? t.initialUnits) !== 0);
+    const longUnits = open.filter((t) => Number(t.currentUnits ?? t.initialUnits) > 0)
+        .reduce((sum, t) => sum + Math.abs(Number(t.currentUnits ?? t.initialUnits)), 0);
+    const shortUnits = open.filter((t) => Number(t.currentUnits ?? t.initialUnits) < 0)
+        .reduce((sum, t) => sum + Math.abs(Number(t.currentUnits ?? t.initialUnits)), 0);
+    let key; let legUnits;
     if (side) {
         const rawSide = String(side).trim().toLowerCase();
-        const key = rawSide === 'buy' || rawSide === 'long' ? 'longUnits' : rawSide === 'sell' || rawSide === 'short' ? 'shortUnits' : '';
-        if (!key) throw new Error('Close side must be buy/long or sell/short.');
-        body[key] = closeUnits;
+        if (rawSide === 'buy' || rawSide === 'long') { key = 'longUnits'; legUnits = longUnits; }
+        else if (rawSide === 'sell' || rawSide === 'short') { key = 'shortUnits'; legUnits = shortUnits; }
+        else throw new Error('Close side must be buy/long or sell/short.');
+        if (!(legUnits > 0)) throw new Error(`No open ${key === 'longUnits' ? 'long' : 'short'} OANDA position for ${sym}.`);
     } else {
-        // DASH-02/TERM-06: never close both hedge legs with one side-less request.
-        // Resolve the single open side; reject when both long and short exist.
-        const open = (await getOpenTradesRaw(store)).filter((t) => t.instrument === symbol && Number(t.currentUnits ?? t.initialUnits) !== 0);
-        const hasLong = open.some((t) => Number(t.currentUnits ?? t.initialUnits) > 0);
-        const hasShort = open.some((t) => Number(t.currentUnits ?? t.initialUnits) < 0);
-        if (!hasLong && !hasShort) throw new Error(`No open OANDA position for ${symbol}.`);
-        if (hasLong && hasShort) throw new Error(`Both long and short OANDA positions exist for ${symbol} — specify side (buy/long or sell/short) to close only one.`);
-        body[hasLong ? 'longUnits' : 'shortUnits'] = closeUnits;
+        if (!(longUnits > 0) && !(shortUnits > 0)) throw new Error(`No open OANDA position for ${sym}.`);
+        if (longUnits > 0 && shortUnits > 0) throw new Error(`Both long and short OANDA positions exist for ${sym} — specify side (buy/long or sell/short) to close only one.`);
+        key = longUnits > 0 ? 'longUnits' : 'shortUnits';
+        legUnits = longUnits > 0 ? longUnits : shortUnits;
     }
-    const data = await request(store, 'PUT', accountPath(store, `/positions/${encodeURIComponent(symbol)}/close`), { body });
+    if (closeUnits !== 'ALL' && closeUnits > legUnits) {
+        throw new Error(`Close units ${closeUnits} exceed the open ${key === 'longUnits' ? 'long' : 'short'} position (${legUnits} units) for ${sym}.`);
+    }
+    const body = { [key]: String(closeUnits) };
+    const data = await request(store, 'PUT', accountPath(store, `/positions/${encodeURIComponent(sym)}/close`), { body });
     orderFillError(data);
     const parsed = parseFillResult(data);
+    if (!parsed.filled) throw new Error('OANDA did not confirm the position close (no fill transaction returned). Check the position before retrying.');
     const closedRows = parsed.tradesClosed || (parsed.tradeReduced ? [parsed.tradeReduced] : []);
     let realized = 0;
     for (const row of closedRows) realized += Number(row.realizedPL) || 0;
@@ -781,33 +1017,34 @@ async function setProtection(store, symbol, { sl, tp, side = '' } = {}) {
     const instruments = require('./instruments');
     const inst = await instruments.getInstrument(symbol);
     // TERM-11: validate on the executable reference and AFTER rounding, before ANY request.
-    let ref = 0;
+    // TERM-11/20: executable quote (bid/ask), fetched fresh. If it cannot be
+    // read, validation below rejects — entry price is never substituted.
+    let quote = null;
     try {
         const rows = await getPricing(store, [symbol]);
-        const row = (rows || []).find((r) => r.symbol === symbol) || (rows || [])[0];
-        ref = Number(row?.price ?? row?.mid ?? ((Number(row?.bid) + Number(row?.ask)) / 2)) || 0;
-    } catch (_) { ref = 0; }
+        quote = (rows || []).find((r) => r.symbol === symbol) || (rows || [])[0] || null;
+    } catch (_) { quote = null; }
     const prepared = [];
     for (const t of trades) {
         const isLong = Number(t.currentUnits ?? t.initialUnits) > 0;
-        const tradeRef = ref > 0 ? ref : (Number(t.price) || 0);
+        // Long exits execute at bid, short exits at ask.
+        const tradeRef = isLong ? Number(quote?.bid) : Number(quote?.ask);
         const body = {};
-        if (sl !== undefined) {
-            if (Number(sl) > 0) {
-                if (!(tradeRef > 0)) throw new Error('Cannot validate stop-loss: no current price is available for this instrument.');
-                const px = Number(formatPrice(sl, inst, symbol));
-                if (isLong ? !(px < tradeRef) : !(px > tradeRef)) throw new Error(`Stop-loss must be ${isLong ? 'below' : 'above'} the current price (${tradeRef}) after rounding.`);
-                body.stopLoss = { price: formatPrice(sl, inst, symbol), timeInForce: 'GTC' };
-            } else body.stopLoss = null;
-        }
-        if (tp !== undefined) {
-            if (Number(tp) > 0) {
-                if (!(tradeRef > 0)) throw new Error('Cannot validate take-profit: no current price is available for this instrument.');
-                const px = Number(formatPrice(tp, inst, symbol));
-                if (isLong ? !(px > tradeRef) : !(px < tradeRef)) throw new Error(`Take-profit must be ${isLong ? 'above' : 'below'} the current price (${tradeRef}) after rounding.`);
-                body.takeProfit = { price: formatPrice(tp, inst, symbol), timeInForce: 'GTC' };
-            } else body.takeProfit = null;
-        }
+        const roundedSl = sl !== undefined && Number(sl) > 0 ? Number(formatPrice(sl, inst, symbol)) : 0;
+        const roundedTp = tp !== undefined && Number(tp) > 0 ? Number(formatPrice(tp, inst, symbol)) : 0;
+        // Validate the legs being set against the executable quote, and against
+        // the existing other leg so a new SL cannot cross a kept TP (or vice versa).
+        const existingSl = Number(t.stopLossOrder?.price) || 0;
+        const existingTp = Number(t.takeProfitOrder?.price) || 0;
+        validateProtectionSide({
+            side: isLong ? 'buy' : 'sell',
+            sl: sl !== undefined ? roundedSl : existingSl,
+            tp: tp !== undefined ? roundedTp : existingTp,
+            reference: tradeRef,
+            tickSize: Number(inst?.tickSize) > 0 ? Number(inst.tickSize) : 10 ** -inferredDecimals(symbol),
+        });
+        if (sl !== undefined) body.stopLoss = roundedSl > 0 ? { price: formatPrice(roundedSl, inst, symbol), timeInForce: 'GTC' } : null;
+        if (tp !== undefined) body.takeProfit = roundedTp > 0 ? { price: formatPrice(roundedTp, inst, symbol), timeInForce: 'GTC' } : null;
         if (Object.keys(body).length) prepared.push({ trade: t, body });
     }
     // TERM-14: send per trade, collect per-trade results, and on a partial failure stop,
@@ -878,6 +1115,22 @@ async function setTradeProtection(store, tradeId, { sl = null, tp = null, symbol
     const id = String(tradeId || '');
     if (!id) throw new Error('OANDA trade id is required to set protection.');
     const inst = instrument || (symbol ? await require('./instruments').getInstrument(symbol) : null);
+    // TERM-11: validate side/distance against the executable quote before PUT.
+    // The trade itself gives side + symbol; pricing failure rejects.
+    {
+        const trade = await getTrade(store, id);
+        const sym = symbol || trade.symbol || trade.raw?.instrument || '';
+        const rows = await getPricing(store, [sym]);
+        const quote = (rows || []).find((r) => r.symbol === sym) || (rows || [])[0];
+        const isLong = Number(trade.signedUnits) > 0;
+        validateProtectionSide({
+            side: isLong ? 'buy' : 'sell',
+            sl: sl != null ? Number(formatPrice(sl, inst, sym)) : 0,
+            tp: tp != null ? Number(formatPrice(tp, inst, sym)) : 0,
+            reference: isLong ? Number(quote?.bid) : Number(quote?.ask),
+            tickSize: Number(inst?.tickSize) > 0 ? Number(inst.tickSize) : 10 ** -inferredDecimals(sym),
+        });
+    }
     const body = {};
     if (sl != null) {
         if (!(Number(sl) > 0)) throw new Error('Stop-loss price must be positive.');
@@ -1099,5 +1352,6 @@ module.exports = {
     testConnection,
     streamPrices,
     formatPrice,
-    _internal: { parseFillResult, normalizePrice, orderFillError },
+    classifyOandaOrder,
+    _internal: { parseFillResult, normalizePrice, orderFillError, validateProtectionSide, rejectTransactions },
 };

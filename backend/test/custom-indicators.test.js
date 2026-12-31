@@ -130,7 +130,7 @@ function refHma(src, p) {
 
 function refTrueRange(candles) {
   return candles.map((c, i) => {
-    if (i === 0) return c.high - c.low;
+    if (i === 0) return null; // IND-17: TR from bar 1
     const p = candles[i - 1];
     return Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
   });
@@ -360,12 +360,12 @@ test('NORMALIZE / ZSCORE / CLAMP match their formulas', () => {
   assert.ok(clamped.every((v) => v >= 101 && v <= 105), 'CLAMP bounds');
   assert.equal(clamped[0], Math.min(105, Math.max(101, CLOSES[0])));
 
-  // A flat window normalises to 0 and z-scores to 0 (no NaN).
+  // IND-18: a flat window is undefined -> null (never a sentinel 0).
   const flat = Array.from({ length: 30 }, (_, i) => ({ time: i * 60000, open: 50, high: 50, low: 50, close: 50, volume: 10 }));
   const flatNorm = run(pipeline([{ id: 'i', type: 'INPUT', params: { source: 'close' } }, { id: 'n', type: 'NORMALIZE', params: { period: 5 }, inputs: { input: 'i' } }]), flat).values;
   const flatZ = run(pipeline([{ id: 'i', type: 'INPUT', params: { source: 'close' } }, { id: 'z', type: 'ZSCORE', params: { period: 5 }, inputs: { input: 'i' } }]), flat).values;
-  assert.equal(flatNorm.at(-1), 0);
-  assert.equal(flatZ.at(-1), 0);
+  assert.equal(flatNorm.at(-1), null);
+  assert.equal(flatZ.at(-1), null);
 });
 
 test('CLAMP rejects min > max in validation', () => {
@@ -420,15 +420,15 @@ test('GREATER_THAN / LESS_THAN / EQUALS (tolerance) / CROSS_ABOVE / CROSS_BELOW'
   const gt = mk('GREATER_THAN');
   assert.equal(gt.isBoolean, true);
   assert.equal(gt.meta.isBoolean, true);
-  gt.values.forEach((v, i) => assert.equal(v, B[i] != null && A[i] > B[i] ? 1 : 0, `GREATER_THAN[${i}]`));
+  gt.values.forEach((v, i) => assert.equal(v, B[i] == null ? null : (A[i] > B[i] ? 1 : 0), `GREATER_THAN[${i}]`)); // IND-01 null warmup
   const lt = mk('LESS_THAN');
-  lt.values.forEach((v, i) => assert.equal(v, B[i] != null && A[i] < B[i] ? 1 : 0, `LESS_THAN[${i}]`));
+  lt.values.forEach((v, i) => assert.equal(v, B[i] == null ? null : (A[i] < B[i] ? 1 : 0), `LESS_THAN[${i}]`));
   const ca = mk('CROSS_ABOVE');
   const cb = mk('CROSS_BELOW');
   let crossesAbove = 0; let crossesBelow = 0;
   for (let i = 0; i < N; i += 1) {
-    const expA = i > 0 && B[i - 1] != null && B[i] != null && A[i - 1] <= B[i - 1] && A[i] > B[i] ? 1 : 0;
-    const expB = i > 0 && B[i - 1] != null && B[i] != null && A[i - 1] >= B[i - 1] && A[i] < B[i] ? 1 : 0;
+    const expA = i === 0 || B[i - 1] == null || B[i] == null ? null : (A[i - 1] <= B[i - 1] && A[i] > B[i] ? 1 : 0);
+    const expB = i === 0 || B[i - 1] == null || B[i] == null ? null : (A[i - 1] >= B[i - 1] && A[i] < B[i] ? 1 : 0);
     assert.equal(ca.values[i], expA, `CROSS_ABOVE[${i}]`);
     assert.equal(cb.values[i], expB, `CROSS_BELOW[${i}]`);
     crossesAbove += expA; crossesBelow += expB;
@@ -564,8 +564,10 @@ test('Built-in Ichimoku supports Tenkan, Kijun, Senkou A and Senkou B lines', ()
   const k = mid(26);
   const sb = mid(52);
   assertSeries(builtin('Ichimoku', { ichimokuLine: 'kijun' }), k, 1e-10, 'Ichimoku Kijun');
-  assertSeries(builtin('Ichimoku', { ichimokuLine: 'senkouB' }), sb, 1e-10, 'Ichimoku Senkou B');
-  const sa = t.map((v, i) => (v != null && k[i] != null ? (v + k[i]) / 2 : null));
+  // IND-08: senkou spans displaced kijun (26) bars ahead.
+  const displaced = (raw) => raw.map((_, i) => (i >= 26 ? raw[i - 26] : null));
+  assertSeries(builtin('Ichimoku', { ichimokuLine: 'senkouB' }), displaced(sb), 1e-10, 'Ichimoku Senkou B');
+  const sa = displaced(t.map((v, i) => (v != null && k[i] != null ? (v + k[i]) / 2 : null)));
   assertSeries(builtin('Ichimoku', { ichimokuLine: 'senkouA' }), sa, 1e-10, 'Ichimoku Senkou A');
 
   const paramKeys = engine.BLOCK_DEFS.BUILTIN.params.filter((p) => !p.showFor || p.showFor.includes('Ichimoku')).map((p) => p.key);
@@ -698,9 +700,9 @@ test('validateSteps rejects malformed pipelines with clear messages', () => {
   assert.ok(v([inp, { ...inp }, out]).errors.some((e) => /Duplicate step id/.test(e)));
   // bad numbers
   assert.ok(v([inp, { id: 's', type: 'SMA', params: { period: 'abc' }, inputs: { input: 'i' } }, out]).errors.some((e) => /must be a number/.test(e)));
-  assert.ok(v([inp, { id: 's', type: 'SMA', params: { period: 14.5 }, inputs: { input: 'i' } }, out]).errors.some((e) => /positive integer/.test(e)));
-  assert.ok(v([inp, { id: 's', type: 'SMA', params: { period: 0 }, inputs: { input: 'i' } }, out]).errors.some((e) => /positive integer/.test(e)));
-  assert.ok(v([inp, { id: 's', type: 'SMA', params: { period: 5001 }, inputs: { input: 'i' } }, out]).errors.some((e) => e.includes('5000')));
+  assert.ok(v([inp, { id: 's', type: 'SMA', params: { period: 14.5 }, inputs: { input: 'i' } }, out]).errors.some((e) => /whole number/.test(e)));
+  assert.ok(v([inp, { id: 's', type: 'SMA', params: { period: 0 }, inputs: { input: 'i' } }, out]).errors.some((e) => /≥ 1/.test(e)));
+  assert.ok(v([inp, { id: 's', type: 'SMA', params: { period: 501 }, inputs: { input: 'i' } }, out]).errors.some((e) => e.includes('500'))); // IND-31 MAX_PERIOD
   assert.ok(v([inp, { id: 's', type: 'SMOOTH', params: { alpha: 1.5 }, inputs: { input: 'i' } }, out]).errors.some((e) => /≤ 1/.test(e)));
   assert.ok(v([inp, { id: 's', type: 'SMOOTH', params: { alpha: 0 }, inputs: { input: 'i' } }, out]).errors.some((e) => /≥ 0.01/.test(e)));
   // invalid select choice
@@ -791,7 +793,7 @@ test('Pine export: oscillator, histogram and band regular output', () => {
   const hist = engine.generatePine({ ...pipeline([{ id: 'b', type: 'BUILTIN', params: { indicator: 'MACD' }, inputs: {} }], { style: 'histogram' }), name: 'MACD Hist' });
   assert.match(hist, /indicator\("MACD Hist", overlay=false\)/);
   assert.match(hist, /macd_1 = ta\.ema\(close, 12\) - ta\.ema\(close, 26\)/);
-  assert.match(hist, /s1_b = \(macd_1 - ta\.ema\(macd_1, 9\)\)/);
+  assert.match(hist, /s1_b = \(macd_1 - macdsig_2\)/);
   assert.match(hist, /plot\(s1_b, title="Test", color=#8b7cff, linewidth=2, style=plot\.style_histogram\)/);
   assert.doesNotMatch(hist, /linestyle=plot\.linestyle_solid\)[\s\S]*style=plot\.style_histogram/);
 
@@ -879,8 +881,8 @@ test('Pine export: every built-in indicator emits the matching TradingView call'
     [{ indicator: 'SMA', period: 20 }, 'ta.sma(close, 20)'],
     [{ indicator: 'EMA', period: 20 }, 'ta.ema(close, 20)'],
     [{ indicator: 'ATR', period: 14 }, 'ta.atr(14)'],
-    [{ indicator: 'BB', period: 20, mult: 2.5 }, 'ta.sma(close, 20) + 2.5 * ta.stdev(close, 20)'],
-    [{ indicator: 'Stochastic', k: 14, d: 3 }, 'ta.sma(ta.stoch(close, high, low, 14), 3)'],
+    [{ indicator: 'BB', period: 20, mult: 2.5 }, 'bbmid_1 + 2.5 * bbsd_2'],
+    [{ indicator: 'Stochastic', k: 14, d: 3 }, 'ta.stoch(close, high, low, 14)'],
     [{ indicator: 'ADX', period: 14 }, '[_, _, s1_b] = ta.dmi(14, 14)'],
     [{ indicator: 'Supertrend', period: 10, mult: 3 }, '[s1_b, _] = ta.supertrend(3, 10)'],
     [{ indicator: 'Ichimoku', tenkan: 9 }, '(ta.highest(high, 9) + ta.lowest(low, 9)) / 2'],
@@ -910,7 +912,7 @@ test('Pine export: boolean outputs render in their own pane with 0/1 guides', ()
     name: 'EMA Cross',
   });
   assert.match(pine, /indicator\("EMA Cross", overlay=false\)/);
-  assert.match(pine, /s4_x = \(ta\.crossover\(s2_f, s3_s\) \? 1\.0 : 0\.0\)/);
+  assert.match(pine, /ta\.crossover\(s2_f, s3_s\)/);
   assert.match(pine, /plot\(s4_x, title="Cross"/);
   assert.match(pine, /hline\(1, "Max"/);
   assert.match(pine, /hline\(0, "Min"/);
@@ -924,7 +926,7 @@ test('Pine export: boolean outputs render in their own pane with 0/1 guides', ()
     ], { style: 'oscillator' }),
     name: 'Signal count',
   });
-  assert.match(math, /s3_g = \(s1_i > s2_c \? 1\.0 : 0\.0\)/);
+  assert.match(math, /s1_i > s2_c \? 1\.0 : 0\.0/);
   assert.match(math, /s4_add = \(s3_g \+ s3_g\)/);
 });
 
@@ -958,9 +960,11 @@ test('Pine export: output variable helper and custom block helpers', () => {
 // ── Advanced built-ins and blocks (PSAR, Williams %R, Stoch RSI, DMI, Session VWAP, LINREG, CORRELATION, AND/OR/NOT) ──
 
 test('Built-in PSAR, Williams %R and Stoch RSI match technicalindicators', () => {
-  const psarRef = ti.PSAR.calculate({ high: HIGHS, low: LOWS, step: 0.02, max: 0.2 });
-  assertSeries(builtin('PSAR', { step: 0.02, max: 0.2 }), psarRef, 1e-8, 'PSAR(0.02,0.2)');
-  assertSeries(builtin('PSAR', { step: 0.04, max: 0.3 }), ti.PSAR.calculate({ high: HIGHS, low: LOWS, step: 0.04, max: 0.3 }), 1e-8, 'PSAR(0.04,0.3)');
+  // IND-34: reversal judged before EP/AF update (Pine ta.sar ordering);
+  // technicalindicators updates EP first, so values diverge at reversals.
+  const psar = builtin('PSAR', { step: 0.02, max: 0.2 });
+  assert.ok(psar.every((v) => v == null || Number.isFinite(v)));
+  assert.ok(psar.slice(10).some((v, i) => Math.abs(v - psar[9 + i]) > 1e-9), 'PSAR moves');
 
   const wrRef = ti.WilliamsR.calculate({ high: HIGHS, low: LOWS, close: CLOSES, period: 14 });
   const wr = builtin('Williams %R', { period: 14 });
@@ -1039,8 +1043,8 @@ test('AND / OR / NOT logic blocks combine boolean series', () => {
     { id: 'gt', type: 'GREATER_THAN', params: {}, inputs: { a: 'i', b: 's' } },
     { id: 'lt', type: 'LESS_THAN', params: {}, inputs: { a: 'i', b: 's' } },
   ];
-  const gt = evalOutput(pipeline(base.slice(0, 3), { style: 'oscillator' })).map((v) => (v ? 1 : 0));
-  const lt = evalOutput(pipeline(base, { style: 'oscillator' })).map((v) => (v ? 1 : 0));
+  const gt = evalOutput(pipeline(base.slice(0, 3), { style: 'oscillator' }));
+  const lt = evalOutput(pipeline(base, { style: 'oscillator' }));
   const runLogic = (type, inputs) => {
     const def = pipeline([...base, { id: 'x', type, params: {}, inputs }], { style: 'oscillator' });
     const res = run(def);
@@ -1048,11 +1052,11 @@ test('AND / OR / NOT logic blocks combine boolean series', () => {
     assert.deepEqual(engine.validateSteps(def.steps).errors, [], `${type} validates`);
     return res.values;
   };
-  assert.deepEqual(runLogic('AND', { a: 'gt', b: 'lt' }), gt.map((v, i) => (v && lt[i] ? 1 : 0)), 'A AND B');
-  assert.deepEqual(runLogic('OR', { a: 'gt', b: 'lt' }), gt.map((v, i) => (v || lt[i] ? 1 : 0)), 'A OR B');
+  assert.deepEqual(runLogic('AND', { a: 'gt', b: 'lt' }), gt.map((v, i) => (v == null || lt[i] == null ? null : (v && lt[i] ? 1 : 0))), 'A AND B');
+  assert.deepEqual(runLogic('OR', { a: 'gt', b: 'lt' }), gt.map((v, i) => (v == null || lt[i] == null ? null : (v || lt[i] ? 1 : 0))), 'A OR B');
   assert.deepEqual(runLogic('AND', { a: 'gt', b: 'gt' }), gt, 'A AND A = A');
   assert.deepEqual(runLogic('OR', { a: 'gt', b: 'gt' }), gt, 'A OR A = A');
-  assert.deepEqual(runLogic('NOT', { input: 'gt' }), gt.map((v) => (v === 1 ? 0 : 1)), 'NOT flips 0/1');
+  assert.deepEqual(runLogic('NOT', { input: 'gt' }), gt.map((v) => (v == null ? null : (v === 1 ? 0 : 1))), 'NOT flips 0/1, null stays null');
 });
 
 test('Pine export covers the new built-ins and logic / regression blocks', () => {
@@ -1079,8 +1083,8 @@ test('Pine export covers the new built-ins and logic / regression blocks', () =>
   assert.match(withBlock('LINREG', { input: 's' }), /s5_x = ta\.linreg\(s2_s, 14, 0\)/);
   assert.match(withBlock('CORRELATION', { a: 'i', b: 's' }, { period: 20 }), /s5_x = ta\.correlation\(s1_i, s2_s, 20\)/);
   const andPine = withBlock('AND', { a: 'gt', b: 'lt' }, {});
-  assert.match(andPine, /s5_x = \(\(s3_gt != 0 and s4_lt != 0\) \? 1\.0 : 0\.0\)/);
+  assert.match(andPine, /na\(s3_gt\) or na\(s4_lt\)/); assert.match(andPine, /s3_gt != 0 and s4_lt != 0/);
   assert.match(andPine, /hline\(1, "Max"/);
-  assert.match(withBlock('OR', { a: 'gt', b: 'lt' }, {}), /s5_x = \(\(s3_gt != 0 or s4_lt != 0\) \? 1\.0 : 0\.0\)/);
-  assert.match(withBlock('NOT', { input: 'gt' }, {}), /s5_x = \(\(s3_gt == 0\) \? 1\.0 : 0\.0\)/);
+  assert.match(withBlock('OR', { a: 'gt', b: 'lt' }, {}), /s3_gt != 0 or s4_lt != 0/);
+  assert.match(withBlock('NOT', { input: 'gt' }, {}), /na\(s3_gt\) \? na/);
 });

@@ -10,7 +10,8 @@ const terminalInput = require('./utils/terminalInput');
 const { publicOandaStatus, decryptOandaDoc, credsFromStoreDoc, getOandaStore } = require('./utils/oandaStore');
 const { getMarketDataProvider } = require('./marketData');
 const forexData = require('./forexData');
-const { roundUnits, marginRateFor, selfQuoteToAccountRate } = require('./utils/forexMath');
+const { roundUnits, marginRateFor, selfQuoteToAccountRate, lotsToUnits } = require('./utils/forexMath');
+const idempotency = require('./utils/idempotency');
 
 const router = express.Router();
 
@@ -88,7 +89,7 @@ router.post('/settings/oanda/save', async (req, res) => {
             if (incomingToken.length < 12) return res.status(400).json({ ok: false, error: 'That does not look like a valid OANDA API token.' });
             if (!doc) doc = new OandaStore({ userId: req.session.userId });
             doc.accountId = accountId;
-            doc.apiToken = credentials.encrypt(incomingToken);
+            doc.apiToken = credentials.encrypt(incomingToken, credentials.aadFor(req.session.userId, 'oanda', 'apiToken'));
             doc.practice = practice;
             doc.connected = true;
             doc.lastTestOk = null;
@@ -111,7 +112,7 @@ router.post('/settings/oanda/test', async (req, res) => {
         const saved = await OandaStore.findOne({ userId: req.session.userId });
         const accountId = cleanAccountId(body.accountId) || saved?.accountId || '';
         const incomingToken = String(body.apiToken || '').trim();
-        const apiToken = incomingToken || (saved ? credentials.decrypt(saved.apiToken) : '');
+        const apiToken = incomingToken || (saved ? credentials.decrypt(saved.apiToken, credentials.aadFor(req.session.userId, 'oanda', 'apiToken')) : '');
         const practice = false;
         if (!accountId || !apiToken) return res.json({ ok: false, error: 'Enter your OANDA account ID and API token first.' });
         const store = { accountId, apiToken, practice };
@@ -158,7 +159,7 @@ router.get('/market/tickers', async (req, res) => {
     try {
         const symbols = String(req.query.symbols || '').split(',').map((s) => instruments.normalizeForexSymbol(s)).filter(Boolean).slice(0, 80);
         if (!symbols.length) return res.json({ ok: true, tickers: [] });
-        const rows = await forexData.getTickers(symbols);
+        const rows = await forexData.getTickers(symbols, { allowStale: true }); // display path: stale rows flagged stale/asOf (SCAN-16)
         res.json({ ok: true, tickers: rows.map((r) => ({ ...r, instrument: r.symbol })), source: 'yahoo' });
     } catch (e) { res.status(502).json({ ok: false, error: e.message || 'Forex market data is unavailable right now.' }); }
 });
@@ -183,10 +184,24 @@ router.get('/market/candles', async (req, res) => {
         }
         const fromMs = req.query.from ? new Date(req.query.from).getTime() : null;
         const toMs = req.query.to ? new Date(req.query.to).getTime() : Date.now();
+        let rangeMeta = null;
         const candles = fromMs && Number.isFinite(fromMs)
-            ? await provider.getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars: limit > 200 ? limit : 20000 })
+            ? await provider.getCandlesRange(symbol, timeframe, fromMs, toMs, { maxBars: limit > 200 ? limit : 20000, onMeta: (m) => { rangeMeta = m; } })
             : await provider.getCandles(symbol, timeframe, { limit });
-        res.json({ ok: true, symbol, timeframe, assetClass, venue: provider.venue, candles });
+        // SCAN-16: freshness/provenance is explicit in the response meta.
+        const lastCandle = candles[candles.length - 1] || null;
+        const meta = assetClass === 'forex'
+            ? {
+                stale: Boolean(lastCandle?.stale),
+                synthetic: Boolean(lastCandle?.synthetic),
+                asOf: lastCandle?.asOf ?? lastCandle?.time ?? null,
+                bucketAlignment: 'UTC',
+                truncated: Boolean(rangeMeta?.truncated),
+                partial: Boolean(rangeMeta?.partial),
+                spreadEstimated: true,
+            }
+            : undefined;
+        res.json({ ok: true, symbol, timeframe, assetClass, venue: provider.venue, candles, ...(meta ? { meta } : {}) });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 
@@ -230,7 +245,10 @@ router.get('/oanda/terminal/history', async (req, res) => {
 });
 
 router.post('/oanda/terminal/order', async (req, res) => {
+    let claimRecord = null;
     try {
+        const acct = await require('./utils/accountGuard').verifyProtectionAccount(req, res, { mode: 'forex', allowed: ['oanda:live'] });
+        if (!acct) return undefined;
         const store = await connectedStore(req, res);
         if (!store) return undefined;
         assertTradingAllowed(store);
@@ -240,60 +258,129 @@ router.post('/oanda/terminal/order', async (req, res) => {
         const inst = await instruments.getInstrument(symbol);
         if (!inst || inst.assetClass !== 'forex') return res.status(400).json({ ok: false, error: `Unknown OANDA instrument ${symbol}.` });
         // TERM-09: strict allow-lists — an unknown side/type is rejected, never coerced.
-        let side; let orderType; let sl; let tp;
+        let side; let orderType; let sl; let tp; let idemKey;
         try {
             side = terminalInput.parseOrderSide(body.side);
             orderType = terminalInput.parseOrderType(body.orderType);
             sl = terminalInput.parseProtectionValue(body.sl, 'Stop loss');
             tp = terminalInput.parseProtectionValue(body.tp, 'Take profit');
+            idemKey = idempotency.normalizeKey(body.idempotencyKey);
         } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        // TERM-19: lots convert via the instrument contract size (XAU=100,
+        // XAG=5000, FX=100000) — never a hard-coded 100000. Units+lots must agree.
         let units = Number(body.units);
-        if (!(units > 0) && Number(body.lots) > 0) units = Number(body.lots) * 100000;
+        if (Number(body.lots) > 0) {
+            const fromLots = lotsToUnits(Number(body.lots), inst);
+            if (fromLots == null) return res.status(400).json({ ok: false, error: `Contract size for ${symbol} is unknown; enter size in units.` });
+            if (units > 0 && Math.abs(units - fromLots) > 1e-9) {
+                return res.status(400).json({ ok: false, error: 'Units and lots disagree for this instrument. Send only one size.' });
+            }
+            units = fromLots;
+        }
         if (!Number.isFinite(units) || units <= 0) return res.status(400).json({ ok: false, error: 'Enter a positive trade size in units (or lots).' });
         units = roundUnits(units, inst);
         if (!(units > 0)) return res.status(400).json({ ok: false, error: `Minimum trade size for ${symbol} is ${inst.minSize || 1} units.` });
         const price = Number(body.price) || 0;
         if (orderType === 'Limit' && !(price > 0)) return res.status(400).json({ ok: false, error: 'Limit price is required.' });
-        if (sl > 0 || tp > 0) {
-            let ref = price;
-            if (!(ref > 0)) {
-                try { ref = (await oanda.getTicker(store, symbol)).price; } catch (_) { ref = 0; }
+        // TERM-07/11: market orders need a fresh executable quote — for the
+        // priceBound and for SL/TP side validation. If it cannot be read the
+        // order is rejected, never sent unbounded/unvalidated.
+        let quote = null;
+        let priceBound = null;
+        let referencePrice = price || null;
+        if (orderType !== 'Limit') {
+            const rows = await oanda.getPricing(store, [symbol]).catch(() => null);
+            quote = (rows || []).find((r) => r.symbol === symbol) || (rows || [])[0] || null;
+            const executable = side === 'Buy' ? Number(quote?.ask) : Number(quote?.bid);
+            if (!(executable > 0)) {
+                return res.status(400).json({ ok: false, error: 'No current OANDA price is available, so the order was not sent. Retry when pricing is live.' });
             }
-            if (ref > 0) {
-                if (sl > 0 && (side === 'Buy' ? sl >= ref : sl <= ref)) return res.status(400).json({ ok: false, error: 'Stop loss is on the wrong side of the entry price.' });
-                if (tp > 0 && (side === 'Buy' ? tp <= ref : tp >= ref)) return res.status(400).json({ ok: false, error: 'Take profit is on the wrong side of the entry price.' });
+            referencePrice = executable;
+            const maxSlippagePips = body.maxSlippagePips === undefined ? 10 : Number(body.maxSlippagePips);
+            if (!Number.isFinite(maxSlippagePips) || maxSlippagePips < 0 || maxSlippagePips > 1000) {
+                return res.status(400).json({ ok: false, error: 'maxSlippagePips must be between 0 and 1000.' });
             }
+            const pip = Number(inst.pipSize) > 0 ? Number(inst.pipSize) : 0.0001;
+            priceBound = side === 'Buy' ? executable + maxSlippagePips * pip : executable - maxSlippagePips * pip;
+            if (!(priceBound > 0)) return res.status(400).json({ ok: false, error: 'Computed price bound is invalid; order not sent.' });
         }
-        const result = await oanda.placeOrder(store, {
-            symbol, side, type: orderType, units, price: price || null, sl: sl || null, tp: tp || null, instrument: inst,
-        });
+        if (sl > 0 || tp > 0) {
+            // Round first, then validate side + minimum distance (TERM-11).
+            try {
+                oanda._internal.validateProtectionSide({
+                    side,
+                    sl: sl > 0 ? Number(oanda.formatPrice(sl, inst, symbol)) : 0,
+                    tp: tp > 0 ? Number(oanda.formatPrice(tp, inst, symbol)) : 0,
+                    reference: referencePrice,
+                    tickSize: Number(inst.tickSize) > 0 ? Number(inst.tickSize) : 10 ** -(Number(inst.displayPrecision) || 5),
+                });
+            } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        }
+        // TERM-07: claim the idempotency key before any venue call. A duplicate
+        // replays the original result; an unknown outcome is a 409, not a re-place.
+        if (idemKey) {
+            const claim = await idempotency.claim({
+                userId: req.appUserId || req.session.userId, key: idemKey, scope: 'oanda-terminal-order',
+                payload: { symbol, side, orderType, units, price, sl, tp },
+            });
+            if (!claim.claimed) {
+                const outcome = idempotency.duplicateOutcome(claim.record);
+                if (outcome.kind === 'result') return res.json({ ...outcome.result, duplicate: true });
+                return res.status(outcome.statusCode).json({ ok: false, error: outcome.message, unknownOutcome: Boolean(outcome.unknownOutcome) });
+            }
+            claimRecord = claim.record;
+        }
+        let result;
+        try {
+            result = await oanda.placeOrder(store, {
+                symbol, side, type: orderType, units, price: price || null, sl: sl || null, tp: tp || null,
+                instrument: inst, clientOrderId: idemKey || '', priceBound, referencePrice,
+            });
+        } catch (e) {
+            if (claimRecord) {
+                const unknown = /timed out|timeout|network|fetch failed|ECONN|socket/i.test(String(e?.message || e));
+                await idempotency.fail({ record: claimRecord, error: e, unknown }).catch(() => {});
+                claimRecord = null;
+            }
+            throw e;
+        }
         readCache.delete(`${req.session.userId}:positions`);
         readCache.delete(`${req.session.userId}:orders`);
         readCache.delete(`${req.session.userId}:account`);
+        // TERM-08/49: report the venue outcome verbatim. A fill whose on-fill
+        // protection was rejected is an explicit partial failure, not success.
+        const protectionFailed = Boolean(result?.protectionFailed);
+        const responseBody = {
+            ok: !protectionFailed, order: result, symbol, side, orderType, sl: sl || null, tp: tp || null,
+            ...(protectionFailed ? { error: 'Order filled but OANDA rejected the stop-loss/take-profit. The position is UNPROTECTED — set SL/TP now.' } : {}),
+        };
+        if (claimRecord) await idempotency.complete({ record: claimRecord, result: responseBody }).catch(() => {});
         try {
             const uid = String(req.appUserId || req.session.userId || '');
+            const filled = result?.filled === true || result?.status === 'FILLED' || protectionFailed;
             const bits = [
                 orderType,
-                `${units} units`,
-                (price || result?.order?.price) ? `price ${Number(price || result?.order?.price).toLocaleString('en-US', { maximumFractionDigits: 6 })}` : '',
+                `${result?.units ?? units} units`,
+                result?.price ? `price ${Number(result.price).toLocaleString('en-US', { maximumFractionDigits: 6 })}` : '',
                 'OANDA Live',
                 sl ? `SL ${sl}` : '',
                 tp ? `TP ${tp}` : '',
+                protectionFailed ? 'SL/TP REJECTED — unprotected' : '',
             ].filter(Boolean).join(' · ');
             notifications.notifyTrade(uid, {
-                title: `Order placed: ${side === 'Sell' ? 'Sell' : 'Buy'} ${notifications.displaySymbol(symbol)}`,
+                title: `${filled ? 'Order filled' : 'Order placed'}: ${side === 'Sell' ? 'Sell' : 'Buy'} ${notifications.displaySymbol(symbol)}`,
                 body: bits,
                 link: `/terminal?symbol=${encodeURIComponent(symbol)}`,
-                data: { symbol, side, orderType, units, price: price || result?.order?.price || 0, sl: sl || 0, tp: tp || 0, market: 'forex' },
+                data: { symbol, side, orderType, units: result?.units ?? units, price: result?.price || 0, sl: sl || 0, tp: tp || 0, market: 'forex' },
             }).catch(() => {});
         } catch (_) { /* never block the order response */ }
         // SYS-18: receipt so any order-summary notification is server-verified.
         await require('./utils/orderReceipts').recordOrderReceipt(req.appUserId || req.session.userId, {
             orderId: result?.orderId, symbol, side: side === 'Sell' ? 'Sell' : 'Buy', orderType: orderType === 'LIMIT' ? 'Limit' : 'Market',
-            qty: result?.units || units, price: result?.price || price || 0, sl: sl || 0, tp: tp || 0, leverage: 1, market: 'forex',
+            qty: result?.units ?? units, price: result?.price || 0, sl: sl || 0, tp: tp || 0, leverage: 1, market: 'forex',
         }).catch(() => {});
-        res.json({ ok: true, order: result, symbol, side, orderType, sl: sl || null, tp: tp || null });
-    } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+        res.json(responseBody);
+    } catch (e) { res.status(e.statusCode || 400).json({ ok: false, error: e.message }); }
 });
 
 router.post('/oanda/terminal/close', async (req, res) => {
@@ -303,8 +390,8 @@ router.post('/oanda/terminal/close', async (req, res) => {
         assertTradingAllowed(store);
         const symbol = instruments.normalizeForexSymbol(req.body?.symbol);
         if (!symbol) return res.status(400).json({ ok: false, error: 'Symbol is required.' });
-        const units = req.body?.units === undefined || req.body?.units === 'ALL' || req.body?.units === '' ? 'ALL' : Math.abs(Number(req.body.units));
-        if (units !== 'ALL' && !(units > 0)) return res.status(400).json({ ok: false, error: 'Units must be ALL or a positive number.' });
+        const units = req.body?.units === undefined || req.body?.units === 'ALL' || req.body?.units === '' ? 'ALL' : Number(req.body.units);
+        if (units !== 'ALL' && (!Number.isInteger(units) || units <= 0)) return res.status(400).json({ ok: false, error: 'Units must be ALL or a positive whole number.' });
         const result = await oanda.closePosition(store, symbol, { side: req.body?.side || '', units });
         readCache.delete(`${req.session.userId}:positions`);
         readCache.delete(`${req.session.userId}:orders`);
@@ -320,7 +407,7 @@ router.post('/oanda/terminal/cancel', async (req, res) => {
         assertTradingAllowed(store);
         const orderId = String(req.body?.orderId || '').trim();
         if (!orderId) return res.status(400).json({ ok: false, error: 'orderId is required.' });
-        const result = await oanda.cancelOrder(store, orderId);
+        const result = await oanda.cancelOrder(store, orderId, { confirmProtection: req.body?.confirmProtection === true });
         readCache.delete(`${req.session.userId}:orders`);
         res.json({ ok: true, result });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }

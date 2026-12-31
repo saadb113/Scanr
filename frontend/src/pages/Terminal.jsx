@@ -11,6 +11,7 @@ import ModifyOrderModal from '../components/trading/ModifyOrderModal';
 import TradeShareModal from '../components/trading/TradeShareModal';
 import { useExchangeAccounts } from '../hooks/useExchangeAccounts';
 import { useAiAnalysis } from '../hooks/useAiAnalysis';
+import { validateAiLevels, aiResultAppliesTo } from '../utils/aiTradeLevels';
 import { api, API_BASE } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import ForexOrderForm from '../components/trading/ForexOrderForm';
@@ -39,10 +40,12 @@ function TerminalContent({ isForex = false }) {
   const [searchParams] = useSearchParams();
   const exchangeAccounts = useExchangeAccounts(isForex ? 'forex' : 'crypto');
   const {
-    accounts, selectedAccountId, selectAccount, connections,
+    accounts, selectedAccountId, selectAccount, connections, needsSelection: accountNeedsSelection,
     binanceTestnet, clockOffset, bybitCreds: creds,
+    switching: accountSwitching, switchError: accountSwitchError, loading: accountsLoading,
   } = exchangeAccounts;
   const [oandaStore, setOandaStore] = useState(null);
+  const [fxAccount, setFxAccount] = useState(null);
   const [fxInstruments, setFxInstruments] = useState([]);
   useEffect(() => {
     if (!isForex) return undefined;
@@ -55,7 +58,10 @@ function TerminalContent({ isForex = false }) {
     const timer = setInterval(() => { if (!document.hidden) loadStore(); }, 30000);
     return () => { cancelled = true; clearInterval(timer); };
   }, [isForex]);
-  const activeAccount = accounts.find((account) => account.id === selectedAccountId) || accounts[0] || null;
+  // TERM-18: never fall back to accounts[0] when a selection exists but is
+  // not in the list — that silently retargets orders to another account.
+  // DASH-29: no accounts[0] fallback — live is never selected implicitly.
+  const activeAccount = accounts.find((account) => account.id === selectedAccountId) || null;
   const demo = activeAccount?.kind === 'demo';
   const exchange = isForex ? 'oanda' : 'binance';
   const binanceConnected = isForex ? false : (Boolean(connections?.binance) || demo);
@@ -66,6 +72,17 @@ function TerminalContent({ isForex = false }) {
   // `/api/oanda/terminal/*` and `/api/binance/terminal/*` are used for live
   // accounts; the demo account talks to `/api/demo/terminal/*` everywhere.
   const activeAccountId = activeAccount?.id || '';
+  // TERM-32: ForexOrderForm margin check needs the real account summary.
+  useEffect(() => {
+    if (!isForex || !activeAccountId) { setFxAccount(null); return undefined; }
+    let cancelled = false;
+    const loadAccount = () => api.get(demo ? '/api/demo/terminal/account' : '/api/oanda/terminal/account')
+      .then((d) => { if (!cancelled) setFxAccount(d?.account || null); })
+      .catch(() => { if (!cancelled) setFxAccount(null); });
+    loadAccount();
+    const timer = setInterval(() => { if (!document.hidden) loadAccount(); }, 15000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [isForex, activeAccountId, demo]);
   const ai = useAiAnalysis();
 
   // One-time bootstrap: a symbol in the URL (?symbol=SOL) or a prefill left
@@ -168,18 +185,19 @@ function TerminalContent({ isForex = false }) {
             setTicker({
               lastPrice: t.price,
               price: t.price, // ForexOrderForm prices its previews / limits from ticker.price
-              priceChangePercent: Number(t.changePct) || 0,
+              priceChangePercent: Number(t.sessionChangePct ?? t.changePct) || 0, // session change (SCAN-03), labelled below
               quoteVolume: null,
               spreadPips: t.spreadPips,
               bid: t.bid,
               ask: t.ask,
+              fetchedAt: Date.now(),
             });
           }
         } catch { /* strip falls back to a dash */ }
         finally { if (!cancelled) setTickerLoaded(true); }
       };
       loadFxTicker();
-      const fxId = setInterval(loadFxTicker, 10000);
+      const fxId = setInterval(loadFxTicker, 5000);
       return () => { cancelled = true; clearInterval(fxId); };
     }
     async function loadTicker() {
@@ -195,13 +213,13 @@ function TerminalContent({ isForex = false }) {
           }
         } else {
           const d = await fetchBinanceTicker24hr(symbol, binanceTestnet);
-          if (!cancelled && d) setTicker(d);
+          if (!cancelled && d) setTicker({ ...d, fetchedAt: Date.now() });
         }
       } catch { /* strip falls back to a dash */ }
       finally { if (!cancelled) setTickerLoaded(true); }
     }
     loadTicker();
-    const id = setInterval(loadTicker, 15000);
+    const id = setInterval(loadTicker, 5000);
     return () => { cancelled = true; clearInterval(id); };
   }, [symbol, exchange, binanceTestnet, creds?.env, isForex]);
 
@@ -256,20 +274,28 @@ function TerminalContent({ isForex = false }) {
 
   const chartPosition = useMemo(() => {
     const current = String(symbol || '').toUpperCase();
-    return livePositions.find((p) => String(p.symbol).toUpperCase() === current) || null;
+    const legs = livePositions.filter((p) => String(p.symbol).toUpperCase() === current);
+    // TERM-06: with both hedge legs open the chart overlay cannot identify
+    // one leg by symbol alone — show none and edit protection per-leg in
+    // the Positions tab instead of silently targeting the first leg.
+    if (legs.length !== 1) return null;
+    return legs[0];
   }, [livePositions, symbol]);
 
   async function updateChartProtection({ sl, tp }) {
-    if (!chartPosition) throw new Error('No open position on this symbol.');
+    // TERM-38: only the dragged leg is sent; absent leg = keep current.
+    if (!chartPosition) throw new Error('No single open position on this symbol (both hedge legs may be open — edit SL/TP per leg in the Positions tab).');
     if (isForex) {
-      const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/oanda/terminal/protection', {
-        symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId, sl, tp,
-      });
+      const body = { symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId };
+      if (sl !== undefined) body.sl = sl;
+      if (tp !== undefined) body.tp = tp;
+      const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/oanda/terminal/protection', body);
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else if (exchange === 'binance') {
-      const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/binance/terminal/protection', {
-        symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId, sl, tp,
-      });
+      const body = { symbol: chartPosition.symbol, side: chartPosition.side, accountId: activeAccountId };
+      if (sl !== undefined) body.sl = sl;
+      if (tp !== undefined) body.tp = tp;
+      const result = await api.post(demo ? '/api/demo/terminal/protection' : '/api/binance/terminal/protection', body);
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else {
       const body = { category: 'linear', symbol: chartPosition.symbol, positionIdx: 0 };
@@ -396,7 +422,7 @@ function TerminalContent({ isForex = false }) {
         venue: journalVenue,
         timeframe,
         orderType: result.orderType || '',
-        status: isLimit ? 'pending' : 'open',
+        status: isLimit || !(Number(result.executedQty ?? result.qty) > 0) ? 'pending' : 'open',
         entryPrice: Number(result.price) || 0,
         quantity: Number(result.qty) || 0,
         leverage: Number(result.leverage) || 1,
@@ -502,7 +528,11 @@ function TerminalContent({ isForex = false }) {
   async function changeAccount(id) {
     const account = accounts.find((item) => item.id === id);
     if (!account) return;
-    await selectAccount(id);
+    const switched = await selectAccount(id);
+    if (!switched) {
+      showToast('✗ Account switch failed — your previous account is still active.');
+      return;
+    }
     setLivePositions([]);
     setLiveRefresh((value) => value + 1);
     setActiveTab('positions');
@@ -516,8 +546,13 @@ function TerminalContent({ isForex = false }) {
   useEffect(() => {
     if (bootRef.current.prefill) {
       const p = bootRef.current.prefill;
-      setApplySignal({ nonce: Date.now(), entry: p.entry, sl: p.sl, tp: p.tp, dir: p.dir });
-      setSideTab('trade');
+      // AI-22: prefill levels are untrusted (sessionStorage) — validate
+      // schema/sides before they reach the order form.
+      const checked = validateAiLevels({ direction: p.dir, entry: p.entry, sl: p.sl, tp: p.tp });
+      if (checked.ok && checked.value.direction !== 'NEUTRAL') {
+        setApplySignal({ nonce: Date.now(), entry: checked.value.entry, sl: checked.value.sl, tp: checked.value.tp, dir: checked.value.direction });
+        setSideTab('trade');
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -591,6 +626,9 @@ function TerminalContent({ isForex = false }) {
     try { await api.del(`/api/alerts/price/${id}`); loadAlerts(); } catch { /* ignore */ }
   }
 
+  // AI-23: switching symbol/timeframe invalidates prior AI levels.
+  useEffect(() => { ai.clear(); }, [symbol, aiTf]); // eslint-disable-line react-hooks/exhaustive-deps
+
   async function runAI() {
     try {
       await ai.run(symbol, aiTf, { assetClass: isForex ? 'forex' : 'crypto' });
@@ -599,9 +637,22 @@ function TerminalContent({ isForex = false }) {
 
   function applyAiToForm() {
     if (!ai.result) return;
-    const r = ai.result;
-    setApplySignal({ nonce: Date.now(), entry: +r.entry || 0, sl: +r.sl || 0, tp: +r.tp || 0, dir: (r.direction || '').toUpperCase() });
+    // AI-22/23: re-validate against live price + exact context at apply time.
+    if (!aiResultAppliesTo(ai.result, { symbol, timeframe: aiTf })) {
+      showToast('✗ AI result is stale or for a different symbol/timeframe — re-run analysis.');
+      ai.clear();
+      return;
+    }
+    const checked = validateAiLevels(ai.result, { currentPrice: Number(ticker?.lastPrice) || ai.result.context?.price });
+    if (!checked.ok) {
+      showToast(`✗ ${checked.error}`);
+      return;
+    }
+    const r = checked.value;
+    if (r.direction === 'NEUTRAL') return;
+    setApplySignal({ nonce: Date.now(), entry: r.entry, sl: r.sl, tp: r.tp, dir: r.direction });
     setSideTab('trade');
+    if (r.warnings?.length) showToast(`⚠ ${r.warnings.join(' ')}`);
   }
 
   const fxInst = isForex ? fxInstruments.find((i) => i.symbol === symbol) : null;
@@ -682,8 +733,8 @@ function TerminalContent({ isForex = false }) {
           {!tickerLoaded ? <b className="tms-skel" aria-label="Loading last price" /> : <b>{fmtPrice(lastPrice)}</b>}
         </div>
         <div className="tms-stat">
-          <span>24h change</span>
-          {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label="Loading 24h change" /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
+          <span>{isForex ? 'Session change' : '24h change'}</span>
+          {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label={isForex ? 'Loading session change' : 'Loading 24h change'} /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
         </div>
         <div className="tms-stat">
           <span>{isForex ? 'Spread (est.)' : '24h volume'}</span>
@@ -695,7 +746,8 @@ function TerminalContent({ isForex = false }) {
         </div>
         <div className="tms-right">
           {accounts.length ? (
-            <select className="tms-account" value={selectedAccountId || accounts[0].id} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
+            <select className="tms-account" value={selectedAccountId || ''} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
+              {accountNeedsSelection && <option value="" disabled>Choose account…</option>}
               {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
             </select>
           ) : <a className="tms-connect" href="/settings">Connect account</a>}
@@ -712,6 +764,7 @@ function TerminalContent({ isForex = false }) {
             testnet={false}
             position={chartPosition}
             onUpdateProtection={updateChartProtection}
+            onProtectionNotice={(message, isError) => showToast((isError ? '✗ ' : '⚠ ') + message)}
           />
           {demo ? (
             <div className="term-demo-note">
@@ -876,12 +929,14 @@ function TerminalContent({ isForex = false }) {
         {sideTab === 'trade' ? (
         isForex ? (
         <ForexOrderForm
+          accountId={activeAccountId}
+          switching={accountSwitching || accountsLoading}
           symbol={symbol}
           instruments={fxInstruments}
           ticker={ticker}
           store={fxStore}
           demo={demo}
-          account={null}
+          account={fxAccount}
           applySignal={applySignal}
           onPlaceOrder={(result) => {
             setLiveRefresh((v) => v + 1);
@@ -891,6 +946,8 @@ function TerminalContent({ isForex = false }) {
         />
         ) : (
         <OrderForm
+          accountId={activeAccountId}
+          switching={accountSwitching || accountsLoading}
           symbol={symbol}
           onSymbolChange={setSymbol}
           category={category}

@@ -5,7 +5,7 @@ const router     = express.Router();
 const bot        = require('./strategyBot');
 const instruments = require('./instruments');
 const blockRegistry = require('./utils/blockRegistry');
-const { Strategy, BotTrade, BotLog, StrategyBacktest } = require('./models');
+const { Strategy, BotTrade, BotLog, StrategyBacktest, CustomIndicator } = require('./models');
 const { getOandaStore } = require('./utils/oandaStore');
 
 const VALID_TIMEFRAMES = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '1d']);
@@ -387,6 +387,19 @@ function blocksProblem(blocks) {
     return null;
 }
 
+// STRAT-15: resolve custom-indicator references against the owner's saved
+// indicators; missing/zone-output references are save errors, not silent
+// never-firing conditions.
+async function customBlockErrors(userId, blocks) {
+    const custom = blockRegistry.collectCustomBlocks(blocks);
+    if (!custom.length) return [];
+    const ids = [...new Set(custom.map((b) => String(b.type).slice('CUSTOM:'.length)).filter((id) => isObjectId(id)))];
+    const docs = ids.length
+        ? await CustomIndicator.find({ userId, _id: { $in: ids } }).select('_id name steps').lean()
+        : [];
+    return blockRegistry.validateCustomBlocks(blocks, new Map(docs.map((d) => [String(d._id), d])));
+}
+
 // POST /api/strategy — create new
 router.post('/', async (req, res) => {
     try {
@@ -409,7 +422,10 @@ router.post('/', async (req, res) => {
         // without a stop, and empty/unknown/mismatched symbols are rejected with
         // field-level errors before anything is saved (no silent coin defaults).
         const coinsList = normalizeCoins(coins, cls);
-        const blockErrors = blockRegistry.validateBlocks(blocks, { cls }).errors;
+        const blockErrors = [
+            ...blockRegistry.validateBlocks(blocks, { cls }).errors,
+            ...(await customBlockErrors(req.session.userId, blocks)),
+        ];
         const coinErrors = await blockRegistry.validateCoins(coinsList, cls);
         const editErrors = [...blockErrors, ...coinErrors];
         if (editErrors.length) {
@@ -475,7 +491,10 @@ router.put('/:id', async (req, res) => {
         if (update.coins !== undefined) update.coins = normalizeCoins(update.coins, assetClass);
         // BOT-26 / STRAT-04: edited rules / symbols go through the same registry validation.
         const ruleErrors = [];
-        if (update.blocks !== undefined) ruleErrors.push(...blockRegistry.validateBlocks(update.blocks, { cls: assetClass }).errors);
+        if (update.blocks !== undefined) {
+            ruleErrors.push(...blockRegistry.validateBlocks(update.blocks, { cls: assetClass }).errors);
+            ruleErrors.push(...(await customBlockErrors(req.session.userId, update.blocks)));
+        }
         if (update.coins !== undefined) ruleErrors.push(...await blockRegistry.validateCoins(update.coins, assetClass));
         if (ruleErrors.length) {
             return res.status(400).json({ ok: false, error: ruleErrors.map((e) => e.message).join(' '), errors: ruleErrors });
@@ -559,12 +578,28 @@ router.put('/:id', async (req, res) => {
             }
         }
 
+        // AI-15 residual: AI builds send expectedConfigVersion; the update
+        // is then atomic on that version and refuses to overwrite a running
+        // bot without explicit confirmation. Builder saves (no expected
+        // version) keep BOT-15 behaviour.
+        const expectedVersion = req.body?.expectedConfigVersion;
+        if (expectedVersion !== undefined && existing.isActive && update.blocks !== undefined
+            && req.body?.confirmActiveBot !== true) {
+            return res.status(409).json({ ok: false, code: 'ACTIVE_BOT', error: 'This strategy bot is running. Confirm overwriting its rules, or pause it first.' });
+        }
+        const filter = { _id: req.params.id, userId: req.session.userId };
+        if (expectedVersion !== undefined) filter.configVersion = Number(expectedVersion) || 0;
         const s = await Strategy.findOneAndUpdate(
-            { _id: req.params.id, userId: req.session.userId },
+            filter,
             { $set: update, $inc: { configVersion: 1 } },
             { new: true, runValidators: true }
         );
-        if (!s) return res.status(404).json({ ok: false, error: 'Not found' });
+        if (!s) {
+            if (expectedVersion !== undefined) {
+                return res.status(409).json({ ok: false, code: 'VERSION_CONFLICT', error: 'This strategy changed since the proposal was drafted. Refresh and re-draft before building.' });
+            }
+            return res.status(404).json({ ok: false, error: 'Not found' });
+        }
         const changedFields = Object.keys(update).sort().join(', ') || 'no fields';
         BotLog.create({
             userId: req.session.userId,

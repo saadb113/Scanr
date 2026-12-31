@@ -11,6 +11,7 @@ const brokerLib = require('./botBroker');
 const strategyBot = require('./strategyBot');
 const { GridBot, GridLevel, GridFill, BotLog, OandaStore, DemoAccount } = require('./models');
 const { requireProAccess, num, clamp, isObjectId, normalizeAccount } = require('./botRouteUtils');
+const idempotency = require('./utils/idempotency');
 
 const notFound = (res) => res.status(404).json({ ok: false, error: 'Not found' });
 const SYMBOL_RE = /^[A-Z0-9_]{5,24}$/;
@@ -47,10 +48,13 @@ function parseSpotConfig(body = {}) {
     if (takeProfitEnabled && stopLossEnabled && takeProfitPrice > 0 && stopLossPrice > 0 && takeProfitPrice <= stopLossPrice) throw new Error('Take profit must be above stop loss.');
     const autoCloseHours = clamp(num(body.autoCloseHours, 24), 1, 8760);
     const { base, quote } = brokerLib.splitSpotSymbol(rawSymbol);
+    // GRID-28: spot economics (budgets, balances, demo wallet, labels) are
+    // USDT-denominated; non-USDT pairs are rejected, never mis-sized.
+    if (quote !== 'USDT' || !rawSymbol.endsWith('USDT')) throw new Error(`Spot grids support USDT-quoted pairs only (e.g. SOLUSDT); ${rawSymbol} is ${quote}-quoted.`);
     const rawName = String(body.name || '').trim().slice(0, 80);
     return {
         name: rawName || `${rawSymbol} Grid Bot`,
-        venue: 'binance', exchangeAccount, symbol: rawSymbol, direction: 'neutral',
+        venue: 'binance', exchangeAccount, symbol: rawSymbol, direction: 'long', // GRID-14: spot grid is long-only; 'neutral' was a mislabel
         lowerPrice, upperPrice, gridCount, investmentAmount, gridMode, leverage: 1,
         trailingUp: body.trailingUp === true, trailingDown: body.trailingDown === true,
         spotGrid: true, baseAsset: base, quoteAsset: quote,
@@ -62,6 +66,7 @@ function parseSpotConfig(body = {}) {
         behaviorOnSl: BEHAVIORS.has(body.behaviorOnSl) ? body.behaviorOnSl : 'convert_quote',
         behaviorOnAutoClose: BEHAVIORS.has(body.behaviorOnAutoClose) ? body.behaviorOnAutoClose : 'convert_quote',
         fundingMode: (body.fundingMode === 'both' || body.fundingMode === 'base') ? 'both' : 'quote',
+        costBasisPrice: Math.max(0, num(body.costBasisPrice, 0)), // GRID-43 declared basis for both/base funding
     };
 }
 
@@ -70,8 +75,9 @@ function parseConfig(body = {}) {
     const rawSymbol = String(body.symbol || '').trim().toUpperCase();
     if (!SYMBOL_RE.test(rawSymbol)) throw new Error('Choose a valid symbol (e.g. BTCUSDT or EUR_USD).');
     const { venue, exchangeAccount } = normalizeAccount(body.venue, body.exchangeAccount, { defaultVenue: 'binance' });
-    if (!['long', 'short', 'neutral'].includes(body.direction)) throw new Error('Choose a grid direction: long, short or neutral.');
-    const direction = body.direction;
+    if (!['long', 'short', 'neutral'].includes(body.direction)) throw new Error('Choose a grid direction: long or short.');
+    // GRID-14: 'neutral' always ran the long ladder; store/display it as long.
+    const direction = body.direction === 'neutral' ? 'long' : body.direction;
     const gridMode = body.gridMode === 'geometric' ? 'geometric' : 'arithmetic';
     const lowerPrice = num(body.lowerPrice, 0);
     const upperPrice = num(body.upperPrice, 0);
@@ -115,6 +121,7 @@ function parseConfig(body = {}) {
         behaviorOnAutoClose: BEHAVIORS.has(body.behaviorOnAutoClose) ? body.behaviorOnAutoClose : 'convert_quote',
         fundingMode: 'quote',
     };
+    if (venue === 'binance' && !/^[A-Z0-9]+(USDT|USDC)$/.test(rawSymbol)) throw new Error(`"${rawSymbol}" is not a Binance futures symbol (expected e.g. BTCUSDT). Forex symbols like EUR_USD belong on the OANDA venue.`);
     if (venue === 'oanda' && !/^[A-Z]{3}_[A-Z]{3}$/.test(rawSymbol)) throw new Error('OANDA symbols look like EUR_USD.');
     if (venue === 'oanda' && !/_USD$/.test(rawSymbol)) throw new Error('OANDA grid bots support USD-quoted pairs like EUR_USD, GBP_USD or XAU_USD.');
     if (cfg.direction === 'short' && venue === 'binance' && cfg.leverage < 1) throw new Error('Short grids need leverage ≥ 1.');
@@ -122,12 +129,13 @@ function parseConfig(body = {}) {
 }
 
 // Fill default TP/SL (2.5% of price beyond the range) and tick-round the bounds.
-async function applySpotDefaults(cfg) {
+async function applySpotDefaults(cfg, { skipPriceRangeCheck = false } = {}) {
     let price = 0; let tickSize = 0;
     try { price = await backtest.spotPrice(cfg.symbol); } catch (_) {}
-    try { tickSize = num((await binanceApi.getExchangeFilters(cfg.symbol, false, 'spot')).tickSize, 0); } catch (_) {}
+    try { tickSize = num((await binanceApi.getExchangeFilters(cfg.symbol, false, 'spot')).tickSize, 0); }
+    catch (e) { if (/not found/i.test(e.message)) throw new Error(`Binance spot symbol ${cfg.symbol} not found.`); } // GRID-50
     if (price > 0) {
-        if (!(price > cfg.lowerPrice && price < cfg.upperPrice)) {
+        if (!skipPriceRangeCheck && !(price > cfg.lowerPrice && price < cfg.upperPrice)) { // GRID-48: edits save regardless of price; start validates
             throw new Error(`Current ${cfg.symbol} price ${price} is outside the grid range ${cfg.lowerPrice}–${cfg.upperPrice}. Widen the range so it covers the market.`);
         }
         const d = spotGrid.defaultTakeProfitStopLoss({ lowerPrice: cfg.lowerPrice, upperPrice: cfg.upperPrice, price, tickSize });
@@ -287,6 +295,10 @@ router.post('/forex/backtest', async (req, res) => {
 // Round an OANDA grid config to the instrument tick before it is stored.
 async function applyForexDefaults(cfg) {
     if (cfg.venue !== 'oanda') return cfg;
+    // GRID-50: reject instruments the registry does not know instead of
+    // inventing tick/pip/lot specs for them.
+    const known = await require('./instruments').getInstrument(cfg.symbol).catch(() => null);
+    if (!known) throw new Error(`OANDA instrument ${cfg.symbol} is not recognised. Choose a USD-quoted pair like EUR_USD, GBP_USD or XAU_USD.`);
     const specs = await forexGrid.specsFor(cfg.symbol);
     const tk = specs.tickSize;
     const r = (v) => {
@@ -365,6 +377,24 @@ router.post('/', async (req, res) => {
     if (!(await requireProAccess(req, res, 'Grid Bot'))) return;
     let cfg;
     try { cfg = parseConfig(req.body); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+    // GRID-52: create idempotency — one key per deploy intent; a retry
+    // replays the original bot instead of deploying a second live grid.
+    let idem = null;
+    try {
+        const key = idempotency.normalizeKey(req.body?.idempotencyKey || req.headers['idempotency-key']);
+        if (key) {
+            const claim = await idempotency.claim({ userId: req.session.userId, key, scope: 'grid-create', payload: cfg });
+            if (!claim.claimed) {
+                const botId = claim.record?.result?.botId;
+                const bot = botId ? await GridBot.findOne({ _id: botId, userId: req.session.userId }).lean() : null;
+                if (bot) return res.json({ ok: true, bot, duplicate: true });
+                return res.status(409).json({ ok: false, error: 'This deploy is already in progress or its outcome is unknown. Check your bots before deploying again.' });
+            }
+            idem = claim.record;
+        }
+    } catch (e) { return res.status(e.statusCode || 400).json({ ok: false, error: e.message }); }
+    const idemDone = async (botId) => { if (idem) await idempotency.complete({ record: idem, result: { botId: String(botId) } }).catch(() => {}); };
+    const idemFail = async (e) => { if (idem) await idempotency.fail({ record: idem, error: e }).catch(() => {}); };
     if (isSpot) {
         try { cfg = await applySpotDefaults(cfg); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
         let bot = null;
@@ -372,16 +402,18 @@ router.post('/', async (req, res) => {
             await spotGrid.assertNoConflict(req.session.userId, cfg.symbol, cfg.exchangeAccount);
             bot = await GridBot.create({ userId: req.session.userId, ...cfg, status: 'stopped' });
             const result = await spotGrid.startBot(req.session.userId, bot._id);
+            await idemDone(bot._id);
             return res.json({ ok: true, ...result });
         } catch (e) {
             if (bot) {
                 // If rollback could not cancel/sell everything, the engine keeps the bot
                 // in `error` state with the live order IDs — never delete that record.
                 const fresh = await GridBot.findById(bot._id).lean().catch(() => null);
-                if (fresh && fresh.status === 'error') return res.status(400).json({ ok: false, error: e.message, bot: fresh });
+                if (fresh && fresh.status === 'error') { await idemDone(bot._id); return res.status(400).json({ ok: false, error: e.message, bot: fresh }); }
                 await GridLevel.deleteMany({ gridBotId: String(bot._id) }).catch(() => {});
                 await GridBot.deleteOne({ _id: bot._id }).catch(() => {});
             }
+            await idemFail(e);
             return res.status(400).json({ ok: false, error: e.message });
         }
     }
@@ -402,16 +434,18 @@ router.post('/', async (req, res) => {
     try {
         bot = await GridBot.create({ userId: req.session.userId, ...cfg, status: 'stopped' });
         const result = await gridBot.startBot(req.session.userId, bot._id);
+        await idemDone(bot._id);
         res.json({ ok: true, ...result });
     } catch (e) {
         if (bot) {
             // If rollback could not cancel everything, the engine keeps the bot in `error`
             // state with the live order IDs — never delete that record.
             const fresh = await GridBot.findById(bot._id).lean().catch(() => null);
-            if (fresh && fresh.status === 'error') return res.status(400).json({ ok: false, error: e.message, bot: fresh });
+            if (fresh && fresh.status === 'error') { await idemDone(bot._id); return res.status(400).json({ ok: false, error: e.message, bot: fresh }); }
             await GridLevel.deleteMany({ gridBotId: String(bot._id) }).catch(() => {});
             await GridBot.deleteOne({ _id: bot._id }).catch(() => {});
         }
+        await idemFail(e);
         res.status(400).json({ ok: false, error: e.message });
     }
 });
@@ -423,13 +457,31 @@ router.put('/:id', async (req, res) => {
         const existing = await GridBot.findOne({ _id: req.params.id, userId: req.session.userId }).lean();
         if (!existing) return notFound(res);
         if (existing.status !== 'stopped') return res.status(400).json({ ok: false, error: 'Stop the bot before changing its settings.' });
+        // GRID-48: identity/range/investment edits while kept inventory
+        // exists would orphan it on restart. Label/TP/SL/behaviour edits
+        // remain allowed; price-in-range is validated at start, not save.
+        const heldLevels = await GridLevel.find({ gridBotId: String(existing._id) }).lean();
+        const heldQty = heldLevels.reduce((s, l) => s + num(l.lotQty, 0), 0);
+        const hasInventory = heldQty > 0 || Math.abs(num(existing.inventoryQty, 0)) > 0 || num(existing.reservedBaseQty, 0) > 0;
+        const guardInventoryEdit = (cfg) => {
+            if (!hasInventory) return null;
+            const identityChanged = cfg.symbol !== existing.symbol || cfg.venue !== existing.venue
+                || cfg.exchangeAccount !== existing.exchangeAccount || !!cfg.spotGrid !== !!existing.spotGrid
+                || cfg.direction !== (existing.direction === 'neutral' ? 'long' : existing.direction);
+            const rangeChanged = num(cfg.lowerPrice) !== num(existing.lowerPrice) || num(cfg.upperPrice) !== num(existing.upperPrice)
+                || num(cfg.investmentAmount) !== num(existing.investmentAmount) || num(cfg.gridCount) !== num(existing.gridCount);
+            if (identityChanged || rangeChanged) return `This bot still holds kept inventory (${heldQty || Math.abs(num(existing.inventoryQty, 0))} ${existing.symbol}). Close it first — changing symbol/venue/account/range/investment now would orphan it on restart. Name, TP/SL and behaviour edits are allowed.`;
+            return null;
+        };
         if (existing.spotGrid) {
             let cfg;
             try {
                 const merged = { ...existing, ...req.body, spotGrid: true };
                 // Edits coming from the Settings tab always carry explicit prices; an emptied price falls back to the default.
                 cfg = parseSpotConfig(merged);
-                cfg = await applySpotDefaults(cfg);
+                const blocked = guardInventoryEdit(cfg);
+                if (blocked) return res.status(400).json({ ok: false, error: blocked });
+                cfg = await applySpotDefaults(cfg, { skipPriceRangeCheck: true });
                 await spotGrid.assertNoConflict(req.session.userId, cfg.symbol, cfg.exchangeAccount, existing._id);
             } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
             await GridBot.updateOne({ _id: existing._id }, { $set: cfg });
@@ -437,6 +489,8 @@ router.put('/:id', async (req, res) => {
         }
         let cfg;
         try { cfg = parseConfig({ ...existing, ...req.body }); if (cfg.venue === 'oanda') cfg = await applyForexDefaults(cfg); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+        const blockedClassic = guardInventoryEdit(cfg);
+        if (blockedClassic) return res.status(400).json({ ok: false, error: blockedClassic });
         await GridBot.updateOne({ _id: existing._id }, { $set: cfg });
         res.json({ ok: true, bot: await GridBot.findById(existing._id).lean() });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }

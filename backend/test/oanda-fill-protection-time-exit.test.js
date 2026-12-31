@@ -116,21 +116,26 @@ test('BOT-32: setTradeProtection PUTs trade-scoped SL/TP, formats to tick precis
     let reply = { stopLossOrder: { price: '1.07960' } };
     global.fetch = async (url, options = {}) => {
         calls.push({ url: String(url), method: options.method, body: options.body ? JSON.parse(options.body) : null });
-        return { ok: true, status: 200, text: async () => JSON.stringify(reply) };
+        // TERM-11: setTradeProtection validates against trade side + executable
+        // quote before the PUT, so serve those reads too.
+        let payload = reply;
+        if (/\/trades\/77$/.test(String(url))) payload = { trade: { id: '77', instrument: 'EUR_USD', initialUnits: '1000', currentUnits: '1000', price: '1.10000', state: 'OPEN' } };
+        else if (/pricing/.test(String(url))) payload = { prices: [{ instrument: 'EUR_USD', bids: [{ price: '1.10000' }], asks: [{ price: '1.10012' }], closeoutBid: '1.10000', closeoutAsk: '1.10012' }] };
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
     };
     const store = { apiToken: 'tok', accountId: '001-001', practice: false };
     try {
         const inst = { ...EUR_USD };
         const out = await oanda.setTradeProtection(store, '77', { sl: 1.079596, tp: 1.112312, symbol: 'EUR_USD', instrument: inst });
         assert.equal(out.ok, true);
-        assert.equal(calls.length, 1);
-        assert.match(calls[0].url, /\/v3\/accounts\/001-001\/trades\/77\/orders$/);
-        assert.equal(calls[0].method, 'PUT');
-        assert.equal(calls[0].body.stopLoss.timeInForce, 'GTC');
-        assert.equal(calls[0].body.takeProfit.timeInForce, 'GTC');
+        const puts = calls.filter((c) => c.method === 'PUT');
+        assert.equal(puts.length, 1);
+        assert.match(puts[0].url, /\/v3\/accounts\/001-001\/trades\/77\/orders$/);
+        assert.equal(puts[0].body.stopLoss.timeInForce, 'GTC');
+        assert.equal(puts[0].body.takeProfit.timeInForce, 'GTC');
         // EUR_USD is formatted to 5 decimal places.
-        assert.match(String(calls[0].body.stopLoss.price), /^\d+\.\d{5}$/);
-        assert.match(String(calls[0].body.takeProfit.price), /^\d+\.\d{5}$/);
+        assert.match(String(puts[0].body.stopLoss.price), /^\d+\.\d{5}$/);
+        assert.match(String(puts[0].body.takeProfit.price), /^\d+\.\d{5}$/);
 
         // OANDA reject transaction → explicit error.
         reply = { stopLossOrderRejectTransaction: { reason: 'STOP_LOSS_ON_FILL_LOSS' } };

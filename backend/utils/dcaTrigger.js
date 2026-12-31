@@ -36,16 +36,25 @@ const ALLOWED_TYPES = new Set([
     'TREND_4H', 'TREND_1H', 'TREND_MTF', 'TREND_ALIGN',
 ]);
 
-function sanitizeParams(raw) {
+// DCA-41: per-type param allowlist. Unknown keys are REJECTED (a typo'd
+// param must not silently store a condition that evaluates differently),
+// values are typed, and summaries are generated server-side.
+const PARAM_KEYS = new Set(['period','length','len','fast','slow','signal','rsiPeriod','emaPeriod','smaPeriod','atrPeriod','lookback','window','k','d','stdDev','stddev','multiplier','mult','deviation','pct','tolerance','threshold','proximity','percent','value','operator','mode','direction','timeframe','source','level','zone','pattern','side','min','max','above','below','cross','state','confirm','bars','offset','shift','output','band','anchor','session','day','hour','minute','start','end','tz','timezone','compareTo','reference','field','aggregation','condition','maType','fastPeriod','slowPeriod','strength','alignment','bias','confirmBars','count','dPeriod','days','endHour','endMinute','equilibriumBand','fillPct','impulseMult','kPeriod','kijun','maxAge','minGap','minGapMode','mitigationMode','senkouB','signalPeriod','startHour','startMinute','step','stochPeriod','tenkan','tfA','tfB','vwapType']);
+function sanitizeParams(raw, type = '') {
     const out = {};
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
     for (const [key, value] of Object.entries(raw)) {
-        if (!/^[a-zA-Z0-9_]{1,40}$/.test(key)) continue;
-        if (typeof value === 'number') { if (Number.isFinite(value)) out[key] = value; }
+        if (!PARAM_KEYS.has(key)) throw new Error(`${type || 'Condition'}: unknown parameter "${key}". Remove it or check the spelling.`);
+        if (typeof value === 'number') { if (!Number.isFinite(value)) throw new Error(`${type}: parameter "${key}" must be a finite number.`); out[key] = value; }
         else if (typeof value === 'boolean') out[key] = value;
         else if (typeof value === 'string') out[key] = value.trim().slice(0, 80);
+        else throw new Error(`${type}: parameter "${key}" has an unsupported value type.`);
     }
     return out;
+}
+function summarizeCondition(type, params) {
+    const parts = Object.entries(params || {}).map(([k, v]) => `${k}=${v}`);
+    return `${type}${parts.length ? ` (${parts.join(', ')})` : ''}`.slice(0, 160);
 }
 
 // DCA-11: basic parameter range validation so a negative/huge period or nonsense
@@ -85,16 +94,23 @@ function normalizeEntryTriggerConfig(body = {}) {
         if (UNSUPPORTED_REASON[type]) throw new Error(`Condition ${index + 1}: ${UNSUPPORTED_REASON[type]}`);
         const supported = ALLOWED_TYPES.has(type) || CUSTOM_RE.test(type) || SMC_TYPES.has(type);
         if (!supported) throw new Error(`Condition ${index + 1}: "${type || 'unknown'}" is not a supported entry indicator.`);
-        const params = sanitizeParams(cond.params);
+        const params = sanitizeParams(cond.params, type);
         validateTriggerParams(type, params);
         return {
             id: String(cond.id || `cond_${index + 1}`).slice(0, 60),
             type: type.slice(0, 60),
             params,
-            label: String(cond.label || '').trim().slice(0, 80),
-            summary: String(cond.summary || '').trim().slice(0, 160),
+            // DCA-41: client label/summary are NOT authoritative — the
+            // displayed summary is generated from validated params.
+            label: '',
+            summary: summarizeCondition(type, params),
         };
     });
+    const seenIds = new Set();
+    for (const c of entryConditions) {
+        if (seenIds.has(c.id)) throw new Error(`Duplicate entry condition id "${c.id}". Each condition needs a unique id.`);
+        seenIds.add(c.id);
+    }
     return { entryTrigger: 'indicator', entryTimeframe, entryConditions };
 }
 

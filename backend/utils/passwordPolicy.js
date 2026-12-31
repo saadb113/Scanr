@@ -46,8 +46,14 @@ async function changePasswordForUser({ User, bcrypt, userId, currentPassword, ne
     assertStrongPassword(next, { email: user.email || '' });
     if (await bcrypt.compare(next, user.password)) throw new Error('The new password must be different from the current password.');
     const hash = await bcrypt.hash(next, 10);
-    await User.updateOne({ _id: user._id }, { $set: { password: hash, mustChangePassword: false, passwordChangedAt: new Date() } });
-    return { ok: true };
+    // SYS-05: revoke every other session — bump sessionVersion and rotate the
+    // single-session token. The caller stamps its own session with the new
+    // values so the user who changed the password stays signed in.
+    const crypto = require('crypto');
+    const sessionToken = crypto.randomUUID();
+    const sessionVersion = (Number(user.sessionVersion) || 0) + 1;
+    await User.updateOne({ _id: user._id }, { $set: { password: hash, mustChangePassword: false, passwordChangedAt: new Date(), sessionVersion, activeSessionToken: sessionToken, activeSessionAt: new Date() } });
+    return { ok: true, sessionVersion, sessionToken };
 }
 
 module.exports = { MIN_LENGTH, MAX_LENGTH, assertStrongPassword, evaluateAdminSeed, changePasswordForUser };

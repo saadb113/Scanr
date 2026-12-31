@@ -87,7 +87,8 @@ test('DASH-01 source contract: all three protection routes verify accountId befo
     assert.match(modal, /accountId = ''/);
     assert.match(modal, /const payloadBody = \{ symbol: position\.symbol, side: position\.side, accountId, sl, tp \}/);
     const terminal = fs.readFileSync(path.join(root, 'frontend', 'src', 'pages', 'Terminal.jsx'), 'utf8');
-    assert.match(terminal, /accountId: activeAccountId, sl, tp/);
+    assert.match(terminal, /accountId: activeAccountId \};/); // TERM-38: only provided legs are sent
+    assert.match(terminal, /if \(sl !== undefined\) body\.sl = sl;/);
     assert.match(terminal, /<ModifyPositionModal[\s\S]{0,220}accountId=\{activeAccountId\}/);
     const details = fs.readFileSync(path.join(root, 'frontend', 'src', 'pages', 'DashboardDetails.jsx'), 'utf8');
     assert.match(details, /<ModifyPositionModal[\s\S]{0,260}accountId=\{activeAccountId\}/);

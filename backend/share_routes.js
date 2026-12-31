@@ -119,6 +119,10 @@ function parsePngDataUrl(raw) {
 }
 
 function requestOrigin(req) {
+    // SYS-04: canonical public origin when configured, instead of trusting
+    // forwarded host headers (same pattern as the TradingView webhook URL).
+    const configured = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(configured)) return configured;
     const protoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
     const proto = protoRaw === 'http' ? 'http' : 'https';
     let host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();

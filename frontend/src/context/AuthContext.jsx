@@ -69,8 +69,8 @@ export function AuthProvider({ children }) {
     refreshUser().finally(() => setLoading(false));
   }, [refreshUser]);
 
-  const login = useCallback(async (email, password, deviceFingerprint) => {
-    const result = await api.post('/api/auth/login', { email, password, deviceFingerprint });
+  const login = useCallback(async (email, password, deviceFingerprint, totpCode) => {
+    const result = await api.post('/api/auth/login', { email, password, deviceFingerprint, totpCode });
     api.reset(); // new auth generation: never share cached GETs from the previous session
     await refreshUser();
     return result;

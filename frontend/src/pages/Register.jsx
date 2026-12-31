@@ -89,8 +89,8 @@ export default function Register() {
       setMsg({ text: 'Passwords do not match.', ok: false });
       return;
     }
-    if (password.length < 8) {
-      setMsg({ text: 'Password must be at least 8 characters.', ok: false });
+    if (password.length < 12 || !/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+      setMsg({ text: 'Password must be at least 12 characters with upper and lower case letters, a number and a symbol.', ok: false });
       return;
     }
 
@@ -130,7 +130,7 @@ export default function Register() {
           <div className="auth-stat-list">
             <div className="auth-stat-item">
               <div className="icon"><i className="fa-solid fa-magnifying-glass-chart" /></div>
-              <div><strong>100+ coins scanned live</strong><span>RSI, MACD, divergence and setup detection</span></div>
+              <div><strong>100+ coin universe</strong><span>Live scanner board, watchlists and calendar badges</span></div>
             </div>
             <div className="auth-stat-item">
               <div className="icon"><i className="fa-solid fa-lock" /></div>

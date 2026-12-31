@@ -6,6 +6,8 @@ import {
   roundQtyStr, roundPriceStr, decimalsFor,
 } from '../../utils/bybit';
 import { FUTURES_UNIVERSE } from '../../utils/futuresUniverse';
+import { chipCostAmount, CHIP_LABEL, riskQtyForPct, pnlToPrice, summarizeTicket } from '../../utils/orderSizing';
+import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome, UNKNOWN_OUTCOME_MESSAGE } from '../../utils/orderIntent';
 
 const GREEN = 'var(--accent-bull)';
 const RED = 'var(--accent-red)';
@@ -49,6 +51,8 @@ export default function OrderForm({
   prefill, // optional { dir, entry, sl, tp, maxLev } applied once on mount (cross-page prefill)
   applySignal, // optional { nonce, dir, entry, sl, tp } — re-applied every time `nonce` changes (AI "apply to form")
   advancedCollapsible = false, // Terminal: fold TP/SL, margin mode and Auto Mode behind one toggle
+  accountId = '', // TERM-18: explicit account the order must execute on
+  switching = false, // TERM-18: account switch/loading gates placement
 }) {
   const [dir, setDir] = useState(prefill?.dir === 'SHORT' ? 'Sell' : 'Buy');
   const [orderType, setOrderType] = useState('Limit');
@@ -68,7 +72,8 @@ export default function OrderForm({
   const [tpPnl, setTpPnl] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(() => !advancedCollapsible || Boolean(prefill?.sl || prefill?.tp));
   const [livePrice, setLivePrice] = useState(0);
-  const [symInfo, setSymInfo] = useState({ maxLev: 125, qtyStep: 0.001, minQty: 0, tickSize: 0, minNotional: 0 });
+  const [livePriceAt, setLivePriceAt] = useState(0);
+  const [symInfo, setSymInfo] = useState(null); // TERM-30: null = filters unknown, placement blocked (never invented defaults)
   const [balance, setBalance] = useState({ equity: null, available: null });
   const [placing, setPlacing] = useState(false);
   const [msg, setMsg] = useState(null);
@@ -110,48 +115,71 @@ export default function OrderForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [applySignal?.nonce]);
 
+  // TERM-16: spot SL/TP is not supported — clear the inputs on category
+  // switch and tell the user, never silently discard protection.
+  const prevCategoryRef = useRef(category);
+  useEffect(() => {
+    if (prevCategoryRef.current === category) return;
+    prevCategoryRef.current = category;
+    if (category === 'spot' && (slPrice || tpPrice || slPnl || tpPnl)) {
+      setSlPrice(''); setTpPrice(''); setSlPnl(''); setTpPnl('');
+      showMsg('Stop-loss/take-profit cleared: not supported for Spot orders.', AMBER);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [category]);
+
   // ── Exchange info (leverage/qty-step/tick-size) + live price ───────────
   useEffect(() => {
     if (!symbol) return;
     let cancelled = false;
     (async () => {
       try {
+        setSymInfo(null);
         let data;
-        let usedSpotInfo = false;
         if (isBinance && category === 'spot') {
+          // TERM-30: spot filters come from spot exchangeInfo only — futures
+          // filters are a different symbol's constraints.
           data = await fetchBinanceSpotExchangeInfo(symbol, binanceTestnet).catch(() => null);
-          usedSpotInfo = Boolean(data);
-          if (!data) data = await fetchBinanceExchangeInfo(symbol, binanceTestnet).catch(() => null);
         } else {
           data = await fetchBinanceExchangeInfo(symbol, isBinance && binanceTestnet);
         }
-        const info = data?.symbols?.[0];
+        // TERM-30: exact symbol match, never symbols[0] substitution.
+        const info = (data?.symbols || []).find((x) => x.symbol === symbol);
         if (!info || cancelled) return;
         const lot = (info.filters || []).find((f) => f.filterType === 'LOT_SIZE') || {};
         const pf = (info.filters || []).find((f) => f.filterType === 'PRICE_FILTER') || {};
         const notional = (info.filters || []).find((f) => f.filterType === 'NOTIONAL')
           || (info.filters || []).find((f) => f.filterType === 'MIN_NOTIONAL')
           || {};
-        const maxLev = category === 'spot' ? 1 : 125;
+        let maxLev = category === 'spot' ? 1 : 125;
+        // TERM-10: slider maximum comes from the symbol's leverage bracket.
+        if (isBinance && !demo && category !== 'spot') {
+          try {
+            const bracket = await api.get(`/api/binance/terminal/leverage-bracket?symbol=${encodeURIComponent(symbol)}`);
+            if (Number(bracket?.maxLeverage) > 0) maxLev = Math.min(125, Number(bracket.maxLeverage));
+          } catch { /* keep 125 display bound; backend still enforces bracket */ }
+        }
+        const qtyStep = parseFloat(lot.stepSize || '0') || 0;
+        const tickSize = parseFloat(pf.tickSize || '0') || 0;
+        if (!(qtyStep > 0) || !(tickSize > 0)) return; // fail closed, symInfo stays null
         setSymInfo({
           maxLev,
-          qtyStep: parseFloat(lot.stepSize || '0.001') || 0.001,
+          qtyStep,
           minQty: parseFloat(lot.minQty || '0') || 0,
-          tickSize: parseFloat(pf.tickSize || '0') || 0,
-          minNotional: category === 'spot'
-            ? (usedSpotInfo ? (parseFloat(notional.minNotional ?? notional.notional ?? '0') || 5) : 5)
-            : (parseFloat(notional.minNotional ?? notional.notional ?? '0') || 0),
+          tickSize,
+          minNotional: parseFloat(notional.minNotional ?? notional.notional ?? '0') || 0,
         });
         setLev((v) => Math.max(1, Math.min(v, maxLev)));
-      } catch { /* ignore — chart/order still usable, just no bounds info */ }
+      } catch { /* symInfo stays null: placement blocked until filters load (TERM-30) */ }
     })();
     return () => { cancelled = true; };
-  }, [symbol, category, isBinance, binanceTestnet]);
+  }, [symbol, category, isBinance, binanceTestnet, demo]);
 
+  // TERM-17: keep the ticket price fresh while the form is open.
   useEffect(() => {
-    if (!symbol) return;
+    if (!symbol) return undefined;
     let cancelled = false;
-    (async () => {
+    const load = async () => {
       try {
         if (isBinance) {
           let d = null;
@@ -160,15 +188,17 @@ export default function OrderForm({
           }
           if (!d) d = await fetchBinanceTicker24hr(symbol, binanceTestnet);
           const px = parseFloat(d?.lastPrice);
-          if (px > 0 && !cancelled) setLivePrice(px);
+          if (px > 0 && !cancelled) { setLivePrice(px); setLivePriceAt(Date.now()); }
         } else {
           const d = await fetchBybitTicker(symbol, creds?.env === 'testnet');
           const px = parseFloat(d?.lastPrice);
-          if (px > 0 && !cancelled) setLivePrice(px);
+          if (px > 0 && !cancelled) { setLivePrice(px); setLivePriceAt(Date.now()); }
         }
       } catch { /* ignore */ }
-    })();
-    return () => { cancelled = true; };
+    };
+    load();
+    const id = setInterval(load, 5000);
+    return () => { cancelled = true; clearInterval(id); };
   }, [symbol, category, isBinance, binanceTestnet, creds?.env]);
 
   // ── Wallet balance (for display + risk-mode sizing) ─────────────────────
@@ -224,10 +254,11 @@ export default function OrderForm({
     if (qtyMode === 'cost') return effEntry ? (parseFloat(cost) || 0) / effEntry : 0;
     if (qtyMode === 'margin') return effEntry ? ((parseFloat(marginAmt) || 0) * lev) / effEntry : 0;
     if (qtyMode === 'risk') {
-      const sl = parseFloat(slPrice);
-      const equity = balance.equity;
-      if (!effEntry || !sl || sl === effEntry || !equity) return 0;
-      return (equity * (riskPct / 100)) / Math.abs(effEntry - sl);
+      // TERM-33: capped by available margin x leverage; wrong-side SL = 0.
+      return riskQtyForPct({
+        equity: balance.equity, available: balance.available, leverage: lev,
+        entry: effEntry, sl: parseFloat(slPrice), dir, riskPct,
+      }).qty || 0;
     }
     return 0;
   }
@@ -243,11 +274,10 @@ export default function OrderForm({
     if (Number.isNaN(pnlInput)) { setSlPrice(''); return; }
     const q = qtyRef.current;
     if (!q || !effEntry) return;
-    const isLong = dir === 'Buy';
-    const p = isLong ? effEntry - Math.abs(pnlInput) / q : effEntry + Math.abs(pnlInput) / q;
+    const p = pnlToPrice({ entry: effEntry, qty: q, pnl: pnlInput, dir, leg: 'sl' });
     if (p > 0) setSlPrice(p.toFixed(decimalsFor(effEntry)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slMode, slPnl, dir, effEntry]);
+  }, [slMode, slPnl, dir, effEntry, qty]);
 
   useEffect(() => {
     if (tpMode !== 'pnl') return;
@@ -255,25 +285,22 @@ export default function OrderForm({
     if (Number.isNaN(pnlInput)) { setTpPrice(''); return; }
     const q = qtyRef.current;
     if (!q || !effEntry) return;
-    const isLong = dir === 'Buy';
-    const p = isLong ? effEntry + Math.abs(pnlInput) / q : effEntry - Math.abs(pnlInput) / q;
+    const p = pnlToPrice({ entry: effEntry, qty: q, pnl: pnlInput, dir, leg: 'tp' });
     if (p > 0) setTpPrice(p.toFixed(decimalsFor(effEntry)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tpMode, tpPnl, dir, effEntry]);
+  }, [tpMode, tpPnl, dir, effEntry, qty]);
 
   // ── Summary (ported from bytUpdateSummary) ─────────────────────────────
   const summary = useMemo(() => {
-    const slNum = parseFloat(slPrice) || null;
-    const tpNum = parseFloat(tpPrice) || null;
-    const posVal = qty && effEntry ? qty * effEntry : null;
-    const marginReq = posVal != null ? (category === 'spot' ? posVal : posVal / lev) : null;
-    const slDist = effEntry && slNum ? Math.abs(effEntry - slNum) : null;
-    const maxLoss = slDist && qty ? slDist * qty : null;
-    const tpDist = effEntry && tpNum ? Math.abs(tpNum - effEntry) : null;
-    const profit = tpDist && qty ? tpDist * qty : null;
-    const rr = maxLoss && profit ? `1 : ${(profit / maxLoss).toFixed(2)}` : '—';
-    return { posVal, marginReq, maxLoss, profit, rr };
-  }, [qty, effEntry, slPrice, tpPrice, lev, category]);
+    // TERM-33: side-aware distances, estimated fees included, wrong-side
+    // SL/TP flagged invalid instead of shown as max loss/profit.
+    const base = summarizeTicket({
+      qty, entry: effEntry, sl: parseFloat(slPrice) || 0, tp: parseFloat(tpPrice) || 0,
+      leverage: lev, dir, spot: category === 'spot',
+    });
+    const rr = base.maxLoss && base.profit ? `1 : ${(base.profit / base.maxLoss).toFixed(2)}` : '—';
+    return { ...base, rr };
+  }, [qty, effEntry, slPrice, tpPrice, lev, category, dir]);
 
   // ── Symbol search (Terminal only) ───────────────────────────────────────
   const matches = useMemo(() => {
@@ -315,6 +342,11 @@ export default function OrderForm({
   }
 
   async function placeOrder() {
+    // TERM-18: no placement while the account is switching/loading or unnamed.
+    if (switching) return showMsg('✗ Account switch in progress — wait for it to confirm before placing an order.', RED);
+    if (isBinance && !accountId) return showMsg('✗ No active trading account selected. Choose an account first.', RED);
+    // TERM-30: no invented qtyStep/tick — wait for real exchange filters.
+    if (!symInfo) return showMsg('✗ Symbol filters are still loading — wait a moment and retry. Order not sent.', RED);
     const rawSymbol = enableSymbolSearch ? (toFullSymbol(symbolText)) : symbol;
     if (!rawSymbol) return showMsg('✗ Enter a symbol', RED);
     if (isBinance) {
@@ -325,6 +357,28 @@ export default function OrderForm({
 
     let q = getQty();
     if (!q || q <= 0) return showMsg('✗ Enter an amount', RED);
+
+    // TERM-17: market sizing must not use a stale ticket price. Re-fetch,
+    // recompute quantity from the fresh price, and block if the price is
+    // older than 5s and cannot be refreshed.
+    if (orderType === 'Market' && qtyMode !== 'qty') {
+      const fresh = await fetchLivePriceNow(rawSymbol);
+      if (fresh > 0) {
+        setLivePrice(fresh);
+        setLivePriceAt(Date.now());
+        if (qtyMode === 'cost') q = (parseFloat(cost) || 0) / fresh;
+        else if (qtyMode === 'margin') q = ((parseFloat(marginAmt) || 0) * lev) / fresh;
+        else if (qtyMode === 'risk') {
+          q = riskQtyForPct({
+            equity: balance.equity, available: balance.available, leverage: lev,
+            entry: fresh, sl: parseFloat(slPrice), dir, riskPct,
+          }).qty || 0;
+        }
+        if (!q || q <= 0) return showMsg('✗ Enter an amount', RED);
+      } else if (!livePriceAt || Date.now() - livePriceAt > 5000) {
+        return showMsg('✗ Price is stale and could not be refreshed. Order not sent — try again when pricing is live.', RED);
+      }
+    }
 
     const limitEntry = parseFloat(entry);
     if (orderType === 'Limit' && !(limitEntry > 0)) return showMsg('✗ Enter entry price', RED);
@@ -366,6 +420,7 @@ export default function OrderForm({
             setPlacing(false);
             return;
           }
+          const fingerprint = intentFingerprint({ accountId, symbol: rawSymbol, side: dir, orderType, qty: finalQty, price: orderType === 'Limit' ? limitEntry : '', market: 'spot' });
           const result = await api.post(demo ? '/api/demo/terminal/order' : '/api/binance/terminal/order', {
             symbol: rawSymbol,
             side: dir,
@@ -373,8 +428,15 @@ export default function OrderForm({
             qty: finalQty,
             price: orderType === 'Limit' ? limitEntry : undefined,
             market: 'spot',
+            accountId,
+            idempotencyKey: getOrCreateIntentKey('binance-spot', fingerprint),
           });
           if (!result?.ok) throw new Error(result?.error || `${demo ? 'Demo' : 'Binance'} spot order failed`);
+          clearIntentKey('binance-spot', fingerprint);
+          if (result.duplicate) {
+            showMsg('✓ This order was already placed (duplicate submission ignored).', GREEN);
+            return;
+          }
           showMsg(`✓ ${demo ? 'Demo' : ''} Spot order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
           if (notifyDiscordOnOrder) {
             // SYS-18: only the verified order ID — the server builds the summary.
@@ -382,8 +444,10 @@ export default function OrderForm({
           }
           onPlaceOrder?.({
             ok: true, symbol: rawSymbol, side: dir,
-            qty: Number(result.qty) || finalQty, sl: 0, tp: 0, orderType, market: 'spot',
-            price: Number(result.price) || livePrice || 0, orderId: String(result.orderId || ''),
+            // TERM-08: journal the executed quantity/status, never the request.
+            qty: Number(result.executedQty ?? result.qty ?? 0), executedQty: Number(result.executedQty ?? result.qty ?? 0),
+            status: result.status || '', sl: 0, tp: 0, orderType, market: 'spot',
+            price: Number(result.price) || 0, orderId: String(result.orderId || ''),
           });
           return;
         }
@@ -395,6 +459,7 @@ export default function OrderForm({
           setPlacing(false);
           return;
         }
+        const fingerprint = intentFingerprint({ accountId, symbol: rawSymbol, side: dir, orderType, qty: finalQty, price: orderType === 'Limit' ? limitEntry : '', sl: slFinal, tp: tpFinal, leverage: lev, marginMode, market: 'futures' });
         const result = await api.post(demo ? '/api/demo/terminal/order' : '/api/binance/terminal/order', {
           symbol: rawSymbol,
           side: dir,
@@ -405,14 +470,21 @@ export default function OrderForm({
           tp: tpFinal,
           leverage: lev,
           marginMode,
+          accountId,
+          idempotencyKey: getOrCreateIntentKey('binance-futures', fingerprint),
         });
         if (!result?.ok) throw new Error(result?.error || `${demo ? 'Demo' : 'Binance'} order failed`);
+        clearIntentKey('binance-futures', fingerprint);
+        if (result.duplicate) {
+          showMsg('✓ This order was already placed (duplicate submission ignored).', GREEN);
+          return;
+        }
         showMsg(`✓ ${demo ? 'Demo' : ''} Order placed! ID: ${String(result.orderId || '').slice(0, 8)}…`, GREEN);
         if (notifyDiscordOnOrder) {
           // SYS-18: send only the order ID — the server builds the summary from its receipt.
           api.post('/api/discord/notify/order', { orderId: String(result.orderId || '') }).catch(() => {});
         }
-        onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: finalQty, sl: slFinal, tp: tpFinal, orderType, leverage: lev, price: Number(result.price) || livePrice || 0, orderId: String(result.orderId || ''), market: 'futures' });
+        onPlaceOrder?.({ ok: true, symbol: rawSymbol, side: dir, qty: Number(result.executedQty ?? result.qty ?? 0), executedQty: Number(result.executedQty ?? result.qty ?? 0), status: result.status || '', sl: slFinal, tp: tpFinal, orderType, leverage: lev, price: Number(result.price) || 0, orderId: String(result.orderId || ''), market: 'futures' });
         return;
       }
 
@@ -467,7 +539,7 @@ export default function OrderForm({
         timeInForce: orderType === 'Market' ? 'IOC' : 'GTC',
       };
       if (category === 'spot' && orderType === 'Market' && dir === 'Buy') orderBody.marketUnit = 'baseCoin';
-      if (orderType === 'Limit') orderBody.price = roundPriceStr(limitEntry, symInfo.tickSize);
+      if (orderType === 'Limit') orderBody.price = roundPriceStr(limitEntry, symInfo.tickSize, dir);
       if (category !== 'spot') {
         if (slFinal > 0) { orderBody.stopLoss = roundPriceStr(slFinal, symInfo.tickSize); orderBody.slTriggerBy = 'MarkPrice'; }
         if (tpFinal > 0) { orderBody.takeProfit = roundPriceStr(tpFinal, symInfo.tickSize); orderBody.tpTriggerBy = 'MarkPrice'; }
@@ -496,7 +568,12 @@ export default function OrderForm({
         leverage: lev, price: orderType === 'Limit' ? limitEntry : (livePrice || effEntry || 0), orderId: String(res.result?.orderId || ''), market: category,
       });
     } catch (e) {
-      showMsg(`✗ ${e.message}`, RED);
+      if (isBinance && isUnknownOutcome(e)) {
+        // TERM-07: keep the intent key; retrying the same order is safe.
+        showMsg(`✗ ${UNKNOWN_OUTCOME_MESSAGE}`, AMBER);
+      } else {
+        showMsg(`✗ ${e.message}`, RED);
+      }
     } finally {
       setPlacing(false);
     }
@@ -580,7 +657,8 @@ export default function OrderForm({
                 key={pct}
                 type="button"
                 disabled={!balance.available}
-                onClick={() => setCost(((Number(balance.available) || 0) * pct / 100).toFixed(2))}
+                title={CHIP_LABEL(pct)}
+                onClick={() => setCost(chipCostAmount(pct, balance.available).toFixed(2))}
               >{pct}%</button>
             ))}
           </div>
@@ -593,6 +671,7 @@ export default function OrderForm({
             <span className="trd-lev-badge">{riskPct}%</span>
           </div>
         )}
+        {qtyMode === 'cost' && <div className="trd-qty-hint">Chips set % of available balance as position value (not margin).</div>}
         <div className="trd-qty-hint">
           {qty > 0 ? `≈ ${qty.toFixed(6)} contracts${effEntry ? ` · $${(qty * effEntry).toFixed(2)} position` : ''}` : ''}
           {qtyMode === 'risk' && !balance.equity ? ' — balance unavailable, connect API' : ''}
@@ -603,11 +682,11 @@ export default function OrderForm({
         <div className="trd-field">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
             <label style={{ marginBottom: 0 }}>Leverage</label>
-            <span className="trd-maxlev-label">Max: {symInfo.maxLev}x</span>
+            <span className="trd-maxlev-label">Max: {(symInfo?.maxLev || 125)}x</span>
           </div>
           <div className="trd-lev-row">
-            <input type="range" className="trd-slider" min="1" max={symInfo.maxLev} value={lev} aria-label="Leverage" onChange={(e) => setLev(+e.target.value)} />
-            <input type="number" className="trd-lev-badge" min="1" max={symInfo.maxLev} value={lev} aria-label="Leverage multiplier" onChange={(e) => setLev(Math.max(1, Math.min(+e.target.value || 1, symInfo.maxLev)))} />
+            <input type="range" className="trd-slider" min="1" max={(symInfo?.maxLev || 125)} value={lev} aria-label="Leverage" onChange={(e) => setLev(+e.target.value)} />
+            <input type="number" className="trd-lev-badge" min="1" max={(symInfo?.maxLev || 125)} value={lev} aria-label="Leverage multiplier" onChange={(e) => setLev(Math.max(1, Math.min(+e.target.value || 1, (symInfo?.maxLev || 125))))} />
             <span style={{ color: 'var(--accent-amber)', fontWeight: 700 }}>×</span>
           </div>
         </div>
@@ -678,13 +757,18 @@ export default function OrderForm({
         {!isSpot && (
           <div className="trd-sum-row"><span>Margin Required</span><span>{summary.marginReq != null ? `$${fmtAmount(summary.marginReq)}` : '—'}</span></div>
         )}
-        <div className="trd-sum-row"><span>Est. Max Loss</span><span style={{ color: RED }}>{summary.maxLoss != null ? `-$${fmtAmount(summary.maxLoss)}` : '—'}</span></div>
-        <div className="trd-sum-row"><span>Est. Profit</span><span style={{ color: GREEN }}>{summary.profit != null ? `+$${fmtAmount(summary.profit)}` : '—'}</span></div>
+        <div className="trd-sum-row"><span>Est. Max Loss (incl. fees)</span><span style={{ color: RED }}>{summary.slWrongSide ? 'Invalid SL side' : summary.maxLoss != null ? `-$${fmtAmount(summary.maxLoss)}` : '—'}</span></div>
+        <div className="trd-sum-row"><span>Est. Profit (incl. fees)</span><span style={{ color: GREEN }}>{summary.tpWrongSide ? 'Invalid TP side' : summary.profit != null ? `+$${fmtAmount(summary.profit)}` : '—'}</span></div>
         <div className="trd-sum-row"><span>R : R</span><span>{summary.rr}</span></div>
       </div>
 
-      <button type="button" className={`trd-place-btn ${dir === 'Sell' ? 'short' : 'long'}`} disabled={placing} onClick={placeOrder}>
-        {placing ? 'Placing…' : placeLabel}
+      {livePrice > 0 && (
+        <div className="trd-qty-hint">
+          Ticket price ${fmtAmount(livePrice)}{livePriceAt ? ` · ${Math.max(0, Math.round((Date.now() - livePriceAt) / 1000))}s old` : ''}
+        </div>
+      )}
+      <button type="button" className={`trd-place-btn ${dir === 'Sell' ? 'short' : 'long'}`} disabled={placing || switching} onClick={placeOrder}>
+        {placing ? 'Placing…' : switching ? 'Switching account…' : placeLabel}
       </button>
       {msg && <div className="trd-order-msg" style={{ color: msg.color }}>{msg.text}</div>}
     </div>

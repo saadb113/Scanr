@@ -6,6 +6,7 @@ import { n, roundTick, defaultTpSl } from '../../utils/spotGridMath';
 import {
   previewForex, fmtFxPrice, fmtMoney, fmtUsd, fmtSignedPct,
 } from '../../utils/forexGridMath';
+import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome } from '../../utils/orderIntent';
 import './GridSetupPage.css';
 
 const FX_MARKETS = ['EUR_USD', 'GBP_USD', 'AUD_USD', 'NZD_USD', 'XAU_USD', 'XAG_USD'];
@@ -37,13 +38,13 @@ const INFO = {
   stopLoss: 'Closes every open position at market and stops the bot if price falls to this level.',
   autoClose: 'Stops the grid after this many hours regardless of profit or loss.',
   investment: 'Total USD capital allocated to the grid. Each level sizes its order from investment ÷ grids ÷ level price, rounded down to whole OANDA units.',
-  direction: 'Neutral and Long rest buy orders below the market and sell each fill one level higher. Short sells above the market and buys back one level lower.',
+  direction: 'Long (formerly labelled Neutral) rests buy orders below the market and sells each fill one level higher. Short sells above the market and buys back one level lower.',
   scaleType: 'Arithmetic: grid levels are evenly spaced in price. Geometric: levels are evenly spaced by percentage.',
   behaviorTp: 'What happens to the open position when take profit triggers.',
   behaviorSl: 'What happens to the open position when stop loss triggers.',
   trailing: 'Lets the grid range move with price when the market breaks out of the range.',
   risk: 'Which backtested grid suggestions to show. Low: more grids, tuned to recent volatility. High: fewer grids and wider ranges. Each of the four 7-day windows is tested with the range volatility fitted just before that week started; the card shows the median Net PnL after spread on the investment needed for that setup.',
-  capitalFx: 'Capital used by resting orders if every entry level fills. The reserve stays free in your OANDA account.',
+  capitalFx: 'Capital used if every initial entry order fills. The reserve stays free in your OANDA account.',
   spread: 'OANDA charges no commission on standard forex accounts; the cost is in the bid/ask spread. Backtests deduct half of the reference spread on every fill.',
 };
 
@@ -58,7 +59,7 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
 
   // OANDA context: live reference price, tick/min-size specs, account + USD balance
   const [ctx, setCtx] = useState({
-    price: 0, filters: { tickSize: 0.00001, lotSize: 1, minQty: 1, spreadPips: 0, feeRate: 0 }, connected: false, balances: null, loading: true,
+    price: 0, filters: null, connected: false, balances: null, loading: true,
   });
   const [ctxErr, setCtxErr] = useState('');
 
@@ -133,7 +134,7 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
       stopLossEnabled: p.stopLossEnabled === true, stopLossPrice: p.stopLossEnabled === true ? (p.stopLossPrice || d.stopLossPrice) : 0,
       autoCloseEnabled: false, autoCloseHours: 24, autoTopUpFees: false, trailingUp: false, trailingDown: false,
       behaviorOnTp: 'convert_quote', behaviorOnSl: 'convert_quote', behaviorOnAutoClose: 'convert_quote',
-      fundingMode: 'quote', investmentAmount: n(p.investment) || 0, direction: 'neutral',
+      fundingMode: 'quote', investmentAmount: n(p.investment) || 0, direction: 'long',
       interval: p.interval || null, lowerExit: n(p.lowerExit) || 0, upperExit: n(p.upperExit) || 0,
     };
   }
@@ -145,7 +146,7 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
       takeProfitEnabled: false, takeProfitPrice: 0, stopLossEnabled: false, stopLossPrice: 0,
       autoCloseEnabled: false, autoCloseHours: 24, autoTopUpFees: false, trailingUp: false, trailingDown: false,
       behaviorOnTp: 'convert_quote', behaviorOnSl: 'convert_quote', behaviorOnAutoClose: 'convert_quote',
-      fundingMode: 'quote', investmentAmount: 0, direction: 'neutral', interval: null, lowerExit: 0, upperExit: 0,
+      fundingMode: 'quote', investmentAmount: 0, direction: 'long', interval: null, lowerExit: 0, upperExit: 0,
     };
   }
 
@@ -270,18 +271,32 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
       }
     }
     if (cfg.autoCloseEnabled && !(n(cfg.autoCloseHours) >= 1)) out.push('Auto-close hours must be at least 1.');
+    if (!ctx.filters || prev?.specsMissing) out.push('Instrument specs are unavailable for this pair — deployment is blocked until tick/lot/minimum specs load.');
+    if (prev?.duplicateLevels) out.push('Grid levels collapse to the same tick-rounded price. Widen the range or reduce the grid quantity.');
     if (prev && lo > 0 && hi > lo && N >= 2 && N <= 100) {
       if (inv > 0 && inv < prev.minInvestment - 1e-9) out.push(`Investment below minimum — this grid needs at least ${fmtMoney(prev.minInvestment)} USD with ${Math.round(N)} grids, but your investment is ${fmtMoney(inv)} USD.`);
+      const rounded = prev.levels.map((l) => Math.round(n(l.price) / tick) * tick);
+      for (let i = 1; i < rounded.length; i += 1) {
+        if (!(rounded[i] > rounded[i - 1])) { out.push('Grid levels collapse to the same tick-rounded price. Widen the range or reduce the grid quantity.'); break; }
+      }
+    }
+    // GRID-12/45: execution account required; investment must fit available margin.
+    const acctModeNow = ctx.activeKind || (ctx.connected ? 'live' : 'none');
+    if (acctModeNow === 'none') out.push('Connect OANDA Live or create a Scanr Demo account before deploying — no execution account is selected.');
+    else if (!ctx.balances) out.push('Could not verify your account balance — deployment is blocked until balances load.');
+    else {
+      const avail = n(ctx.balances.marginAvailable ?? ctx.balances.balance ?? 0);
+      if (inv > avail + 0.01) out.push(`Not enough available balance: this grid needs ${fmtMoney(inv, 2)} USD, but ${fmtMoney(avail, 2)} USD is available. Lower the investment.`);
     }
     return out;
-  }, [cfg, price, prev, ps.pair, tick]);
+  }, [cfg, price, prev, ps.pair, tick, ctx]);
   const valid = !!cfg && price > 0 && n(cfg.investmentAmount) > 0 && errors.length === 0 && prev && n(cfg.lowerPrice) < n(cfg.upperPrice);
 
   async function runBt(d = btDays) {
     if (!cfg) return; setBtDays(d); setBtLoading(true); setBtErr('');
     try {
       const res = await api.post('/api/grid/forex/backtest', {
-        symbol, direction: cfg.direction || 'neutral',
+        symbol, direction: cfg.direction === 'short' ? 'short' : 'long',
         lowerPrice: n(cfg.lowerPrice), upperPrice: n(cfg.upperPrice), gridCount: Math.round(n(cfg.gridCount)), gridMode: cfg.gridMode,
         investmentAmount: n(cfg.investmentAmount), days: d, feeRate: n(ctx.filters?.feeRate),
         lowerExit: n(cfg.lowerExit) || 0, upperExit: n(cfg.upperExit) || 0,
@@ -301,20 +316,34 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
 
   async function confirmStart() {
     if (deploying || !cfg) return; setDeploying(true); setDeployErr('');
+    let intentFp = '';
     try {
+      // GRID-67: re-fetch price/specs/balances and re-validate at confirm.
+      const fresh = await fetchSymbolContext(symbol);
+      const freshPrice = n(fresh?.price);
+      const freshPrev = previewForex(cfg, freshPrice, fresh?.filters || {});
+      const freshMode = fresh?.activeKind || (fresh?.connected ? 'live' : 'none');
+      if (!(freshPrice > 0) || !(freshPrice > n(cfg.lowerPrice) && freshPrice < n(cfg.upperPrice))) throw new Error('Price moved outside the grid range — review the range before deploying.');
+      if (!fresh?.filters || !freshPrev || freshPrev.specsMissing || freshPrev.duplicateLevels) throw new Error('Instrument specs are unavailable or levels collapse at the current tick — deployment blocked.');
+      if (freshMode === 'none' || !fresh?.balances) throw new Error('Could not verify your execution account balance — deployment blocked.');
+      const avail = n(fresh.balances.marginAvailable ?? fresh.balances.balance ?? 0);
+      if (n(cfg.investmentAmount) > avail + 0.01) throw new Error('Available balance changed and no longer covers this grid investment.');
       const payload = {
-        venue: 'oanda', exchangeAccount: execAccountId || 'oanda:live', symbol, direction: cfg.direction || 'neutral',
+        venue: 'oanda', exchangeAccount: freshMode === 'demo' ? 'demo:paper' : 'oanda:live', symbol, direction: cfg.direction === 'short' ? 'short' : 'long',
         lowerPrice: n(cfg.lowerPrice), upperPrice: n(cfg.upperPrice), gridCount: Math.round(n(cfg.gridCount)), gridMode: cfg.gridMode,
-        investmentAmount: n(cfg.investmentAmount), feeRate: n(ctx.filters?.feeRate),
+        investmentAmount: n(cfg.investmentAmount), feeRate: n(fresh.filters?.feeRate),
         takeProfitEnabled: !!cfg.takeProfitEnabled, takeProfitPrice: cfg.takeProfitEnabled ? n(cfg.takeProfitPrice) : 0,
         stopLossEnabled: !!cfg.stopLossEnabled, stopLossPrice: cfg.stopLossEnabled ? n(cfg.stopLossPrice) : 0,
         autoCloseEnabled: !!cfg.autoCloseEnabled, autoCloseHours: n(cfg.autoCloseHours) || 24,
         trailingUp: !!cfg.trailingUp, trailingDown: !!cfg.trailingDown,
         behaviorOnTp: cfg.behaviorOnTp, behaviorOnSl: cfg.behaviorOnSl, behaviorOnAutoClose: cfg.behaviorOnAutoClose,
       };
+      intentFp = intentFingerprint(payload);
+      payload.idempotencyKey = getOrCreateIntentKey('grid-create', intentFp);
       const res = await api.post('/api/grid', payload);
+      clearIntentKey('grid-create', intentFp);
       if (aliveRef.current) { setLiveBot(res.bot || null); setStep('live'); window.scrollTo({ top: 0, behavior: 'smooth' }); }
-    } catch (e) { if (aliveRef.current) setDeployErr(e.message || 'Could not start the grid bot.'); }
+    } catch (e) { if (intentFp && !isUnknownOutcome(e)) clearIntentKey('grid-create', intentFp); if (aliveRef.current) setDeployErr(e.message || 'Could not start the grid bot.'); }
     if (aliveRef.current) setDeploying(false);
   }
   function goBackFromConfigure() { if (review) { setReview(false); return; } if (editing) { setEditing(false); setPickTarget(null); return; } setStep('market'); setDeployErr(''); }
@@ -332,7 +361,6 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
   // an existing Scanr Demo account is used for OANDA-style paper trading.
   const isLiveAcct = ctx.activeKind ? ctx.activeKind === 'live' : !!ctx.connected;
   const isDemoAcct = ctx.activeKind === 'demo';
-  const execAccountId = isLiveAcct ? 'oanda:live' : isDemoAcct ? 'demo:paper' : '';
   const hasAcctBalance = isLiveAcct || isDemoAcct;
   const available = n(ctx.balances?.marginAvailable ?? ctx.balances?.balance ?? 0);
   const acctLabel = isLiveAcct ? 'OANDA Live' : isDemoAcct ? 'Scanr Demo' : 'OANDA';
@@ -467,7 +495,7 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
       <>
         <div className="gs-kv"><span>Price range</span><strong>{fmtT(cfg.lowerPrice)} <i className="fa-solid fa-arrow-right gs-arrow" /> {fmtT(cfg.upperPrice)}</strong></div>
         <div className="gs-kv"><span>Grids</span><strong>{Math.round(n(cfg.gridCount))} <small>({prev.stepPct.toFixed(2)}% per step after spread)</small></strong></div>
-        <div className="gs-kv"><span>Direction</span><strong>{cfg.direction === 'short' ? 'Short — sell rallies' : cfg.direction === 'long' ? 'Long — buy dips' : 'Neutral — buy low, sell high'}</strong></div>
+        <div className="gs-kv"><span>Direction</span><strong>{cfg.direction === 'short' ? 'Short — sell rallies' : cfg.direction === 'long' ? 'Long — buy dips' : 'Long — buy low, sell high (formerly Neutral)'}</strong></div>
         <div className="gs-kv"><span>Order size</span><strong>≈ {fmtMoney(prev.qtyAtPrice, 0)} {cs.base} per level <small>({fmtMoney(prev.perLevelQuote, 2)} USD)</small></strong></div>
         {cfg.takeProfitEnabled && <div className="gs-kv"><span><i className="fa-solid fa-arrow-up-right-from-square gs-tp-ic" /> Take profit</span><strong>{fmtT(n(cfg.takeProfitPrice))}</strong></div>}
         {cfg.stopLossEnabled && <div className="gs-kv"><span><i className="fa-solid fa-arrow-down-right-from-square gs-sl-ic" /> Stop loss</span><strong>{fmtT(n(cfg.stopLossPrice))}</strong></div>}
@@ -529,7 +557,7 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
             });
             setDeployErr('');
           }} aria-label="Grid direction">
-            <option value="neutral">Neutral — buy low, sell high</option>
+            <option value="long">Long — buy low, sell high (formerly Neutral)</option>
             <option value="long">Long — buy the dips</option>
             <option value="short">Short — sell the rallies</option>
           </select>
@@ -598,6 +626,9 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
               </label>
             )}
             <p className="gs-inline-hint"><InfoDot text={INFO.spread} /> OANDA commission is $0 on standard accounts — {n(ctx.filters?.spreadPips).toFixed(1)} pip reference spread is included in backtests (≈ {((n(ctx.filters?.feeRate) * 200)).toFixed(3)}% per round trip).</p>
+            {[cfg.behaviorOnTp, cfg.behaviorOnSl, cfg.behaviorOnAutoClose].some((b) => b === 'convert_base' || b === 'cancel') && (
+              <p className="gs-inline-hint"><i className="fa-solid fa-triangle-exclamation" /> Keeping the position open or cancelling orders only leaves an unmanaged leveraged position; restarting may be blocked until it is closed.</p>
+            )}
           </div>
         )}
       </div>
@@ -606,22 +637,22 @@ export default function ForexGridSetupPage({ onClose, onDeployed }) {
 
   function renderReviewCard() {
     const inv = n(cfg.investmentAmount);
-    const usedPct = inv > 0 && prev ? Math.max(0, Math.min(100, (prev.capitalAtFullFill / inv) * 100)) : 0;
+    const usedPct = inv > 0 && prev ? Math.max(0, Math.min(100, (prev.capitalInitialEntries / inv) * 100)) : 0;
     return (
       <div className="gs-card gs-review-card">
         <div className="gs-config-acct gs-review-acct"><CoinIcon symbol={symbol} size={34} /><div className="gs-config-acct-main"><strong>{isLiveAcct ? 'OANDA Live' : isDemoAcct ? 'Scanr Demo' : 'OANDA'} {cs.pair}</strong><small>{isLiveAcct ? 'OANDA · Live · USD' : isDemoAcct ? 'Scanr Demo · Paper · USD' : 'OANDA · Preview · USD'}</small></div></div>
         {settingRows()}
         <div className="gs-kv"><span>Investment <InfoDot text={INFO.investment} /></span><strong>{fmtUsd(inv)}</strong></div>
         <div className="gs-alloc">
-          <div className="gs-fund-label">Capital at full fill <InfoDot text={INFO.capitalFx} /></div>
+          <div className="gs-fund-label">Capital for initial entries <InfoDot text={INFO.capitalFx} /></div>
           <div className="gs-alloc-bar" role="img" aria-label={`Orders at fill ${usedPct.toFixed(2)}% and reserve ${(100 - usedPct).toFixed(2)}%`}>
             <span className="gs-alloc-base" style={{ width: `${usedPct}%` }} />
             <span className="gs-alloc-quote" style={{ width: `${100 - usedPct}%` }} />
           </div>
-          <div className="gs-alloc-legend"><span><i className="gs-dot-base" /> Orders at fill <b>{fmtUsd(prev ? prev.capitalAtFullFill : 0)}</b></span><span><i className="gs-dot-quote" /> Reserve <b>{fmtUsd(Math.max(0, inv - (prev ? prev.capitalAtFullFill : 0)))}</b></span></div>
+          <div className="gs-alloc-legend"><span><i className="gs-dot-base" /> Initial entries at fill <b>{fmtUsd(prev ? prev.capitalInitialEntries : 0)}</b></span><span><i className="gs-dot-quote" /> Reserve <b>{fmtUsd(Math.max(0, inv - (prev ? prev.capitalInitialEntries : 0)))}</b></span></div>
         </div>
         {prev && (
-          <div className="gs-alloc-buy">To start, the bot places <b>{prev.initialOrders} {prev.ordersSide} limit {prev.initialOrders === 1 ? 'order' : 'orders'}</b> for up to <b>{fmtMoney(prev.initialUnits, 0)} {cs.base} units</b> (≈ {fmtUsd(prev.capitalAtFullFill)} if every order fills).</div>
+          <div className="gs-alloc-buy">To start, the bot places <b>{prev.initialOrders} {prev.ordersSide} limit {prev.initialOrders === 1 ? 'order' : 'orders'}</b> for up to <b>{fmtMoney(prev.initialUnits, 0)} {cs.base} units</b> (≈ {fmtUsd(prev.capitalInitialEntries)} if every order fills).</div>
         )}
         {deployErr && <div className="gs-err-box" role="alert">{deployErr}</div>}
       </div>

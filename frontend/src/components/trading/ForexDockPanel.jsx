@@ -1,8 +1,9 @@
-﻿import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import { useConfirm } from '../ConfirmDialog';
 import { buildHistoryTrade, buildPositionTrade } from '../../utils/tradeShare';
 import './ForexTerminal.css';
+import { halfCloseQty } from '../../utils/orderSizing';
 
 const fmtMoney = (v, cur = 'USD') => {
   const n = Number(v);
@@ -90,8 +91,16 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
     onCounts?.({ positions: positions.length, orders: orders.length, alerts: alerts.length });
   }, [positions, orders, alerts, onCounts]);
 
-  async function closePosition(pos, partial = false) {
+  async function closePosition(posIn, partial = false) {
     if (busy) return;
+    // TERM-34: refresh size immediately before close — the rendered
+    // snapshot can be 5s stale.
+    await loadAccountData().catch(() => {});
+    const pos = positions.find((x) => x.symbol === posIn.symbol && x.side === posIn.side) || posIn;
+    if (partial && halfCloseQty(pos.size, 1) == null) {
+      toast('Position is minimum size — use Close to close it all (50% would close 100%).', false);
+      return;
+    }
     const label = `${partial ? '50% of ' : ''}${pos.symbol} ${pos.side}`;
     const ok = await confirm({
       title: partial ? 'Close half of this position?' : 'Close this position?',
@@ -102,7 +111,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
     if (!ok) return;
     setBusy(`close:${pos.symbol}:${pos.side}:${partial ? '50' : 'all'}`);
     try {
-      const units = partial ? Math.max(1, Math.floor(Number(pos.size) / 2)) : 'ALL';
+      const units = partial ? halfCloseQty(pos.size, 1) : 'ALL';
       const res = await api.post(`${base}/close`, { symbol: pos.symbol, side: pos.side, units });
       if (!res?.ok) throw new Error(res?.error || 'Close failed.');
       toast(`Closed ${label}${res.result?.price ? ` at ${fmtPrice(res.result.price, instFor(pos.symbol))}` : ''}${Number.isFinite(Number(res.result?.pnl)) ? ` · P&L ${fmtMoney(res.result.pnl, account?.currency || 'USD')}` : ''}`);
@@ -113,9 +122,20 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
 
   async function cancelOrder(o) {
     if (busy) return;
+    let confirmProtection = false;
+    if (o.isProtection) {
+      const ok = await confirm({
+        title: 'Cancel protection?',
+        message: `This is dependent ${o.orderType} protection for trade ${o.tradeID || ''}. Cancelling it leaves the position unprotected.`,
+        confirmLabel: 'Cancel protection',
+        tone: 'danger',
+      });
+      if (!ok) return;
+      confirmProtection = true;
+    }
     setBusy(`cancel:${o.orderId}`);
     try {
-      const res = await api.post(`${base}/cancel`, { orderId: o.orderId });
+      const res = await api.post(`${base}/cancel`, { orderId: o.orderId, confirmProtection });
       if (!res?.ok) throw new Error(res?.error || 'Cancel failed.');
       toast(`Cancelled order ${o.orderId}.`);
       await loadAccountData();
@@ -181,7 +201,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
                       <td><span className={`fx-side-pill ${p.side === 'Buy' ? 'buy' : 'sell'}`}>{p.side === 'Buy' ? 'LONG' : 'SHORT'}</span></td>
                       <td className="mono">{fmtNum(p.size, 0)}</td>
                       <td className="mono">{fmtPrice(p.entryPrice, instFor(p.symbol))}</td>
-                      <td className="mono">{fmtPrice(p.markPrice, instFor(p.symbol))}</td>
+                      <td className="mono">{p.pricingStale ? 'stale' : fmtPrice(p.markPrice, instFor(p.symbol))}</td>
                       <td className={`mono ${Number(p.unrealizedPnl) >= 0 ? 'up' : 'down'}`}>{Number(p.unrealizedPnl) >= 0 ? '+' : ''}{fmtMoney(p.unrealizedPnl, cur)}</td>
                       <td className="mono">
                         {editProtection && editProtection.symbol === p.symbol && editProtection.side === p.side ? (
@@ -192,7 +212,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
                             <button type="button" className="fx-mini" onClick={() => setEditProtection(null)}>Cancel</button>
                           </div>
                         ) : (
-                          <span>{p.stopLoss ? fmtPrice(p.stopLoss, instFor(p.symbol)) : '—'} <span className="fx-muted">/</span> {p.takeProfit ? fmtPrice(p.takeProfit, instFor(p.symbol)) : '—'}</span>
+                          <span>{p.stopLossMixed ? 'Mixed' : p.stopLoss ? fmtPrice(p.stopLoss, instFor(p.symbol)) : '—'} <span className="fx-muted">/</span> {p.takeProfitMixed ? 'Mixed' : p.takeProfit ? fmtPrice(p.takeProfit, instFor(p.symbol)) : '—'}</span>
                         )}
                       </td>
                       <td>
@@ -211,7 +231,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
                             </button>
                           )}
                           <button type="button" className="fx-mini" onClick={() => setEditProtection({ symbol: p.symbol, side: p.side, sl: p.stopLoss ? String(p.stopLoss) : '', tp: p.takeProfit ? String(p.takeProfit) : '' })}>SL/TP</button>
-                          <button type="button" className="fx-mini" disabled={busy.startsWith('close:')} onClick={() => closePosition(p, true)}>Close 50%</button>
+                          <button type="button" className="fx-mini" disabled={busy.startsWith('close:') || halfCloseQty(p.size, 1) == null} title={halfCloseQty(p.size, 1) == null ? 'Minimum size — 50% would close 100%' : ''} onClick={() => closePosition(p, true)}>Close 50%</button>
                           <button type="button" className="fx-mini danger" disabled={busy.startsWith('close:')} onClick={() => closePosition(p, false)}>Close</button>
                         </div>
                       </td>
@@ -229,7 +249,7 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
   if (tab === 'orders') {
     return (
       <div className="trd-page">
-        <div className="term-page-head"><span>Pending limit orders</span></div>
+        <div className="term-page-head"><span>Pending orders &amp; protection</span></div>
         <div className="fx-table-wrap">
           {!orders.length ? <div className="fx-empty">{store && !store.connected && !demo ? 'Connect OANDA to view pending orders.' : (demo ? 'No pending demo orders.' : 'No pending OANDA orders.')}</div> : (
             <table className="fx-table">
@@ -238,8 +258,8 @@ export default function ForexDockPanel({ tab, store, demo = false, symbol, price
                 {orders.map((o) => (
                   <tr key={o.orderId}>
                     <td className="mono">{o.orderId}</td><td><strong>{instFor(o.symbol)?.displaySymbol || o.symbol.replace('_', '/')}</strong></td>
-                    <td><span className={`fx-side-pill ${o.side === 'Buy' ? 'buy' : 'sell'}`}>{o.side === 'Buy' ? 'BUY' : 'SELL'}</span></td>
-                    <td>{o.orderType}</td><td className="mono">{fmtNum(o.units, 0)}</td><td className="mono">{fmtPrice(o.price, instFor(o.symbol))}</td>
+                    <td>{o.isProtection ? <span className="fx-side-pill">PROTECTION</span> : <span className={`fx-side-pill ${o.side === 'Buy' ? 'buy' : 'sell'}`}>{o.side === 'Buy' ? 'BUY' : 'SELL'}</span>}</td>
+                    <td>{o.orderType}{o.isProtection && o.tradeID ? ` · trade ${o.tradeID}` : ''}</td><td className="mono">{fmtNum(o.units, 0)}</td><td className="mono">{fmtPrice(o.price, instFor(o.symbol))}</td>
                     <td className="mono">{o.stopLoss ? fmtPrice(o.stopLoss, instFor(o.symbol)) : '—'} / {o.takeProfit ? fmtPrice(o.takeProfit, instFor(o.symbol)) : '—'}</td>
                     <td>{o.createdTime ? new Date(o.createdTime).toLocaleString() : '—'}</td>
                     <td><button type="button" className="fx-mini danger" disabled={busy === `cancel:${o.orderId}`} onClick={() => cancelOrder(o)}>Cancel</button></td>

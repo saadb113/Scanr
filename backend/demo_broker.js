@@ -14,6 +14,7 @@ const forexData = require('./forexData');
 const instruments = require('./instruments');
 const forexMath = require('./utils/forexMath');
 const terminalInput = require('./utils/terminalInput');
+const idempotency = require('./utils/idempotency');
 
 const STARTING_BALANCE = 10000;
 const CURRENCY = 'USD';
@@ -33,6 +34,66 @@ const PRICE_TTL_MS = 1500;
 // goes materially below zero.
 const CRYPTO_MAINTENANCE_MARGIN_RATE = 0.005;
 const LIQUIDATION_SLIPPAGE_RATE = 0.001;
+
+// ── TERM-22: simulated trading costs ────────────────────────────────────────
+// Demo fills are NOT free/mid-price. Every fill crosses a spread and takes
+// adverse slippage; crypto pays commission, crypto futures accrue funding.
+//   crypto: spread 2bp, slippage 1bp, commission 4bp taker / 2bp maker,
+//           funding 1bp of entry notional per 8h (long pays, short receives)
+//   forex : spread from the instrument seed (spreadPips, default 1 pip),
+//           slippage 0.2 pip, no commission (spread-based, like OANDA),
+//           no funding (overnight financing is not simulated)
+// Limit fills are maker fills at limit-or-better; SL/TP/liquidation exits are
+// taker fills at the first available price beyond the trigger (gap-through
+// fills at the sampled mark, never magically at the trigger). Prices come
+// from public feeds; where an instrument is a proxy feed the symbol shown is
+// the traded symbol and these assumptions are the documented model.
+const DEMO_COSTS = {
+    cryptoSpreadBps: 2,
+    cryptoSlippageBps: 1,
+    cryptoTakerFeeBps: 4,
+    cryptoMakerFeeBps: 2,
+    cryptoFundingBpsPer8h: 1,
+    forexSlippagePips: 0.2,
+    forexDefaultSpreadPips: 1,
+};
+
+function _spreadAndSlippage(assetClass, symbol, mark, inst = null) {
+    if (assetClass === 'forex') {
+        const pip = Number(inst?.pipSize) > 0 ? Number(inst.pipSize) : 0.0001;
+        const spreadPips = Number(inst?.spreadPips) > 0 ? Number(inst.spreadPips) : DEMO_COSTS.forexDefaultSpreadPips;
+        return { halfSpread: (spreadPips * pip) / 2, slippage: DEMO_COSTS.forexSlippagePips * pip };
+    }
+    return {
+        halfSpread: mark * (DEMO_COSTS.cryptoSpreadBps / 10000) / 2,
+        slippage: mark * (DEMO_COSTS.cryptoSlippageBps / 10000),
+    };
+}
+
+// Executable fill price for a market/taker action at sampled mark `mark`.
+// action 'Buy' pays ask+slippage, 'Sell' receives bid-slippage.
+function _takerFillPrice(assetClass, symbol, mark, action, inst = null) {
+    const { halfSpread, slippage } = _spreadAndSlippage(assetClass, symbol, mark, inst);
+    return action === 'Buy' ? mark + halfSpread + slippage : mark - halfSpread - slippage;
+}
+
+function _commission(assetClass, notionalAccount, maker = false) {
+    if (assetClass === 'forex') return 0;
+    const bps = maker ? DEMO_COSTS.cryptoMakerFeeBps : DEMO_COSTS.cryptoTakerFeeBps;
+    return Math.abs(notionalAccount) * (bps / 10000);
+}
+
+// Funding accrued over the holding period (crypto futures only). Positive =
+// cost to the position (long pays), negative = received (short).
+function _fundingAccrued(pos, now = new Date()) {
+    if (pos?.assetClass === 'forex' || pos?.market === 'spot') return 0;
+    const opened = new Date(pos.openedAt || pos.createdAt || now).getTime();
+    const periods = Math.floor(Math.max(0, now.getTime() - opened) / (8 * 60 * 60 * 1000));
+    if (!periods) return 0;
+    const notional = (Number(pos.entryPrice) || 0) * (Number(pos.qty) || 0);
+    const amount = notional * (DEMO_COSTS.cryptoFundingBpsPer8h / 10000) * periods;
+    return pos.side === 'Buy' ? amount : -amount;
+}
 
 function _maintenanceMarginRate(pos) {
     if (pos?.assetClass === 'forex') {
@@ -152,16 +213,19 @@ async function getPriceMap(rows) {
 async function _forexMeta(symbol, price) {
     const sym = normalizeSymbol(symbol, 'forex');
     const inst = await instruments.getInstrument(sym);
-    const marginRate = forexMath.marginRateFor(inst || {});
+    // TERM-27: unknown instruments reject — never trade with invented metadata.
+    if (!inst || inst.assetClass !== 'forex') throw new Error(`Unknown forex instrument ${sym}.`);
+    const marginRate = forexMath.marginRateFor(inst);
     let quoteRate = forexMath.selfQuoteToAccountRate({
-        base: inst?.base, quote: inst?.quote, accountCurrency: CURRENCY, price,
+        base: inst.base, quote: inst.quote, accountCurrency: CURRENCY, price,
     });
     if (quoteRate == null) {
-        try {
-            quoteRate = await forexData.getQuoteToAccountRate(inst || { base: sym.split('_')[0], quote: sym.split('_')[1] }, price, CURRENCY);
-        } catch (_) { quoteRate = 1; }
+        // TERM-27: conversion failure surfaces; a silent rate of 1 would
+        // misstate PnL/margin by the full cross rate.
+        quoteRate = await forexData.getQuoteToAccountRate(inst, price, CURRENCY);
     }
-    return { inst, marginRate, quoteRate: Number(quoteRate) || 1 };
+    if (!(Number(quoteRate) > 0)) throw new Error(`Could not convert ${sym} profits to ${CURRENCY} right now. Try again when pricing is live.`);
+    return { inst, marginRate, quoteRate: Number(quoteRate) };
 }
 
 async function _marginInfo(assetClass, symbol, qty, price, leverage, market) {
@@ -170,11 +234,13 @@ async function _marginInfo(assetClass, symbol, qty, price, leverage, market) {
         const margin = forexMath.estimateForexMargin({
             units: qty, price, instrument: meta.inst, accountCurrency: CURRENCY, quoteToAccountRate: meta.quoteRate,
         });
+        if (!(Number(margin) > 0)) throw new Error(`Could not compute demo margin for ${symbol}. Order not placed.`);
         return {
-            margin: Number(margin) || 0,
+            margin: Number(margin),
             leverage: meta.marginRate > 0 ? Math.round(1 / meta.marginRate) : 100,
             marginRate: meta.marginRate,
             quoteRate: meta.quoteRate,
+            inst: meta.inst,
         };
     }
     const lev = market === 'spot' ? 1 : Math.max(1, Math.min(125, Math.round(Number(leverage) || 1)));
@@ -184,14 +250,28 @@ async function _marginInfo(assetClass, symbol, qty, price, leverage, market) {
 function _unrealized(position, markPrice) {
     const mark = Number(markPrice) > 0 ? Number(markPrice) : Number(position.entryPrice) || 0;
     const dir = position.side === 'Buy' ? 1 : -1;
-    const rate = position.assetClass === 'forex' ? (Number(position.quoteToAccountRate) || 1) : 1;
+    // TERM-27: convert at the CURRENT rate when the caller refreshed it
+    // (quoteRateCurrent); the entry rate is only a reporting fallback.
+    const rate = position.assetClass === 'forex'
+        ? (Number(position.quoteRateCurrent) > 0 ? Number(position.quoteRateCurrent) : (Number(position.quoteToAccountRate) || 1))
+        : 1;
     return (mark - (Number(position.entryPrice) || 0)) * (Number(position.qty) || 0) * dir * rate;
 }
 
-function _summarize(account, positions, pendingOrders) {
+function _reservedMarginOf(order) {
+    const stored = Number(order?.reservedMargin) || 0;
+    if (stored > 0) return stored;
+    // Legacy resting orders predate reservedMargin: estimate from size/leverage.
+    const lev = Math.max(1, Number(order?.leverage) || 1);
+    return ((Number(order?.qty) || 0) * (Number(order?.price) || 0)) / lev;
+}
+
+function _summarize(account, positions, pendingOrders, reservedMargin = 0) {
     const balance = Number(account?.balance) || 0;
     const unrealized = positions.reduce((sum, p) => sum + (Number(p.unrealizedPnl) || 0), 0);
-    const marginUsed = positions.reduce((sum, p) => sum + (Number(p.margin) || 0), 0);
+    // TERM-24: resting limit orders reserve margin, so the same cash cannot be
+    // promised to two orders (or an order and a market entry).
+    const marginUsed = positions.reduce((sum, p) => sum + (Number(p.margin) || 0), 0) + Math.max(0, Number(reservedMargin) || 0);
     const equity = balance + unrealized;
     return {
         accountId: `DEMO-${String(account?.userId || '').slice(-6).toUpperCase()}`,
@@ -204,6 +284,7 @@ function _summarize(account, positions, pendingOrders) {
         openTradeCount: positions.length,
         openPositionCount: positions.length,
         pendingOrderCount: pendingOrders,
+        reservedMargin: Math.max(0, Number(reservedMargin) || 0),
     };
 }
 
@@ -214,6 +295,13 @@ async function _nextId(userId, prefix) {
 }
 
 function _validateProtection(side, refPrice, sl, tp) {
+    // TERM-11: no reference = reject, never skip validation.
+    if ((sl > 0 || tp > 0) && !(refPrice > 0)) {
+        throw new Error('Cannot validate stop-loss/take-profit: no current price is available.');
+    }
+    if (sl > 0 && tp > 0 && (side === 'Buy' ? !(sl < tp) : !(sl > tp))) {
+        throw new Error('Stop loss and take profit are crossed for this position side.');
+    }
     if (sl > 0 && refPrice > 0) {
         if (side === 'Buy' ? sl >= refPrice : sl <= refPrice) {
             throw new Error('Stop loss is on the wrong side of the entry price.');
@@ -255,7 +343,74 @@ function _positionView(pos, mark) {
         source: pos.source || 'terminal',
         strategyId: pos.strategyId || '',
         botTradeId: pos.botTradeId || '',
+        entryFee: Number(pos.entryFee) || 0,
+        fundingAccrued: _fundingAccrued(pos),
+        quoteRateStale: Boolean(pos.quoteRateStale),
     };
+}
+
+// TERM-22/23/24/28: record a close (full or partial) with costs. The caller
+// owns the atomic claim (delete/update of the position) and balance credit;
+// if recording fails the caller compensates by restoring the position, so a
+// failure never leaves a vanished position with no trade record.
+async function _recordClose(userId, pos, closeQty, exitPrice, reason, now = new Date()) {
+    const posQty = Number(pos.qty) || 0;
+    const share = posQty > 0 ? closeQty / posQty : 1;
+    const rate = pos.assetClass === 'forex'
+        ? (Number(pos.quoteRateCurrent) > 0 ? Number(pos.quoteRateCurrent) : (Number(pos.quoteToAccountRate) || 1))
+        : 1;
+    let pnl = _unrealized(pos, exitPrice) * share;
+    const exitFee = _commission(pos.assetClass, exitPrice * closeQty * rate, false);
+    const funding = _fundingAccrued(pos, now) * share;
+    pnl -= exitFee + funding;
+    if (reason === 'liquidation') {
+        const postedMargin = Math.max(0, Number(pos.margin) || 0) * share;
+        if (postedMargin > 0) pnl = Math.max(pnl, -postedMargin);
+    }
+    const tradeId = await _nextId(userId, 'DTR');
+    await DemoTrade.create({
+        userId, tradeId, orderId: pos.orderId || '',
+        symbol: pos.symbol, assetClass: pos.assetClass, market: pos.market,
+        side: pos.side, exitSide: pos.side === 'Buy' ? 'SELL' : 'BUY',
+        qty: closeQty, entryPrice: pos.entryPrice, exitPrice, pnl,
+        fee: (Number(pos.entryFee) || 0) * share + exitFee,
+        funding,
+        leverage: pos.leverage || 1, quoteToAccountRate: rate,
+        closeReason: reason, source: pos.source || 'terminal',
+        strategyId: pos.strategyId || '', botTradeId: pos.botTradeId || '',
+        openedAt: pos.openedAt || pos.createdAt || now, closedAt: now,
+    });
+    return { tradeId, pnl, exitFee, funding };
+}
+
+// TERM-23 intrabar policy: triggers are evaluated on every sampled mark
+// (every read + the 12s engine tick) and immediately after a limit fill in
+// the same pass. With sampled marks there is no true intrabar path, so when
+// a gap crosses both SL and TP the STOP fires first (conservative, matching
+// the backtest engine). Gap-through exits fill at the sampled mark (first
+// available price), then spread/slippage — never exactly at the trigger.
+function _triggerExit(pos, mark, inst = null) {
+    const isLong = pos.side === 'Buy';
+    let reason = '';
+    let raw = 0;
+    if (pos.sl > 0 && (isLong ? mark <= pos.sl : mark >= pos.sl)) {
+        reason = 'sl';
+        raw = isLong ? Math.min(pos.sl, mark) : Math.max(pos.sl, mark);
+    } else if (pos.tp > 0 && (isLong ? mark >= pos.tp : mark <= pos.tp)) {
+        reason = 'tp';
+        raw = isLong ? Math.max(pos.tp, mark) : Math.min(pos.tp, mark);
+    } else {
+        const liq = _liquidationPrice(pos);
+        if (liq > 0 && (isLong ? mark <= liq : mark >= liq)) {
+            reason = 'liquidation';
+            raw = isLong ? Math.min(liq, mark) : Math.max(liq, mark);
+            // Liquidation keeps its extra adverse slippage on top of costs.
+            raw = isLong ? raw * (1 - LIQUIDATION_SLIPPAGE_RATE) : raw * (1 + LIQUIDATION_SLIPPAGE_RATE);
+        }
+    }
+    if (!reason) return null;
+    const exitPrice = _takerFillPrice(pos.assetClass, pos.symbol, raw, isLong ? 'Sell' : 'Buy', inst);
+    return { reason, exitPrice };
 }
 
 async function _processUnlocked(userId) {
@@ -270,67 +425,58 @@ async function _processUnlocked(userId) {
     }
 
     const prices = await getPriceMap([...positions, ...orders]);
+    // TERM-27: refresh forex conversion rates for display/close maths. A
+    // failed refresh keeps the stored rate but flags it stale (never 1).
+    const instCache = new Map();
+    for (const pos of positions) {
+        if (pos.assetClass !== 'forex') continue;
+        const mark = prices.get(priceKey(pos.assetClass, pos.symbol));
+        if (!(mark > 0)) continue;
+        try {
+            const meta = await _forexMeta(pos.symbol, mark);
+            pos.quoteRateCurrent = meta.quoteRate;
+            instCache.set(pos.symbol, meta.inst);
+        } catch (_) { pos.quoteRateStale = true; }
+    }
     let balanceDelta = 0;
     let openPositions = [...positions];
 
-    // 1) SL / TP triggers on open positions (checked against live price).
-    for (const pos of positions) {
-        const mark = prices.get(priceKey(pos.assetClass, pos.symbol));
-        if (!(mark > 0)) continue;
-        let exitPrice = 0;
-        let reason = '';
-        if (pos.sl > 0 && (pos.side === 'Buy' ? mark <= pos.sl : mark >= pos.sl)) {
-            exitPrice = pos.sl; reason = 'sl';
-        } else if (pos.tp > 0 && (pos.side === 'Buy' ? mark >= pos.tp : mark <= pos.tp)) {
-            exitPrice = pos.tp; reason = 'tp';
-        }
-        if (!reason) {
-            // TERM-21: maintenance-margin liquidation. A protective SL between the
-            // mark and the liquidation price above already wins; otherwise the
-            // position is closed at the liquidation price with adverse slippage.
-            const liq = _liquidationPrice(pos);
-            const through = liq > 0 && (pos.side === 'Buy' ? mark <= liq : mark >= liq);
-            if (through) {
-                exitPrice = pos.side === 'Buy'
-                    ? liq * (1 - LIQUIDATION_SLIPPAGE_RATE)
-                    : liq * (1 + LIQUIDATION_SLIPPAGE_RATE);
-                reason = 'liquidation';
-            }
-        }
-        if (!reason) continue;
+    const closeTriggered = async (pos, mark) => {
+        const inst = instCache.get(pos.symbol) || null;
+        const trigger = _triggerExit(pos, mark, inst);
+        if (!trigger) return false;
         const removed = await DemoPosition.findOneAndDelete({ _id: pos._id });
-        if (!removed) continue;
-        let pnl = _unrealized(removed, exitPrice);
-        if (reason === 'liquidation') {
-            // Isolated margin: the loss on a liquidated position is capped at its
-            // posted margin, so a gap through liquidation cannot drive equity negative.
-            const postedMargin = Math.max(0, Number(removed.margin) || 0);
-            if (postedMargin > 0) pnl = Math.max(pnl, -postedMargin);
+        if (!removed) return true; // another pass already claimed it
+        const merged = { ...removed, quoteRateCurrent: pos.quoteRateCurrent };
+        let recorded;
+        try {
+            recorded = await _recordClose(userId, merged, Number(removed.qty) || 0, trigger.exitPrice, trigger.reason);
+        } catch (error) {
+            // TERM-28 compensation: restore the position, surface the failure.
+            const { _id, ...rest } = removed;
+            await DemoPosition.create({ _id, ...rest }).catch(() => {});
+            throw error;
         }
-        const tradeId = await _nextId(userId, 'DTR');
-        await DemoTrade.create({
-            userId, tradeId, orderId: removed.orderId || '',
-            symbol: removed.symbol, assetClass: removed.assetClass, market: removed.market,
-            side: removed.side, exitSide: removed.side === 'Buy' ? 'SELL' : 'BUY',
-            qty: removed.qty, entryPrice: removed.entryPrice, exitPrice, pnl,
-            leverage: removed.leverage || 1, quoteToAccountRate: removed.quoteToAccountRate || 1,
-            closeReason: reason, source: removed.source || 'terminal',
-            strategyId: removed.strategyId || '', botTradeId: removed.botTradeId || '',
-            openedAt: removed.openedAt || removed.createdAt || new Date(), closedAt: new Date(),
-        });
-        balanceDelta += pnl;
+        balanceDelta += recorded.pnl;
         openPositions = openPositions.filter((p) => String(p._id) !== String(pos._id));
-        if (reason === 'liquidation') {
-            // TERM-21: tell the user their demo position was liquidated.
+        if (trigger.reason === 'liquidation') {
             try {
                 require('./notifications').notifyTrade(userId, {
                     title: `Liquidated: ${removed.symbol} ${removed.side === 'Buy' ? 'LONG' : 'SHORT'} (demo)`,
-                    body: `Maintenance margin reached. Closed at ${exitPrice.toFixed(exitPrice < 10 ? 5 : 2)} · ${removed.leverage || 1}× · PnL ${pnl.toFixed(2)} USD`,
+                    body: `Maintenance margin reached. Closed at ${trigger.exitPrice.toFixed(trigger.exitPrice < 10 ? 5 : 2)} · ${removed.leverage || 1}× · PnL ${recorded.pnl.toFixed(2)} USD`,
                     link: '/terminal',
-                    data: { symbol: removed.symbol, side: removed.side, entryPrice: removed.entryPrice, exitPrice, pnl, leverage: removed.leverage || 1, event: 'demo_liquidation', venue: 'demo' },
+                    data: { symbol: removed.symbol, side: removed.side, entryPrice: removed.entryPrice, exitPrice: trigger.exitPrice, pnl: recorded.pnl, leverage: removed.leverage || 1, event: 'demo_liquidation', venue: 'demo' },
                 }).catch(() => {});
             } catch (_) { /* notification failure must never block the close */ }
         }
+        return true;
+    };
+
+    // 1) SL / TP / liquidation triggers on open positions (stop-first).
+    for (const pos of positions) {
+        const mark = prices.get(priceKey(pos.assetClass, pos.symbol));
+        if (!(mark > 0)) continue;
+        await closeTriggered(pos, mark);
     }
 
     // 2) Pending limit orders that the live price has crossed.
@@ -339,28 +485,103 @@ async function _processUnlocked(userId) {
         if (!(mark > 0)) continue;
         const crossed = order.side === 'Buy' ? mark <= order.price : mark >= order.price;
         if (!crossed) continue;
-        const removedOrder = await DemoOrder.findOneAndDelete({ _id: order._id, status: 'open' });
-        if (!removedOrder) continue;
-        const fillPrice = order.price;
+        // TERM-22: limit fills at limit-or-better (price improvement on a gap).
+        const fillPrice = order.side === 'Buy' ? Math.min(order.price, mark) : Math.max(order.price, mark);
         const marginInfo = await _marginInfo(order.assetClass, order.symbol, order.qty, fillPrice, order.leverage, order.market);
         const previewAccount = { ...account, balance: (Number(account.balance) || 0) + balanceDelta };
-        const previewPositions = openPositions.map((p) => _positionView(p, prices.get(priceKey(p.assetClass, p.symbol))));
-        // Newly opened positions from earlier limit fills this pass have no mark
-        // yet; use entry price (pnl 0) so their margin still counts.
         const plainPositions = openPositions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol))) }));
-        const summary = _summarize(previewAccount, plainPositions, 0);
-        if (marginInfo.margin > summary.marginAvailable + 0.01) continue; // not enough margin: drop the order
+        // This order's own reservation is released into its position margin;
+        // other resting orders keep reserving theirs (TERM-24).
+        const otherReserved = orders
+            .filter((o) => String(o._id) !== String(order._id))
+            .reduce((sum, o) => sum + _reservedMarginOf(o), 0);
+        const summary = _summarize(previewAccount, plainPositions, 0, otherReserved);
+        if (marginInfo.margin > summary.marginAvailable + 0.01) {
+            // TERM-24: never silently delete — keep the record as rejected
+            // with the reason and notify the user.
+            const rejected = await DemoOrder.findOneAndUpdate(
+                { _id: order._id, status: 'open' },
+                { $set: { status: 'rejected', rejectReason: 'insufficient_margin', reservedMargin: 0 } },
+                { new: true },
+            );
+            if (rejected) {
+                try {
+                    require('./notifications').notifyTrade(userId, {
+                        title: `Demo limit order rejected: ${order.symbol}`,
+                        body: `Price reached ${order.price} but margin was insufficient to fill (needs $${marginInfo.margin.toFixed(2)}, $${summary.marginAvailable.toFixed(2)} available). The order was not filled.`,
+                        link: '/terminal',
+                        data: { symbol: order.symbol, orderId: order.orderId, event: 'demo_order_rejected', reason: 'insufficient_margin', venue: 'demo' },
+                    }).catch(() => {});
+                } catch (_) { /* never block processing */ }
+            }
+            continue;
+        }
+        // TERM-25: a resting spot sell fills by closing holdings, never by
+        // opening a short; if holdings were sold meanwhile it is rejected
+        // with a recorded reason instead of creating inventory from nothing.
+        if (order.market === 'spot' && order.side === 'Sell') {
+            const lots = openPositions.filter((pos) => pos.market === 'spot' && pos.symbol === order.symbol && pos.side === 'Buy');
+            const holdings = lots.reduce((sum, pos) => sum + (Number(pos.qty) || 0), 0);
+            if (order.qty > holdings + 1e-12) {
+                await DemoOrder.findOneAndUpdate(
+                    { _id: order._id, status: 'open' },
+                    { $set: { status: 'rejected', rejectReason: 'insufficient_holdings', reservedMargin: 0 } },
+                    { new: true },
+                );
+                continue;
+            }
+            const removedSpot = await DemoOrder.findOneAndDelete({ _id: order._id, status: 'open' });
+            if (!removedSpot) continue;
+            let remainingSpot = order.qty;
+            for (const lot of lots) {
+                if (remainingSpot <= 0) break;
+                const closeQty = Math.min(Number(lot.qty) || 0, remainingSpot);
+                if (!(closeQty > 0)) continue;
+                if (closeQty >= (Number(lot.qty) || 0) - 1e-12) {
+                    await DemoPosition.findOneAndDelete({ _id: lot._id });
+                    openPositions = openPositions.filter((pos) => String(pos._id) !== String(lot._id));
+                } else {
+                    const ratio = ((Number(lot.qty) || 0) - closeQty) / (Number(lot.qty) || 1);
+                    await DemoPosition.findOneAndUpdate(
+                        { _id: lot._id },
+                        { $set: { qty: (Number(lot.qty) || 0) - closeQty, margin: (Number(lot.margin) || 0) * ratio } },
+                        { new: true },
+                    );
+                    lot.qty = (Number(lot.qty) || 0) - closeQty;
+                }
+                const recordedSpot = await _recordClose(userId, lot, closeQty, fillPrice, 'manual');
+                balanceDelta += recordedSpot.pnl;
+                remainingSpot -= closeQty;
+            }
+            balanceDelta -= _commission(order.assetClass, fillPrice * order.qty, true);
+            continue;
+        }
+        const removedOrder = await DemoOrder.findOneAndDelete({ _id: order._id, status: 'open' });
+        if (!removedOrder) continue;
         const openedAt = new Date();
-        const position = await DemoPosition.create({
-            userId, orderId: order.orderId, symbol: order.symbol, assetClass: order.assetClass,
-            market: order.market, side: order.side, qty: order.qty, entryPrice: fillPrice,
-            leverage: marginInfo.leverage, margin: marginInfo.margin, marginRate: marginInfo.marginRate,
-            quoteToAccountRate: marginInfo.quoteRate, sl: order.sl || 0, tp: order.tp || 0,
-            source: order.source || 'limit', strategyId: order.strategyId || '', openedAt,
-        });
-        openPositions.push(position.toObject());
-        // Drop the filled order from the local list so it isn't listed again.
-        prices.set(priceKey(order.assetClass, order.symbol), mark);
+        const entryFee = _commission(order.assetClass, fillPrice * order.qty * (marginInfo.quoteRate || 1), true);
+        let position;
+        try {
+            position = await DemoPosition.create({
+                userId, orderId: order.orderId, symbol: order.symbol, assetClass: order.assetClass,
+                market: order.market, side: order.side, qty: order.qty, entryPrice: fillPrice,
+                leverage: marginInfo.leverage, margin: marginInfo.margin, marginRate: marginInfo.marginRate,
+                quoteToAccountRate: marginInfo.quoteRate, sl: order.sl || 0, tp: order.tp || 0,
+                source: order.source || 'limit', strategyId: order.strategyId || '',
+                clientOrderId: order.clientOrderId || '', entryFee, openedAt,
+            });
+        } catch (error) {
+            // TERM-28 compensation: put the resting order back.
+            const { _id, ...rest } = removedOrder;
+            await DemoOrder.create({ _id, ...rest }).catch(() => {});
+            throw error;
+        }
+        if (entryFee > 0) balanceDelta -= entryFee;
+        const posObj = position.toObject ? position.toObject() : position;
+        openPositions.push(posObj);
+        // TERM-23: SL/TP/liquidation are evaluated immediately after the fill,
+        // in the same pass — a gap through the stop closes it right away.
+        await closeTriggered(posObj, mark);
     }
 
     // TERM-21: the account balance can never be driven below zero by a close.
@@ -422,7 +643,7 @@ async function status(userId) {
         }
         const processed = await _processUnlocked(userId);
         const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol))) }));
-        const summary = _summarize(processed.account, positions, processed.orders.length);
+        const summary = _summarize(processed.account, positions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
         return {
             connected: true,
             balance: summary.balance,
@@ -445,7 +666,7 @@ async function accountSummary(userId) {
         const processed = await _processUnlocked(userId);
         if (!processed) return null;
         const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol))) }));
-        return _summarize(processed.account, positions, processed.orders.length);
+        return _summarize(processed.account, positions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
     });
 }
 
@@ -485,7 +706,9 @@ async function listOrders(userId, assetClass = '') {
         const processed = await _processUnlocked(userId);
         if (!processed) return [];
         const filter = assetClass === 'forex' || assetClass === 'crypto' ? assetClass : '';
-        return processed.orders
+        // TERM-24: rejected orders stay visible with their reason.
+        const rejected = await DemoOrder.find({ userId, status: 'rejected', source: { $ne: 'gridbot' } }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []);
+        return [...processed.orders, ...rejected]
             .filter((o) => !filter || o.assetClass === filter)
             .map((o) => ({
             orderId: o.orderId,
@@ -500,7 +723,9 @@ async function listOrders(userId, assetClass = '') {
             units: Number(o.qty) || 0,
             stopLoss: Number(o.sl) || 0,
             takeProfit: Number(o.tp) || 0,
-            orderStatus: 'PENDING',
+            reservedMargin: _reservedMarginOf(o),
+            rejectReason: o.rejectReason || '',
+            orderStatus: o.status === 'rejected' ? 'REJECTED' : 'PENDING',
             createdTime: o.createdAt ? new Date(o.createdAt).getTime() : null,
             leverage: Number(o.leverage) || 1,
         }));
@@ -512,7 +737,7 @@ async function assets(userId, market = 'futures') {
         const processed = await _processUnlocked(userId);
         if (!processed) return null;
         const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol))) }));
-        const summary = _summarize(processed.account, positions, processed.orders.length);
+        const summary = _summarize(processed.account, positions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
         const isForex = String(market).toLowerCase() === 'forex'
             || positions.some((p) => p.assetClass === 'forex' && !positions.some((x) => x.assetClass === 'crypto'));
         const coin = isForex ? CURRENCY : 'USDT';
@@ -579,6 +804,7 @@ async function history(userId, days = 90, assetClass = '') {
                 pnl,
                 fee: Number(t.fee) || 0,
                 fees: Number(t.fee) || 0,
+                funding: Number(t.funding) || 0,
                 pnlPct: margin > 0 ? (pnl / margin) * 100 : 0,
                 leverage,
                 openedAt: t.openedAt || null,
@@ -617,7 +843,14 @@ async function placeOrder(userId, body = {}) {
             : terminalInput.parseMarginMode(body.marginMode);
         const market = assetClass === 'forex' ? 'forex' : (String(body.market || '').toLowerCase() === 'spot' || String(body.category || '').toLowerCase() === 'spot' ? 'spot' : 'futures');
         let qty = Number(body.qty ?? body.units ?? body.quantity);
-        if (!(qty > 0) && Number(body.lots) > 0) qty = Number(body.lots) * 100000;
+        if (!(qty > 0) && Number(body.lots) > 0) {
+            // TERM-19: lots convert via contract size, never a hard-coded 100000.
+            if (assetClass !== 'forex') throw new Error('Lots are only supported for forex instruments; enter quantity.');
+            const inst = await instruments.getInstrument(symbol);
+            const fromLots = forexMath.lotsToUnits(Number(body.lots), inst);
+            if (fromLots == null) throw new Error(`Contract size for ${symbol} is unknown; enter size in units.`);
+            qty = fromLots;
+        }
         if (!Number.isFinite(qty) || qty <= 0) throw new Error('Enter a positive order size.');
         if (assetClass === 'forex') qty = Math.floor(qty);
         else qty = Number(qty.toFixed(8));
@@ -627,6 +860,7 @@ async function placeOrder(userId, body = {}) {
         if (orderType === 'Limit' && !(price > 0)) throw new Error('Limit price is required.');
         const sl = terminalInput.parseProtectionValue(body.sl, 'Stop loss');
         const tp = terminalInput.parseProtectionValue(body.tp, 'Take profit');
+        const idemKey = idempotency.normalizeKey(body.idempotencyKey);
 
         const mark = await getPrice(assetClass, symbol);
         const prices = new Map(processed.prices);
@@ -634,42 +868,183 @@ async function placeOrder(userId, body = {}) {
         const refPrice = orderType === 'Limit' ? price : mark;
         _validateProtection(side, refPrice, sl, tp);
 
+        // TERM-25: demo spot is inventory, not a shorting venue. A spot sell
+        // can only sell holdings (net of resting spot sells); it closes lots
+        // FIFO instead of opening a short.
+        const spotLongs = processed.positions.filter((p) => p.market === 'spot' && p.symbol === symbol && p.side === 'Buy');
+        const spotShorts = processed.positions.filter((p) => p.market === 'spot' && p.symbol === symbol && p.side === 'Sell');
+        if (market === 'spot' && side === 'Sell') {
+            const restingSells = processed.orders
+                .filter((o) => o.market === 'spot' && o.symbol === symbol && o.side === 'Sell')
+                .reduce((sum, o) => sum + (Number(o.qty) || 0), 0);
+            const holdings = spotLongs.reduce((sum, p) => sum + (Number(p.qty) || 0), 0) - restingSells;
+            if (qty > holdings + 1e-12) {
+                throw new Error(`Demo spot sell of ${qty} ${symbol} exceeds your holdings (${Math.max(0, holdings)}). Spot cannot open a short — use Futures/Demo margin for shorts.`);
+            }
+        }
+
         const marginInfo = await _marginInfo(assetClass, symbol, qty, refPrice, body.leverage, market);
         const previewPositions = processed.positions.map((p) => ({
             ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol))),
         }));
-        const summary = _summarize(processed.account, previewPositions, processed.orders.length);
-        if (marginInfo.margin > summary.marginAvailable + 0.01) {
+        const summary = _summarize(processed.account, previewPositions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
+        // A spot sell that closes holdings needs no new margin.
+        const needsMargin = !(market === 'spot' && side === 'Sell');
+        if (needsMargin && marginInfo.margin > summary.marginAvailable + 0.01) {
             throw new Error(`Insufficient demo margin: this order needs $${marginInfo.margin.toFixed(2)}, $${summary.marginAvailable.toFixed(2)} is available.`);
         }
 
-        const orderId = await _nextId(userId, 'DM');
-        const now = new Date();
-        if (orderType === 'Limit') {
-            await DemoOrder.create({
-                userId, orderId, symbol, assetClass, market, side, orderType: 'Limit', price, qty,
-                leverage: marginInfo.leverage, marginMode,
-                sl, tp, source: 'terminal', status: 'open', createdAt: now,
+        // TERM-07: claim the idempotency key; duplicates replay the result.
+        let claimRecord = null;
+        if (idemKey) {
+            const claim = await idempotency.claim({
+                userId, key: idemKey, scope: 'demo-terminal-order',
+                payload: { symbol, side, orderType, qty, price, sl, tp, market, leverage: body.leverage },
             });
-            return {
-                ok: true, orderId, qty, price, sl, tp, leverage: marginInfo.leverage, market, orderType: 'Limit', exchange: 'demo',
-                symbol, side, time: now.toISOString(),
-                order: { orderId, tradeId: '', status: 'PENDING', price, units: qty, time: now.toISOString(), type: 'LIMIT' },
-            };
+            if (!claim.claimed) {
+                const outcome = idempotency.duplicateOutcome(claim.record);
+                if (outcome.kind === 'result') return { ...outcome.result, duplicate: true };
+                const err = new Error(outcome.message);
+                err.statusCode = outcome.statusCode;
+                err.unknownOutcome = Boolean(outcome.unknownOutcome);
+                throw err;
+            }
+            claimRecord = claim.record;
         }
-
-        const entryPrice = mark;
-        await DemoPosition.create({
-            userId, orderId, symbol, assetClass, market, side, qty, entryPrice,
-            leverage: marginInfo.leverage, margin: marginInfo.margin, marginRate: marginInfo.marginRate,
-            quoteToAccountRate: marginInfo.quoteRate, sl, tp, source: 'terminal', openedAt: now,
-        });
-        return {
-            ok: true, orderId, qty, price: entryPrice, quoteQty: entryPrice * qty, sl, tp,
-            leverage: marginInfo.leverage, market, orderType: 'Market', exchange: 'demo',
-            symbol, side, time: now.toISOString(),
-            order: { orderId, tradeId: orderId, status: 'FILLED', price: entryPrice, units: qty, time: now.toISOString(), type: 'MARKET' },
+        const finish = async (result) => {
+            if (claimRecord) await idempotency.complete({ record: claimRecord, result }).catch(() => {});
+            return result;
         };
+
+        try {
+            const orderId = await _nextId(userId, 'DM');
+            const now = new Date();
+            // TERM-23: a marketable limit fills immediately at market-or-better.
+            const marketable = orderType === 'Limit' && (side === 'Buy' ? mark <= price : mark >= price);
+            if (orderType === 'Limit' && !marketable) {
+                await DemoOrder.create({
+                    userId, orderId, symbol, assetClass, market, side, orderType: 'Limit', price, qty,
+                    leverage: marginInfo.leverage, marginMode,
+                    sl, tp, source: 'terminal', status: 'open', createdAt: now,
+                    reservedMargin: needsMargin ? marginInfo.margin : 0,
+                    clientOrderId: idemKey || '',
+                });
+                return finish({
+                    ok: true, orderId, qty, executedQty: 0, status: 'PENDING', price, sl, tp, leverage: marginInfo.leverage, market, orderType: 'Limit', exchange: 'demo',
+                    symbol, side, time: now.toISOString(), reservedMargin: needsMargin ? marginInfo.margin : 0,
+                    order: { orderId, tradeId: '', status: 'PENDING', price, units: qty, time: now.toISOString(), type: 'LIMIT' },
+                });
+            }
+
+            // Market (or marketable limit) fill with spread/slippage (TERM-22);
+            // a marketable limit is a maker fill at limit-or-better.
+            const fillMark = marketable
+                ? (side === 'Buy' ? Math.min(price, mark) : Math.max(price, mark))
+                : mark;
+            const entryPrice = marketable
+                ? fillMark
+                : _takerFillPrice(assetClass, symbol, mark, side, marginInfo.inst || null);
+            const entryFee = _commission(assetClass, entryPrice * qty * (marginInfo.quoteRate || 1), marketable);
+
+            // TERM-25 spot netting: sell closes long lots; buy first covers any
+            // legacy spot short before opening inventory.
+            if (market === 'spot' && ((side === 'Sell' && spotLongs.length) || (side === 'Buy' && spotShorts.length))) {
+                const lots = side === 'Sell' ? spotLongs : spotShorts;
+                let remaining = qty;
+                let totalPnl = 0;
+                for (const lot of lots) {
+                    if (remaining <= 0) break;
+                    const closeQty = Math.min(Number(lot.qty) || 0, remaining);
+                    if (!(closeQty > 0)) continue;
+                    if (closeQty >= (Number(lot.qty) || 0) - 1e-12) {
+                        const removed = await DemoPosition.findOneAndDelete({ _id: lot._id });
+                        if (!removed) continue;
+                    } else {
+                        const ratio = ((Number(lot.qty) || 0) - closeQty) / (Number(lot.qty) || 1);
+                        await DemoPosition.findOneAndUpdate(
+                            { _id: lot._id },
+                            { $set: { qty: (Number(lot.qty) || 0) - closeQty, margin: (Number(lot.margin) || 0) * ratio } },
+                            { new: true },
+                        );
+                    }
+                    const recorded = await _recordClose(userId, lot, closeQty, entryPrice, 'manual', now);
+                    totalPnl += recorded.pnl;
+                    remaining -= closeQty;
+                }
+                if (remaining > 1e-12 && side === 'Sell') {
+                    throw new Error(`Demo spot sell exceeds holdings for ${symbol}.`);
+                }
+                await DemoAccount.updateOne({ userId }, { $inc: { balance: totalPnl } });
+                if (remaining <= 1e-12) {
+                    return finish({
+                        ok: true, orderId, qty, price: entryPrice, quoteQty: entryPrice * qty, sl, tp,
+                        leverage: 1, market, orderType, exchange: 'demo', symbol, side,
+                        pnl: totalPnl, fee: entryFee, time: now.toISOString(),
+                        order: { orderId, tradeId: orderId, status: 'FILLED', price: entryPrice, units: qty, time: now.toISOString(), type: orderType.toUpperCase() },
+                    });
+                }
+                // Remaining buy quantity opens inventory below.
+                qty = remaining;
+            }
+
+            // TERM-25 netting: a manual add-on to the same symbol/side/market
+            // merges into the existing manual position (weighted entry), so
+            // close/protection identity stays one leg. Bot lots stay separate.
+            const existing = market !== 'spot' ? processed.positions.find((p) => (
+                p.symbol === symbol && p.side === side && p.market === market
+                && (p.source === 'terminal' || p.source === 'limit')
+                && Number(p.leverage) === Number(marginInfo.leverage)
+            )) : null;
+            if (existing) {
+                if ((sl > 0 && Number(existing.sl) > 0 && Math.abs(sl - Number(existing.sl)) > 1e-12)
+                    || (tp > 0 && Number(existing.tp) > 0 && Math.abs(tp - Number(existing.tp)) > 1e-12)) {
+                    throw new Error(`A manual ${symbol} ${side} position already exists with different SL/TP. Edit its protection instead of adding with conflicting levels.`);
+                }
+                const oldQty = Number(existing.qty) || 0;
+                const newQty = oldQty + qty;
+                const avgEntry = ((Number(existing.entryPrice) || 0) * oldQty + entryPrice * qty) / newQty;
+                await DemoPosition.findOneAndUpdate(
+                    { _id: existing._id },
+                    {
+                        $set: {
+                            qty: newQty,
+                            entryPrice: avgEntry,
+                            margin: (Number(existing.margin) || 0) + marginInfo.margin,
+                            entryFee: (Number(existing.entryFee) || 0) + entryFee,
+                            sl: sl > 0 ? sl : (Number(existing.sl) || 0),
+                            tp: tp > 0 ? tp : (Number(existing.tp) || 0),
+                            quoteToAccountRate: marginInfo.quoteRate,
+                        },
+                    },
+                    { new: true },
+                );
+                if (entryFee > 0) await DemoAccount.updateOne({ userId }, { $inc: { balance: -entryFee } });
+                return finish({
+                    ok: true, orderId: existing.orderId || orderId, qty: newQty, filledQty: qty,
+                    price: entryPrice, avgPrice: avgEntry, quoteQty: entryPrice * qty, sl, tp,
+                    leverage: marginInfo.leverage, market, orderType, exchange: 'demo',
+                    symbol, side, fee: entryFee, time: now.toISOString(), netted: true,
+                    order: { orderId: existing.orderId || orderId, tradeId: existing.orderId || orderId, status: 'FILLED', price: entryPrice, units: qty, time: now.toISOString(), type: orderType.toUpperCase() },
+                });
+            }
+
+            await DemoPosition.create({
+                userId, orderId, symbol, assetClass, market, side, qty, entryPrice,
+                leverage: marginInfo.leverage, margin: marginInfo.margin, marginRate: marginInfo.marginRate,
+                quoteToAccountRate: marginInfo.quoteRate, sl, tp, source: 'terminal', openedAt: now,
+                clientOrderId: idemKey || '', entryFee,
+            });
+            if (entryFee > 0) await DemoAccount.updateOne({ userId }, { $inc: { balance: -entryFee } });
+            return finish({
+                ok: true, orderId, qty, executedQty: qty, status: 'FILLED', price: entryPrice, quoteQty: entryPrice * qty, sl, tp,
+                leverage: marginInfo.leverage, market, orderType, exchange: 'demo',
+                symbol, side, fee: entryFee, time: now.toISOString(),
+                order: { orderId, tradeId: orderId, status: 'FILLED', price: entryPrice, units: qty, time: now.toISOString(), type: orderType.toUpperCase() },
+            });
+        } catch (error) {
+            if (claimRecord) await idempotency.fail({ record: claimRecord, error }).catch(() => {});
+            throw error;
+        }
     });
 }
 
@@ -686,15 +1061,18 @@ async function openBotPosition(userId, opts = {}) {
         const qty = Number(opts.qty);
         if (!(qty > 0)) throw new Error('Calculated demo order size is zero.');
         const live = await getPrice(assetClass, symbol);
-        const entryPrice = Number(opts.price) > 0 ? Number(opts.price) : live;
+        const markRef = Number(opts.price) > 0 ? Number(opts.price) : live;
         const prices = new Map(processed.prices);
         prices.set(priceKey(assetClass, symbol), live);
         const market = assetClass === 'forex' ? 'forex' : 'futures';
-        const marginInfo = await _marginInfo(assetClass, symbol, qty, entryPrice, opts.leverage, market);
+        const marginInfo = await _marginInfo(assetClass, symbol, qty, markRef, opts.leverage, market);
+        // TERM-22: bot demo fills pay the same spread/slippage/commission.
+        const entryPrice = _takerFillPrice(assetClass, symbol, markRef, side, marginInfo.inst || null);
+        const entryFee = _commission(assetClass, entryPrice * qty * (marginInfo.quoteRate || 1), false);
         const previewPositions = processed.positions.map((p) => ({
             ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol))),
         }));
-        const summary = _summarize(processed.account, previewPositions, processed.orders.length);
+        const summary = _summarize(processed.account, previewPositions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
         if (marginInfo.margin > summary.marginAvailable + 0.01) {
             throw new Error(`Insufficient demo margin: needs $${marginInfo.margin.toFixed(2)}, $${summary.marginAvailable.toFixed(2)} available.`);
         }
@@ -706,8 +1084,9 @@ async function openBotPosition(userId, opts = {}) {
             quoteToAccountRate: marginInfo.quoteRate, sl: Number(opts.sl) || 0, tp: Number(opts.tp) || 0,
             source: 'bot', strategyId: String(opts.strategyId || ''), botTradeId: String(opts.botTradeId || ''),
             // BOT-02: deterministic client order id so a retried entry is recognised.
-            clientOrderId: String(opts.clientOrderId || ''), openedAt: now,
+            clientOrderId: String(opts.clientOrderId || ''), entryFee, openedAt: now,
         });
+        if (entryFee > 0) await DemoAccount.updateOne({ userId }, { $inc: { balance: -entryFee } });
         return {
             orderId, tradeId: orderId, qty, entryPrice, sl: Number(opts.sl) || 0, tp: Number(opts.tp) || 0,
             leverage: marginInfo.leverage, accountCurrency: CURRENCY,
@@ -728,23 +1107,34 @@ async function closePosition(userId, body = {}) {
         const rawSide = String(body.side || '').trim().toLowerCase();
         const sideFilter = rawSide === 'buy' || rawSide === 'long' ? 'Buy' : rawSide === 'sell' || rawSide === 'short' ? 'Sell' : '';
         if (!sideFilter) throw new Error('Close side (Buy/Sell) is required so only the intended demo position is closed.');
+        // TERM-26: strict units — exact ALL, or a positive number. No abs(),
+        // no substring 'all' matching, no silent clamping of over-closes.
         const rawUnits = body.units ?? body.qty;
-        const closeAll = rawUnits === undefined || rawUnits === null || rawUnits === '' || /all/i.test(String(rawUnits));
-        const units = closeAll ? null : Math.abs(Number(rawUnits));
-        if (!closeAll && !(units > 0)) throw new Error('Units must be ALL or a positive number.');
+        const closeAll = rawUnits === undefined || rawUnits === null || rawUnits === ''
+            || (typeof rawUnits === 'string' && rawUnits.trim().toUpperCase() === 'ALL');
+        const units = closeAll ? null : Number(rawUnits);
+        if (!closeAll && (!Number.isFinite(units) || units <= 0)) {
+            throw new Error('Units must be ALL or a positive number.');
+        }
 
         // BOT-03: a bot close is scoped to its own position (botTradeId, or the
         // recorded entry order id for legacy trades) so manual / other bots'
         // positions on the same symbol and side are never closed with it.
+        // TERM-25: an unscoped (manual) close only touches manual positions by
+        // default; closing bot positions requires an explicit scope:'all' or
+        // the bot's own ids.
         const scope = {};
         if (body.botTradeId) scope.botTradeId = String(body.botTradeId);
         else if (body.orderId) scope.orderId = String(body.orderId);
-        let allPositions = await DemoPosition.find({
+        const manualOnly = !body.botTradeId && !body.orderId && body.scope !== 'all';
+        const query = {
             userId,
             ...(body.symbol ? { symbol } : {}),
             side: sideFilter,
             ...scope,
-        }).sort({ openedAt: 1, _id: 1 });
+            ...(manualOnly ? { source: { $in: ['terminal', 'limit'] } } : {}),
+        };
+        let allPositions = await DemoPosition.find(query).sort({ openedAt: 1, _id: 1 });
         if (!allPositions.length && body.botTradeId && body.orderId) {
             allPositions = await DemoPosition.find({
                 userId,
@@ -753,9 +1143,35 @@ async function closePosition(userId, body = {}) {
                 orderId: String(body.orderId),
             }).sort({ openedAt: 1, _id: 1 });
         }
-        if (!allPositions.length) throw new Error(`No open demo position for ${body.symbol || symbol}.`);
+        if (!allPositions.length) {
+            throw new Error(manualOnly
+                ? `No open manual demo position for ${body.symbol || symbol}. Bot positions are not closed by a manual close.`
+                : `No open demo position for ${body.symbol || symbol}.`);
+        }
+        const totalOpen = allPositions.reduce((sum, pos) => sum + (Number(pos.qty) || 0), 0);
+        if (!closeAll && units > totalOpen + 1e-12) {
+            throw new Error(`Close quantity ${units} exceeds the open ${sideFilter} position (${totalOpen}) for ${symbol}. Nothing was closed.`);
+        }
 
-        const mark = await getPrice(assetClass, symbol).catch(() => 0);
+        // TERM-26/27: price outage fails the close retryably BEFORE any
+        // mutation — never close at the entry price. Forex conversion uses
+        // the current rate; lookup failure also rejects.
+        const marks = new Map();
+        for (const pos of allPositions) {
+            const key = priceKey(pos.assetClass, pos.symbol);
+            if (!marks.has(key)) {
+                const mark = await getPrice(pos.assetClass, pos.symbol); // throws on outage
+                let inst = null;
+                let quoteRateCurrent = null;
+                if (pos.assetClass === 'forex') {
+                    const meta = await _forexMeta(pos.symbol, mark); // throws on conversion failure
+                    inst = meta.inst;
+                    quoteRateCurrent = meta.quoteRate;
+                }
+                marks.set(key, { mark, inst, quoteRateCurrent });
+            }
+        }
+
         let remaining = closeAll ? Infinity : units;
         let totalQty = 0;
         let totalPnl = 0;
@@ -770,34 +1186,41 @@ async function closePosition(userId, body = {}) {
             const posQty = Number(pos.qty) || 0;
             const closeQty = closeAll ? posQty : Math.min(posQty, remaining);
             if (!(closeQty > 0)) continue;
-            const exitPrice = (await getPrice(pos.assetClass, pos.symbol).catch(() => 0)) || Number(pos.entryPrice) || 0;
-            const pnl = _unrealized(pos, exitPrice) * (closeQty / (posQty || 1));
+            const { mark, inst, quoteRateCurrent } = marks.get(priceKey(pos.assetClass, pos.symbol));
+            // TERM-22: manual close is a taker fill (spread + slippage).
+            const exitPrice = _takerFillPrice(pos.assetClass, pos.symbol, mark, pos.side === 'Buy' ? 'Sell' : 'Buy', inst);
+            const posWithRate = { ...(pos.toObject ? pos.toObject() : pos), quoteRateCurrent };
+            let removedFull = null;
+            let priorPartial = null;
             if (closeAll || closeQty >= posQty - 1e-12) {
-                const removed = await DemoPosition.findOneAndDelete({ _id: pos._id });
-                if (!removed) continue;
+                removedFull = await DemoPosition.findOneAndDelete({ _id: pos._id });
+                if (!removedFull) continue;
             } else {
+                priorPartial = { qty: posQty, margin: Number(pos.margin) || 0, entryFee: Number(pos.entryFee) || 0 };
                 const ratio = (posQty - closeQty) / posQty;
                 const updated = await DemoPosition.findOneAndUpdate(
                     { _id: pos._id },
-                    { $set: { qty: posQty - closeQty, margin: (Number(pos.margin) || 0) * ratio } },
+                    { $set: { qty: posQty - closeQty, margin: (Number(pos.margin) || 0) * ratio, entryFee: (Number(pos.entryFee) || 0) * ratio } },
                     { new: true },
                 );
                 if (!updated) continue;
             }
-            const tradeId = await _nextId(userId, 'DTR');
-            const exitSide = pos.side === 'Buy' ? 'SELL' : 'BUY';
-            await DemoTrade.create({
-                userId, tradeId, orderId: pos.orderId || '',
-                symbol: pos.symbol, assetClass: pos.assetClass, market: pos.market,
-                side: pos.side, exitSide, qty: closeQty, entryPrice: pos.entryPrice, exitPrice, pnl,
-                leverage: pos.leverage || 1, quoteToAccountRate: pos.quoteToAccountRate || 1,
-                closeReason: 'manual', source: pos.source || 'terminal',
-                strategyId: pos.strategyId || '', botTradeId: pos.botTradeId || '',
-                openedAt: pos.openedAt || pos.createdAt || now, closedAt: now,
-            });
-            closedForJournal.push({ tradeId, closeQty, exitPrice, pnl, exitSide });
+            let recorded;
+            try {
+                recorded = await _recordClose(userId, posWithRate, closeQty, exitPrice, 'manual', now);
+            } catch (error) {
+                // TERM-28 compensation: restore the claimed position state.
+                if (removedFull) {
+                    const { _id, ...rest } = removedFull.toObject ? removedFull.toObject() : removedFull;
+                    await DemoPosition.create({ _id, ...rest }).catch(() => {});
+                } else if (priorPartial) {
+                    await DemoPosition.findOneAndUpdate({ _id: pos._id }, { $set: priorPartial }, { new: true }).catch(() => {});
+                }
+                throw error;
+            }
+            closedForJournal.push({ tradeId: recorded.tradeId, closeQty, exitPrice, pnl: recorded.pnl, exitSide: pos.side === 'Buy' ? 'SELL' : 'BUY' });
             totalQty += closeQty;
-            totalPnl += pnl;
+            totalPnl += recorded.pnl;
             notional += closeQty * exitPrice;
             if (!firstOrderId) firstOrderId = pos.orderId || '';
             closedSide = pos.side;
@@ -805,7 +1228,7 @@ async function closePosition(userId, body = {}) {
         }
         if (!closedForJournal.length) throw new Error(`No open demo position for ${body.symbol || symbol}.`);
         await DemoAccount.updateOne({ userId }, { $inc: { balance: totalPnl } });
-        const avgExit = totalQty > 0 ? notional / totalQty : (mark || 0);
+        const avgExit = totalQty > 0 ? notional / totalQty : 0;
         const result = {
             orderId: firstOrderId || null, tradeId: firstOrderId || '',
             side: closedSide, price: avgExit, pnl: totalPnl, units: totalQty, qty: totalQty,
@@ -888,7 +1311,10 @@ async function getActualClose(userId, trade) {
 
 async function setBotTradeId(userId, orderId, botTradeId) {
     if (!orderId || !botTradeId) return;
-    await DemoPosition.updateMany({ userId, orderId, source: 'bot' }, { $set: { botTradeId: String(botTradeId) } }).catch(() => {});
+    // TERM-28: every demo mutation goes through the same per-user lock.
+    return withLock(userId, async () => {
+        await DemoPosition.updateMany({ userId, orderId, source: 'bot' }, { $set: { botTradeId: String(botTradeId) } }).catch(() => {});
+    });
 }
 
 // BOT-02: look up a demo bot position by its deterministic client order id
@@ -901,8 +1327,43 @@ async function findBotPositionByClientId(userId, clientOrderId) {
 
 let engineTimer = null;
 let engineBusy = false;
+// TERM-28: the trigger engine is single-leader. One instance holds a DB lease
+// and runs the loop; other instances stay passive instead of double-filling.
+// (API mutations are serialized per user in-process and use atomic claims;
+// running multiple API instances against one demo DB is still not supported
+// for concurrent writes to the same account — see STATUS caveats.)
+const _instanceId = `${process.pid}-${Date.now().toString(36)}`;
+let _leaseHeldUntil = 0;
+async function _acquireEngineLease() {
+    if (Date.now() < _leaseHeldUntil) return true;
+    try {
+        const { InstanceLease } = require('./models');
+        const now = new Date();
+        const doc = await InstanceLease.findOneAndUpdate(
+            { name: 'demo-engine', $or: [{ owner: _instanceId }, { expiresAt: { $lte: now } }] },
+            { $set: { owner: _instanceId, expiresAt: new Date(Date.now() + 30000) } },
+            { new: true },
+        );
+        if (doc) { _leaseHeldUntil = Date.now() + 20000; return true; }
+        // No doc matched: either no lease exists yet (create it) or another
+        // live instance holds it.
+        try {
+            await InstanceLease.create({ name: 'demo-engine', owner: _instanceId, expiresAt: new Date(Date.now() + 30000) });
+            _leaseHeldUntil = Date.now() + 20000;
+            return true;
+        } catch (error) {
+            if (error?.code === 11000) return false;
+            throw error;
+        }
+    } catch (_) {
+        // Lease store unavailable (e.g. DB not connected in tests): fall back
+        // to in-process behaviour rather than silently stopping triggers.
+        return true;
+    }
+}
 async function processActiveAccounts() {
     if (engineBusy) return;
+    if (!(await _acquireEngineLease())) return;
     engineBusy = true;
     try {
         const [posUsers, orderUsers] = await Promise.all([
@@ -954,7 +1415,9 @@ module.exports = {
     processActiveAccounts,
     startEngine,
     _internal: {
-        _priceCache, _processUnlocked, priceKey,
+        _priceCache, _processUnlocked, priceKey, DEMO_COSTS,
+        takerFillPrice: _takerFillPrice, commission: _commission, fundingAccrued: _fundingAccrued,
+        triggerExit: _triggerExit, reservedMarginOf: _reservedMarginOf, summarize: _summarize,
         liquidationPrice: _liquidationPrice, maintenanceMarginRate: _maintenanceMarginRate,
         CRYPTO_MAINTENANCE_MARGIN_RATE, LIQUIDATION_SLIPPAGE_RATE,
     },

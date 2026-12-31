@@ -40,6 +40,11 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
   const [modalNote, setModalNote] = useState(null); // { ok, text }
   const [busy, setBusy] = useState(null); // 'save' | 'test' | 'models'
   const editing = Boolean(provider?._id);
+  // AI-04: stored key is bound to its saved origin; warn before test/save
+  // when the origin changed and no explicit key was entered.
+  const originOf = (u) => { try { return new URL(String(u || '').trim()).origin; } catch { return ''; } };
+  const originChanged = editing && form.baseUrl.trim() && originOf(form.baseUrl) !== originOf(provider?.baseUrl);
+  const keyRequiredForNewOrigin = originChanged && !form.apiKey.trim();
 
   useEffect(() => {
     if (!open) return;
@@ -192,6 +197,11 @@ export default function AiProviderModal({ open, onClose, onSaved, provider }) {
               spellCheck={false} autoComplete="off"
             />
             <div className="aip-hint">Use the API root — <code>/v1</code> is added automatically when missing.</div>
+            {keyRequiredForNewOrigin && (
+              <div className="aip-hint" style={{ color: 'var(--warn-500, #f59e0b)' }}>
+                Origin changed — enter the API key for the new provider. Your stored key is only ever sent to its configured origin and will not be reused here.
+              </div>
+            )}
           </div>
 
           <div className="s-row">

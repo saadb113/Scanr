@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import CoinIcon from '../CoinIcon';
 import { useConfirm } from '../ConfirmDialog';
@@ -40,15 +40,16 @@ export default function PositionsList({
         const positions = data?.positions || [];
         setState({ loading: false, error: null, positions, spotCoins: [] });
         onCountChange?.(positions.length);
+        return positions;
       } catch (e) {
         setState({ loading: false, error: e.message, positions: [], spotCoins: [] });
+        return null;
       }
-      return;
     }
     if (category === 'spot') {
       setState({ loading: false, error: null, positions: [], spotCoins: [] });
       onCountChange?.(0);
-      return;
+      return [];
     }
     if (exchange === 'binance') {
       try {
@@ -56,24 +57,27 @@ export default function PositionsList({
         const positions = data?.positions || [];
         setState({ loading: false, error: null, positions, spotCoins: [] });
         onCountChange?.(positions.length);
+        return positions;
       } catch (e) {
         setState({ loading: false, error: e.message, positions: [], spotCoins: [] });
+        return null;
       }
-      return;
     }
     if (!creds?.apiKey) {
       setState({ loading: false, error: null, positions: [], spotCoins: [] });
       onCountChange?.(0);
-      return;
+      return [];
     }
     try {
       const r = await bybitRequest(creds, 'GET', '/v5/position/list', { category: 'linear', settleCoin: 'USDT' }, null, clockOffset);
-      if (r.retCode !== 0) { setState({ loading: false, error: r.retMsg, positions: [], spotCoins: [] }); return; }
+      if (r.retCode !== 0) { setState({ loading: false, error: r.retMsg, positions: [], spotCoins: [] }); return null; }
       const pos = (r.result?.list || []).filter((p) => parseFloat(p.size) > 0);
       setState({ loading: false, error: null, positions: pos, spotCoins: [] });
       onCountChange?.(pos.length);
+      return pos;
     } catch (e) {
       setState({ loading: false, error: e.message, positions: [], spotCoins: [] });
+      return null;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [creds?.apiKey, creds?.apiSecret, creds?.env, category, clockOffset, exchange, demo, demoClass]);
@@ -92,6 +96,18 @@ export default function PositionsList({
       tone: 'danger',
     });
     if (!ok) return;
+    // TERM-34: refresh first so Close 50% / Close All act on the current
+    // leg size, not a stale card snapshot. Fail closed if refresh fails
+    // or the leg is gone.
+    const fresh = await load();
+    const leg = Array.isArray(fresh)
+      ? fresh.find((p) => p.symbol === sym && String(p.side).toLowerCase() === String(side).toLowerCase())
+      : null;
+    if (!leg || !(parseFloat(leg.size) > 0)) {
+      onClosed?.('Position changed or could not be refreshed — no close sent. Refresh and retry.', true);
+      return;
+    }
+    qty = parseFloat(leg.size);
     // Let the terminal grab the chart for the journal's exit screenshot while
     // the position is still on screen.
     try { onBeforeClose?.({ symbol: sym, side, qty, label }); } catch { /* journaling is best-effort */ }
@@ -107,8 +123,10 @@ export default function PositionsList({
     }
     try {
       const closeSide = side === 'Buy' ? 'Sell' : 'Buy';
+      // TERM-34: Bybit half-close previously sent the full size.
+      const closeQty = label === 'half' ? Number(qty) / 2 : Number(qty);
       const res = await bybitRequest(creds, 'POST', '/v5/order/create', null, {
-        category, symbol: sym, side: closeSide, orderType: 'Market', qty: qty.toString(), timeInForce: 'GTC', reduceOnly: true,
+        category, symbol: sym, side: closeSide, orderType: 'Market', qty: String(closeQty), timeInForce: 'GTC', reduceOnly: true,
       }, clockOffset);
       if (res.retCode === 0) { onClosed?.('Close order placed'); setTimeout(load, 1200); }
       else onClosed?.(res.retMsg, true);
@@ -190,9 +208,7 @@ export default function PositionsList({
                   </button>
                 )
               )}
-              {(exchange !== 'binance' || demo) && (
-                <button type="button" className="trd-act-btn half" onClick={() => closePosition(p.symbol, p.side, size / 2, 'half')}>Close 50%</button>
-              )}
+              <button type="button" className="trd-act-btn half" onClick={() => closePosition(p.symbol, p.side, size, 'half')}>Close 50%</button>
               <button type="button" className="trd-act-btn close" onClick={() => closePosition(p.symbol, p.side, size, 'all')}>Close All</button>
             </div>
           </div>

@@ -6,9 +6,26 @@ services:
     plan: free
     buildCommand: npm install
     startCommand: npm start
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
+      # SYS-04/05/09: declared so a fresh deploy cannot silently boot
+      # without them (CREDENTIALS_KEY is boot-fatal in production).
+      - key: CREDENTIALS_KEY
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: COOKIE_SAMESITE
+        sync: false
+      - key: COOKIE_SECURE
+        sync: false
+      - key: MAIL_API_URL
+        sync: false
+      - key: MAIL_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false
       - key: MONGODB_URI
         sync: false
       - key: SESSION_SECRET

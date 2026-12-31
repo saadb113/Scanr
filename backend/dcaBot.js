@@ -11,7 +11,8 @@
 // exchange order status polling (default every 5 s) — no condition scanning.
 
 const mongoose = require('mongoose');
-const { DcaBot, DcaDeal, BotLog, CustomIndicator, GridBot } = require('./models');
+const { DcaBot, DcaDeal, BotLog, CustomIndicator, GridBot, EngineLock } = require('./models');
+const notifications = require('./notifications');
 const binanceApi = require('./binance');
 const brokerLib = require('./botBroker');
 const strategyBot = require('./strategyBot');
@@ -59,11 +60,14 @@ const POLL_MS = Math.max(1000, Number(process.env.DCA_POLL_MS) || 5000);
 // Test seams: deterministic candles / custom evaluator for indicator entry triggers.
 let triggerCandlesFetcherOverride = null;
 let triggerEvaluatorOverride = null;
+let notifierOverride = null; // DCA-28 test seam
+const INSTANCE_ID = `dca-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 
 function setIO(io) { _io = io; }
 function setBrokerFactory(fn) { brokerOverride = fn || null; }
 function setTriggerCandlesFetcher(fn) { triggerCandlesFetcherOverride = fn || null; }
 function setTriggerEvaluator(fn) { triggerEvaluatorOverride = fn || null; }
+function setNotifier(fn) { notifierOverride = fn || null; }
 function pct(n) { return Number(n) / 100; }
 function num(v, fallback = 0) { const n = Number(v); return Number.isFinite(n) ? n : fallback; }
 
@@ -101,9 +105,26 @@ function weightedAverage(fills) {
     return { averageEntryPrice: qty > 0 ? cost / qty : 0, totalQty: qty };
 }
 
-function takeProfitPrice(averageEntryPrice, direction, takeProfitPct) {
+function feeRateFor(cfg) {
+    const explicit = num(cfg?.feeRatePct, 0);
+    if (explicit > 0) return explicit / 100;
+    if (cfg?.venue === 'oanda') return 0.00005; // spread-cost estimate; financing tracked separately
+    if (String(cfg?.exchangeAccount || '').startsWith('demo')) return 0.001; // demo taker fee
+    return 0.0005; // Binance futures taker estimate (labelled estimate in UI)
+}
+// DCA-15: with opts.net, the TP price is grossed up so hitting it nets the
+// configured % of average notional after known entry/safety fees
+// (opts.feesPerQty, incl. funding paid per qty) and the estimated exit fee.
+// Long:  P(1-f) - avg - feesPerQty = avg*tp  → P = (avg(1+tp)+feesPerQty)/(1-f)
+// Short: avg - P(1+f) - feesPerQty = avg*tp  → P = (avg(1-tp)-feesPerQty)/(1+f)
+function takeProfitPrice(averageEntryPrice, direction, takeProfitPct, opts = {}) {
     const avg = num(averageEntryPrice, 0); const tp = Math.max(0, num(takeProfitPct, 0));
-    return direction === 'short' ? avg * (1 - pct(tp)) : avg * (1 + pct(tp));
+    if (!opts.net) return direction === 'short' ? avg * (1 - pct(tp)) : avg * (1 + pct(tp));
+    const f = Math.min(0.05, Math.max(0, num(opts.feeRate, 0)));
+    const feesPerQty = num(opts.feesPerQty, 0);
+    return direction === 'short'
+        ? (avg * (1 - pct(tp)) - feesPerQty) / (1 + f)
+        : (avg * (1 + pct(tp)) + feesPerQty) / (1 - f);
 }
 
 function stopLossPrice(averageEntryPrice, direction, stopLossPct) {
@@ -113,21 +134,38 @@ function stopLossPrice(averageEntryPrice, direction, stopLossPct) {
 }
 
 // Worst-case preview: base order + every safety order filling at its trigger.
-function previewDca(cfg, price) {
+// DCA-37: when venue filters are supplied, quantities/triggers are rounded
+// exactly as placement rounds them and unviable levels are flagged; SL-off
+// is an explicit unbounded-loss warning, never a silent 0/'—'.
+function previewDca(cfg, price, filters = null) {
     const p = num(price, 0);
     const dir = cfg.direction === 'short' ? 'short' : 'long';
     const baseSize = Math.max(0, num(cfg.baseOrderSize, 0));
-    const baseQty = p > 0 ? baseSize / p : 0;
-    const plan = computeSafetyPlan(cfg, p);
+    const hasFilters = filters && (num(filters.stepSize, 0) > 0 || num(filters.tickSize, 0) > 0);
+    const roundQ = (q) => (hasFilters ? roundQty(q, filters) : q);
+    const baseQty = roundQ(p > 0 ? baseSize / p : 0);
+    const plan = computeSafetyPlan(cfg, p).map((x) => {
+        const triggerPrice = hasFilters ? roundPriceDir(x.triggerPrice, filters, dir === 'short' ? 'up' : 'down') : x.triggerPrice;
+        const qty = roundQ(triggerPrice > 0 ? x.size / triggerPrice : 0);
+        const unviable = hasFilters && (!(qty > 0) || qty < num(filters.minQty, 0)
+            || (num(filters.minNotional, 0) > 0 && qty * triggerPrice < num(filters.minNotional, 0)));
+        return { ...x, triggerPrice, qty, unviable: !!unviable };
+    });
+    const baseUnviable = hasFilters && (!(baseQty > 0) || baseQty < num(filters.minQty, 0)
+        || (num(filters.minNotional, 0) > 0 && baseQty * p < num(filters.minNotional, 0)));
     const fills = [{ price: p, qty: baseQty }, ...plan.map((x) => ({ price: x.triggerPrice, qty: x.qty }))];
     const blended = weightedAverage(fills);
     const totalCapital = baseSize + plan.reduce((s, x) => s + x.size, 0);
     // quoted notional of the full ladder (safety orders are sized in quote currency, so notional = size)
     const worstAvg = blended.averageEntryPrice;
-    const worstTp = takeProfitPrice(worstAvg, dir, cfg.takeProfitPct);
+    const lev = cfg.venue === 'oanda' ? 1 : Math.max(1, num(cfg.leverage, 1));
+    const feeRate = feeRateFor(cfg);
+    const estimatedFees = totalCapital * feeRate * 2; // entry ladder + exit, estimate
+    const netTp = cfg.netTakeProfit !== false; // aligned with recalcDeal/engine default
+    const worstTp = takeProfitPrice(worstAvg, dir, cfg.takeProfitPct, { net: netTp, feeRate, feesPerQty: blended.totalQty > 0 ? (totalCapital * feeRate) / blended.totalQty : 0 });
     const worstSl = stopLossPrice(worstAvg, dir, cfg.stopLossPct);
     const avgNow = p;
-    const tpNow = takeProfitPrice(avgNow, dir, cfg.takeProfitPct);
+    const tpNow = takeProfitPrice(avgNow, dir, cfg.takeProfitPct, { net: netTp, feeRate, feesPerQty: baseQty > 0 ? (baseSize * feeRate) / baseQty : 0 });
     const slNow = stopLossPrice(avgNow, dir, cfg.stopLossPct);
     return {
         direction: dir, price: p, baseQty, baseNotional: baseSize,
@@ -140,7 +178,28 @@ function previewDca(cfg, price) {
         takeProfitAtBase: tpNow,
         stopLossAtBase: slNow,
         maxLossAtStopIfAllFilled: Number(cfg.stopLossPct) > 0 && blended.totalQty > 0
-            ? (dir === 'long' ? (worstSl - worstAvg) : (worstAvg - worstSl)) * blended.totalQty : 0,
+            ? (dir === 'long' ? (worstSl - worstAvg) : (worstAvg - worstSl)) * blended.totalQty - estimatedFees : null,
+        unboundedLoss: !(Number(cfg.stopLossPct) > 0),
+        unboundedLossWarning: Number(cfg.stopLossPct) > 0 ? '' : 'No stop loss: worst-case loss is UNBOUNDED (liquidation only). The full ladder margin can be lost.',
+        baseUnviable: !!baseUnviable,
+        unviableLevels: plan.filter((x) => x.unviable).map((x) => x.level),
+        // Labelled estimates: funding ~1bp/8h of notional per day held,
+        // spread+slippage ~2bp of notional round trip.
+        estimatedFundingPerDay: totalCapital * 0.0003,
+        estimatedSpreadSlippage: totalCapital * 0.0002,
+        priceBasis: cfg.venue === 'oanda' ? 'executable bid/ask' : 'last price (preview estimate; accounting uses actual fills)',
+        // DCA-14/15: funding the ladder actually requires, estimated round-trip
+        // fees, and an isolated-margin liquidation estimate (ignores
+        // maintenance-margin tiers/funding — labelled estimate in UI).
+        leverage: lev,
+        marginRequired: totalCapital / lev + estimatedFees,
+        estimatedFees,
+        feeRatePct: feeRate * 100,
+        netTakeProfit: netTp,
+        liquidationEstimate: lev > 1 && worstAvg > 0 ? (dir === 'long' ? worstAvg * (1 - 1 / lev) : worstAvg * (1 + 1 / lev)) : 0,
+        // DCA-09 semantics: one safety rests at a time; a gap through several
+        // levels is caught up in order at market on the next poll.
+        safetyArming: 'sequential-with-gap-catchup',
     };
 }
 
@@ -149,7 +208,10 @@ function recalcDeal(deal, bot) {
     const blended = weightedAverage(fills);
     deal.averageEntryPrice = blended.averageEntryPrice;
     deal.totalQty = blended.totalQty;
-    deal.takeProfitPrice = Number((takeProfitPrice(deal.averageEntryPrice, deal.direction, bot.takeProfitPct)).toPrecision(12));
+    const feesPerQty = blended.totalQty > 0 ? (num(deal.fees, 0) + Math.max(0, num(deal.fundingFees, 0))) / blended.totalQty : 0;
+    deal.takeProfitPrice = Number((takeProfitPrice(deal.averageEntryPrice, deal.direction, bot.takeProfitPct, {
+        net: bot.netTakeProfit !== false, feeRate: feeRateFor(bot), feesPerQty,
+    })).toPrecision(12));
     deal.stopLossPrice = Number(stopLossPrice(deal.averageEntryPrice, deal.direction, bot.stopLossPct).toPrecision(12));
     return deal;
 }
@@ -164,6 +226,26 @@ const QTY_EPS = 1e-9;
 const entrySide = (dir) => (dir === 'short' ? 'sell' : 'buy');
 const exitSide = (dir) => (dir === 'short' ? 'buy' : 'sell');
 const roundPrice = (price, filters) => Number(binanceApi.roundToTick(price, filters.tickSize || 0.0001));
+// DCA-20: directional rounding — TP away from average, SL away from average in
+// the protective direction, safety trigger at-or-beyond the configured deviation.
+// Nearest-tick rounding could move a tiny TP% to/below the average (immediate
+// loss fill) or a safety trigger closer than configured.
+const roundPriceDir = (price, filters, dir) => Number(dir === 'up'
+    ? binanceApi.roundUpToTick(price, filters.tickSize || 0.0001)
+    : binanceApi.roundDownToTick(price, filters.tickSize || 0.0001));
+// DCA-13: an invalid placement price is a persistent, visible error — never a
+// silent null retried every poll. The error is keyed to the inputs that caused
+// it; self-heal skips re-placement until average/config/tick changes.
+function placementKey(bot, deal, filters) {
+    return [deal.averageEntryPrice, bot.takeProfitPct, bot.stopLossPct, bot.priceDeviationPct, filters?.tickSize].join('|');
+}
+async function placementFailure(bot, deal, filters, message) {
+    deal.placementError = { key: placementKey(bot, deal, filters), message, at: new Date() };
+    await saveDeal(deal).catch(() => {});
+    await addLog(bot, 'error', message);
+    await applyHealth(bot, null, 'degraded', message);
+    throw new Error(message);
+}
 const roundQty = (qty, filters) => Number(binanceApi.roundDownToStep(qty, filters.stepSize || 0.000001));
 
 function strip(doc) {
@@ -171,7 +253,84 @@ function strip(doc) {
     delete o._id; delete o.__v; delete o.createdAt; delete o.updatedAt;
     return o;
 }
-async function saveDeal(deal) { await DcaDeal.updateOne({ _id: deal._id }, { $set: strip(deal) }); }
+// DCA-18: optimistic-concurrency deal writes. A stale writer (second
+// instance / overlapping action) fails loudly instead of overwriting newer
+// counters with a whole stale document.
+async function saveDeal(deal) {
+    const oldVersion = Math.max(0, Math.round(num(deal.dealVersion, 0)));
+    const next = { ...strip(deal), dealVersion: oldVersion + 1 };
+    const filter = oldVersion > 0
+        ? { _id: deal._id, dealVersion: oldVersion }
+        : { _id: deal._id, $or: [{ dealVersion: 0 }, { dealVersion: { $exists: false } }, { dealVersion: null }] };
+    const res = await DcaDeal.updateOne(filter, { $set: next });
+    if (res && res.modifiedCount === 0) {
+        const current = await DcaDeal.findById(deal._id).lean().catch(() => null);
+        const currentVersion = Math.max(0, Math.round(num(current?.dealVersion, 0)));
+        if (current && currentVersion !== oldVersion) {
+            throw new Error(`Deal ${deal._id} was modified concurrently (version ${currentVersion}, expected ${oldVersion}) — refusing to overwrite newer state.`);
+        }
+        if (current) await DcaDeal.updateOne({ _id: deal._id }, { $set: next }); // legacy doc without the field
+    }
+    deal.dealVersion = oldVersion + 1;
+}
+const activeSlotFor = (bot) => `${bot.userId}:${String(bot.symbol || '').toUpperCase()}:${bot.exchangeAccount || (bot.venue === 'oanda' ? 'oanda:live' : 'binance:mainnet')}`;
+const positionSideFor = (bot) => (bot.direction === 'short' ? 'SHORT' : 'LONG'); // DCA-27 explicit hedge leg
+function mergeFeesByAsset(deal, byAsset) {
+    if (!byAsset || typeof byAsset !== 'object') return;
+    const out = { ...(deal.feesByAsset || {}) };
+    for (const [asset, amount] of Object.entries(byAsset)) out[asset] = (Number(out[asset]) || 0) + (Number(amount) || 0);
+    deal.feesByAsset = out;
+}
+// DCA-28: persistent health + notifications. Health clears only when the
+// condition actually resolves; a successful poll alone never clears it.
+async function notifyDca(bot, title, body, data = {}) {
+    try {
+        if (notifierOverride) { await notifierOverride(bot, { title, body, data }); return; }
+        if (!mongoose.connection || mongoose.connection.readyState !== 1) return;
+        await notifications.notifyTrade(bot.userId, { title, body, link: '/bots', data: { botType: 'dca', botId: String(bot._id), symbol: bot.symbol, ...data } });
+    } catch (_) { /* notifications never break the engine */ }
+}
+async function applyHealth(bot, patch, state, reason) {
+    const prev = bot.health && typeof bot.health === 'object' ? bot.health : null;
+    if (prev && prev.state === state && prev.reason === reason) { if (patch) patch.health = prev; return prev; }
+    const health = { state, reason: reason || '', since: new Date() };
+    bot.health = health;
+    if (patch) patch.health = health;
+    else await DcaBot.updateOne({ _id: bot._id }, { $set: { health } }).catch(() => {});
+    if (state !== 'ok') await notifyDca(bot, `DCA bot ${state}: ${bot.symbol}`, reason || `Health state is ${state}.`, { health: state });
+    else if (prev && prev.state !== 'ok') await notifyDca(bot, `DCA bot recovered: ${bot.symbol}`, 'The bot is healthy again.', { health: state });
+    return health;
+}
+// DCA-14: full-ladder affordability. Returns {ok, required, available} or
+// throws only via caller. Live accounts fail closed when balance is unreadable.
+async function ladderAffordability(bot, broker, price) {
+    const plan = computeSafetyPlan(bot, price);
+    const totalCapital = num(bot.baseOrderSize, 0) + plan.reduce((sum, x) => sum + num(x.size, 0), 0);
+    const lev = bot.venue === 'oanda' ? 1 : Math.max(1, num(bot.leverage, 1));
+    const required = totalCapital / lev + totalCapital * feeRateFor(bot) * 2;
+    if (bot.allowUnderfunded === true) return { ok: true, required, available: null, override: true, totalCapital };
+    const readBalance = typeof broker.getAvailableBalance === 'function' ? () => broker.getAvailableBalance()
+        : typeof broker.getBalance === 'function' ? () => broker.getBalance() : null;
+    if (!readBalance) {
+        const isDemo = broker.paper || String(bot.exchangeAccount || '').startsWith('demo');
+        if (isDemo) return { ok: true, required, available: null, skipped: true, totalCapital };
+        throw new Error('Could not verify the account balance for the full DCA ladder — refusing to start blind on a live account.');
+    }
+    let available;
+    try { available = Number(await readBalance()); } catch (e) {
+        throw new Error(`Could not verify the account balance for the full DCA ladder (${e.message}) — refusing to start blind.`);
+    }
+    if (!Number.isFinite(available)) throw new Error('Could not verify the account balance for the full DCA ladder — refusing to start blind.');
+    return { ok: required <= available + 0.01, required, available, totalCapital };
+}
+async function assertLadderAffordable(bot, broker, price, stage) {
+    const r = await ladderAffordability(bot, broker, price);
+    if (!r.ok) {
+        const unit = bot.venue === 'oanda' ? 'USD' : 'USDT';
+        throw new Error(`Not enough available balance ${stage}: the full ladder needs ${r.required.toFixed(2)} ${unit} margin (incl. estimated fees), but ${Math.max(0, r.available).toFixed(2)} ${unit} is available. Reduce sizes/leverage, add funds, or explicitly enable the underfunded override.`);
+    }
+    return r;
+}
 async function saveBot(bot, patch) { const p = patch || strip(bot); await DcaBot.updateOne({ _id: bot._id }, { $set: p }); }
 
 async function addLog(bot, level, message) {
@@ -212,6 +371,25 @@ async function cancelQuiet(broker, symbol, orderId) {
     if (!orderId) return;
     try { await broker.cancelOrder(symbol, orderId); } catch (_) { /* already filled / gone */ }
 }
+// DCA-50: verified cancel — returns true only when the order is proven gone
+// (cancel accepted, already terminal, or not found). False = may still rest.
+async function cancelVerified(broker, symbol, orderId) {
+    if (!orderId) return true;
+    try {
+        const res = await broker.cancelOrder(symbol, orderId);
+        if (res && res.ok === false && !res.gone && !res.alreadyTerminal) {
+            // Confirm via read: terminal/gone counts as verified.
+            try {
+                const { order, missing } = await readOrder(broker, symbol, orderId);
+                if (missing || !order || brokerLib.isTerminalStatus(order.status)) return true;
+            } catch (_) { return false; }
+            return false;
+        }
+        return true;
+    } catch (error) {
+        return isMissingOrderError(error);
+    }
+}
 
 // An order the exchange no longer knows about ("Order not found", Binance -2013,
 // HTTP 404) is treated like a vanished order: the caller re-arms or re-places it.
@@ -250,7 +428,7 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
     // the SAME client ID (idempotent) so a timeout can never double the safety order.
     if (deal.pendingSafety && !deal.pendingSafety.orderId && deal.pendingSafety.clientId && num(deal.pendingSafety.level, 0) === level) {
         const p = deal.pendingSafety;
-        const res = await placeIdempotent(broker, bot.symbol, p.clientId, () => broker.placeLimit({ symbol: bot.symbol, side: entrySide(bot.direction), price: p.price, quantity: p.qty, reduceOnly: false, clientOrderId: p.clientId }));
+        const res = await placeIdempotent(broker, bot.symbol, p.clientId, () => broker.placeLimit({ symbol: bot.symbol, side: entrySide(bot.direction), price: p.price, quantity: p.qty, reduceOnly: false, clientOrderId: p.clientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}` }));
         deal.pendingSafety = { ...p, orderId: String(res.orderId), price: Number(res.price) || p.price, qty: Number(res.origQty) || p.qty };
         await saveDeal(deal);
         await addLog(bot, 'info', `Safety order ${level}/${bot.maxSafetyOrders} resting: ${entrySide(bot.direction).toUpperCase()} ${deal.pendingSafety.qty} ${bot.symbol} @ ${deal.pendingSafety.price}.`);
@@ -258,8 +436,16 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
     }
     const plan = computeSafetyPlan(bot, deal.baseOrderPrice);
     const target = plan.find((x) => x.level === level);
-    if (!target || !(target.triggerPrice > 0)) { deal.pendingSafety = null; return null; }
-    const price = roundPrice(target.triggerPrice, filters);
+    if (!target || !(target.triggerPrice > 0)) {
+        deal.pendingSafety = null;
+        return placementFailure(bot, deal, filters, `Safety order ${level} has an invalid trigger price (${target?.triggerPrice}) — check deviation/scale. New safety entries are blocked until the config changes.`);
+    }
+    const price = roundPriceDir(target.triggerPrice, filters, bot.direction === 'short' ? 'up' : 'down');
+    const basePx = num(deal.baseOrderPrice, 0);
+    if (!(price > 0) || (bot.direction === 'short' ? price <= basePx : price >= basePx)) {
+        deal.pendingSafety = null;
+        return placementFailure(bot, deal, filters, `Safety order ${level} trigger ${price} is not adverse to the base price ${basePx} after tick rounding — check deviation %. New safety entries are blocked until the config changes.`);
+    }
     const qty = roundQty(target.size / price, filters);
     const minQty = num(filters.minQty, 0);
     const minNotional = num(filters.minNotional, 0);
@@ -271,7 +457,18 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
         deal.safetySkippedLevel = Math.max(Number(deal.safetySkippedLevel) || 0, level);
         const moreLevels = level < (Number(bot.maxSafetyOrders) || 0);
         await addLog(bot, 'warn', `Safety order ${level} skipped: size ${target.size} USDT is below the exchange minimum (${minNotional} USDT / qty ${minQty})${moreLevels ? ' — trying the next safety level' : ''}.`);
+        await notifyDca(bot, `DCA safety order ${level} skipped: ${bot.symbol}`, `Size ${target.size} is below the exchange minimum${moreLevels ? '; trying the next level' : ''}.`, { event: 'safety_skipped', level, dealId: String(deal._id) });
         return { skipped: true, level };
+    }
+    // DCA-14: re-check affordability before arming each safety level.
+    if (bot.allowUnderfunded !== true && (typeof broker.getAvailableBalance === 'function' || typeof broker.getBalance === 'function')) {
+        const lev = bot.venue === 'oanda' ? 1 : Math.max(1, num(bot.leverage, 1));
+        const required = target.size / lev + target.size * feeRateFor(bot);
+        let available = null;
+        try { available = Number(typeof broker.getAvailableBalance === 'function' ? await broker.getAvailableBalance() : await broker.getBalance()); } catch (_) { available = null; }
+        if (available != null && Number.isFinite(available) && required > available + 0.01) {
+            throw new Error(`Insufficient available balance to arm safety order ${level}: needs ${required.toFixed(2)}, ${Math.max(0, available).toFixed(2)} available. The ladder is paused at this level until funds are available.`);
+        }
     }
     deal.safetyAttempt = num(deal.safetyAttempt, 0) + 1;
     const clientId = `dca-${String(deal._id)}-s${level}-${deal.safetyAttempt}`.slice(0, 36);
@@ -279,7 +476,7 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
     const intent = { orderId: '', clientId, price, qty, level, recordedQty: 0, recordedCommission: 0 };
     deal.pendingSafety = intent;
     await saveDeal(deal);
-    const res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeLimit({ symbol: bot.symbol, side: entrySide(bot.direction), price, quantity: qty, reduceOnly: false, quoteSize: target.size, clientOrderId: clientId }));
+    const res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeLimit({ symbol: bot.symbol, side: entrySide(bot.direction), price, quantity: qty, reduceOnly: false, quoteSize: target.size, clientOrderId: clientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}` }));
     deal.pendingSafety = { ...intent, orderId: String(res.orderId), price: Number(res.price) || price, qty: Number(res.origQty) || qty };
     await saveDeal(deal);
     await addLog(bot, 'info', `Safety order ${level}/${bot.maxSafetyOrders} resting: ${entrySide(bot.direction).toUpperCase()} ${deal.pendingSafety.qty} ${bot.symbol} @ ${deal.pendingSafety.price}.`);
@@ -291,65 +488,132 @@ async function placeSafetyOrder(bot, deal, broker, filters, level, nowMs = Date.
 // protection is armed or the deal closes — never average into a naked deal.
 function protectionMissing(bot, deal) {
     if (!deal) return false;
+    if (deal.protectionDisabledByUser) return false; // DCA-34: user explicitly removed protection
     const tpMissing = Number(deal.takeProfitPrice) > 0 && !deal.tpOrderId;
     const slMissing = Number(bot?.stopLossPct) > 0 && !deal.slOrderId;
     return tpMissing || slMissing;
 }
 
 async function placeTpOrder(bot, deal, broker, filters) {
-    if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; deal.tpClientId = ''; }
-    deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
-    const price = roundPrice(deal.takeProfitPrice, filters);
-    // Only the quantity still open after any partial exits is protected/sold.
+    if (deal.protectionDisabledByUser) return null; // DCA-34
+    // DCA-33: validate the replacement BEFORE touching the resting order,
+    // place it, then cancel the old one (verified). A failed replacement
+    // leaves the old protection resting — the deal is never naked mid-rearm.
+    const price = roundPriceDir(deal.takeProfitPrice, filters, bot.direction === 'short' ? 'down' : 'up');
     const qty = roundQty(remainingQty(deal), filters);
-    if (!(price > 0) || !(qty > 0)) return null;
-    // Reuse an unconfirmed intent's client ID; otherwise derive a fresh deterministic one.
-    if (!deal.tpClientId) {
+    const avg = num(deal.averageEntryPrice, 0);
+    if (!(price > 0) || (avg > 0 && (bot.direction === 'short' ? price >= avg : price <= avg))) {
+        return placementFailure(bot, deal, filters, `Take-profit price ${deal.takeProfitPrice} rounds to ${price}, which is not beyond the average entry ${avg} — the take-profit % is too small for this symbol's tick size or the config is invalid. Protection placement is blocked until the config/average changes.`);
+    }
+    if (!(qty > 0)) return placementFailure(bot, deal, filters, `Take-profit quantity rounds to zero (remaining ${remainingQty(deal)}) — the deal remainder is below the exchange lot size.`);
+    const oldOrderId = deal.tpOrderId || '';
+    // DCA-06: retrying an unconfirmed placement (no resting order id) must
+    // reuse the persisted client ID so the venue dedupes; only a genuine
+    // replacement of a resting order gets a fresh attempt/client ID.
+    if (oldOrderId || !deal.tpClientId) {
         deal.tpAttempt = num(deal.tpAttempt, 0) + 1;
         deal.tpClientId = `dca-${String(deal._id)}-tp-${deal.tpAttempt}`.slice(0, 36);
     }
     await saveDeal(deal); // persist intent before sending
-    const res = await placeIdempotent(broker, bot.symbol, deal.tpClientId, () => broker.placeLimit({ symbol: bot.symbol, side: exitSide(bot.direction), price, quantity: qty, reduceOnly: true, clientOrderId: deal.tpClientId }));
+    let res;
+    try {
+        res = await placeIdempotent(broker, bot.symbol, deal.tpClientId, () => broker.placeLimit({ symbol: bot.symbol, side: exitSide(bot.direction), price, quantity: qty, reduceOnly: true, clientOrderId: deal.tpClientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}` }));
+    } catch (error) {
+        if (oldOrderId) deal.tpOrderId = oldOrderId; // old protection still resting
+        await saveDeal(deal).catch(() => {});
+        throw error;
+    }
     deal.tpOrderId = String(res.orderId);
     deal.tpOrderPrice = Number(res.price) || price;
     deal.takeProfitPrice = deal.tpOrderPrice;
+    deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
     await saveDeal(deal);
+    if (oldOrderId && oldOrderId !== deal.tpOrderId) {
+        const gone = await cancelVerified(broker, bot.symbol, oldOrderId);
+        if (!gone) {
+            // Two TPs resting is a double-exit risk: cancel the NEW one and
+            // keep the old, surfacing a loud error.
+            const newGone = await cancelVerified(broker, bot.symbol, deal.tpOrderId);
+            deal.orphanOrderIds = [...new Set([...(deal.orphanOrderIds || []), ...(newGone ? [] : [deal.tpOrderId])])];
+            deal.tpOrderId = oldOrderId;
+            await saveDeal(deal).catch(() => {});
+            throw new Error(`Take-profit replacement placed but the old take-profit ${oldOrderId} could not be cancelled; kept the old order to avoid a double exit.`);
+        }
+    }
     return deal.tpOrderId;
 }
 
-async function placeSlOrder(bot, deal, broker, filters, { quiet = false } = {}) {
+async function placeSlOrder(bot, deal, broker, filters) {
     if (!(Number(bot.stopLossPct) > 0)) return null;
-    if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; deal.slClientId = ''; }
-    deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
-    const price = roundPrice(deal.stopLossPrice, filters);
+    if (deal.protectionDisabledByUser) return null; // DCA-34
+    // DCA-33: same replace-before-cancel discipline as TP; failure THROWS so
+    // every caller sets persistent health immediately (never TP-only silent).
+    const price = roundPriceDir(deal.stopLossPrice, filters, bot.direction === 'short' ? 'up' : 'down');
     const qty = roundQty(remainingQty(deal), filters);
-    if (!(price > 0) || !(qty > 0)) return null;
-    if (!deal.slClientId) {
+    const avg = num(deal.averageEntryPrice, 0);
+    if (!(price > 0) || (avg > 0 && (bot.direction === 'short' ? price <= avg : price >= avg))) {
+        return placementFailure(bot, deal, filters, `Stop-loss price ${deal.stopLossPrice} rounds to ${price}, which is not on the protective side of the average entry ${avg} — check the stop-loss %. Protection placement is blocked until the config/average changes.`);
+    }
+    if (!(qty > 0)) return placementFailure(bot, deal, filters, `Stop-loss quantity rounds to zero (remaining ${remainingQty(deal)}) — the deal remainder is below the exchange lot size.`);
+    const oldOrderId = deal.slOrderId || '';
+    if (oldOrderId || !deal.slClientId) {
         deal.slAttempt = num(deal.slAttempt, 0) + 1;
         deal.slClientId = `dca-${String(deal._id)}-sl-${deal.slAttempt}`.slice(0, 36);
     }
-    await saveDeal(deal); // persist intent before sending
+    await saveDeal(deal);
+    let res;
     try {
-        const res = await placeIdempotent(broker, bot.symbol, deal.slClientId, () => broker.placeStopMarket({ symbol: bot.symbol, side: exitSide(bot.direction), stopPrice: price, quantity: qty, clientOrderId: deal.slClientId }));
-        if (res && res.orderId) { deal.slOrderId = String(res.orderId); deal.slOrderPrice = Number(res.stopPrice) || price; }
-        await saveDeal(deal);
-        return deal.slOrderId || null;
+        res = await placeIdempotent(broker, bot.symbol, deal.slClientId, () => broker.placeStopMarket({ symbol: bot.symbol, side: exitSide(bot.direction), stopPrice: price, quantity: qty, clientOrderId: deal.slClientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}` }));
     } catch (error) {
-        // Intent stays persisted (slClientId) so the next poll retries the same ID.
-        if (!quiet) await addLog(bot, 'warn', `Stop-loss order could not be placed (${error.message}); continuing with take-profit only.`);
-        return null;
+        if (oldOrderId) deal.slOrderId = oldOrderId;
+        await saveDeal(deal).catch(() => {});
+        await applyHealth(bot, null, 'unprotected', `Stop-loss could not be placed (${error.message}); the deal is protected by take-profit only until it can be armed.`).catch(() => {});
+        await notifyDca(bot, `DCA stop-loss NOT armed: ${bot.symbol}`, `Stop-loss placement failed (${error.message}). The deal remains open; retrying with backoff.`, { event: 'sl_failed', dealId: String(deal._id) }).catch(() => {});
+        throw error;
     }
+    if (res && res.orderId) { deal.slOrderId = String(res.orderId); deal.slOrderPrice = Number(res.stopPrice) || price; }
+    deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
+    await saveDeal(deal);
+    if (oldOrderId && oldOrderId !== deal.slOrderId) {
+        const gone = await cancelVerified(broker, bot.symbol, oldOrderId);
+        if (!gone) {
+            const newGone = await cancelVerified(broker, bot.symbol, deal.slOrderId);
+            deal.orphanOrderIds = [...new Set([...(deal.orphanOrderIds || []), ...(newGone ? [] : [deal.slOrderId])])];
+            deal.slOrderId = oldOrderId;
+            await saveDeal(deal).catch(() => {});
+            throw new Error(`Stop-loss replacement placed but the old stop-loss ${oldOrderId} could not be cancelled; kept the old order to avoid a double exit.`);
+        }
+    }
+    return deal.slOrderId || null;
 }
 
+// DCA-38/39 price basis (documented): sizing/minimum/affordability use the
+// EXECUTABLE side when the broker exposes bid/ask (long entry = ask, short
+// entry = bid; OANDA/demo-forex), else last price (Binance). Preview is a
+// labelled last-price estimate. Accounting always uses actual fill avgPrice.
+// SL triggers on venue mark/bid-ask trigger condition (DCA-51), not last.
+async function executableEntryPrice(bot, broker) {
+    if (broker && typeof broker.getBidAsk === 'function') {
+        try {
+            const { bid, ask } = await broker.getBidAsk(bot.symbol);
+            const exec = bot.direction === 'short' ? bid : ask;
+            if (exec > 0) return { price: exec, spread: ask > 0 && bid > 0 ? ask - bid : 0, basis: bot.direction === 'short' ? 'bid' : 'ask' };
+        } catch (_) { /* fall through to last/mid */ }
+    }
+    return { price: num(await broker.getPrice(bot.symbol), 0), spread: 0, basis: 'last' };
+}
 async function openDeal(bot, broker, nowMs = Date.now()) {
     const filters = await broker.getFilters(bot.symbol);
-    const price = await broker.getPrice(bot.symbol);
+    const { price, spread } = await executableEntryPrice(bot, broker);
     if (!(price > 0)) throw new Error(`No price available for ${bot.symbol}.`);
     const qty = roundQty(num(bot.baseOrderSize, 0) / price, filters);
     const minQty = num(filters.minQty, 0); const minNotional = num(filters.minNotional, 0);
     if (!(qty > 0) || qty < minQty || (minNotional > 0 && qty * price < minNotional)) {
         throw new Error(`Base order is below the exchange minimum: ${bot.baseOrderSize} USDT at ${price} → qty ${qty} (min qty ${minQty}, min notional ${minNotional} USDT).`);
     }
+    // DCA-14: never open a base deal whose full ladder cannot be funded
+    // (unless the user explicitly enabled the underfunded override).
+    await assertLadderAffordable(bot, broker, price, 'to open a new deal');
     // BOT-19: leverage failures (open position at another leverage, bracket cap) block the deal — never swallow them.
     if (bot.venue === 'binance') await broker.setLeverage(bot.symbol, num(bot.leverage, 1), num(bot.baseOrderSize, 0));
     const dealId = new mongoose.Types.ObjectId();
@@ -362,7 +626,11 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
         status: 'opening', safetyOrdersFilled: 0, safetyOrders: [], pendingSafety: null, safetySkippedLevel: 0,
         baseOrderId: '', baseClientId, baseOrderPrice: price, baseOrderQty: qty,
         averageEntryPrice: 0, totalQty: 0, tpOrderId: '', slOrderId: '',
-        fees: 0, openedAt: new Date(nowMs),
+        fees: 0, fundingFees: 0, dealVersion: 0, openedAt: new Date(nowMs),
+        spreadCost: spread > 0 ? (spread / 2) * qty : 0, // DCA-38 half-spread estimate
+        venue: bot.venue || '', exchangeAccount: bot.exchangeAccount || '',
+        leverage: Math.max(1, num(bot.leverage, 1)), entryTimeframe: bot.entryTimeframe || '',
+        botName: bot.name || '',
     });
     await saveDeal(deal);
     // DCA-10: once the opening deal exists the queued entry signal has been consumed —
@@ -373,7 +641,7 @@ async function openDeal(bot, broker, nowMs = Date.now()) {
     }
     let entry;
     try {
-        entry = await placeIdempotent(broker, bot.symbol, baseClientId, () => broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0), clientOrderId: baseClientId }));
+        entry = await placeIdempotent(broker, bot.symbol, baseClientId, () => broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0), clientOrderId: baseClientId, positionSide: positionSideFor(bot), ownerId: `dca:${dealId}` }));
     } catch (error) {
         // Confirmation is ambiguous: the opening deal + client ID stay persisted and
         // the next poll reconciles/adopts the order instead of placing a second base.
@@ -396,6 +664,7 @@ async function activateOpeningDeal(bot, deal, broker, filters, entry, { nowMs = 
     deal.baseOrderPrice = fillPrice; deal.baseOrderQty = fillQty;
     deal.averageEntryPrice = fillPrice; deal.totalQty = fillQty;
     deal.fees = num(deal.fees, 0) + num(entry.commission, 0);
+    mergeFeesByAsset(deal, entry.commissionByAsset);
     deal.baseFilledAt = new Date(nowMs);
     recalcDeal(deal, bot);
     await saveDeal(deal);
@@ -414,6 +683,7 @@ async function activateOpeningDeal(bot, deal, broker, filters, entry, { nowMs = 
     }
     await saveDeal(deal);
     await addLog(bot, 'trade', `Deal opened: ${bot.direction.toUpperCase()} ${fillQty} ${bot.symbol} @ ${fillPrice}. TP ${deal.takeProfitPrice} · avg entry ${deal.averageEntryPrice}.`);
+    await notifyDca(bot, `DCA deal opened: ${bot.symbol}`, `${bot.direction.toUpperCase()} ${fillQty} @ ${fillPrice}. TP ${deal.takeProfitPrice} (${bot.netTakeProfit !== false ? 'net' : 'gross'}).`, { event: 'deal_opened', dealId: String(deal._id) });
     return deal;
 }
 
@@ -447,7 +717,7 @@ async function reconcileOpeningDeal(bot, deal, broker, nowMs, { running = false 
     if (!running) return null;
     const qty = roundQty(num(deal.baseOrderQty, 0), filters);
     if (!(qty > 0)) { deal.status = 'cancelled'; deal.closeReason = 'base_invalid'; deal.closedAt = new Date(nowMs); await saveDeal(deal); return null; }
-    const res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0), clientOrderId: clientId }));
+    const res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeMarket({ symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false, quoteSize: num(bot.baseOrderSize, 0), clientOrderId: clientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}` }));
     if (res && res.orderId) { deal.baseOrderId = String(res.orderId); await saveDeal(deal); }
     if (res && (res.status === 'FILLED' || num(res.executedQty, 0) > 0)) return activateOpeningDeal(bot, deal, broker, filters, res, { nowMs });
     return null;
@@ -477,16 +747,37 @@ function recordExitFill(deal, { reason, exitPrice, exitQty, commission = 0, orde
 // that belonged to this deal, computes the net PnL from the full fill ledger,
 // updates bot stats/cooldown and journals-visible deal fields.
 async function finalizeDeal(bot, deal, broker, { reason, exitPrice, nowMs = Date.now() }) {
-    if (deal.pendingSafety?.orderId) await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId);
+    // DCA-36: replayed finalize is a no-op (stats applied exactly once).
+    if (deal.status === 'completed' && deal.statsApplied) return deal;
+    // DCA-50: sibling cancels are VERIFIED; unverified ones are recorded as
+    // orphans for the sweep instead of being silently forgotten.
+    const orphans = [];
+    for (const oid of [deal.pendingSafety?.orderId, deal.tpOrderId, deal.slOrderId]) {
+        if (oid && !(await cancelVerified(broker, bot.symbol, oid))) orphans.push(String(oid));
+    }
+    if (orphans.length) {
+        deal.orphanOrderIds = [...new Set([...(deal.orphanOrderIds || []), ...orphans])];
+        await addLog(bot, 'error', `Deal closed but ${orphans.length} sibling order(s) could not be verified cancelled (${orphans.join(', ')}); the orphan sweep will keep trying.`);
+        await notifyDca(bot, `DCA orphan order warning: ${bot.symbol}`, `Sibling order(s) ${orphans.join(', ')} may still be resting after the deal closed. The sweep will cancel/alert until they are gone.`, { event: 'orphan_orders', dealId: String(deal._id), orderIds: orphans }).catch(() => {});
+    }
     deal.pendingSafety = null;
-    if (deal.tpOrderId) await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
-    if (deal.slOrderId) await cancelQuiet(broker, bot.symbol, deal.slOrderId);
     deal.tpOrderId = ''; deal.slOrderId = '';
     deal.tpClientId = ''; deal.slClientId = '';
     deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0; deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
+    // DCA-15: pull funding/financing for the deal window when the venue
+    // exposes it; never fabricate it when unavailable.
+    if (typeof broker.getFunding === 'function' && deal.openedAt) {
+        try {
+            const funding = await broker.getFunding(bot.symbol, new Date(deal.openedAt).getTime(), nowMs);
+            if (funding && Number.isFinite(Number(funding.paid))) deal.fundingFees = Number(funding.paid);
+        } catch (_) { /* keep previously recorded funding */ }
+    }
     const fees = num(deal.fees, 0);
-    const pnl = Number((num(deal.realizedGross, 0) - fees).toFixed(8));
+    const fundingFees = num(deal.fundingFees, 0);
+    const pnl = Number((num(deal.realizedGross, 0) - fees - fundingFees).toFixed(8));
     deal.status = 'completed';
+    const applyStats = !deal.statsApplied;
+    deal.statsApplied = true;
     deal.exitPrice = num(exitPrice, 0) || num(deal.exitPrice, 0);
     deal.realizedPnl = pnl;
     deal.fees = fees;
@@ -497,13 +788,19 @@ async function finalizeDeal(bot, deal, broker, { reason, exitPrice, nowMs = Date
     const botPatch = {
         closedDeals: (Number(bot.closedDeals) || 0) + 1,
         realizedPnl: Number(((Number(bot.realizedPnl) || 0) + pnl).toFixed(8)),
-        feesPaid: Number(((Number(bot.feesPaid) || 0) + fees).toFixed(8)),
+        feesPaid: Number(((Number(bot.feesPaid) || 0) + fees + fundingFees).toFixed(8)),
         nextDealAt: new Date(nowMs + cooldownMs),
         lastError: '',
     };
-    Object.assign(bot, botPatch);
-    await saveBot(bot, botPatch);
-    await addLog(bot, 'trade', `Deal closed (${deal.closeReason}): ${deal.direction.toUpperCase()} ${round8(deal.totalQty)} ${bot.symbol} @ exit ${deal.exitPrice} vs avg ${deal.averageEntryPrice} → P&L ${pnl} (fees ${fees}).${bot.status === 'running' ? ` Next deal after ${num(bot.cooldownAfterCloseMinutes, 0)} min cooldown.` : ''}`);
+    if (applyStats) Object.assign(bot, botPatch);
+    // DCA-18/36: counters increment atomically, exactly once per deal.
+    await DcaBot.updateOne({ _id: bot._id }, applyStats ? {
+        $inc: { closedDeals: 1, realizedPnl: pnl, feesPaid: fees + fundingFees },
+        $set: { nextDealAt: botPatch.nextDealAt, lastError: '' },
+    } : { $set: { nextDealAt: botPatch.nextDealAt, lastError: '' } });
+    await addLog(bot, 'trade', `Deal closed (${deal.closeReason}): ${deal.direction.toUpperCase()} ${round8(deal.totalQty)} ${bot.symbol} @ exit ${deal.exitPrice} vs avg ${deal.averageEntryPrice} → P&L ${pnl} (fees ${fees}${fundingFees ? `, funding ${fundingFees}` : ''}).${bot.status === 'running' ? ` Next deal after ${num(bot.cooldownAfterCloseMinutes, 0)} min cooldown.` : ''}`);
+    await notifyDca(bot, `DCA deal closed (${deal.closeReason}): ${bot.symbol}`, `Exit ${deal.exitPrice} vs avg ${deal.averageEntryPrice} → net P&L ${pnl} (fees ${fees}${fundingFees ? `, funding ${fundingFees}` : ''}).`, { event: 'deal_closed', dealId: String(deal._id), reason: deal.closeReason, pnl });
+    await applyHealth(bot, null, 'ok', '');
     return deal;
 }
 const round8 = (v) => Number(Number(v || 0).toFixed(8));
@@ -559,11 +856,20 @@ async function evaluateEntryTrigger(bot, nowMs = Date.now()) {
                 candlesFetcherOverride: triggerCandlesFetcherOverride,
                 customDefsOverride: Array.isArray(bot.entryIndicatorSnapshot) && bot.entryIndicatorSnapshot.length ? bot.entryIndicatorSnapshot : null,
             });
+        // DCA-23: key evaluation to the actual latest closed candle. If the
+        // candle feed has not advanced (boundary race, weekend/holiday gap,
+        // OANDA daily alignment), this is the SAME candle as last time:
+        // do not store it as a new bucket or re-fire/consume an edge.
+        const closedCandleTs = Number(result?.closedCandleTs) || null;
+        if (closedCandleTs && prev && Number(prev.closedCandleTs) === closedCandleTs
+            && (prev.lastResult === true || prev.lastResult === false)) {
+            return { active: true, transition: false, current: prev.lastResult, detail: prev.detail || '', cached: true, closedCandleTs };
+        }
         const current = Boolean(result && result.matched);
         const detail = String(result?.detail || '').slice(0, 500);
         const prevResult = prev && (prev.lastResult === true || prev.lastResult === false) ? prev.lastResult : null;
         const transition = prevResult === false && current === true;
-        const state = { lastResult: current, candleOpenTs, checkedAt: new Date(nowMs), detail };
+        const state = { lastResult: current, candleOpenTs: closedCandleTs || candleOpenTs, closedCandleTs, checkedAt: new Date(nowMs), detail };
         await DcaBot.updateOne({ _id: bot._id }, { $set: { triggerState: state } }).catch(() => {});
         bot.triggerState = state;
         if (prevResult === null) {
@@ -573,7 +879,7 @@ async function evaluateEntryTrigger(bot, nowMs = Date.now()) {
         } else if (prevResult === true && current === false) {
             await addLog(bot, 'info', `Entry condition reset on ${timeframe}: ${detail || 'no longer true'}. Waiting for it to become true again.`);
         }
-        return { active: true, transition, current, detail, state };
+        return { active: true, transition, current, detail, state, closedCandleTs };
     } catch (error) {
         const message = String(error?.message || error || 'Indicator check failed').slice(0, 300);
         if (!(prev && prev.errorCandleTs === candleOpenTs)) {
@@ -598,6 +904,20 @@ async function evaluateEntryTrigger(bot, nowMs = Date.now()) {
 // bots that still hold an active deal (take-profit / stop-loss stay live on the
 // exchange, so their fills must still be recorded and journalled). A stopped or
 // paused bot never opens a new deal and never arms new safety orders.
+// DCA-18: legacy duplicate active deals must surface, never be silently
+// ignored while only the newest is reconciled.
+async function detectDuplicateDeals(bot) {
+    const deals = await DcaDeal.find({ dcaBotId: String(bot._id), status: { $in: ['active', 'opening'] } }).lean();
+    const list = Array.isArray(deals) ? deals : [];
+    if (list.length > 1) {
+        const ids = list.map((d) => String(d._id)).join(', ');
+        const message = `Duplicate active deals detected for this bot (${ids}). Only the newest is being reconciled; close or cancel the extras manually — new deals are blocked by the one-active-deal index.`;
+        await addLog(bot, 'error', message);
+        await applyHealth(bot, null, 'error', message);
+        return list;
+    }
+    return list;
+}
 async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
     if (!bot) return { ok: true, skipped: true };
     const patch = { lastPollAt: new Date(nowMs), lastError: '' };
@@ -631,6 +951,9 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             await addLog(bot, 'signal', `Entry signal queued${why}: ${sig.detail || 'conditions met'}. Valid until ${new Date(sig.expiresAt).toISOString()} — it will open when the bot is free.`);
             return sig;
         };
+        if (mongoose.connection && mongoose.connection.readyState === 1) {
+            await detectDuplicateDeals(bot).catch(() => {});
+        }
         let deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' }).sort({ openedAt: -1 });
         // A persisted `opening` deal means the previous base order outcome was ambiguous.
         // Reconcile it by client ID before any new deal may open [DCA-06, BOT-02].
@@ -661,11 +984,14 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             }
             const cooldownMs = Math.max(0, num(bot.cooldownAfterCloseMinutes, 0)) * 60000;
             const lastClosed = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'completed' }).sort({ closedAt: -1 }).lean();
-            let earliest = lastClosed?.closedAt ? new Date(lastClosed.closedAt).getTime() + cooldownMs : 0;
-            // A fresh start (startBot) begins a new run: a cooldown left over from an
-            // earlier run does not delay its first deal. Pause → resume and ordinary
-            // polls keep the cooldown of the deal that just closed.
-            if (opts && opts.freshStart) earliest = 0;
+            // DCA-26: one cooldown policy. nextDealAt (set at deal close) is
+            // authoritative and honoured on every start/resume/deploy path for
+            // this bot — a fresh start no longer bypasses it. The last-closed
+            // derivation is only a fallback for deals closed before nextDealAt
+            // was recorded. UI displays the same nextDealAt field.
+            const storedEarliest = bot.nextDealAt ? new Date(bot.nextDealAt).getTime() : 0;
+            const derivedEarliest = lastClosed?.closedAt ? new Date(lastClosed.closedAt).getTime() + cooldownMs : 0;
+            const earliest = Math.max(storedEarliest, derivedEarliest);
             if (nowMs < earliest) {
                 patch.nextDealAt = new Date(earliest);
                 if (entryGate?.transition) await queuePendingSignal(' during cooldown');
@@ -809,6 +1135,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                     deal.pendingSafety = { ...deal.pendingSafety, recordedQty: ev.executedTotal, recordedCommission: num(deal.pendingSafety.recordedCommission, 0) + ev.commission };
                 }
                 await addLog(bot, 'trade', `Safety order ${ev.level}/${bot.maxSafetyOrders} filled ${round8(ev.qty)} @ ${ev.price} (total on level ${round8(ev.executedTotal)}). New average entry ${deal.averageEntryPrice} · TP ${deal.takeProfitPrice}.`);
+                await notifyDca(bot, `DCA safety order ${ev.level} filled: ${bot.symbol}`, `Filled ${round8(ev.qty)} @ ${ev.price}. New average ${deal.averageEntryPrice} · TP ${deal.takeProfitPrice}.`, { event: 'safety_fill', level: ev.level, dealId: String(deal._id) });
             } else if (ev.kind === 'exit') {
                 const r = recordExitFill(deal, { reason: ev.reason, exitPrice: ev.price, exitQty: ev.qty, commission: ev.commission, orderId: ev.orderId, nowMs: ev.ts });
                 if (r.qty > QTY_EPS) {
@@ -851,11 +1178,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
 
         // ── Phase 4: re-arm one TP/SL pair sized to the exact remaining quantity ──
         if (rearmExits && remaining > QTY_EPS) {
-            if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; deal.tpClientId = ''; }
-            deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
-            if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; deal.slClientId = ''; }
-            deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
-            await saveDeal(deal);
+            // DCA-33: placeTp/SlOrder replace-before-cancel; no naked window.
             try {
                 if (await placeTpOrder(bot, deal, broker, filters)) await addLog(bot, 'info', `Take-profit armed at ${deal.tpOrderPrice} for ${roundQty(remaining, filters)} ${bot.symbol}.`);
             } catch (e) {
@@ -869,10 +1192,104 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             await saveDeal(deal);
         }
 
+        // ── Phase 4.5: gap catch-up + external-close reconciliation ──
+        // DCA-17: protection orders are gone AND the venue position for this
+        // deal's leg is flat → the deal was closed/liquidated externally.
+        // Record it (estimated exit from mark) instead of re-arming TP/SL on
+        // a flat position or marking it cancelled with real fills.
+        if (deal.status === 'active' && remaining > QTY_EPS && !deal.tpOrderId
+            && !(Number(bot.stopLossPct) > 0 && deal.slOrderId)
+            && typeof broker.getPosition === 'function'
+            && Date.now() - new Date(deal.openedAt || 0).getTime() > 60000) {
+            let ownLegQty = null;
+            try {
+                const pos = await broker.getPosition(bot.symbol, `dca:${deal._id}`);
+                ownLegQty = Array.isArray(pos?.legs) && pos.legs.length
+                    ? pos.legs.filter((l) => (bot.direction === 'short' ? num(l.size, 0) < 0 : num(l.size, 0) > 0))
+                        .reduce((a, l) => a + Math.abs(num(l.size, 0)), 0)
+                    : Math.abs(num(pos?.size, 0));
+            } catch (_) { ownLegQty = null; /* unknown ≠ flat: never reconcile on a failed read */ }
+            if (ownLegQty === 0) {
+                const mark = await broker.getPrice(bot.symbol).catch(() => 0);
+                const exitPrice = num(mark, 0) || num(deal.exitPrice, 0) || num(deal.averageEntryPrice, 0);
+                recordExitFill(deal, { reason: 'external', exitPrice, exitQty: remaining, commission: 0, nowMs });
+                deal.exitEstimated = true;
+                await addLog(bot, 'warn', `Deal position is flat on the exchange with no resting protection — reconciled as an external close at mark ${exitPrice} (estimated; no venue fill was found).`);
+                await finalizeDeal(bot, deal, broker, { reason: 'external', exitPrice, nowMs });
+                return { ok: true, closed: 'external' };
+            }
+        }
+        // DCA-09: one safety rests at a time, so a gap through several levels
+        // fills only the resting one. Catch up every crossed level now, in
+        // order, at market with deterministic client IDs, recording actual
+        // fill prices — the average moves as previewed instead of the ladder
+        // silently missing levels on a rebound.
+        if (running && deal.status === 'active' && remaining > QTY_EPS && !deal.pendingSafety && !protectionMissing(bot, deal)) {
+            const maxSafetyLevels = Math.max(0, Math.round(num(bot.maxSafetyOrders, 0)));
+            let level = Math.max(Number(deal.safetyOrdersFilled) || 0, Number(deal.safetySkippedLevel) || 0) + 1;
+            if (level <= maxSafetyLevels) {
+                const plan = computeSafetyPlan(bot, deal.baseOrderPrice);
+                let mark = 0;
+                try { mark = num(await broker.getPrice(bot.symbol), 0); } catch (_) { mark = 0; }
+                let caughtUp = false;
+                while (mark > 0 && level <= maxSafetyLevels) {
+                    const target = plan.find((x) => x.level === level);
+                    if (!target || !(target.triggerPrice > 0)) break;
+                    const crossed = bot.direction === 'short' ? mark >= target.triggerPrice : mark <= target.triggerPrice;
+                    if (!crossed) break;
+                    const qty = roundQty(target.size / mark, filters);
+                    if (!(qty > 0) || qty < num(filters.minQty, 0) || (num(filters.minNotional, 0) > 0 && qty * mark < num(filters.minNotional, 0))) {
+                        deal.safetySkippedLevel = Math.max(Number(deal.safetySkippedLevel) || 0, level);
+                        await addLog(bot, 'warn', `Safety order ${level} skipped during gap catch-up: size ${target.size} is below the exchange minimum at ${mark}.`);
+                        level += 1; caughtUp = true; continue;
+                    }
+                    const clientId = `dca-${String(deal._id)}-s${level}-catchup`.slice(0, 36);
+                    let res;
+                    try {
+                        res = await placeIdempotent(broker, bot.symbol, clientId, () => broker.placeMarket({
+                            symbol: bot.symbol, side: entrySide(bot.direction), quantity: qty, reduceOnly: false,
+                            quoteSize: target.size, clientOrderId: clientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}`,
+                        }));
+                    } catch (e) {
+                        patch.lastError = `Safety order ${level} catch-up could not be placed: ${String(e.message || e).slice(0, 300)}`;
+                        await logOnce('error', `Engine error: ${patch.lastError}`);
+                        break;
+                    }
+                    const fillQty = num(res.executedQty, 0) || qty;
+                    const fillPrice = num(res.avgPrice, 0) || num(res.price, 0) || mark;
+                    deal.safetyOrders.push({ orderId: String(res.orderId || ''), price: fillPrice, qty: fillQty, filledAt: new Date(nowMs), level, commission: num(res.commission, 0) });
+                    deal.fees = num(deal.fees, 0) + num(res.commission, 0);
+                    mergeFeesByAsset(deal, res.commissionByAsset);
+                    deal.safetyOrdersFilled = Math.max(num(deal.safetyOrdersFilled, 0), level);
+                    recalcDeal(deal, bot);
+                    caughtUp = true;
+                    await addLog(bot, 'trade', `Safety order ${level}/${bot.maxSafetyOrders} caught up after a price gap: filled ${round8(fillQty)} @ ${fillPrice} (trigger ${target.triggerPrice}). New average entry ${deal.averageEntryPrice} · TP ${deal.takeProfitPrice}.`);
+                    await notifyDca(bot, `DCA safety order ${level} filled: ${bot.symbol}`, `Gap catch-up filled ${round8(fillQty)} @ ${fillPrice}. New average ${deal.averageEntryPrice}.`, { event: 'safety_fill', level, dealId: String(deal._id) });
+                    level += 1;
+                }
+                if (caughtUp) {
+                    remaining = remainingQty(deal);
+                    await saveDeal(deal);
+                    // Re-size/re-price protection for the enlarged remainder.
+                    // DCA-33: replace-before-cancel inside placeTp/SlOrder.
+                    try { await placeTpOrder(bot, deal, broker, filters); } catch (e) { patch.lastError = `Take-profit could not be placed: ${String(e.message || e).slice(0, 300)}`; await logOnce('error', `Engine error: ${patch.lastError}`); }
+                    try { await placeSlOrder(bot, deal, broker, filters); } catch (e) { patch.lastError = `Stop-loss could not be placed: ${String(e.message || e).slice(0, 300)}`; await logOnce('error', `Engine error: ${patch.lastError}`); }
+                    await saveDeal(deal);
+                }
+            }
+        }
+
         // ── Phase 5: self-heal missing protection / next safety for the remainder ──
         if (deal.status === 'active' && remaining > QTY_EPS) {
             let healed = false;
-            if (!deal.tpOrderId) {
+            // DCA-13: do not silently retry an invalid-price placement every poll.
+            const blockedPlacement = deal.placementError && deal.placementError.key === placementKey(bot, deal, filters)
+                ? deal.placementError : null;
+            if (blockedPlacement) {
+                patch.lastError = blockedPlacement.message;
+                await logOnce('error', blockedPlacement.message);
+            } else if (deal.placementError) { deal.placementError = null; await saveDeal(deal); }
+            if (!deal.tpOrderId && !blockedPlacement && !deal.protectionDisabledByUser) {
                 try {
                     if (await placeTpOrder(bot, deal, broker, filters)) {
                         healed = true;
@@ -883,8 +1300,9 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                     await logOnce('error', `Engine error: ${patch.lastError}`);
                 }
             }
-            if (!deal.slOrderId && Number(bot.stopLossPct) > 0) {
-                const slId = await placeSlOrder(bot, deal, broker, filters, { quiet: true });
+            if (!deal.slOrderId && Number(bot.stopLossPct) > 0 && !blockedPlacement && !deal.protectionDisabledByUser) {
+                let slId = null;
+                try { slId = await placeSlOrder(bot, deal, broker, filters); } catch (_) { slId = null; }
                 if (slId) {
                     healed = true;
                     await addLog(bot, 'info', `Stop-loss armed at ${deal.slOrderPrice} for ${roundQty(remaining, filters)} ${bot.symbol}.`);
@@ -904,7 +1322,7 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
                 const message = 'UNPROTECTED deal: take-profit/stop-loss protection is missing, so new safety entries are blocked until it is armed or the deal is closed.';
                 await logOnce('error', message);
                 if (!patch.lastError) patch.lastError = message;
-            } else if (running && !deal.pendingSafety && nextLevel <= maxSafety) {
+            } else if (running && !deal.pendingSafety && nextLevel <= maxSafety && !blockedPlacement) {
                 let attempts = 0;
                 while (nextLevel <= maxSafety && attempts < maxSafety) {
                     attempts += 1;
@@ -929,7 +1347,14 @@ async function pollBotUnlocked(bot, nowMs = Date.now(), opts = {}) {
             }
             if (healed) await saveDeal(deal);
         }
-
+        // DCA-28: persistent health — unprotected/degraded until resolved.
+        if (deal.status === 'active' && remaining > QTY_EPS && protectionMissing(bot, deal)) {
+            await applyHealth(bot, patch, 'unprotected', patch.lastError || 'Take-profit/stop-loss protection is missing for the open deal.');
+        } else if (patch.lastError) {
+            await applyHealth(bot, patch, 'degraded', patch.lastError);
+        } else if (deal.status === 'active') {
+            await applyHealth(bot, patch, 'ok', '');
+        }
         await saveBot(bot, patch);
         return { ok: true };
     } catch (error) {
@@ -993,42 +1418,46 @@ async function startBotUnlocked(userId, botId) {
     if (!(qty > 0) || qty < num(filters.minQty, 0) || (num(filters.minNotional, 0) > 0 && qty * price < num(filters.minNotional, 0))) {
         throw new Error(`Base order ${bot.baseOrderSize} ${unit} is below the exchange minimum for ${bot.symbol} at ${price}.`);
     }
-    // Paper (Scanr Demo) preflight: the WHOLE ladder (base + every safety order) must fit
-    // the virtual balance, otherwise the bot would open a base deal it can never average.
-    if (broker.paper) {
-        try {
-            const lev = bot.venue === 'oanda' ? 1 : Math.max(1, num(bot.leverage, 1));
-            const plan = computeSafetyPlan(bot, price);
-            const totalNeeded = (num(bot.baseOrderSize, 0) + plan.reduce((s, x) => s + num(x.size, 0), 0)) / lev;
-            const avail = Number(typeof broker.getAvailableBalance === 'function' ? await broker.getAvailableBalance() : await broker.getBalance()) || 0;
-            if (totalNeeded > avail + 0.01) {
-                throw new Error(`Not enough virtual balance on Scanr Demo: the full ladder needs ${totalNeeded.toFixed(2)} ${unit} margin${lev > 1 ? ` at ${lev}×` : ''}, but ${Math.max(0, avail).toFixed(2)} ${unit} is available. Reduce the base/safety sizes, safety orders or leverage, or reset your demo balance.`);
-            }
-        } catch (e) {
-            if (/Not enough virtual balance/.test(String(e.message || ''))) throw e;
-            // If the paper balance cannot be read, let the broker's own order checks decide.
-        }
-    }
+    // DCA-14: full-ladder affordability preflight on EVERY venue (was
+    // demo-only). The bot never starts a ladder it cannot fund unless the
+    // user explicitly enabled allowUnderfunded. Leverage itself is verified
+    // (and failures abort) in openDeal via setLeverage [BOT-19].
+    await assertLadderAffordable(bot, broker, price, 'to start this bot');
     const now = new Date();
     // DCA-10/11: a fresh run starts with a clean edge detector and no signal queued by a previous run.
-    const patch = { status: 'running', startedAt: bot.startedAt || now, stoppedAt: null, lastError: '', nextDealAt: null, triggerState: null, pendingSignal: null };
-    await DcaBot.updateOne({ _id: bot._id }, { $set: patch });
+    const patch = { status: 'running', startedAt: bot.startedAt || now, lastStartedAt: now, stoppedAt: null, lastError: '', triggerState: null, pendingSignal: null, activeSlot: activeSlotFor(bot) };
+    try {
+        await DcaBot.updateOne({ _id: bot._id }, { $set: patch });
+    } catch (e) {
+        // DCA-18: lost the concurrent-deploy race — the unique active slot
+        // is the database guarantee behind assertNoConflict.
+        if (e && e.code === 11000) throw new Error(`You already have an active DCA bot for ${bot.symbol} on this account. Stop or delete it before starting another.`);
+        throw e;
+    }
     Object.assign(bot, patch);
     await addLog(bot, 'info', `DCA bot started on ${bot.symbol} (${bot.direction}) — base ${bot.baseOrderSize} ${unit}, ${bot.maxSafetyOrders} safety orders, TP ${bot.takeProfitPct}%${Number(bot.stopLossPct) > 0 ? `, SL ${bot.stopLossPct}%` : ''}.`);
     // Open the first deal straight away (freshStart ignores a cooldown left over
     // from an earlier run; pause → resume does not pass freshStart).
     const result = await pollBotUnlocked(bot, Date.now(), { freshStart: true });
     const activeDeal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' }).lean();
+    // DCA-30: explicit start outcome — waiting/cooldown are not failures, and a
+    // first-poll failure keeps the bot (error state, logs, config) for retry
+    // instead of deleting it.
+    const outcome = result?.opened ? 'deal_opened'
+        : result?.waiting ? 'waiting_trigger'
+        : result?.cooldown ? 'cooldown'
+        : result?.opening ? 'deal_opening'
+        : activeDeal ? 'deal_opened' : 'error';
     if (result && result.ok === false) {
         if (activeDeal) {
-            // The base order filled before the engine hit an error: keep the bot and
-            // its deal (protection is retried on the next poll) instead of orphaning it.
-            return { ok: true, bot: await DcaBot.findById(bot._id).lean(), activeDeal, warning: result.error };
+            return { ok: true, outcome: 'deal_opened', bot: await DcaBot.findById(bot._id).lean(), activeDeal, warning: result.error };
         }
-        await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), lastError: result.error || '' } });
-        throw new Error(result.error || 'Could not start the DCA bot.');
+        await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'error', lastError: result.error || '' } });
+        await applyHealth(bot, null, 'error', result.error || 'Start failed.');
+        await addLog(bot, 'error', `Start failed: ${result.error || 'unknown error'} — bot kept in error state for inspection/retry.`);
+        return { ok: false, outcome: 'error', error: result.error || 'Could not start the DCA bot.', bot: await DcaBot.findById(bot._id).lean(), activeDeal: null };
     }
-    return { ok: true, bot: await DcaBot.findById(bot._id).lean(), activeDeal };
+    return { ok: true, outcome, reason: result?.detail || (result?.cooldown ? `Cooldown until ${new Date(result.nextDealAt).toISOString()}` : ''), nextDealAt: result?.nextDealAt || null, bot: await DcaBot.findById(bot._id).lean(), activeDeal };
 }
 
 function pauseBot(userId, botId) { return withDcaLock(botId, () => pauseBotUnlocked(userId, botId)); }
@@ -1054,7 +1483,7 @@ async function resumeBotUnlocked(userId, botId) {
     const bot = await DcaBot.findOne({ _id: botId, userId }).lean();
     if (!bot) throw new Error('DCA bot not found.');
     if (bot.status !== 'paused') throw new Error('Bot is not paused.');
-    await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'running', lastError: '', triggerState: null } });
+    await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'running', lastError: '', triggerState: null, lastStartedAt: new Date() } });
     bot.status = 'running';
     const deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' });
     if (deal && protectionMissing(bot, deal)) {
@@ -1079,7 +1508,7 @@ async function stopBotUnlocked(userId, botId) {
         try { const broker = await resolveBroker(bot); await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId); } catch (_) {}
     }
     if (deal?.pendingSafety) { deal.pendingSafety = null; await saveDeal(deal); }
-    await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date() } });
+    await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), activeSlot: null } });
     await addLog(bot, 'info', 'DCA bot stopped — pending safety order cancelled. Any open deal keeps its take-profit / stop-loss resting and monitored; use Close deal now to flatten it.');
     return { ok: true, bot: await DcaBot.findById(bot._id).lean() };
 }
@@ -1096,7 +1525,7 @@ async function closeDealNowUnlocked(userId, botId) {
         return { ok: true, deal: await DcaDeal.findById(deal._id).lean() };
     }
     let pos;
-    try { pos = await broker.getPosition(bot.symbol); } catch (e) {
+    try { pos = await broker.getPosition(bot.symbol, `dca:${deal._id}`); } catch (e) {
         throw new Error(`Could not read the open position: ${e.message}. The deal is still open and its protection was not touched.`);
     }
     // BOT-51: on a hedge account the net size can be 0 while this deal's leg
@@ -1112,7 +1541,8 @@ async function closeDealNowUnlocked(userId, botId) {
         const exitQty = Math.min(posQty, remaining);
         let res;
         try {
-            res = await broker.placeMarket({ symbol: bot.symbol, side: exitSide(bot.direction), quantity: exitQty, reduceOnly: true });
+            const manualClientId = `dca-${String(deal._id)}-manual-${Math.round(num(deal.closedQty, 0) * 1e8)}`.slice(0, 36);
+            res = await placeIdempotent(broker, bot.symbol, manualClientId, () => broker.placeMarket({ symbol: bot.symbol, side: exitSide(bot.direction), quantity: exitQty, reduceOnly: true, clientOrderId: manualClientId, positionSide: positionSideFor(bot), ownerId: `dca:${deal._id}` }));
         } catch (e) {
             await addLog(bot, 'error', `Market close failed (${e.message}); the deal stays open with its protection intact.`);
             throw new Error(`Could not close the deal at market: ${e.message}`);
@@ -1133,27 +1563,53 @@ async function closeDealNowUnlocked(userId, botId) {
         // the exit, then re-size TP/SL to protect exactly what is still open.
         await saveDeal(deal);
         const filters = await broker.getFilters(bot.symbol);
-        if (deal.tpOrderId) { await cancelQuiet(broker, bot.symbol, deal.tpOrderId); deal.tpOrderId = ''; deal.tpClientId = ''; }
-        deal.tpRecordedQty = 0; deal.tpRecordedCommission = 0;
-        if (deal.slOrderId) { await cancelQuiet(broker, bot.symbol, deal.slOrderId); deal.slOrderId = ''; deal.slClientId = ''; }
-        deal.slRecordedQty = 0; deal.slRecordedCommission = 0;
-        await saveDeal(deal);
+        // DCA-33: replace-before-cancel inside placeTp/SlOrder.
         try { await placeTpOrder(bot, deal, broker, filters); } catch (e) { await addLog(bot, 'warn', `Take-profit could not be re-placed after partial close (${e.message}); retrying on the next poll.`); }
         try { await placeSlOrder(bot, deal, broker, filters); } catch (e) { await addLog(bot, 'warn', `Stop-loss could not be re-placed after partial close (${e.message}); retrying on the next poll.`); }
         await saveDeal(deal);
         await addLog(bot, 'trade', `Manual close filled ${round8(r.qty)} ${bot.symbol} @ ${exitPrice}; ${round8(remaining)} still open and re-protected at avg ${deal.averageEntryPrice}.`);
         return { ok: true, partial: true, deal: await DcaDeal.findById(deal._id).lean(), warning: `Only ${round8(r.qty)} ${bot.symbol} could be closed; ${round8(remaining)} is still open and protected.` };
     }
-    // Nothing is open on the exchange for this deal (closed or liquidated elsewhere).
-    // Cancel any orders that belonged to the deal before marking it cancelled.
-    if (deal.pendingSafety?.orderId) await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId);
-    deal.pendingSafety = null;
-    if (deal.tpOrderId) await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
-    if (deal.slOrderId) await cancelQuiet(broker, bot.symbol, deal.slOrderId);
-    deal.tpOrderId = ''; deal.slOrderId = '';
-    deal.status = 'cancelled'; deal.closeReason = 'manual'; deal.closedAt = new Date();
-    await saveDeal(deal);
-    await addLog(bot, 'trade', 'Active deal cancelled manually — no open position was found on the exchange.');
+    // DCA-17: nothing is open on the exchange — the deal was closed or
+    // liquidated externally. Reconcile from venue order fills first; only a
+    // deal that never filled may be marked cancelled.
+    const everFilled = num(deal.baseOrderQty, 0) > 0 || (deal.safetyOrders || []).length > 0 || num(deal.closedQty, 0) > 0;
+    if (!everFilled) {
+        if (deal.pendingSafety?.orderId) await cancelQuiet(broker, bot.symbol, deal.pendingSafety.orderId);
+        deal.pendingSafety = null;
+        if (deal.tpOrderId) await cancelQuiet(broker, bot.symbol, deal.tpOrderId);
+        if (deal.slOrderId) await cancelQuiet(broker, bot.symbol, deal.slOrderId);
+        deal.tpOrderId = ''; deal.slOrderId = '';
+        deal.status = 'cancelled'; deal.closeReason = 'manual'; deal.closedAt = new Date();
+        await saveDeal(deal);
+        await addLog(bot, 'trade', 'Active deal cancelled manually — no fill ever occurred and no open position was found.');
+        return { ok: true, deal: await DcaDeal.findById(deal._id).lean() };
+    }
+    let venueReason = '';
+    let venueExitPrice = 0;
+    for (const [reason, orderId, recKey] of [['TP', deal.tpOrderId, 'tpRecordedQty'], ['SL', deal.slOrderId, 'slRecordedQty']]) {
+        if (!orderId || remainingQty(deal) <= QTY_EPS) continue;
+        try {
+            const { order: o, missing } = await readOrder(broker, bot.symbol, orderId);
+            if (missing || !o) continue;
+            const inc = Math.max(0, num(o.executedQty, 0) - num(deal[recKey], 0));
+            if (inc > QTY_EPS) {
+                venueExitPrice = num(o.avgPrice, 0) || num(o.price, 0) || venueExitPrice;
+                recordExitFill(deal, { reason, exitPrice: venueExitPrice, exitQty: inc, commission: num(o.commission, 0), orderId, nowMs: Date.now() });
+                mergeFeesByAsset(deal, o.commissionByAsset);
+                venueReason = reason;
+            }
+        } catch (_) { /* fall through to estimated external close */ }
+    }
+    if (remainingQty(deal) > QTY_EPS) {
+        const mark = await broker.getPrice(bot.symbol).catch(() => 0);
+        venueExitPrice = num(mark, 0) || venueExitPrice || num(deal.averageEntryPrice, 0);
+        recordExitFill(deal, { reason: 'external', exitPrice: venueExitPrice, exitQty: remainingQty(deal), commission: 0, nowMs: Date.now() });
+        deal.exitEstimated = true;
+        venueReason = venueReason || 'external';
+        await addLog(bot, 'warn', `No venue exit fill found for the remaining quantity — reconciled as an external close at mark ${venueExitPrice} (estimated).`);
+    }
+    await finalizeDeal(bot, deal, broker, { reason: venueReason || 'external', exitPrice: venueExitPrice || deal.exitPrice, nowMs: Date.now() });
     return { ok: true, deal: await DcaDeal.findById(deal._id).lean() };
 }
 function closeDealNow(userId, botId) { return withDcaLock(botId, () => closeDealNowUnlocked(userId, botId)); }
@@ -1201,16 +1657,97 @@ async function cancelAllForUser(userId) {
                 deal.pendingSafety = null; deal.tpOrderId = ''; deal.slOrderId = '';
                 await saveDeal(deal);
             }
-            await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date() } });
+            await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'stopped', stoppedAt: new Date(), activeSlot: null } });
             report.stopped += 1;
         });
     }
     return report;
 }
 
+// DCA-50: orphan sweep — any resting order carrying a DCA client-ID prefix
+// whose deal is not active/opening is cancelled (verified) or alerted.
+const orphanSweepAt = new Map();
+async function sweepOrphanOrders(bot, broker, nowMs = Date.now(), { force = false } = {}) {
+    const key = String(bot._id);
+    if (!force && nowMs - (orphanSweepAt.get(key) || 0) < 5 * 60 * 1000) return { swept: 0, orphans: [] };
+    orphanSweepAt.set(key, nowMs);
+    if (!broker || typeof broker.getOpenOrders !== 'function') return { swept: 0, orphans: [] };
+    let open = [];
+    try { open = await broker.getOpenOrders(bot.symbol); } catch (_) { return { swept: 0, orphans: [] }; }
+    const active = await DcaDeal.find({ dcaBotId: String(bot._id), status: { $in: ['active', 'opening'] } }).lean();
+    const liveIds = new Set();
+    for (const deal of active) {
+        for (const oid of [deal.pendingSafety?.orderId, deal.tpOrderId, deal.slOrderId]) if (oid) liveIds.add(String(oid));
+    }
+    const orphans = [];
+    let swept = 0;
+    for (const order of open || []) {
+        const cid = String(order.clientOrderId || order.clientId || '');
+        const oid = String(order.orderId || '');
+        if (!oid || liveIds.has(oid)) continue;
+        if (!cid.startsWith('dca-')) continue;
+        const gone = await cancelVerified(broker, bot.symbol, oid);
+        if (gone) swept += 1; else orphans.push(oid);
+    }
+    if (swept || orphans.length) {
+        await addLog(bot, orphans.length ? 'error' : 'warn', `Orphan sweep: cancelled ${swept} leftover DCA order(s)${orphans.length ? `; ${orphans.length} could not be verified cancelled (${orphans.join(', ')})` : ''}.`);
+        if (orphans.length) await notifyDca(bot, `DCA orphan orders remain: ${bot.symbol}`, `Orders ${orphans.join(', ')} could not be cancelled. Check the venue manually.`, { event: 'orphan_orders', orderIds: orphans }).catch(() => {});
+    }
+    return { swept, orphans };
+}
+
+// DCA-34: explicit user protection toggle. Disabling cancels TP/SL
+// (verified) and self-heal respects the flag; enabling re-arms.
+async function setProtectionDisabled(userId, botId, disabled) {
+    return withDcaLock(botId, async () => {
+        const bot = await DcaBot.findOne({ _id: botId, userId }).lean();
+        if (!bot) throw new Error('DCA bot not found.');
+        const deal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' });
+        if (!deal) throw new Error('No active deal.');
+        const broker = await resolveBroker(bot);
+        if (disabled) {
+            for (const oid of [deal.tpOrderId, deal.slOrderId]) {
+                if (oid && !(await cancelVerified(broker, bot.symbol, oid))) throw new Error(`Could not verify cancellation of protection order ${oid}; protection state unchanged.`);
+            }
+            deal.tpOrderId = ''; deal.slOrderId = ''; deal.tpClientId = ''; deal.slClientId = '';
+            deal.protectionDisabledByUser = true;
+            await saveDeal(deal);
+            await addLog(bot, 'warn', 'Take-profit/stop-loss protection removed by user — self-heal will NOT re-arm it until protection is re-enabled.');
+            await applyHealth(bot, null, 'degraded', 'Protection off by user (TP/SL removed and will not be re-armed).').catch(() => {});
+        } else {
+            deal.protectionDisabledByUser = false;
+            await saveDeal(deal);
+            const filters = await broker.getFilters(bot.symbol);
+            try { await placeTpOrder(bot, deal, broker, filters); } catch (e) { await addLog(bot, 'error', `Could not re-arm take-profit: ${e.message}`); }
+            try { await placeSlOrder(bot, deal, broker, filters); } catch (e) { await addLog(bot, 'error', `Could not re-arm stop-loss: ${e.message}`); }
+            await saveDeal(deal);
+            await addLog(bot, 'info', 'Take-profit/stop-loss protection re-enabled by user.');
+        }
+        return { ok: true, protectionDisabledByUser: !!deal.protectionDisabledByUser, deal: await DcaDeal.findById(deal._id).lean() };
+    });
+}
+
 // ── polling loop ─────────────────────────────────────────────────────────────
+// DCA-18: leader election — only one backend instance polls DCA bots.
+// Renewed every pollAll; a crashed leader's lock expires. When Mongo is not
+// connected (unit tests) polling proceeds in-process as before.
+async function acquireLeaderLock(nowMs = Date.now(), lockModel = EngineLock, force = false) {
+    if (!force && (!mongoose.connection || mongoose.connection.readyState !== 1)) return true;
+    try {
+        const doc = await lockModel.findOneAndUpdate(
+            { key: 'dca-engine', $or: [{ expiresAt: { $lt: new Date(nowMs) } }, { expiresAt: null }, { owner: INSTANCE_ID }] },
+            { $set: { key: 'dca-engine', owner: INSTANCE_ID, expiresAt: new Date(nowMs + 30000) } },
+            { upsert: true, new: true },
+        ).lean();
+        return Boolean(doc && doc.owner === INSTANCE_ID);
+    } catch (e) {
+        if (e && e.code === 11000) return false; // another instance holds it
+        return false; // fail closed: do not double-poll on lock errors
+    }
+}
 async function pollAll(opts = {}) {
     if (polling) return;
+    if (!(await acquireLeaderLock())) return;
     polling = true;
     try {
         // userId is a test seam: production calls pollAll() with no scope (every user).
@@ -1241,6 +1778,8 @@ async function pollAll(opts = {}) {
                 .catch((e) => { console.warn(`[dcaBot] ${id}: ${e?.message || e}`); return { ok: false, error: e?.message }; })
                 .finally(() => { settled = true; activeBots.delete(id); });
             try {
+                // DCA-50: throttled orphan sweep alongside polling.
+                resolveBroker(bot).then((b) => sweepOrphanOrders(bot, b)).catch(() => {});
                 await withPollTimeout(pollPromise, timeoutMs, `DCA poll ${id}`);
             } catch (e) {
                 if (!settled && /timed out after/.test(String(e?.message || ''))) {
@@ -1268,14 +1807,15 @@ async function resumeActiveBots() {
 }
 
 module.exports = {
-    setIO, setBrokerFactory, setTriggerCandlesFetcher, setTriggerEvaluator, evaluateEntryTrigger,
+    setIO, setBrokerFactory, setTriggerCandlesFetcher, setTriggerEvaluator, setNotifier, evaluateEntryTrigger,
     startEngine, stopEngine, resumeActiveBots,
-    startBot, pauseBot, resumeBot, stopBot, closeDealNow, deleteBot, pollBot, pollAll, openDeal, addLog, assertNoConflict,
+    startBot, pauseBot, resumeBot, stopBot, closeDealNow, deleteBot, pollBot, pollAll, openDeal, addLog, assertNoConflict, setProtectionDisabled, sweepOrphanOrders,
     withBotLock: withDcaLock, cancelAllForUser,
     takeProfitPrice, stopLossPrice, weightedAverage, recalcDeal,
     __test: {
         computeSafetyPlan, previewDca, averageEntry: weightedAverage, takeProfitPrice, stopLossPrice, recalcDeal,
-        closeDealInternal, placeSafetyOrder, placeTpOrder, placeSlOrder, protectionMissing, roundPrice, roundQty, pollBot, pollBotUnlocked, readOrder, isMissingOrderError, pollAll,
+        closeDealInternal, placeSafetyOrder, placeTpOrder, placeSlOrder, protectionMissing, roundPrice, roundPriceDir, roundQty, pollBot, pollBotUnlocked, readOrder, isMissingOrderError, pollAll,
+        feeRateFor, ladderAffordability, activeSlotFor, detectDuplicateDeals, acquireLeaderLock, applyHealth, saveDeal, finalizeDeal, cancelVerified, sweepOrphanOrders, setProtectionDisabled,
         activeBots, dcaPollTimeoutMs,
     },
 };

@@ -13,6 +13,19 @@ function sessionTokenProblem(user, sessionToken) {
     return null;
 }
 
+// SYS-05: session revocation on password change/reset. sessionVersion is
+// bumped in the DB; every session stamped with an older version is revoked —
+// including admin sessions (which bypass single-session token enforcement).
+// Legacy sessions carry no version and count as version 0, so they survive
+// until the first password change bumps the version past them.
+function sessionVersionProblem(user, sessionVersion) {
+    if (!user) return { status: 401, reason: 'user_not_found' };
+    const current = Number(user.sessionVersion) || 0;
+    const stamped = Number(sessionVersion) || 0;
+    if (stamped !== current) return { status: 401, reason: 'session_revoked' };
+    return null;
+}
+
 // Explicit allow-list DTO for /api/auth/me. Never includes password/hash, session
 // tokens, license key, IPs, device fingerprints, login history or referral internals.
 function publicUserDto(user, settings = null) {
@@ -29,6 +42,9 @@ function publicUserDto(user, settings = null) {
         licenseActivatedAt: user.licenseActivatedAt || null,
         licenseExpiresAt: user.licenseExpiresAt || null,
         suspiciousActivity: Boolean(user.suspiciousActivity),
+        emailVerified: Boolean(user.emailVerifiedAt) || !user.emailVerificationRequired,
+        emailVerificationRequired: Boolean(user.emailVerificationRequired) && !user.emailVerifiedAt,
+        mfaEnabled: Boolean(user.totpEnabledAt),
         onboarding: user.onboarding || { required: false, completed: true },
         createdAt: user.createdAt || null,
         activeMode: settings?.activeMode === 'forex' ? 'forex' : 'crypto',
@@ -38,4 +54,4 @@ function publicUserDto(user, settings = null) {
     return out;
 }
 
-module.exports = { sessionTokenProblem, publicUserDto };
+module.exports = { sessionTokenProblem, sessionVersionProblem, publicUserDto };

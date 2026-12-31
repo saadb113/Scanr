@@ -96,40 +96,40 @@ test('Fix 1 � FVG min-gap (ATR) rejects micro-gaps during ATR warm-up', () =>
 
 // ���� Fix 2 ��������������������������������������������������������������������������������������������������������������������������������
 
-test('Fix 2 � Stochastic flat window returns 50 in custom indicator and native strategy block', () => {
+test('Fix 2 — Stochastic flat window returns null in custom indicator and native strategy block [STRAT-01]', () => {
   const flat = flatCandles(40);
   const custom = engine.computeIndicator(builtinPipeline('Stochastic', { k: 14, d: 3 }), flat);
   const last = custom.values.at(-1);
-  assert.equal(last, 50, 'custom BUILTIN Stochastic must be 50 on a flat window (not null)');
-  assert.ok(custom.values.slice(-10).every((v) => v === 50), 'flat window keeps 50 after warm-up');
+  assert.equal(last, null, 'custom BUILTIN Stochastic must be null on a flat window (no sentinel)');
+  assert.ok(custom.values.slice(-10).every((v) => v === null), 'flat window stays null after warm-up');
 
   const native = utils.calcStochastic(flat, 14, 3);
-  assert.equal(native.d, 50);
-  assert.equal(native.k, 50);
+  assert.equal(native.d, null);
+  assert.equal(native.k, null);
   assert.equal(last, native.d, 'custom and native agree');
 
   const ind = { price: 100, stoch: native, indicatorParams: { stochKPeriod: 14, stochDPeriod: 3 }, _logMsgs: [] };
-  // Native block reads the same 50: below 60 is true, above 60 is false, both-above 60 is false.
-  assert.equal(evaluateBlock({ type: 'STOCHASTIC', params: { kPeriod: 14, dPeriod: 3, condition: 'k_below', value: 60 } }, ind), true);
+  // Null never satisfies a condition.
+  assert.equal(evaluateBlock({ type: 'STOCHASTIC', params: { kPeriod: 14, dPeriod: 3, condition: 'k_below', value: 60 } }, ind), false);
   assert.equal(evaluateBlock({ type: 'STOCHASTIC', params: { kPeriod: 14, dPeriod: 3, condition: 'k_above', value: 60 } }, ind), false);
   assert.equal(evaluateBlock({ type: 'STOCHASTIC', params: { kPeriod: 14, dPeriod: 3, condition: 'kd_both_above', value: 60 } }, ind), false);
 });
 
 // ���� Fix 3 ��������������������������������������������������������������������������������������������������������������������������������
 
-test('Fix 3 � MFI flat window returns 50 in custom indicator and native strategy block (never null)', () => {
+test('Fix 3 — MFI flat window returns null in custom indicator and native strategy block [STRAT-01]', () => {
   const flat = flatCandles(40);
   const custom = engine.computeIndicator(builtinPipeline('MFI', { period: 14 }), flat);
   const last = custom.values.at(-1);
-  assert.equal(last, 50, 'custom BUILTIN MFI must be 50 on a flat window (not null)');
-  assert.ok(custom.values.slice(-10).every((v) => v === 50), 'flat window keeps 50 after warm-up');
+  assert.equal(last, null, 'custom BUILTIN MFI must be null on a flat window (no sentinel)');
+  assert.ok(custom.values.slice(-10).every((v) => v === null), 'flat window stays null after warm-up');
 
   const native = utils.calcMFI(flat, 14);
-  assert.equal(native.value, 50);
+  assert.equal(native.value, null);
   assert.equal(last, native.value, 'custom and native agree');
 
   const ind = { price: 100, mfi: native, indicatorParams: { mfiPeriod: 14 }, _logMsgs: [] };
-  assert.equal(evaluateBlock({ type: 'MFI', params: { period: 14, condition: 'above', value: 40 } }, ind), true);
+  assert.equal(evaluateBlock({ type: 'MFI', params: { period: 14, condition: 'above', value: 40 } }, ind), false);
   assert.equal(evaluateBlock({ type: 'MFI', params: { period: 14, condition: 'below', value: 40 } }, ind), false);
 });
 
@@ -170,14 +170,14 @@ test('Fix 5 � Supertrend flip conditions never fire on the first computable b
   const period = 10;
   const shared = utils.calcSupertrendSeries(candles, period, 3);
   const first = shared.firstValidBar;
-  assert.equal(first, period - 1, 'first valid bar = ATR warm-up bar');
+  assert.equal(first, period, 'first valid bar = ATR warm-up bar (IND-17 TR from bar 1)');
 
   // With exactly one computed bar no flip can be true.
-  const oneBar = utils.calcSupertrend(candles.slice(0, period), period, 3);
+  const oneBar = utils.calcSupertrend(candles.slice(0, period + 1), period, 3);
   assert.equal(oneBar.computedBars, 1);
   assert.equal(oneBar.hasPriorRealBar, false);
   assert.equal(oneBar.prevDirection, 'neutral');
-  const indOne = { candles5m: candles.slice(0, period), indicatorParams: { supertrendPeriod: 0 }, _logMsgs: [] };
+  const indOne = { candles5m: candles.slice(0, period + 1), indicatorParams: { supertrendPeriod: 0 }, _logMsgs: [] };
   assert.equal(evaluateBlock({ type: 'SUPERTREND', params: { period, multiplier: 3, condition: 'flip_bullish' } }, indOne), false, 'no flip_bullish on first bar');
   assert.equal(evaluateBlock({ type: 'SUPERTREND', params: { period, multiplier: 3, condition: 'flip_bearish' } }, indOne), false, 'no flip_bearish on first bar');
 

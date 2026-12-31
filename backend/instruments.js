@@ -197,6 +197,12 @@ async function listInstruments(assetClass = '', { activeOnly = true } = {}) {
     if (assetClass === 'crypto' || assetClass === 'forex') query.assetClass = assetClass;
     if (activeOnly) query.active = true;
     const docs = await Instrument.find(query).sort({ assetClass: 1, symbol: 1 }).lean();
+    // TERM-19: seed contract sizes are authoritative on read, so a stored row
+    // poisoned by an old sync (XAU=100000) heals immediately, not only on re-sync.
+    for (const doc of docs) {
+        const seed = seedInstrumentFor(doc.symbol);
+        if (seed && Number(seed.contractSize) > 0) doc.contractSize = seed.contractSize;
+    }
     return docs.length ? docs : [...cryptoSeed(), ...FOREX_SEED].filter((i) => (!assetClass || i.assetClass === assetClass));
 }
 
@@ -210,6 +216,10 @@ async function getInstrument(symbol) {
         doc = await Instrument.findOne({ symbol: key }).lean();
     } catch (_) { /* fall back to seed */ }
     if (!doc) doc = seedInstrumentFor(key);
+    else {
+        const seed = seedInstrumentFor(key); // TERM-19 heal, see listInstruments
+        if (seed && Number(seed.contractSize) > 0) doc = { ...doc, contractSize: seed.contractSize };
+    }
     instrumentCache.set(key, { at: Date.now(), value: doc });
     return doc;
 }

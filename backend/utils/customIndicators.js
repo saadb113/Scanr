@@ -20,6 +20,7 @@
  */
 
 // Smart Money Concepts (stateful zone / structure detectors) — see utils/smc.js.
+const crypto = require('crypto');
 const smc = require('./smc');
 // Shared Supertrend series — single source of truth used by the Strategy
 // Builder's native SUPERTREND block as well (TradingView ta.supertrend rules).
@@ -59,7 +60,7 @@ const numParam = (key, label, opts = {}) => ({
   key, label, type: opts.int ? 'int' : 'number',
   default: opts.default ?? 14,
   min: opts.min ?? 1,
-  max: opts.max ?? 5000,
+  max: opts.max ?? LIMITS.MAX_PERIOD,
   step: opts.step ?? (opts.int ? 1 : 'any'),
   ...(opts.showFor ? { showFor: opts.showFor } : {}),
   ...(opts.help ? { help: opts.help } : {}),
@@ -85,15 +86,29 @@ const BLOCK_DEFS = {
       mult: 2, k: 14, d: 3, tenkan: 9, kijun: 26, senkouB: 52,
       step: 0.02, max: 0.2, rsiPeriod: 14, stochPeriod: 14,
       ichimokuLine: 'tenkan', dmiLine: 'plus',
+      // Output selectors (IND-04/05/06/07). Defaults preserve the historical
+      // single-output behaviour for saved indicators: BB upper, MACD
+      // histogram, Stochastic %D, Stoch RSI %D.
+      bbOutput: 'upper', macdOutput: 'histogram', stochOutput: 'd',
+      kSmooth: 1, stochRsiOutput: 'd',
     },
     params: [
       { key: 'indicator', label: 'Indicator', type: 'select', default: 'RSI', options: BUILTIN_INDICATORS },
-      numParam('period', 'Period', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['RSI', 'EMA', 'SMA', 'ATR', 'BB', 'ADX', 'VWAP', 'CCI', 'MFI', 'OBV', 'Williams %R', 'DMI'] }),
+      numParam('period', 'Period', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['RSI', 'EMA', 'SMA', 'ATR', 'BB', 'ADX', 'VWAP', 'CCI', 'MFI', 'Williams %R', 'DMI', 'Supertrend'] }),
       numParam('fast', 'Fast Period', { default: 12, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['MACD'] }),
       numParam('slow', 'Slow Period', { default: 26, min: 2, max: LIMITS.MAX_PERIOD, int: true, showFor: ['MACD'] }),
       numParam('signal', 'Signal Period', { default: 9, min: 1, max: 100, int: true, showFor: ['MACD'] }),
       numParam('mult', 'Multiplier / StdDev', { default: 2, min: 0.1, max: 20, step: 0.1, showFor: ['BB', 'Supertrend'] }),
-      numParam('k', '%K Smoothing', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['Stochastic', 'Stoch RSI'] }),
+      // IND-06: for Stochastic, `k` has always been the lookback (saved
+      // indicators store it as such); label it honestly and add a real
+      // %K smoothing param (default 1 = historical output unchanged).
+      numParam('k', 'Lookback (%K period)', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['Stochastic'] }),
+      numParam('k', '%K Smoothing', { default: 14, min: 1, max: LIMITS.MAX_PERIOD, int: true, showFor: ['Stoch RSI'] }),
+      numParam('kSmooth', '%K Smoothing', { default: 1, min: 1, max: 100, int: true, showFor: ['Stochastic'] }),
+      { key: 'bbOutput', label: 'BB Output', type: 'select', default: 'upper', showFor: ['BB'], options: [{ value: 'upper', label: 'Upper band' }, { value: 'middle', label: 'Middle (SMA)' }, { value: 'lower', label: 'Lower band' }, { value: 'percentB', label: '%B' }, { value: 'bandwidth', label: 'Bandwidth' }] },
+      { key: 'macdOutput', label: 'MACD Output', type: 'select', default: 'histogram', showFor: ['MACD'], options: [{ value: 'histogram', label: 'Histogram' }, { value: 'line', label: 'MACD line' }, { value: 'signal', label: 'Signal line' }] },
+      { key: 'stochOutput', label: 'Stochastic Output', type: 'select', default: 'd', showFor: ['Stochastic'], options: [{ value: 'k', label: '%K' }, { value: 'd', label: '%D' }] },
+      { key: 'stochRsiOutput', label: 'Stoch RSI Output', type: 'select', default: 'd', showFor: ['Stoch RSI'], options: [{ value: 'k', label: '%K' }, { value: 'd', label: '%D' }] },
       numParam('d', '%D Smoothing', { default: 3, min: 1, max: 100, int: true, showFor: ['Stochastic', 'Stoch RSI'] }),
       numParam('tenkan', 'Tenkan Period', { default: 9, min: 1, max: 200, int: true, showFor: ['Ichimoku'] }),
       numParam('kijun', 'Kijun Period', { default: 26, min: 1, max: 200, int: true, showFor: ['Ichimoku'] }),
@@ -107,17 +122,17 @@ const BLOCK_DEFS = {
     ],
     summary: (p) => {
       const ind = p?.indicator || 'RSI';
-      if (ind === 'MACD') return `MACD(${p?.fast ?? 12},${p?.slow ?? 26},${p?.signal ?? 9})`;
-      if (ind === 'BB') return `BB(${p?.period ?? 20},${p?.mult ?? 2})`;
-      if (ind === 'Stochastic') return `Stochastic(${p?.k ?? 14},${p?.d ?? 3})`;
-      if (ind === 'Supertrend') return `Supertrend(${p?.period ?? 10},${p?.mult ?? 3})`;
+      if (ind === 'MACD') return `MACD ${p?.macdOutput || 'histogram'}(${p?.fast ?? 12},${p?.slow ?? 26},${p?.signal ?? 9})`;
+      if (ind === 'BB') return `BB ${p?.bbOutput || 'upper'}(${p?.period ?? 14},${p?.mult ?? 2})`;
+      if (ind === 'Stochastic') return `Stochastic %${(p?.stochOutput || 'd').toUpperCase()}(lookback ${p?.k ?? 14}, %K smooth ${p?.kSmooth ?? 1}, %D ${p?.d ?? 3})`;
+      if (ind === 'Supertrend') return `Supertrend(${p?.period ?? 14},${p?.mult ?? 2})`;
       if (ind === 'Ichimoku') {
         const line = p?.ichimokuLine || 'tenkan';
         const label = { tenkan: `Tenkan ${p?.tenkan ?? 9}`, kijun: `Kijun ${p?.kijun ?? 26}`, senkouA: 'Senkou A', senkouB: `Senkou B ${p?.senkouB ?? 52}` }[line] || line;
         return `Ichimoku ${label}`;
       }
       if (ind === 'PSAR') return `PSAR(${p?.step ?? 0.02}, ${p?.max ?? 0.2})`;
-      if (ind === 'Stoch RSI') return `StochRSI(${p?.rsiPeriod ?? 14}, ${p?.stochPeriod ?? 14}, ${p?.k ?? 14}, ${p?.d ?? 3})`;
+      if (ind === 'Stoch RSI') return `StochRSI %${(p?.stochRsiOutput || 'd').toUpperCase()}(${p?.rsiPeriod ?? 14}, ${p?.stochPeriod ?? 14}, ${p?.k ?? 14}, ${p?.d ?? 3})`;
       if (ind === 'DMI') return `DMI ${p?.dmiLine === 'minus' ? '−DI' : '+DI'}(${p?.period ?? 14})`;
       if (ind === 'OBV') return 'OBV';
       return `${ind}(${p?.period ?? 14})`;
@@ -487,6 +502,7 @@ const BLOCK_DEFS = {
     inputs: ['input'], specialInputs: true, outputKind: 'output',
     defaults: {
       style: 'line', label: '', color: '#8b7cff', thickness: 2,
+      projection: 'none', bandRead: 'upper',
       lineStyle: 'solid', fillOpacity: 0.15, min: 0, max: 100,
     },
     params: [
@@ -513,6 +529,25 @@ const BLOCK_DEFS = {
       },
       { key: 'min', label: 'Oscillator min', type: 'number', default: 0, min: -1000000, max: 1000000, step: 'any' },
       { key: 'max', label: 'Oscillator max', type: 'number', default: 100, min: -1000000, max: 1000000, step: 'any' },
+      {
+        key: 'projection', label: 'Strategy projection (zone output)', type: 'select', default: 'none',
+        options: [
+          { value: 'none', label: 'None — chart only (cannot drive a strategy)' },
+          { value: 'inZone', label: 'Price in active zone (1/0)' },
+          { value: 'activeCount', label: 'Active zone count' },
+        ],
+        help: 'IND-13: a zone output has no scalar series; choose a projection so strategy conditions read a real value instead of silently never firing.',
+      },
+      {
+        key: 'bandRead', label: 'Strategy reads (band output)', type: 'select', default: 'upper',
+        options: [
+          { value: 'upper', label: 'Upper edge' },
+          { value: 'lower', label: 'Lower edge' },
+          { value: 'midpoint', label: 'Midpoint' },
+          { value: 'percentB', label: '%B position in band' },
+        ],
+        help: 'IND-14: which band value a strategy condition compares against.',
+      },
       { key: 'fillOpacity', label: 'Band fill opacity', type: 'number', default: 0.15, min: 0, max: 1, step: 0.05, help: 'Used by Band and Zone outputs: how opaque the filled rectangle is.' },
     ],
     summary: (p) => `Output · ${p?.style || 'line'}${p?.label ? ` · ${p.label}` : ''}`,
@@ -551,6 +586,26 @@ function requiredInputKeys(step) {
     return style === 'band' ? ['upper', 'lower'] : ['input'];
   }
   return def.inputs || [];
+}
+
+// Steps that actually feed the OUTPUT (ancestors). Dead steps must not break
+// live compute/export (IND-16); they are pruned at compute time.
+function reachableStepIds(steps) {
+  const list = Array.isArray(steps) ? steps : [];
+  const byId = new Map(list.map((st) => [st?.id, st]));
+  const out = [...list].reverse().find((st) => st?.type === 'OUTPUT');
+  const seen = new Set();
+  const visit = (step) => {
+    if (!step || seen.has(step.id)) return;
+    seen.add(step.id);
+    for (const ref of Object.values(step.inputs || {})) visit(byId.get(ref));
+  };
+  visit(out);
+  return seen;
+}
+function hasReachableLookAhead(steps) {
+  const reach = reachableStepIds(steps);
+  return (steps || []).some((st) => st?.type === 'SHIFT_AHEAD' && reach.has(st.id));
 }
 
 function validateSteps(steps) {
@@ -604,7 +659,8 @@ function validateSteps(steps) {
     const params = activeParams(step);
     // Parameters
     for (const p of def.params || []) {
-      if (p.showFor && step.type === 'BUILTIN' && !p.showFor.includes(params.indicator)) continue;
+      // IND-11: validate every param, shown or not — a hidden-but-effective
+      // value set via API must not bypass range checks.
       const v = params[p.key];
       if (p.type === 'int' || p.type === 'number') {
         const okNum = Number.isFinite(Number(v));
@@ -613,10 +669,8 @@ function validateSteps(steps) {
           continue;
         }
         const n = Number(v);
-        if (p.type === 'int' && (!Number.isInteger(n) || n < 1)) {
-          addIssue(step.id, p.key, `${stepLabel(index, step)}: "${p.label}" must be a positive integer.`);
-        } else if (p.type === 'number' && (p.min == null || p.min >= 1) && n < 1) {
-          addIssue(step.id, p.key, `${stepLabel(index, step)}: "${p.label}" must be at least 1.`);
+        if (p.type === 'int' && !Number.isInteger(n)) {
+          addIssue(step.id, p.key, `${stepLabel(index, step)}: "${p.label}" must be a whole number.`);
         } else if (p.min != null && n < p.min) {
           addIssue(step.id, p.key, `${stepLabel(index, step)}: "${p.label}" must be ≥ ${p.min}.`);
         } else if (p.max != null && n > p.max) {
@@ -626,6 +680,23 @@ function validateSteps(steps) {
         const allowed = (p.options || []).map((o) => (typeof o === 'object' ? o.value : o));
         if (!allowed.includes(v)) addIssue(step.id, p.key, `${stepLabel(index, step)}: invalid choice for "${p.label}".`);
       }
+    }
+    // IND-31 cross-parameter rules (JS previously clamped silently, Pine did not).
+    if (step.type === 'BUILTIN' && params.indicator === 'MACD' && Number(params.fast) >= Number(params.slow)) {
+      addIssue(step.id, 'fast', `${stepLabel(index, step)}: MACD "Fast Period" must be less than "Slow Period".`);
+    }
+    if (step.type === 'BUILTIN' && params.indicator === 'Ichimoku'
+      && !(Number(params.tenkan) < Number(params.kijun) && Number(params.kijun) < Number(params.senkouB))) {
+      addIssue(step.id, 'tenkan', `${stepLabel(index, step)}: Ichimoku periods must satisfy Tenkan < Kijun < Senkou B.`);
+    }
+    if (step.type === 'BUILTIN' && params.indicator === 'PSAR' && Number(params.step) > Number(params.max)) {
+      addIssue(step.id, 'step', `${stepLabel(index, step)}: PSAR "Step" must be ≤ "Max".`);
+    }
+    if (step.type === 'OUTPUT' && Number(params.min) >= Number(params.max)) {
+      addIssue(step.id, 'min', `${stepLabel(index, step)}: oscillator "Min" must be less than "Max".`);
+    }
+    if (step.type === 'OUTPUT' && params.style === 'zone' && (params.projection || 'none') === 'none') {
+      warnings.push('Zone output has no strategy projection: it will draw on charts but cannot drive a strategy condition. Choose a projection in the Output block to use it in strategies.');
     }
     if (step.type === 'CLAMP') {
       const lo = Number(params.min);
@@ -682,8 +753,8 @@ function validateSteps(steps) {
         warnings.push('Band upper and lower reference the same step — the channel will have zero width.');
       }
     }
-    if (def.researchOnly) {
-      warnings.push(`${stepLabel(index, step)} uses look-ahead; it is disabled in live strategies/scans.`);
+    if (def.researchOnly && reachableStepIds(list).has(step.id)) {
+      warnings.push(`${stepLabel(index, step)} uses look-ahead; it cannot be saved for live use (preview/research only).`);
     }
   });
 
@@ -694,11 +765,16 @@ function validateSteps(steps) {
 // ── Math helpers (all return number|null arrays aligned to input length) ──
 
 function toNum(v) { return Number.isFinite(v) ? v : null; }
+// IND-18/24 convention: "unknown" (warmup, flat-market undefined, non-finite
+// input) is null everywhere — never a sentinel (50/100/0) and never NaN.
+// Flat-market table: RSI/Stochastic/Williams/CCI/MFI/StochRSI/NORMALIZE/
+// ZSCORE/CORRELATION are null when their denominator is zero.
+const isVal = (v) => v != null && Number.isFinite(v);
 function mapUnary(a, fn) {
   const out = new Array(a.length);
   for (let i = 0; i < a.length; i += 1) {
     const x = a[i];
-    out[i] = x == null ? null : toNum(fn(x, i));
+    out[i] = isVal(x) ? toNum(fn(x, i)) : null;
   }
   return out;
 }
@@ -708,7 +784,7 @@ function mapBinary(a, b, fn) {
   for (let i = 0; i < n; i += 1) {
     const x = a[i];
     const y = b[i];
-    out[i] = x == null || y == null ? null : toNum(fn(x, y, i));
+    out[i] = isVal(x) && isVal(y) ? toNum(fn(x, y, i)) : null;
   }
   return out;
 }
@@ -719,10 +795,10 @@ function smaSeries(values, period) {
   let count = 0;
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
-    if (v != null) { sum += v; count += 1; }
+    if (isVal(v)) { sum += v; count += 1; }
     if (i >= period) {
       const old = values[i - period];
-      if (old != null) { sum -= old; count -= 1; }
+      if (isVal(old)) { sum -= old; count -= 1; }
     }
     if (i >= period - 1 && count === period) out[i] = sum / period;
   }
@@ -736,14 +812,14 @@ function emaSeries(values, period) {
   const out = new Array(values.length).fill(null);
   const p = Math.max(1, Math.round(Number(period) || 14));
   if (p === 1) {
-    for (let i = 0; i < values.length; i += 1) out[i] = values[i] == null ? null : values[i];
+    for (let i = 0; i < values.length; i += 1) out[i] = isVal(values[i]) ? values[i] : null;
     return out;
   }
   const k = 2 / (p + 1);
   let prev = null;
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
-    if (v == null) { out[i] = null; continue; }
+    if (!isVal(v)) { out[i] = null; continue; }
     prev = prev == null ? v : v * k + prev * (1 - k);
     out[i] = prev;
   }
@@ -762,7 +838,7 @@ function rmaSeries(values, period) {
   let seedSum = 0;
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
-    if (v == null) { out[i] = null; continue; }
+    if (!isVal(v)) { out[i] = null; continue; }
     if (prev == null) {
       seedSum += v;
       count += 1;
@@ -787,7 +863,7 @@ function wmaSeries(values, period) {
     let weight = 1;
     for (let j = i - period + 1; j <= i; j += 1) {
       const v = values[j];
-      if (v == null) { ok = false; break; }
+      if (!isVal(v)) { ok = false; break; }
       sum += v * weight;
       weight += 1;
     }
@@ -817,7 +893,7 @@ function rollingWindow(values, period, reducer) {
     let ok = true;
     const slice = [];
     for (let j = i - period + 1; j <= i; j += 1) {
-      if (values[j] == null) { ok = false; break; }
+      if (!isVal(values[j])) { ok = false; break; }
       slice.push(values[j]);
     }
     if (ok) out[i] = toNum(reducer(slice));
@@ -833,7 +909,7 @@ function rsiSeries(values, period) {
   const gains = new Array(values.length).fill(null);
   const losses = new Array(values.length).fill(null);
   for (let i = 1; i < values.length; i += 1) {
-    if (values[i] == null || values[i - 1] == null) continue;
+    if (!isVal(values[i]) || !isVal(values[i - 1])) continue;
     const diff = values[i] - values[i - 1];
     gains[i] = diff > 0 ? diff : 0;
     losses[i] = diff < 0 ? -diff : 0;
@@ -855,7 +931,7 @@ function trueRangeSeries(candles) {
   for (let i = 0; i < candles.length; i += 1) {
     const c = candles[i];
     if (!c) continue;
-    if (i === 0) { out[i] = c.high - c.low; continue; }
+    if (i === 0) { out[i] = null; continue; } // IND-17: TR needs a previous close
     const p = candles[i - 1];
     out[i] = Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
   }
@@ -878,19 +954,18 @@ function psarSeries(candles, step = 0.02, max = 0.2) {
     const prev = candles[i - 1];
     const furthest = i >= 2 ? candles[i - 2] : prev;
     sar = sar + accel * (extreme - sar);
-    if (trendUp) {
-      sar = Math.min(sar, furthest.low, prev.low);
-      if (curr.high > extreme) { extreme = curr.high; accel = Math.min(accel + stepV, maxV); }
-    } else {
-      sar = Math.max(sar, furthest.high, prev.high);
-      if (curr.low < extreme) { extreme = curr.low; accel = Math.min(accel + stepV, maxV); }
-    }
+    if (trendUp) sar = Math.min(sar, furthest.low, prev.low);
+    else sar = Math.max(sar, furthest.high, prev.high);
+    // IND-34: reversal is judged against the prior extreme point; updating
+    // EP/AF with the current bar first would move the reversal SAR.
     if ((trendUp && curr.low < sar) || (!trendUp && curr.high > sar)) {
       sar = extreme;
       accel = stepV;
       trendUp = !trendUp;
       extreme = trendUp ? curr.high : curr.low;
-    }
+    } else if (trendUp) {
+      if (curr.high > extreme) { extreme = curr.high; accel = Math.min(accel + stepV, maxV); }
+    } else if (curr.low < extreme) { extreme = curr.low; accel = Math.min(accel + stepV, maxV); }
     out[i] = sar;
   }
   return out;
@@ -904,12 +979,12 @@ function williamsRSeries(candles, period = 14) {
     let hi = -Infinity;
     let lo = Infinity;
     for (let j = i - p + 1; j <= i; j += 1) { hi = Math.max(hi, candles[j].high); lo = Math.min(lo, candles[j].low); }
-    out[i] = hi === lo ? -50 : ((hi - candles[i].close) / (hi - lo)) * -100;
+    out[i] = hi === lo ? null : ((hi - candles[i].close) / (hi - lo)) * -100;
   }
   return out;
 }
 
-function stochRsiSeries(closes, rsiP = 14, stochP = 14, kP = 14, dP = 3) {
+function stochRsiSeries(closes, rsiP = 14, stochP = 14, kP = 14, dP = 3, output = 'd') {
   const n = closes.length;
   const rsi = rsiSeries(closes, rsiP);
   const raw = new Array(n).fill(null);
@@ -924,10 +999,10 @@ function stochRsiSeries(closes, rsiP = 14, stochP = 14, kP = 14, dP = 3) {
       hi = Math.max(hi, rsi[j]);
     }
     if (!ok) continue;
-    raw[i] = hi === lo ? 50 : ((rsi[i] - lo) / (hi - lo)) * 100;
+    raw[i] = hi === lo ? null : ((rsi[i] - lo) / (hi - lo)) * 100;
   }
   const kSeries = smaSeries(raw, kP);
-  return smaSeries(kSeries, dP);
+  return output === 'k' ? kSeries : smaSeries(kSeries, dP);
 }
 
 function sessionVwapSeries(candles) {
@@ -984,7 +1059,7 @@ function linregSeries(values, period) {
     let ok = true;
     let ybar = 0;
     for (let j = i - p + 1; j <= i; j += 1) {
-      if (values[j] == null) { ok = false; break; }
+      if (!isVal(values[j])) { ok = false; break; }
       ybar += values[j];
     }
     if (!ok) continue;
@@ -1015,7 +1090,7 @@ function correlationSeries(A, B, period) {
       cov += da * db; va += da * da; vb += db * db;
     }
     const den = Math.sqrt(va * vb);
-    out[i] = den < 1e-12 ? 0 : Math.max(-1, Math.min(1, cov / den));
+    out[i] = den < 1e-12 ? null : Math.max(-1, Math.min(1, cov / den));
   }
   return out;
 }
@@ -1044,6 +1119,8 @@ function builtInSeries(indicator, candles, params) {
       const macd = closes.map((_, i) => (ef[i] != null && es[i] != null ? ef[i] - es[i] : null));
       // histogram = macd - signal (most useful as a single input series)
       const sig = emaSeries(macd, signalP);
+      if (params.macdOutput === 'line') return macd;
+      if (params.macdOutput === 'signal') return sig;
       return macd.map((v, i) => (v != null && sig[i] != null ? v - sig[i] : null));
     }
     case 'BB': {
@@ -1053,7 +1130,17 @@ function builtInSeries(indicator, candles, params) {
         const m = w.reduce((s, x) => s + x, 0) / w.length;
         return Math.sqrt(w.reduce((s, x) => s + (x - m) ** 2, 0) / w.length);
       });
-      return mid.map((m, i) => (m != null && sd[i] != null ? m + mult * sd[i] : null));
+      const out = params.bbOutput || 'upper';
+      return mid.map((m, i) => {
+        if (m == null || sd[i] == null) return null;
+        const upper = m + mult * sd[i];
+        const lower = m - mult * sd[i];
+        if (out === 'lower') return lower;
+        if (out === 'middle') return m;
+        if (out === 'percentB') return upper === lower ? null : ((closes[i] - lower) / (upper - lower)) * 100;
+        if (out === 'bandwidth') return m === 0 ? null : ((upper - lower) / Math.abs(m)) * 100;
+        return upper;
+      });
     }
     case 'Stochastic': {
       const kP = Math.max(1, Math.round(Number(params.k) || 14));
@@ -1063,11 +1150,12 @@ function builtInSeries(indicator, candles, params) {
         let hi = -Infinity;
         let lo = Infinity;
         for (let j = i - kP + 1; j <= i; j += 1) { hi = Math.max(hi, highs[j]); lo = Math.min(lo, lows[j]); }
-        // Flat window uses 50 (neutral), matching calcStochastic in utils/indicators.js,
-        // instead of null so a custom indicator pipeline keeps a continuous value.
-        raw[i] = hi === lo ? 50 : ((closes[i] - lo) / (hi - lo)) * 100;
+        // STRAT-01: flat window is null (no signal), matching calcStochastic;
+        // a neutral 50 sentinel could satisfy real conditions.
+        raw[i] = hi === lo ? null : ((closes[i] - lo) / (hi - lo)) * 100;
       }
-      return smaSeries(raw, dP);
+      const kSeries = smaSeries(raw, Math.max(1, Math.round(Number(params.kSmooth) || 1)));
+      return params.stochOutput === 'k' ? kSeries : smaSeries(kSeries, dP);
     }
     case 'ADX': {
       // Same algorithm as Pine's ta.dmi(period, period).get(2) (ADX output):
@@ -1114,8 +1202,11 @@ function builtInSeries(indicator, candles, params) {
       const kLine = midRange(kijunP);
       const line = params.ichimokuLine || 'tenkan';
       if (line === 'kijun') return kLine;
-      if (line === 'senkouA') return tLine.map((v, i) => (v != null && kLine[i] != null ? (v + kLine[i]) / 2 : null));
-      if (line === 'senkouB') return midRange(senkouBP);
+      // IND-08: senkou spans are displaced kijun bars ahead — the value at
+      // bar i is the raw span computed at i-kijun (null before that).
+      const displaced = (raw) => raw.map((_, i) => (i - kijunP >= 0 ? raw[i - kijunP] : null));
+      if (line === 'senkouA') return displaced(tLine.map((v, i) => (v != null && kLine[i] != null ? (v + kLine[i]) / 2 : null)));
+      if (line === 'senkouB') return displaced(midRange(senkouBP));
       return tLine;
     }
     case 'VWAP': {
@@ -1140,7 +1231,7 @@ function builtInSeries(indicator, candles, params) {
         let dev = 0;
         for (let j = i - period + 1; j <= i; j += 1) dev += Math.abs(tp[j] - ma[i]);
         const meanDev = dev / period;
-        return meanDev === 0 ? 0 : (v - ma[i]) / (0.015 * meanDev);
+        return meanDev === 0 ? null : (v - ma[i]) / (0.015 * meanDev);
       });
     }
     case 'MFI': {
@@ -1153,14 +1244,15 @@ function builtInSeries(indicator, candles, params) {
           // Matches ta.mfi: unchanged typical price counts toward neither side.
           if (tp[j] > tp[j - 1]) pos += flow; else if (tp[j] < tp[j - 1]) neg += flow;
         }
-        // Matches calcMFI (utils/indicators.js): flat market (no positive or negative
-        // flow) is the neutral 50, never null.
-        if (neg === 0) out[i] = pos === 0 ? 50 : 100;
+        // STRAT-01: flat market (no flow either way) is null, matching calcMFI.
+        if (neg === 0) out[i] = pos === 0 ? null : 100;
         else out[i] = 100 - 100 / (1 + pos / neg);
       }
       return out;
     }
     case 'OBV': {
+      // IND-26: a feed with no volume (forex Yahoo) must not emit a flat fake series.
+      if (!volumes.some((v) => v > 0)) return new Array(n).fill(null);
       const out = new Array(n).fill(null);
       let acc = 0;
       for (let i = 0; i < n; i += 1) {
@@ -1176,7 +1268,7 @@ function builtInSeries(indicator, candles, params) {
       const stochP = Math.max(2, Math.round(Number(params.stochPeriod) || 14));
       const kP = Math.max(1, Math.round(Number(params.k) || 14));
       const dP = Math.max(1, Math.round(Number(params.d) || 3));
-      return stochRsiSeries(closes, rsiP, stochP, kP, dP);
+      return stochRsiSeries(closes, rsiP, stochP, kP, dP, params.stochRsiOutput === 'k' ? 'k' : 'd');
     }
     case 'Session VWAP': return sessionVwapSeries(candles);
     case 'DMI': return dmiSeries(candles, period, params.dmiLine === 'minus' ? 'minus' : 'plus');
@@ -1258,8 +1350,12 @@ function isNonPriceBlock(step, params, results) {
 
 function combineBool(a, b) {
   const n = Math.max(a.length, b.length);
-  const out = new Array(n).fill(0);
-  for (let i = 0; i < n; i += 1) out[i] = (a[i] || b[i]) ? 1 : 0;
+  const out = new Array(n).fill(null);
+  for (let i = 0; i < n; i += 1) {
+    if (a[i] === 1 || b[i] === 1) out[i] = 1;
+    else if (a[i] == null || b[i] == null) out[i] = null;
+    else out[i] = 0;
+  }
   return out;
 }
 
@@ -1268,7 +1364,8 @@ function pickDirSeries(series, direction, bullKey, bearKey) {
   const bear = series?.[bearKey] || [];
   if (direction === 'bearish') return bear.slice();
   if (direction === 'bullish') return bull.slice();
-  return combineBool(bull, bear);
+  if (direction === 'both' || direction == null) return combineBool(bull, bear);
+  throw new Error(`Invalid SMC direction "${direction}".`);
 }
 
 function countCompare(value, condition, count) {
@@ -1291,18 +1388,18 @@ function computeSmcStep(step, params, candles, getResult) {
       minGapMode: params.minGapMode, minGap: params.minGap, atrPeriod: params.atrPeriod,
       fillPct: params.fillPct, maxZones: params.maxZones,
     });
-    return { values: new Array(n).fill(null), isBoolean: false, smc: { kind: 'fvg', zones: d.zones, series: d.series } };
+    return { values: new Array(n).fill(null), isBoolean: false, smc: { kind: 'fvg', zones: d.zones, series: d.series, knownFrom: d.knownFrom } };
   }
   if (type === 'SMC_OB') {
     const d = smc.detectOrderBlocks(candles, {
       impulseMult: params.impulseMult, lookaheadBars: params.lookaheadBars, atrPeriod: params.atrPeriod,
       mitigationMode: params.mitigationMode, maxZones: params.maxZones,
     });
-    return { values: new Array(n).fill(null), isBoolean: false, smc: { kind: 'ob', zones: d.zones, series: d.series } };
+    return { values: new Array(n).fill(null), isBoolean: false, smc: { kind: 'ob', zones: d.zones, series: d.series, knownFrom: d.knownFrom } };
   }
   if (type === 'SMC_SWING') {
     const d = smc.detectSwingStructure(candles, { strength: params.strength, structureLookback: params.structureLookback });
-    return { values: d.series.biasValue.slice(), isBoolean: false, smc: { kind: 'structure', series: d.series } };
+    return { values: d.series.biasValue.map((v, i) => (d.series.biasKnown?.[i] ? v : null)), isBoolean: false, smc: { kind: 'structure', series: d.series } };
   }
   const src = getResult(step, type.startsWith('SMC_ZONE_') ? 'zone' : 'structure');
   const sd = src?.smc;
@@ -1310,17 +1407,19 @@ function computeSmcStep(step, params, candles, getResult) {
   if (type.startsWith('SMC_ZONE_')) {
     if (!sd.zones || !sd.series) throw new Error(`${type} needs a zone-producing step (Fair Value Gap or Order Block).`);
     const dir = params.direction || 'both';
+    const knownFrom = sd.knownFrom ?? 0;
+    const maskWarmup = (vals) => vals.map((v, i) => (i < knownFrom ? null : v));
     if (type === 'SMC_ZONE_ENTER') {
-      return { values: pickDirSeries(sd.series, dir, 'enterBull', 'enterBear'), isBoolean: true, smc: null };
+      return { values: maskWarmup(pickDirSeries(sd.series, dir, 'enterBull', 'enterBear')), isBoolean: true, smc: null };
     }
     if (type === 'SMC_ZONE_MITIGATED') {
-      return { values: pickDirSeries(sd.series, dir, 'mitigatedBull', 'mitigatedBear'), isBoolean: true, smc: null };
+      return { values: maskWarmup(pickDirSeries(sd.series, dir, 'mitigatedBull', 'mitigatedBear')), isBoolean: true, smc: null };
     }
     const bull = sd.series.activeBull || [];
     const bear = sd.series.activeBear || [];
-    const out = new Array(n).fill(0);
+    const out = new Array(n).fill(null);
     const want = Math.max(0, Math.round(Number(params.count ?? 1)));
-    for (let i = 0; i < n; i += 1) {
+    for (let i = knownFrom; i < n; i += 1) {
       const count = dir === 'both' ? (bull[i] || 0) + (bear[i] || 0) : dir === 'bearish' ? (bear[i] || 0) : (bull[i] || 0);
       out[i] = countCompare(count, params.condition || '>=', want) ? 1 : 0;
     }
@@ -1330,25 +1429,28 @@ function computeSmcStep(step, params, candles, getResult) {
   if (!sd.series) throw new Error(`${type} needs a Swing Structure step first.`);
   const ss = sd.series;
   if (type === 'SMC_SWEEP') {
+    // IND-03: honour direction (previously always combined both).
     const sweep = smc.detectLiquiditySweep(candles, { series: ss }, { direction: params.direction }).series;
-    return { values: combineBool(sweep.sweepBull, sweep.sweepBear), isBoolean: true, smc: null };
+    return { values: pickDirSeries(sweep, params.direction || 'both', 'sweepBull', 'sweepBear'), isBoolean: true, smc: null };
   }
   if (type === 'SMC_BOS') {
     const dir = params.direction === 'bearish' ? 'bearish' : 'bullish';
     const ev = params.event || 'bos';
     const bull = ev === 'choch' ? ss.chochBull : ev === 'any' ? combineBool(ss.bosBull, ss.chochBull) : ss.bosBull;
     const bear = ev === 'choch' ? ss.chochBear : ev === 'any' ? combineBool(ss.bosBear, ss.chochBear) : ss.bosBear;
-    return { values: (dir === 'bearish' ? bear : bull).slice(), isBoolean: true, smc: null };
+    const evSeries = (dir === 'bearish' ? bear : bull).slice();
+    // IND-02: null until the first swing is confirmed (structure unknown).
+    return { values: evSeries.map((v, i) => (ss.lastHigh?.[i] == null && ss.lastLow?.[i] == null && !ss.biasKnown?.[i] ? null : v)), isBoolean: true, smc: null };
   }
   if (type === 'SMC_BIAS') {
     const want = ['bullish', 'bearish', 'neutral'].includes(params.bias) ? params.bias : 'bullish';
-    const out = new Array(n).fill(0);
-    for (let i = 0; i < n; i += 1) out[i] = (ss.bias?.[i] || 'neutral') === want ? 1 : 0;
+    const out = new Array(n).fill(null);
+    for (let i = 0; i < n; i += 1) out[i] = ss.biasKnown?.[i] ? ((ss.bias?.[i] || 'neutral') === want ? 1 : 0) : null;
     return { values: out, isBoolean: true, smc: null };
   }
   if (type === 'SMC_PREMIUM_DISCOUNT') {
     const pd = smc.detectPremiumDiscount(candles, { series: ss }, { zone: params.zone, equilibriumBand: params.equilibriumBand });
-    return { values: pd.series.match, isBoolean: true, smc: null };
+    return { values: pd.series.match.map((v, i) => (pd.series.zone[i] === 'none' ? null : v)), isBoolean: true, smc: null };
   }
   throw new Error(`Unsupported SMC block type: ${type}`);
 }
@@ -1381,6 +1483,22 @@ function computeIndicator(def, candles, options = {}) {
     open: Number(c.open), high: Number(c.high), low: Number(c.low),
     close: Number(c.close), volume: Number(c.volume) || 0,
   }));
+  // IND-23: reject bad candles instead of filter-and-shift misalignment.
+  for (let i = 0; i < list.length; i += 1) {
+    const c = list[i];
+    const eps = 1e-9 * Math.max(1, Math.abs(c.close || 0));
+    if (![c.time, c.open, c.high, c.low, c.close].every(Number.isFinite)
+      || c.high < Math.max(c.open, c.close) - eps
+      || c.low > Math.min(c.open, c.close) + eps
+      || !(c.volume >= 0)
+      || (i > 0 && !(c.time > list[i - 1].time))) {
+      const err = new Error(`Invalid candle at index ${i}: finite OHLC, sane high/low, non-negative volume and strictly increasing unique times are required.`);
+      err.code = 'BAD_CANDLES';
+      err.candleIndex = i;
+      throw err;
+    }
+  }
+  const reachable = reachableStepIds(steps);
   const n = list.length;
   const results = new Map();
   const getResult = (step, key) => {
@@ -1400,6 +1518,7 @@ function computeIndicator(def, candles, options = {}) {
   for (let si = 0; si < steps.length; si += 1) {
     checkTimeout();
     const step = steps[si];
+    if (!reachable.has(step.id)) continue; // IND-16: dead steps never break live compute
     const params = activeParams(step);
     let values = null;
     let isBoolean = false;
@@ -1483,7 +1602,7 @@ function computeIndicator(def, candles, options = {}) {
             if (src[j] == null) { ok = false; break; }
             lo = Math.min(lo, src[j]); hi = Math.max(hi, src[j]);
           }
-          if (ok) values[i] = hi === lo ? 0 : ((src[i] - lo) / (hi - lo)) * 100;
+          if (ok) values[i] = hi === lo ? null : ((src[i] - lo) / (hi - lo)) * 100;
         }
         break;
       }
@@ -1502,7 +1621,7 @@ function computeIndicator(def, candles, options = {}) {
           let vsum = 0;
           for (let j = i - p + 1; j <= i; j += 1) vsum += (src[j] - mean) ** 2;
           const sd = Math.sqrt(vsum / p);
-          values[i] = sd < 1e-12 ? 0 : (src[i] - mean) / sd;
+          values[i] = sd < 1e-12 ? null : (src[i] - mean) / sd;
         }
         break;
       }
@@ -1569,14 +1688,15 @@ function computeIndicator(def, candles, options = {}) {
       case 'EQUALS': {
         const A = getResult(step, 'a').values;
         const B = getResult(step, 'b').values;
-        values = new Array(n).fill(0);
+        values = new Array(n).fill(null);
         isBoolean = true;
         const tol = Number(params.tolerance ?? 0.0001);
         for (let i = 0; i < n; i += 1) {
           const a = A[i]; const b = B[i];
           const pa = i > 0 ? A[i - 1] : null;
           const pb = i > 0 ? B[i - 1] : null;
-          if (a == null || b == null) { values[i] = 0; continue; }
+          if (!isVal(a) || !isVal(b)) { values[i] = null; continue; }
+          if ((step.type === 'CROSS_ABOVE' || step.type === 'CROSS_BELOW') && (!isVal(pa) || !isVal(pb))) { values[i] = null; continue; }
           let r = false;
           if (step.type === 'GREATER_THAN') r = a > b;
           else if (step.type === 'LESS_THAN') r = a < b;
@@ -1592,11 +1712,12 @@ function computeIndicator(def, candles, options = {}) {
         const A = getResult(step, 'a').values;
         const B = getResult(step, 'b').values;
         const len = Math.max(A.length, B.length);
-        values = new Array(len).fill(0);
+        values = new Array(len).fill(null);
         isBoolean = true;
         for (let i = 0; i < len; i += 1) {
-          const a = A[i] == null ? 0 : Number(A[i]);
-          const b = B[i] == null ? 0 : Number(B[i]);
+          if (!isVal(A[i]) || !isVal(B[i])) { values[i] = null; continue; }
+          const a = Number(A[i]);
+          const b = Number(B[i]);
           const r = step.type === 'AND' ? (a !== 0 && b !== 0) : (a !== 0 || b !== 0);
           values[i] = r ? 1 : 0;
         }
@@ -1604,7 +1725,7 @@ function computeIndicator(def, candles, options = {}) {
       }
       case 'NOT': {
         const src = getResult(step, 'input').values;
-        values = src.map((v) => (Number(v) === 0 ? 1 : 0));
+        values = src.map((v) => (isVal(v) ? (Number(v) === 0 ? 1 : 0) : null));
         isBoolean = true;
         break;
       }
@@ -1645,16 +1766,31 @@ function computeIndicator(def, candles, options = {}) {
             throw err;
           }
           outputZones = src.smc.zones;
-          outputValues = new Array(n).fill(null);
-          outputIsBoolean = false;
-          meta.isBoolean = false;
+          meta.projection = params.projection || 'none';
+          const zs = src.smc.series || {};
+          const knownFrom = src.smc.knownFrom ?? 0;
+          if (meta.projection === 'inZone') {
+            outputValues = combineBool(zs.enterBull || [], zs.enterBear || []).map((v, i) => (i < knownFrom ? null : v));
+            outputIsBoolean = true;
+          } else if (meta.projection === 'activeCount') {
+            outputValues = Array.from({ length: n }, (_, i) => (i < knownFrom ? null : (zs.activeBull?.[i] || 0) + (zs.activeBear?.[i] || 0)));
+            outputIsBoolean = false;
+          } else {
+            outputValues = new Array(n).fill(null);
+            outputIsBoolean = false;
+          }
+          meta.isBoolean = outputIsBoolean;
           meta.zoneKind = src.smc.kind || null;
         } else if (style === 'band') {
           const upper = getResult(step, 'upper');
           const lower = getResult(step, 'lower');
           outputUpper = upper.values;
           outputLower = lower.values;
-          outputValues = upper.values;
+          meta.bandRead = params.bandRead || 'upper';
+          if (meta.bandRead === 'lower') outputValues = lower.values;
+          else if (meta.bandRead === 'midpoint') outputValues = upper.values.map((v, i) => (isVal(v) && isVal(lower.values[i]) ? (v + lower.values[i]) / 2 : null));
+          else if (meta.bandRead === 'percentB') outputValues = upper.values.map((v, i) => (isVal(v) && isVal(lower.values[i]) && v !== lower.values[i] ? ((list[i].close - lower.values[i]) / (v - lower.values[i])) * 100 : null));
+          else outputValues = upper.values;
           outputIsBoolean = false;
           meta.isBoolean = false;
         } else {
@@ -1730,30 +1866,25 @@ function fingerprintParts(parts) {
 }
 
 function cacheKey(def, candles, suffix = '') {
-  const first = candles?.[0]?.time || 0;
-  const last = candles?.[candles.length - 1]?.time || 0;
   const stamp = def?._id ? `${def._id}:${def.updatedAt || ''}` : 'inline';
-  // The definition and the actual prices are part of the key: two symbols
-  // share identical candle timestamps/lengths and two inline definitions share
-  // the "inline" stamp, so neither may collide in the cache.
-  const stepsFp = fingerprintParts([JSON.stringify(def?.steps || [])]);
-  let closeSum = 0;
-  let volSum = 0;
-  for (const c of candles || []) { closeSum += Number(c?.close) || 0; volSum += Number(c?.volume) || 0; }
-  const priceFp = fingerprintParts([
-    candles?.[0]?.close, candles?.[candles.length - 1]?.close,
-    candles?.[Math.floor((candles?.length || 1) / 2)]?.close,
-    closeSum.toFixed(8), volSum.toFixed(8),
-  ]);
-  return `${stamp}|${stepsFp}|${candles?.length || 0}|${first}|${last}|${priceFp}|${suffix}`;
+  // IND-09: strong hash of the FULL candle array (time + OHLCV) and the
+  // definition — sampled closes/sums collided across symbols and ignored
+  // wick-only changes to the forming candle.
+  const hash = crypto.createHash('sha256');
+  hash.update(JSON.stringify(def?.steps || []));
+  for (const c of candles || []) {
+    hash.update(`|${c?.time},${c?.open},${c?.high},${c?.low},${c?.close},${c?.volume}`);
+  }
+  return `${stamp}|${hash.digest('hex')}|${suffix}`;
 }
 
 function computeIndicatorCached(def, candles, options = {}) {
   const key = cacheKey(def, candles, options.allowLookAhead ? 'look' : 'live');
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < LIMITS.CACHE_TTL_MS) return { ...hit.value, cached: true };
+  // Clone on the way out/in: cached zones/arrays must not be shared mutable refs.
+  if (hit && Date.now() - hit.at < LIMITS.CACHE_TTL_MS) return { ...structuredClone(hit.value), cached: true };
   const value = computeIndicator(def, candles, options);
-  cache.set(key, { at: Date.now(), value });
+  cache.set(key, { at: Date.now(), value: structuredClone(value) });
   if (cache.size > LIMITS.CACHE_MAX_ENTRIES) {
     const oldestKey = cache.keys().next().value;
     cache.delete(oldestKey);
@@ -1776,7 +1907,10 @@ function computeForCondition(def, candles, options = {}) {
 /** Attach custom indicator values to a strategy indicator snapshot object. */
 function attachCustomIndicators(ind, defs, options = {}) {
   if (!ind || !defs?.length) return;
-  const candles = Array.isArray(ind.candles5m) ? ind.candles5m : null;
+  // IND-25: callers may pass the snapshot's own candles explicitly; the
+  // legacy candles5m field holds the snapshot timeframe's candles.
+  const candles = Array.isArray(options.candles) ? options.candles
+    : Array.isArray(ind.candles5m) ? ind.candles5m : null;
   if (!candles || candles.length < 2) { ind.customIndicators = {}; return; }
   const map = {};
   for (const def of defs) {
@@ -1822,7 +1956,7 @@ function generatePine(def, opts = {}) {
 
   // Shift-ahead reads future bars. Pine Script cannot reference future bars on
   // the same timeframe, so this research-only block cannot be exported.
-  const lookAhead = steps.find((s) => s.type === 'SHIFT_AHEAD');
+  const lookAhead = steps.find((s) => s.type === 'SHIFT_AHEAD' && reachableStepIds(steps).has(s.id));
   if (lookAhead) {
     return [
       '//@version=6',
@@ -1836,7 +1970,7 @@ function generatePine(def, opts = {}) {
 
   // Zone-based pipelines (Smart Money Concepts) need stateful scanr-side
   // execution; Pine Script export for them is not available yet.
-  const hasSmc = steps.some((s) => typeof s?.type === 'string' && s.type.startsWith('SMC_'));
+  const hasSmc = steps.some((s) => typeof s?.type === 'string' && s.type.startsWith('SMC_') && reachableStepIds(steps).has(s.id));
   const zoneOut = steps.some((s) => s?.type === 'OUTPUT' && (s.params?.style || 'line') === 'zone');
   if (hasSmc || zoneOut) {
     return [
@@ -1862,8 +1996,9 @@ function generatePine(def, opts = {}) {
   // Each step becomes one numeric Pine series. Logic blocks are stored as
   // 1.0 / 0.0 so they can feed math blocks, comparisons and plots exactly the
   // way the Scanr engine treats booleans.
+  const pineReachable = reachableStepIds(steps);
   steps.forEach((step, i) => {
-    if (step.type === 'OUTPUT') return;
+    if (step.type === 'OUTPUT' || !pineReachable.has(step.id)) return;
     const p = activeParams(step);
     const v = pineSeriesVar(step.id, i);
     varOf.set(step.id, v);
@@ -1894,14 +2029,28 @@ function generatePine(def, opts = {}) {
           const slow = Math.max(2, Math.round(Number(p.slow) || 26));
           const sig = Math.max(1, Math.round(Number(p.signal) || 9));
           const m = tmpName('macd');
+          const sg = tmpName('macdsig');
           body.push(`${m} = ta.ema(close, ${fast}) - ta.ema(close, ${slow})`);
-          expr = `(${m} - ta.ema(${m}, ${sig}))`;
+          body.push(`${sg} = ta.ema(${m}, ${sig})`);
+          expr = p.macdOutput === 'line' ? m : p.macdOutput === 'signal' ? sg : `(${m} - ${sg})`;
         } else if (ind === 'BB') {
-          expr = `(ta.sma(close, ${period}) + ${pineNumber(p.mult, 2)} * ta.stdev(close, ${period}))`;
+          const bbMid = tmpName('bbmid');
+          const bbSd = tmpName('bbsd');
+          body.push(`${bbMid} = ta.sma(close, ${period})`);
+          body.push(`${bbSd} = ta.stdev(close, ${period})`);
+          const bbUp = `(${bbMid} + ${pineNumber(p.mult, 2)} * ${bbSd})`;
+          const bbLo = `(${bbMid} - ${pineNumber(p.mult, 2)} * ${bbSd})`;
+          expr = p.bbOutput === 'lower' ? bbLo
+            : p.bbOutput === 'middle' ? bbMid
+              : p.bbOutput === 'percentB' ? `((${bbUp} - ${bbLo}) == 0 ? na : (close - ${bbLo}) / (${bbUp} - ${bbLo}) * 100)`
+                : p.bbOutput === 'bandwidth' ? `(${bbMid} == 0 ? na : (${bbUp} - ${bbLo}) / math.abs(${bbMid}) * 100)`
+                  : bbUp;
         } else if (ind === 'Stochastic') {
           const k = Math.max(1, Math.round(Number(p.k) || 14));
           const d = Math.max(1, Math.round(Number(p.d) || 3));
-          expr = `ta.sma(ta.stoch(close, high, low, ${k}), ${d})`;
+          const rawK = tmpName('stochk');
+          body.push(`${rawK} = ta.sma(ta.stoch(close, high, low, ${k}), ${Math.max(1, Math.round(Number(p.kSmooth) || 1))})`);
+          expr = p.stochOutput === 'k' ? rawK : `ta.sma(${rawK}, ${d})`;
         } else if (ind === 'ADX') {
           body.push(`[_, _, ${v}] = ta.dmi(${period}, ${period})`);
           boolOf.set(step.id, false);
@@ -1918,8 +2067,9 @@ function generatePine(def, opts = {}) {
           const kExpr = `((ta.highest(high, ${k}) + ta.lowest(low, ${k})) / 2)`;
           const line = p.ichimokuLine || 'tenkan';
           if (line === 'kijun') expr = kExpr;
-          else if (line === 'senkouA') expr = `((${tExpr} + ${kExpr}) / 2)`;
-          else if (line === 'senkouB') expr = `((ta.highest(high, ${sb}) + ta.lowest(low, ${sb})) / 2)`;
+          // IND-08: displaced kijun bars ahead, matching the JS engine.
+          else if (line === 'senkouA') expr = `((${tExpr} + ${kExpr}) / 2)[${k}]`;
+          else if (line === 'senkouB') expr = `((ta.highest(high, ${sb}) + ta.lowest(low, ${sb})) / 2)[${k}]`;
           else expr = tExpr;
         } else if (ind === 'VWAP') {
           expr = `(math.sum(hlc3 * volume, ${period}) / math.sum(volume, ${period}))`;
@@ -1942,9 +2092,9 @@ function generatePine(def, opts = {}) {
           const rawVar = tmpName('sraw');
           const kVar = tmpName('sk');
           body.push(`${rVar} = ta.rsi(close, ${rsiP})`);
-          body.push(`${rawVar} = 100 * (${rVar} - ta.lowest(${rVar}, ${stochP})) / math.max(1e-12, ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP}))`);
+          body.push(`${rawVar} = (ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP})) == 0 ? na : 100 * (${rVar} - ta.lowest(${rVar}, ${stochP})) / (ta.highest(${rVar}, ${stochP}) - ta.lowest(${rVar}, ${stochP}))`);
           body.push(`${kVar} = ta.sma(${rawVar}, ${kP})`);
-          expr = `ta.sma(${kVar}, ${dP})`;
+          expr = p.stochRsiOutput === 'k' ? kVar : `ta.sma(${kVar}, ${dP})`;
         } else if (ind === 'Session VWAP') {
           expr = 'ta.vwap(hlc3)';
         } else if (ind === 'DMI') {
@@ -1993,7 +2143,7 @@ function generatePine(def, opts = {}) {
       case 'NORMALIZE': {
         const w = tmpName('range');
         body.push(`${w} = ta.highest(${x}, ${period}) - ta.lowest(${x}, ${period})`);
-        expr = `((${x} - ta.lowest(${x}, ${period})) / math.max(1e-12, ${w}) * 100)`;
+        expr = `(${w} == 0 ? na : (${x} - ta.lowest(${x}, ${period})) / ${w} * 100)`;
         break;
       }
       case 'ZSCORE': {
@@ -2001,7 +2151,7 @@ function generatePine(def, opts = {}) {
         const s = tmpName('zsd');
         body.push(`${m} = ta.sma(${x}, ${period})`);
         body.push(`${s} = ta.stdev(${x}, ${period})`);
-        expr = `(${s} < 1e-12 ? 0 : (${x} - ${m}) / ${s})`;
+        expr = `(${s} < 1e-12 ? na : (${x} - ${m}) / ${s})`;
         break;
       }
       case 'CLAMP': expr = `math.max(${pineNumber(p.min, 0)}, math.min(${pineNumber(p.max, 100)}, ${x}))`; break;
@@ -2026,14 +2176,14 @@ function generatePine(def, opts = {}) {
         expr = `ta.correlation(${a}, ${b}, ${cp})`;
         break;
       }
-      case 'CROSS_ABOVE': expr = `(ta.crossover(${a}, ${b}) ? 1.0 : 0.0)`; boolResult = true; break;
-      case 'CROSS_BELOW': expr = `(ta.crossunder(${a}, ${b}) ? 1.0 : 0.0)`; boolResult = true; break;
-      case 'GREATER_THAN': expr = `(${a} > ${b} ? 1.0 : 0.0)`; boolResult = true; break;
-      case 'LESS_THAN': expr = `(${a} < ${b} ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'CROSS_ABOVE': expr = `((na(${a}) or na(${b}) or na(${a}[1]) or na(${b}[1])) ? na : (ta.crossover(${a}, ${b}) ? 1.0 : 0.0))`; boolResult = true; break;
+      case 'CROSS_BELOW': expr = `((na(${a}) or na(${b}) or na(${a}[1]) or na(${b}[1])) ? na : (ta.crossunder(${a}, ${b}) ? 1.0 : 0.0))`; boolResult = true; break;
+      case 'GREATER_THAN': expr = `((na(${a}) or na(${b})) ? na : (${a} > ${b} ? 1.0 : 0.0))`; boolResult = true; break;
+      case 'LESS_THAN': expr = `((na(${a}) or na(${b})) ? na : (${a} < ${b} ? 1.0 : 0.0))`; boolResult = true; break;
       case 'EQUALS': expr = `(math.abs(${a} - ${b}) <= math.max(1e-12, math.abs(${b}) * ${pineNumber(p.tolerance, 0.0001)}) ? 1.0 : 0.0)`; boolResult = true; break;
-      case 'AND': expr = `((${a} != 0 and ${b} != 0) ? 1.0 : 0.0)`; boolResult = true; break;
-      case 'OR': expr = `((${a} != 0 or ${b} != 0) ? 1.0 : 0.0)`; boolResult = true; break;
-      case 'NOT': expr = `((${x} == 0) ? 1.0 : 0.0)`; boolResult = true; break;
+      case 'AND': expr = `((na(${a}) or na(${b})) ? na : ((${a} != 0 and ${b} != 0) ? 1.0 : 0.0))`; boolResult = true; break;
+      case 'OR': expr = `((na(${a}) or na(${b})) ? na : ((${a} != 0 or ${b} != 0) ? 1.0 : 0.0))`; boolResult = true; break;
+      case 'NOT': expr = `(na(${x}) ? na : ((${x} == 0) ? 1.0 : 0.0))`; boolResult = true; break;
       default: break;
     }
     boolOf.set(step.id, boolResult);
@@ -2109,6 +2259,13 @@ module.exports = {
   pineOutputVariable,
   isCustomBlockType,
   customIdFromBlock,
+  reachableStepIds,
+  hasReachableLookAhead,
+  stepSummaryText: (step) => {
+    const def = blockDef(step?.type);
+    if (!def) return step?.type || '';
+    try { return def.summary ? def.summary(activeParams(step)) : def.label; } catch { return def.label; }
+  },
   clearCache,
   cacheStats,
 };

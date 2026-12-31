@@ -119,7 +119,7 @@ function calcRSI(values, period = 14) {
         avgGain = (avgGain * (period - 1) + Math.max(diff, 0)) / period;
         avgLoss = (avgLoss * (period - 1) + Math.max(-diff, 0)) / period;
     }
-    return avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    return avgLoss === 0 ? (avgGain === 0 ? null : 100) : 100 - 100 / (1 + avgGain / avgLoss); // SCAN-14 flat = null, never 100
 }
 
 function calcEMA(values, period) {
@@ -335,4 +335,4 @@ async function buildMarketContext(messages, opts = {}) {
     ].join('\n');
 }
 
-module.exports = { buildMarketContext, detectSymbols, detectInterval, detectForexSymbols };
+module.exports = { buildMarketContext, detectSymbols, detectInterval, detectForexSymbols, _internal: { calcRSI, calcEMA, calcMACD } };

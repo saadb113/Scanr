@@ -577,7 +577,7 @@ async function approveAffiliate(id, input = {}, admin = {}) {
     doc.commissionPct = cp.value;
     doc.payoutMethod = payoutMethod;
     if (typeof input.payoutDetails === 'string' && input.payoutDetails.trim()) {
-        doc.payoutDetails = credentials.encrypt(input.payoutDetails.trim().slice(0, 1000));
+        doc.payoutDetails = credentials.encrypt(input.payoutDetails.trim().slice(0, 1000), credentials.aadFor(doc._id, 'affiliate', 'payoutDetails'));
     }
     if (typeof input.notes === 'string') doc.notes = input.notes.trim().slice(0, 2000);
     doc.status = 'approved';
@@ -655,7 +655,7 @@ async function updateAffiliate(id, input = {}) {
         update.payoutMethod = pm;
     }
     if (typeof input.payoutDetails === 'string' && input.payoutDetails.trim()) {
-        update.payoutDetails = credentials.encrypt(input.payoutDetails.trim().slice(0, 1000));
+        update.payoutDetails = credentials.encrypt(input.payoutDetails.trim().slice(0, 1000), credentials.aadFor(doc._id, 'affiliate', 'payoutDetails'));
     }
     if (typeof input.notes === 'string') update.notes = input.notes.trim().slice(0, 2000);
     if (input.status !== undefined) {
@@ -723,7 +723,7 @@ async function getAdminDetail(id) {
             // SYS-33: the dashboard token is never readable after creation — only
             // whether a link exists. A new link is revealed once by approve/rotate.
             token: '', tokenSet: Boolean(doc.tokenHash), referralLinkPath: doc.slug ? referralPath(doc.slug) : '',
-            payoutDetails: doc.payoutDetails ? credentials.decrypt(doc.payoutDetails) : '',
+            payoutDetails: doc.payoutDetails ? credentials.decrypt(doc.payoutDetails, credentials.aadFor(doc._id, 'affiliate', 'payoutDetails')) : '',
         },
         metrics, attributions, commissions, payouts,
     };

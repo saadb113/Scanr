@@ -8,7 +8,11 @@ export default function ProfileTab() {
   const [lastName, setLastName] = useState(() => user?.lastName || '');
   const [displayName, setDisplayName] = useState(() => user?.displayName || '');
   const [pfp, setPfp] = useState(() => user?.profilePicture || null);
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [mfaSecret, setMfaSecret] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState([]);
   const [confirmPassword, setConfirmPassword] = useState('');
   const [okMsg, setOkMsg] = useState(false);
   const [errMsg, setErrMsg] = useState('');
@@ -59,8 +63,12 @@ export default function ProfileTab() {
     try {
       const body = { firstName: firstName.trim(), lastName: lastName.trim(), displayName: displayName.trim() };
       if (pfp) body.profilePicture = pfp;
-      if (newPassword) body.appPassword = newPassword;
       await api.post('/api/settings', body);
+      // SYS-05: password change verifies the current password server-side.
+      if (newPassword) {
+        await api.post('/api/auth/change-password', { currentPassword, newPassword });
+      }
+      setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
       await refreshUser();
@@ -98,8 +106,66 @@ export default function ProfileTab() {
         </div>
         <div className="sp-card">
           <div className="sp-card-title">Security</div>
+          {user?.emailVerificationRequired && (
+            <div className="s-row">
+              <span>Your email is not verified yet.</span>
+              <button type="button" className="btn" onClick={async () => {
+                try { const r = await api.post('/api/auth/resend-verification', {}); setErrMsg(''); setOkMsg(true); setTimeout(() => setOkMsg(false), 2500); if (r.message) setErrMsg(r.message); }
+                catch (e) { setErrMsg(e.message); }
+              }}>Resend verification email</button>
+            </div>
+          )}
+          <div className="s-row"><label htmlFor="prof-current-password">Current Password</label><input id="prof-current-password" type="password" className="s-input-full" placeholder="Required to change password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} /></div>
           <div className="s-row"><label htmlFor="prof-new-password">New Password</label><input id="prof-new-password" type="password" className="s-input-full" placeholder="Enter new password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} /></div>
           <div className="s-row"><label htmlFor="prof-confirm-password">Confirm Password</label><input id="prof-confirm-password" type="password" className="s-input-full" placeholder="Repeat new password" autoComplete="new-password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} /></div>
+          <div className="s-row">
+            <span>Two-factor authentication (authenticator app): {user?.mfaEnabled ? 'enabled' : 'not enabled'}</span>
+          </div>
+          {!user?.mfaEnabled && !mfaSecret && (
+            <div className="s-row">
+              <button type="button" className="btn" onClick={async () => {
+                try { const r = await api.post('/api/auth/mfa/setup', { currentPassword }); setMfaSecret(r.secret); setErrMsg(''); }
+                catch (e) { setErrMsg(e.message || 'Enter your current password above first.'); }
+              }}>Set up authenticator</button>
+            </div>
+          )}
+          {mfaSecret && (
+            <>
+              <div className="s-row"><span>Add this secret to your authenticator app, then enter a code to enable:</span></div>
+              <div className="s-row"><code style={{ wordBreak: 'break-all' }}>{mfaSecret}</code></div>
+              <div className="s-row"><label htmlFor="prof-mfa-code">Authenticator Code</label><input id="prof-mfa-code" className="s-input-full" inputMode="numeric" autoComplete="one-time-code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} /></div>
+              <div className="s-row">
+                <button type="button" className="btn btn-primary" onClick={async () => {
+                  try {
+                    const r = await api.post('/api/auth/mfa/enable', { code: mfaCode.trim() });
+                    setRecoveryCodes(r.recoveryCodes || []);
+                    setMfaSecret(''); setMfaCode('');
+                    await refreshUser();
+                  } catch (e) { setErrMsg(e.message); }
+                }}>Enable two-factor</button>
+              </div>
+            </>
+          )}
+          {recoveryCodes.length > 0 && (
+            <div className="s-row">
+              <span>Save these one-time recovery codes somewhere safe — they will not be shown again:</span>
+              <code style={{ display: 'block', whiteSpace: 'pre-wrap' }}>{recoveryCodes.join('\n')}</code>
+            </div>
+          )}
+          {user?.mfaEnabled && (
+            <>
+              <div className="s-row"><label htmlFor="prof-mfa-disable-code">Authenticator Code</label><input id="prof-mfa-disable-code" className="s-input-full" inputMode="numeric" autoComplete="one-time-code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} /></div>
+              <div className="s-row">
+                <button type="button" className="btn" onClick={async () => {
+                  try {
+                    await api.post('/api/auth/mfa/disable', { currentPassword, code: mfaCode.trim() });
+                    setMfaCode('');
+                    await refreshUser();
+                  } catch (e) { setErrMsg(e.message || 'Enter current password and a code to disable.'); }
+                }}>Disable two-factor</button>
+              </div>
+            </>
+          )}
         </div>
       </div>
       <div style={{ marginTop: '1rem', display: 'flex', gap: '0.6rem', alignItems: 'center' }}>

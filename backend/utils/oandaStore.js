@@ -20,7 +20,7 @@ function publicOandaStatus(doc) {
 
 function decryptOandaDoc(doc) {
     if (!doc) return null;
-    const token = credentials.decrypt(doc.apiToken || '');
+    const token = credentials.decrypt(doc.apiToken || '', credentials.aadFor(doc.userId, 'oanda', 'apiToken'));
     return {
         userId: doc.userId,
         accountId: doc.accountId,

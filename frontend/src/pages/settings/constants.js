@@ -42,14 +42,4 @@ export const DEFAULT_SYMBOLS = [
   'WLDUSDT', 'GMXUSDT', 'FLOKIUSDT', 'OCEANUSDT', 'PENDLEUSDT', 'CYBERUSDT',
 ];
 
-export const FILTER_TOGGLES = [
-  { id: 'fAll', label: 'All', color: '#4a5568' },
-  { id: 'fOB', label: 'RSI Overbought', color: '#f56565' },
-  { id: 'fOS', label: 'RSI Oversold', color: '#48bb78' },
-  { id: 'fRDiv', label: 'RSI Divergence', color: '#f6ad55' },
-  { id: 'fMDiv', label: 'MACD Divergence', color: '#2b7fff' },
-  { id: 'fMXBull', label: 'MACD Bull Cross', color: '#29ffb8' },
-  { id: 'fMXBear', label: 'MACD Bear Cross', color: '#fc8181' },
-  { id: 'fRsiGolden', label: 'RSI Golden Cross', color: '#ffd700' },
-  { id: 'fRsiDeath', label: 'RSI Death Cross', color: '#c0392b' },
-];
+// SCAN-04: FILTER_TOGGLES removed with the dead signal-filter UI.

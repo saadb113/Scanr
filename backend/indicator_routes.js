@@ -2,17 +2,35 @@
 
 const express = require('express');
 const router = express.Router();
-const { CustomIndicator } = require('./models');
+const { CustomIndicator, Strategy } = require('./models');
 const engine = require('./utils/customIndicators');
+
+const MAX_STEPS_BYTES = 64 * 1024;
+const MAX_INDICATORS_PER_USER = 200;
 
 function cleanSteps(steps) {
   if (!Array.isArray(steps)) return [];
-  return steps.slice(0, 120).map((step) => ({
-    id: String(step?.id || ''),
-    type: String(step?.type || ''),
-    params: step?.params && typeof step.params === 'object' ? step.params : {},
-    inputs: step?.inputs && typeof step.inputs === 'object' ? step.inputs : {},
-  }));
+  return steps.map((step) => {
+    const type = String(step?.type || '');
+    const def = engine.BLOCK_DEFS[type];
+    const rawParams = step?.params && typeof step.params === 'object' ? step.params : {};
+    const rawInputs = step?.inputs && typeof step.inputs === 'object' ? step.inputs : {};
+    // IND-31: strip unknown params/inputs instead of storing them verbatim.
+    const params = {};
+    for (const pd of def?.params || []) {
+      if (rawParams[pd.key] !== undefined) params[pd.key] = rawParams[pd.key];
+    }
+    const allowedInputs = type === 'OUTPUT' ? ['input', 'upper', 'lower'] : (def?.inputs || []);
+    const inputs = {};
+    for (const key of allowedInputs) {
+      if (rawInputs[key] !== undefined) inputs[key] = String(rawInputs[key]);
+    }
+    return { id: String(step?.id || '').slice(0, 64), type, params, inputs };
+  });
+}
+
+function stepsTooLarge(steps) {
+  return Buffer.byteLength(JSON.stringify(steps || []), 'utf8') > MAX_STEPS_BYTES;
 }
 
 function outputSummary(steps) {
@@ -30,14 +48,16 @@ function outputSummary(steps) {
   };
 }
 
-function publicIndicator(doc) {
+function publicIndicator(doc, { includePine = true } = {}) {
   const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
   const validation = engine.validateSteps(obj.steps || []);
   return {
     ...obj,
     output: outputSummary(obj.steps || []),
+    stepSummaries: (obj.steps || []).map((st) => engine.stepSummaryText(st)),
     validation,
-    pineScript: validation.ok ? engine.generatePine(obj) : '',
+    // IND-31: list responses omit Pine (fetch via /:id/pine on demand).
+    pineScript: includePine && validation.ok ? engine.generatePine(obj) : '',
     pineOutputVar: validation.ok ? engine.pineOutputVariable(obj) : null,
   };
 }
@@ -56,8 +76,13 @@ router.get('/meta', (req, res) => {
 // GET /api/indicators — all custom indicators for the signed-in user
 router.get('/', async (req, res) => {
   try {
-    const list = await CustomIndicator.find({ userId: req.session.userId }).sort({ updatedAt: -1 }).lean();
-    res.json({ ok: true, indicators: list.map(publicIndicator) });
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const [list, total] = await Promise.all([
+      CustomIndicator.find({ userId: req.session.userId }).sort({ updatedAt: -1 }).skip(offset).limit(limit).lean(),
+      CustomIndicator.countDocuments({ userId: req.session.userId }),
+    ]);
+    res.json({ ok: true, indicators: list.map((d) => publicIndicator(d, { includePine: false })), total, limit, offset });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -125,6 +150,7 @@ router.post('/preview', (req, res) => {
       return res.json({ ok: true, validation, result: null, pineScript: '', error: validation.errors[0] });
     }
     const candles = Array.isArray(req.body?.candles) ? req.body.candles.slice(-1000) : [];
+    if (stepsTooLarge(steps)) return res.status(413).json({ ok: false, error: 'Indicator definition is too large.' });
     if (candles.length < 2) {
       return res.json({ ok: true, validation, result: null, pineScript: engine.generatePine({ steps }), error: 'No candle data to preview.' });
     }
@@ -134,6 +160,7 @@ router.post('/preview', (req, res) => {
         allowLookAhead: Boolean(req.body?.allowLookAhead),
         timeoutMs: engine.LIMITS.COMPUTE_TIMEOUT_MS,
       });
+      const hasVolume = candles.some((c) => Number(c.volume) > 0);
       // Pane routing shared by the builder preview, the Terminal chart and Pine export.
       const autoPane = isNonPriceSeries(computed, candles);
       res.json({
@@ -148,11 +175,18 @@ router.post('/preview', (req, res) => {
           zones: computed.zones || null,
           isBoolean: computed.isBoolean,
           autoPane,
+          // IND-25/26: disclose evaluation contract + absent volume feed.
+          candleCount: candles.length,
+          hasVolume,
+          volumeWarning: hasVolume ? null : 'No volume data for this feed — volume-based indicators (VWAP/OBV/MFI) are unavailable, not flat.',
         },
         pineScript: engine.generatePine(def, { overlay: autoPane ? false : undefined }),
         elapsedMs: computed.elapsedMs,
       });
     } catch (err) {
+      if (err.code === 'BAD_CANDLES') {
+        return res.status(400).json({ ok: false, validation, result: null, error: err.message, candleIndex: err.candleIndex });
+      }
       res.json({
         ok: true,
         validation,
@@ -186,8 +220,14 @@ router.post('/', async (req, res) => {
     if (!name) return res.status(400).json({ ok: false, error: 'Indicator name is required.' });
     if (name.length > 80) return res.status(400).json({ ok: false, error: 'Indicator name is too long (80 characters max).' });
     const steps = cleanSteps(req.body?.steps);
+    if (stepsTooLarge(steps)) return res.status(413).json({ ok: false, error: 'Indicator definition is too large (64 KB max).' });
     const validation = engine.validateSteps(steps);
     if (!validation.ok) return res.status(400).json({ ok: false, error: validation.errors[0], validation });
+    if (engine.hasReachableLookAhead(steps)) {
+      return res.status(400).json({ ok: false, error: 'This indicator depends on a look-ahead (SHIFT_AHEAD) block, which is research/preview only and cannot be saved for live use. Remove it or disconnect it from the Output.' });
+    }
+    const count = await CustomIndicator.countDocuments({ userId });
+    if (count >= MAX_INDICATORS_PER_USER) return res.status(400).json({ ok: false, error: `Indicator limit reached (${MAX_INDICATORS_PER_USER} per user). Delete one first.` });
 
     const existing = await CustomIndicator.findOne({ userId, name }).select('_id').lean();
     if (existing) return res.status(409).json({ ok: false, error: `You already have an indicator named "${name}". Rename it or update the existing one.` });
@@ -216,8 +256,12 @@ router.put('/:id', async (req, res) => {
     if (!name) return res.status(400).json({ ok: false, error: 'Indicator name is required.' });
     if (name.length > 80) return res.status(400).json({ ok: false, error: 'Indicator name is too long (80 characters max).' });
     const steps = req.body?.steps !== undefined ? cleanSteps(req.body.steps) : doc.steps;
+    if (stepsTooLarge(steps)) return res.status(413).json({ ok: false, error: 'Indicator definition is too large (64 KB max).' });
     const validation = engine.validateSteps(steps);
     if (!validation.ok) return res.status(400).json({ ok: false, error: validation.errors[0], validation });
+    if (engine.hasReachableLookAhead(steps)) {
+      return res.status(400).json({ ok: false, error: 'This indicator depends on a look-ahead (SHIFT_AHEAD) block, which is research/preview only and cannot be saved for live use.' });
+    }
 
     const dup = await CustomIndicator.findOne({ userId, name, _id: { $ne: doc._id } }).select('_id').lean();
     if (dup) return res.status(409).json({ ok: false, error: `You already have an indicator named "${name}".` });
@@ -290,12 +334,28 @@ router.get('/:id/pine', async (req, res) => {
 });
 
 // DELETE /api/indicators/:id
+// STRAT-15: refuse to orphan dependent strategies. The caller must remove the
+// block from those strategies first (or pass ?force=1 after being told which
+// strategies depend on it, in which case they are flagged in the response).
 router.delete('/:id', async (req, res) => {
   if (!hasValidId(req, res)) return undefined;
   try {
-    const removed = await CustomIndicator.findOneAndDelete({ _id: req.params.id, userId: req.session.userId });
+    const userId = req.session.userId;
+    const needle = `CUSTOM:${req.params.id}`;
+    const strategies = await Strategy.find({ userId, archived: { $ne: true } }).select('_id name blocks').lean();
+    const dependents = strategies
+      .filter((s) => JSON.stringify(s.blocks || {}).includes(needle))
+      .map((s) => ({ id: String(s._id), name: s.name }));
+    if (dependents.length && req.query.force !== '1') {
+      return res.status(409).json({
+        ok: false,
+        error: `This indicator is used by ${dependents.length} strateg${dependents.length === 1 ? 'y' : 'ies'} (${dependents.map((d) => d.name).join(', ')}). Remove it from those strategies first, or confirm deletion knowing those conditions will stop firing.`,
+        dependents,
+      });
+    }
+    const removed = await CustomIndicator.findOneAndDelete({ _id: req.params.id, userId });
     if (!removed) return res.status(404).json({ ok: false, error: 'Indicator not found.' });
-    res.json({ ok: true });
+    res.json({ ok: true, dependents });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }

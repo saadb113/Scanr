@@ -88,19 +88,19 @@ async function fetchCryptoPage({ exchange, category, testnet, symbol, timeframe,
       if (!r.ok) throw new Error(`klines fetch failed (${r.status})`);
       return r.json();
     };
-    let data;
-    if (spot) {
-      try { data = await request(true); } catch { data = await request(false); }
-    } else {
-      data = await request(false);
-    }
+    // CHART-07: never silently substitute futures data for a spot chart —
+    // the label must match the data. Spot failure is a loud error.
+    const data = await request(spot);
     const rows = normaliseBinanceRows(data);
     return { rows, rawCount: Array.isArray(data) ? data.length : 0 };
   }
 
-  // Bybit linear (legacy mode keeps working if a non-Binance account is ever chosen).
+  // CHART-07: honour the requested Bybit category; unsupported categories
+  // error explicitly instead of silently substituting linear.
+  const bybitCategory = ['linear', 'spot', 'inverse'].includes(category) ? category : null;
+  if (!bybitCategory) throw new Error(`Unsupported Bybit category "${category}" — expected linear, spot or inverse.`);
   const base = testnet ? BYBIT_DEMO : BYBIT_MAIN;
-  const q = new URLSearchParams({ category: 'linear', symbol: sym, interval: tf.bybit, limit: String(ask) });
+  const q = new URLSearchParams({ category: bybitCategory, symbol: sym, interval: tf.bybit, limit: String(ask) });
   if (endTimeMs) q.set('end', String(Math.max(0, Math.floor(endTimeMs))));
   const r = await fetch(`${base}/v5/market/kline?${q.toString()}`);
   if (!r.ok) throw new Error(`Bybit klines fetch failed (${r.status})`);

@@ -75,6 +75,7 @@ function makeBroker() {
     return {
         async getFilters() { return { tickSize: 0.01, stepSize: 0.001, minQty: 0.001, minNotional: 5 }; },
         async getPrice() { return 100; },
+        async getAvailableBalance() { return 1000000; },
         async setLeverage() { return { ok: true }; },
         async placeMarket(p) { return { orderId: `M${++placements}`, status: 'FILLED', executedQty: p.quantity, avgPrice: 100, price: 100, commission: 0, side: p.side }; },
         async placeLimit(p) { return { orderId: `O${++placements}`, status: 'NEW', origQty: p.quantity, price: p.price, executedQty: 0 }; },

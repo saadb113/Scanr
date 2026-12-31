@@ -3,7 +3,8 @@
 const crypto = require('crypto');
 
 // ── Versioned credential encryption [SYS-09] ──────────────────────────────
-// New ciphertext format:  v2.<keyId>.<iv>.<tag>.<ciphertext>   (AES-256-GCM, optional AAD)
+// New ciphertext format:  v3.<keyId>.<iv>.<tag>.<ciphertext>   (AES-256-GCM, AAD-bound to owner+scope+field)
+//                         v2.<keyId>.<iv>.<tag>.<ciphertext>   (AES-256-GCM, unbound; legacy dual-read)
 // Legacy format:          v1.<iv>.<tag>.<ciphertext>           (key = sha256(CREDENTIALS_KEY || SESSION_SECRET))
 //
 // Key ring:
@@ -16,6 +17,7 @@ const crypto = require('crypto');
 // CREDENTIALS_PLAINTEXT_CUTOFF=<ISO date>) to reject legacy plaintext values.
 
 const PREFIX_V2 = 'v2.';
+const PREFIX_V3 = 'v3.';
 let devSecrets = null;
 let warnedDev = false;
 
@@ -60,10 +62,11 @@ function encrypt(value, aad = '') {
     if (aad) cipher.setAAD(Buffer.from(String(aad), 'utf8'));
     const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
-    return `${PREFIX_V2}${id}.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+    const prefix = aad ? PREFIX_V3 : PREFIX_V2;
+    return `${prefix}${id}.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
 }
 
-function decryptV2(stored, aad) {
+function decryptVersioned(stored, aad) {
     const parts = stored.split('.');
     if (parts.length !== 5) return '';
     const [, id, ivPart, tagPart, dataPart] = parts;
@@ -75,7 +78,17 @@ function decryptV2(stored, aad) {
     if (!key) return '';
     try {
         const decipher = crypto.createDecipheriv('aes-256-gcm', key.key, Buffer.from(ivPart, 'base64url'));
-        if (aad) decipher.setAAD(Buffer.from(String(aad), 'utf8'));
+        // v3 is AAD-bound: the exact owner/scope/field context is required.
+        // v2 is unbound legacy: dual-read during the migration window (writes
+        // upgrade to v3; needsReencrypt flags it), unless the owner has set
+        // CREDENTIALS_REQUIRE_AAD=1 after migrating, which rejects v2 reads
+        // that carry a context.
+        if (stored.startsWith(PREFIX_V3)) {
+            if (!aad) return '';
+            decipher.setAAD(Buffer.from(String(aad), 'utf8'));
+        } else if (aad && process.env.CREDENTIALS_REQUIRE_AAD === '1') {
+            return '';
+        }
         decipher.setAuthTag(Buffer.from(tagPart, 'base64url'));
         return Buffer.concat([decipher.update(Buffer.from(dataPart, 'base64url')), decipher.final()]).toString('utf8');
     } catch (_) { return ''; }
@@ -111,7 +124,7 @@ function plaintextRejected() {
 function decrypt(value, aad = '') {
     const stored = String(value || '');
     if (!stored) return '';
-    if (stored.startsWith(PREFIX_V2)) return decryptV2(stored, aad);
+    if (stored.startsWith(PREFIX_V3) || stored.startsWith(PREFIX_V2)) return decryptVersioned(stored, aad);
     if (stored.startsWith('v1.')) return decryptV1(stored);
     // Legacy plaintext: readable during the migration window, rejected after the cutoff/strict flag.
     return plaintextRejected() ? '' : stored;
@@ -119,7 +132,7 @@ function decrypt(value, aad = '') {
 
 function isEncrypted(value) {
     const s = String(value || '');
-    return s.startsWith(PREFIX_V2) || s.startsWith('v1.');
+    return s.startsWith(PREFIX_V3) || s.startsWith(PREFIX_V2) || s.startsWith('v1.');
 }
 
 function activeKeyId() {
@@ -127,12 +140,23 @@ function activeKeyId() {
 }
 
 // True when a stored value is legacy v1, encrypted with a non-active (old) key, or plaintext.
-function needsReencrypt(value) {
+function needsReencrypt(value, aad = '') {
     const s = String(value || '');
     if (!s) return false;
     if (s.startsWith('v1.')) return true;
-    if (s.startsWith(PREFIX_V2)) return !s.startsWith(`${PREFIX_V2}${activeKeyId()}.`);
+    if (s.startsWith(PREFIX_V3)) return !s.startsWith(`${PREFIX_V3}${activeKeyId()}.`);
+    if (s.startsWith(PREFIX_V2)) {
+        // Unbound blob where a context is expected needs the AAD upgrade.
+        if (aad) return true;
+        return !s.startsWith(`${PREFIX_V2}${activeKeyId()}.`);
+    }
     return true; // plaintext
+}
+
+// Canonical AAD context binding ciphertext to owner + scope + field, so a
+// blob copied to another user/venue/field cannot be decrypted there.
+function aadFor(owner, scope, field) {
+    return `${String(owner || 'app')}|${String(scope || '')}|${String(field || '')}`;
 }
 
 // Re-encrypt with the active key (no-op for empty values or values we cannot decrypt).
@@ -147,20 +171,20 @@ function reencrypt(value, aad = '') {
 // Bybit credentials live under mainnet/testnet sub-objects. Encrypt both on
 // write and decrypt on read (legacy plaintext values still decrypt as-is, then
 // get encrypted the next time the user saves).
-function encryptBybitStoreUpdate(raw) {
-    const cleanCred = (cred) => {
+function encryptBybitStoreUpdate(raw, userId = '') {
+    const cleanCred = (cred, env) => {
         if (!cred || typeof cred !== 'object') return undefined;
         const out = {};
-        if (typeof cred.apiKey === 'string' && cred.apiKey.trim()) out.apiKey = encrypt(cred.apiKey.trim().slice(0, 200));
+        if (typeof cred.apiKey === 'string' && cred.apiKey.trim()) out.apiKey = encrypt(cred.apiKey.trim().slice(0, 200), aadFor(userId, `bybit-${env}`, 'apiKey'));
         else out.apiKey = '';
-        if (typeof cred.apiSecret === 'string' && cred.apiSecret.trim()) out.apiSecret = encrypt(cred.apiSecret.trim().slice(0, 200));
+        if (typeof cred.apiSecret === 'string' && cred.apiSecret.trim()) out.apiSecret = encrypt(cred.apiSecret.trim().slice(0, 200), aadFor(userId, `bybit-${env}`, 'apiSecret'));
         else out.apiSecret = '';
         return out;
     };
     const update = {};
     if (['mainnet', 'testnet'].includes(raw?.activeEnv)) update.activeEnv = raw.activeEnv;
-    const mainnet = cleanCred(raw?.mainnet);
-    const testnet = cleanCred(raw?.testnet);
+    const mainnet = cleanCred(raw?.mainnet, 'mainnet');
+    const testnet = cleanCred(raw?.testnet, 'testnet');
     if (mainnet !== undefined) update.mainnet = mainnet;
     if (testnet !== undefined) update.testnet = testnet;
     return update;
@@ -174,8 +198,8 @@ function decryptBybitStoreDoc(doc) {
         if (cred && typeof cred === 'object') {
             out[env] = {
                 ...cred,
-                apiKey: cred.apiKey ? decrypt(cred.apiKey) : '',
-                apiSecret: cred.apiSecret ? decrypt(cred.apiSecret) : '',
+                apiKey: cred.apiKey ? decrypt(cred.apiKey, aadFor(doc.userId, `bybit-${env}`, 'apiKey')) : '',
+                apiSecret: cred.apiSecret ? decrypt(cred.apiSecret, aadFor(doc.userId, `bybit-${env}`, 'apiSecret')) : '',
             };
         }
     }
@@ -183,6 +207,6 @@ function decryptBybitStoreDoc(doc) {
 }
 
 module.exports = {
-    encrypt, decrypt, isEncrypted, needsReencrypt, reencrypt, activeKeyId, assertCredentialsKey,
+    encrypt, decrypt, isEncrypted, needsReencrypt, reencrypt, activeKeyId, assertCredentialsKey, aadFor, plaintextRejected,
     encryptBybitStoreUpdate, decryptBybitStoreDoc,
 };

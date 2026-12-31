@@ -84,15 +84,15 @@ const OB_CANDLES = makeCandles(makeObRows());
 
 // Swing structure fixture (strength 2):
 // pivot high at bar 2 (12.5) confirmed at bar 4; pivot low at bar 4 (10.4) confirmed at bar 6.
-// bar 7 closes above 12.5 -> BOS bullish (bias bullish); bar 9 closes below 10.4 -> CHoCH bearish.
+// bar 7 closes above 12.5 -> CHoCH bullish (first break from neutral, IND-19); bar 9 closes below 10.4 -> CHoCH bearish.
 const SWING_ROWS = [
   [10.0, 10.5, 9.5, 10.0],
-  [10.0, 11.5, 10.5, 11.0],
+  [10.0, 11.5, 9.9, 11.0],
   [11.0, 12.5, 11.0, 12.0],
-  [12.0, 11.8, 10.9, 11.4],
-  [11.4, 11.2, 10.4, 10.8],
+  [11.8, 11.8, 10.9, 11.4],
+  [11.2, 11.2, 10.4, 10.8],
   [10.8, 11.0, 10.6, 10.7],
-  [10.7, 11.4, 10.8, 11.2],
+  [10.9, 11.4, 10.8, 11.2],
   [11.5, 12.9, 11.5, 12.7],
   [12.7, 13.2, 12.3, 13.0],
   [13.0, 13.1, 10.1, 10.2],
@@ -269,7 +269,8 @@ test('Swing structure: BOS continues the bias, CHoCH flips it', () => {
   const d = smc.detectSwingStructure(SWING_CANDLES, { strength: 2 });
   const s = d.series;
   assert.equal(s.bias[6], 'neutral');
-  assert.equal(s.bosBull[7], 1, 'close 12.7 breaks the confirmed swing high 12.5');
+  assert.equal(s.chochBull[7], 1, 'close 12.7 breaks the confirmed swing high 12.5 (first break from neutral = CHoCH, IND-19)');
+  assert.equal(s.bosBull[7], 0);
   assert.equal(s.bias[7], 'bullish');
   assert.equal(s.biasValue[7], 1);
   assert.equal(s.bosBull[8], 0, 'a break fires once per swing level');
@@ -444,21 +445,21 @@ test('Indicator Builder: zone-aware blocks compute boolean series from producer 
   const r1 = engine.computeIndicator(enter, FVG_CANDLES);
   assert.equal(r1.isBoolean, true);
   assert.equal(r1.nonPrice, true);
-  assert.deepEqual(r1.values, [0, 0, 0, 0, 1, 1]);
+  assert.deepEqual(r1.values, [null, null, 1, 0, 1, 1]); // IND-02 warmup null; IND-21 enter on creation bar
 
   const mit = pipeline([
     { id: 'f', type: 'SMC_FVG', params: { minGap: 0, fillPct: 100 } },
     { id: 'm', type: 'SMC_ZONE_MITIGATED', params: { direction: 'bullish' }, inputs: { zone: 'f' } },
   ], { style: 'oscillator' });
   const r2 = engine.computeIndicator(mit, FVG_CANDLES);
-  assert.deepEqual(r2.values, [0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(r2.values, [null, null, 0, 0, 0, 1]);
 
   const count = pipeline([
     { id: 'f', type: 'SMC_FVG', params: { minGap: 0, fillPct: 100 } },
     { id: 'c', type: 'SMC_ZONE_COUNT', params: { direction: 'bullish', condition: '>=', count: 1 }, inputs: { zone: 'f' } },
   ], { style: 'oscillator' });
   const r3 = engine.computeIndicator(count, FVG_CANDLES);
-  assert.deepEqual(r3.values, [0, 0, 1, 1, 1, 0]);
+  assert.deepEqual(r3.values, [null, null, 1, 1, 1, 0]);
 });
 
 test('Indicator Builder: structure blocks (BOS, CHoCH, bias, sweep, premium/discount)', () => {
@@ -476,8 +477,7 @@ test('Indicator Builder: structure blocks (BOS, CHoCH, bias, sweep, premium/disc
     return engine.computeIndicator(d2, SWING_CANDLES).values;
   };
   const bos = out('bos');
-  assert.equal(bos[7], 1);
-  assert.equal(bos[6], 0);
+  assert.equal(bos[7], 0, 'first break from neutral is CHoCH, not BOS (IND-19)');
   const cho = out('cho');
   assert.equal(cho[9], 1);
   assert.equal(cho[8], 0);
@@ -549,7 +549,7 @@ test('Strategy blocks: Order Block price / confirmed / mitigated (no look-ahead)
 
 test('Strategy blocks: BOS, CHoCH, bias, sweep, premium/discount', () => {
   assert.equal(evalBlockAt(SWING_CANDLES.slice(0, 7), 'SMC_BOS', { direction: 'bullish', strength: 2 }), false);
-  assert.equal(evalBlockAt(SWING_CANDLES.slice(0, 8), 'SMC_BOS', { direction: 'bullish', strength: 2 }), true);
+  assert.equal(evalBlockAt(SWING_CANDLES.slice(0, 8), 'SMC_CHOCH', { direction: 'bullish', strength: 2 }), true);
   assert.equal(evalBlockAt(SWING_CANDLES.slice(0, 8), 'SMC_BOS', { direction: 'bearish', strength: 2 }), false);
   assert.equal(evalBlockAt(SWING_CANDLES.slice(0, 9), 'SMC_CHOCH', { direction: 'bearish', strength: 2 }), false);
   assert.equal(evalBlockAt(SWING_CANDLES.slice(0, 10), 'SMC_CHOCH', { direction: 'bearish', strength: 2 }), true);

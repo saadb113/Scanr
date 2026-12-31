@@ -73,13 +73,15 @@ export function allocate({ lowerPrice, upperPrice, gridCount, gridMode, investme
   };
 }
 
-export function previewSpot(cfg, price, { tickSize = 0.01, minNotional = 5 } = {}) {
+export function previewSpot(cfg, price, filters = {}) {
+  const { tickSize, minNotional = 5 } = filters || {};
+  const specsMissing = !(n(tickSize) > 0) || !(n(filters?.stepSize) > 0) || !(n(minNotional) > 0);
   const px = n(price);
   const alloc = allocate({ ...cfg, price: px });
   const round = (v) => (tickSize > 0 ? Number((Math.round(v / tickSize) * tickSize).toFixed(10)) : v);
   const levels = alloc.levels.map((p, i) => ({
     levelIndex: i, price: round(p), rawPrice: p,
-    side: p < px ? 'buy' : 'sell',
+    side: p < px ? 'buy' : p > px ? 'sell' : '', entry: p !== px,
     qty: alloc.orderQty,
     value: alloc.orderQty * p,
   }));
@@ -88,6 +90,9 @@ export function previewSpot(cfg, price, { tickSize = 0.01, minNotional = 5 } = {
   const minInvestment = Math.max(0, N) * Math.max(0, n(minNotional));
   return {
     ...alloc, levels, stepPct, minInvestment,
+    specsMissing, duplicateLevels: levels.some((l, i) => i > 0 && !(l.price > levels[i - 1].price)),
+    capitalInitialEntries: levels.filter((l) => l.side === 'buy').reduce((sum, l) => sum + l.value, 0),
+    capitalAllLevels: levels.reduce((sum, l) => sum + l.value, 0),
     baseAllocationPct: alloc.baseFraction * 100, quoteAllocationPct: 100 - alloc.baseFraction * 100,
     inRange: px > n(cfg.lowerPrice) && px < n(cfg.upperPrice),
   };
@@ -127,6 +132,11 @@ export function fmtCompact(v) {
 }
 export function roundTick(v, tick = 0.01) {
   if (!(tick > 0)) return Number(n(v).toPrecision(10));
-  const dec = Math.max(0, Math.round(-Math.log10(tick)));
-  return Number((Math.round(n(v) / tick) * tick).toFixed(Math.min(12, dec)));
+  // Scientific-notation ticks (1e-7, 2.5e-7) need mantissa/exponent decimals.
+  const text = String(tick).trim().toLowerCase();
+  const [mantissa, expText] = text.split('e');
+  const exp = expText !== undefined ? parseInt(expText, 10) || 0 : 0;
+  const frac = mantissa.includes('.') ? mantissa.split('.')[1].length : 0;
+  const dec = Math.max(0, Math.min(18, frac - exp));
+  return Number((Math.round(n(v) / tick) * tick).toFixed(Math.min(18, dec)));
 }

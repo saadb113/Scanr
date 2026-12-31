@@ -30,8 +30,9 @@ const EXISTING = {
     id: '77', type: 'LIMIT', instrument: 'EUR_USD', units: '-1000', price: '1.10000', priceBound: '1.11000',
     timeInForce: 'GTC', positionFill: 'DEFAULT', triggerCondition: 'DEFAULT',
     clientExtensions: { id: 'scanr-order-77', tag: 'grid-l3' },
-    stopLossOnFill: { price: '1.08000', timeInForce: 'GTC' },
-    takeProfitOnFill: { price: '1.12000', timeInForce: 'GTC' },
+    // Short order: SL above entry, TP below (TERM-11 amend validation).
+    stopLossOnFill: { price: '1.13000', timeInForce: 'GTC' },
+    takeProfitOnFill: { price: '1.08000', timeInForce: 'GTC' },
 };
 
 test('TERM-15: amendOrder carries over every order field, formats the new price and treats REPLACED as success', async () => {
@@ -65,8 +66,8 @@ test('TERM-15: amendOrder carries over every order field, formats the new price 
         assert.equal(sent.timeInForce, 'GTC');
         assert.equal(sent.positionFill, 'DEFAULT');
         assert.equal(sent.triggerCondition, 'DEFAULT');
-        assert.deepEqual(sent.stopLossOnFill, { price: '1.08000', timeInForce: 'GTC' });
-        assert.deepEqual(sent.takeProfitOnFill, { price: '1.12000', timeInForce: 'GTC' });
+        assert.deepEqual(sent.stopLossOnFill, { price: '1.13000', timeInForce: 'GTC' });
+        assert.deepEqual(sent.takeProfitOnFill, { price: '1.08000', timeInForce: 'GTC' });
     } finally {
         global.fetch = originalFetch;
         instruments.getInstrument = originalGetInstrument;
@@ -88,7 +89,7 @@ test('TERM-15: amendOrder rejects invalid price/units before sending and surface
 
         // Venue reject transaction is a real failure.
         calls = installFetch(EXISTING, { orderRejectTransaction: { id: 'R1', rejectReason: 'PRICE_PRECISION_EXCEEDED' } });
-        await assert.rejects(() => oanda.amendOrder(STORE, '77', { price: 1.2 }), /PRICE_PRECISION_EXCEEDED/);
+        await assert.rejects(() => oanda.amendOrder(STORE, '77', { price: 1.125 }), /PRICE_PRECISION_EXCEEDED/);
     } finally {
         global.fetch = originalFetch;
         instruments.getInstrument = originalGetInstrument;

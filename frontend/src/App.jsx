@@ -15,6 +15,7 @@ import './v5.css';
 // browser, and later routes load in parallel.
 const Login = lazy(() => import('./pages/Login'));
 const Register = lazy(() => import('./pages/Register'));
+const AuthRecovery = lazy(() => import('./pages/AuthRecovery'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const ChallengeList = lazy(() => import('./pages/ChallengeList'));
 const ChallengeSummary = lazy(() => import('./pages/ChallengeSummary'));
@@ -65,6 +66,9 @@ export default function App() {
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
+          <Route path="/forgot-password" element={<AuthRecovery />} />
+          <Route path="/reset-password" element={<AuthRecovery />} />
+          <Route path="/verify-email" element={<AuthRecovery />} />
           <Route
             path="/dashboard"
             element={

@@ -49,7 +49,7 @@ function modelsEndpoint(provider) {
 
 function authHeaders(provider) {
     // Provider API keys are encrypted at rest (SYS-01); open handles legacy plaintext too.
-    const key = String(require('./utils/secretBox').open(provider.apiKey || '')).trim();
+    const key = String(require('./utils/secretBox').open(provider.apiKey || '', require('./utils/credentials').aadFor(provider.userId, 'ai-provider', 'apiKey'))).trim();
     if (provider.apiStyle === 'anthropic') {
         return {
             'Content-Type': 'application/json',
@@ -201,4 +201,31 @@ async function testProvider(provider) {
     };
 }
 
-module.exports = { chatCompletion, listModels, testProvider, chatEndpoint };
+// AI-04: a stored API key is bound to its saved origin. Test/models/save
+// overrides that point at a different origin must carry an explicit key —
+// blank means "use stored" ONLY for the configured origin, never a new host.
+function originOf(url) {
+    try { return new URL(String(url || '').trim()).origin; } catch { return ''; }
+}
+
+function resolveProviderConfig(doc, overrides = {}) {
+    const explicitKey = typeof overrides.apiKey === 'string' && overrides.apiKey.trim()
+        && !require('./utils/secretBox').isMaskedValue(overrides.apiKey)
+        ? overrides.apiKey.trim() : null;
+    const nextBaseUrl = overrides.baseUrl ? String(overrides.baseUrl).trim() : doc?.baseUrl;
+    if (doc && nextBaseUrl && originOf(nextBaseUrl) !== originOf(doc.baseUrl) && !explicitKey) {
+        return {
+            error: 'Base URL origin changed — enter the API key for the new provider explicitly. '
+                + 'The stored key is only ever sent to its configured origin.',
+        };
+    }
+    const cfg = { ...(doc || {}) };
+    if (overrides.baseUrl) cfg.baseUrl = overrides.baseUrl;
+    if (overrides.model) cfg.model = overrides.model;
+    if (overrides.apiStyle) cfg.apiStyle = overrides.apiStyle;
+    if (explicitKey) cfg.apiKey = explicitKey;
+    else if (!doc) cfg.apiKey = overrides.apiKey || '';
+    return { cfg };
+}
+
+module.exports = { chatCompletion, listModels, testProvider, chatEndpoint, originOf, resolveProviderConfig };

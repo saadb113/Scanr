@@ -69,6 +69,7 @@ function makeBroker({ failAtPlacement = 0, failCancelIds = [] } = {}) {
         calls, cancelled,
         async getFilters() { return { tickSize: 0.01, stepSize: 0.001, minQty: 0.001, minNotional: 5 }; },
         async getPrice() { return 100; },
+        async getAvailableBalance() { return 1000000; },
         async setLeverage() { return { ok: true }; },
         async placeMarket(p) {
             calls.market.push({ side: p.side, qty: p.quantity });

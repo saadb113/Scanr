@@ -6,7 +6,7 @@ const GROUPS = [
   {
     icon: '🔍', title: 'Scanner', subtitle: 'Real-time multi-coin signal detection', alt: false,
     items: [
-      { icon: '🔍', title: 'Real-time Coin Scanner', body: 'Scan 100+ coins simultaneously. See RSI, MACD, divergences, and signals on live canvas charts.' },
+      { icon: '🔍', title: 'Real-time Coin Scanner', body: 'Watch up to 35 live price/volume charts at once from a 100+ coin universe, with watchlists and calendar badges. RSI/MACD live in the Terminal chart and Strategy Builder.' },
       { icon: '🧭', title: 'Multi-timeframe Analysis', body: 'View 4H, 1H, and 5m charts in one click. Understand the full picture before entering.' },
     ],
   },

@@ -43,7 +43,7 @@ const LEGACY_ACTION_DEFS = {
 const ENTRY_ACTION_TYPES = new Set(['ENTER_POSITION', 'ENTER_LONG', 'ENTER_SHORT']);
 const BRANCH_TYPES = new Set(['if', 'elseif', 'else']);
 const MAX_BLOCKS = 400;
-const INTEGER_KEY_RE = /(period|Period|Bars|leverage|Hour|strength|count|confirmBars|length)$/;
+const INTEGER_KEY_RE = /(period|Period|Bars|leverage|Hour|Minute|strength|count|confirmBars|length)$/;
 
 function getDef(type) {
     if (Object.prototype.hasOwnProperty.call(DEFS, type)) return DEFS[type];
@@ -81,13 +81,24 @@ function validateParams(type, params, path, errors) {
         return;
     }
     const p = params || {};
+    // AI-12 residual: crafted payloads cannot smuggle unknown params
+    // (allowNoStop is the one documented extra, BOT-18) or array numbers.
+    const known = new Set((def.params || []).map((spec) => spec.key));
+    for (const key of Object.keys(p)) {
+        if (!known.has(key) && key !== 'allowNoStop') {
+            errors.push({ path, message: `${type}.${key} is not a recognised parameter.` });
+        }
+    }
+    if (p.operator !== undefined && !['AND', 'OR'].includes(String(p.operator).toUpperCase())) {
+        errors.push({ path, message: `${type}.operator must be AND or OR.` });
+    }
     for (const spec of def.params || []) {
         const v = p[spec.key];
         if (v === undefined || v === null || v === '') continue;
         const label = `${type}.${spec.key}`;
         if (spec.type === 'number') {
             const num = Number(v);
-            if (typeof v === 'boolean' || !Number.isFinite(num)) {
+            if (typeof v === 'boolean' || Array.isArray(v) || typeof v === 'object' || !Number.isFinite(num)) {
                 errors.push({ path, message: `${label} must be a number (got "${v}").` });
                 continue;
             }
@@ -150,6 +161,84 @@ function validateEntryPosition(block, path, errors, cls) {
     if (!(Number(p.sizeValue ?? 1) > 0)) {
         errors.push({ path, message: 'ENTER_POSITION.sizeValue must be greater than zero.' });
     }
+    // STRAT-14: hard caps by sizing mode (runtime additionally caps margin /
+    // notional against live equity and leverage).
+    const sizeValue = Number(p.sizeValue);
+    if (Number.isFinite(sizeValue)) {
+        if (sizeType === 'pct_capital' && sizeValue > 100) {
+            errors.push({ path, message: 'ENTER_POSITION.sizeValue cannot exceed 100 (% of equity) in pct_capital mode.' });
+        }
+        if (sizeType === 'risk_pct' && sizeValue > 10) {
+            errors.push({ path, message: 'ENTER_POSITION.sizeValue cannot exceed 10 (% of equity risked) in risk_pct mode.' });
+        }
+        if (sizeType === 'fixed_usdt' && sizeValue > 1000000) {
+            errors.push({ path, message: 'ENTER_POSITION.sizeValue cannot exceed 1000000 (fixed margin cap) in fixed_usdt mode.' });
+        }
+    }
+    if (Number.isFinite(leverageNum) && leverageNum > 125) {
+        errors.push({ path, message: 'ENTER_POSITION.leverage cannot exceed 125.' });
+    }
+    if (p.direction !== undefined && !['long', 'short'].includes(String(p.direction))) {
+        errors.push({ path, message: 'ENTER_POSITION.direction must be "long" or "short".' });
+    }
+}
+
+const DAY_TOKENS = { sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2, wed: 3, wednesday: 3, thu: 4, thur: 4, thurs: 4, thursday: 4, fri: 5, friday: 5, sat: 6, saturday: 6 };
+function validTimezone(tz) {
+    try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch (_) { return false; }
+}
+function validateTimeBlocks(type, params, path, errors) {
+    const p = params || {};
+    if ((type === 'TRADING_HOURS' || type === 'DAY_OF_WEEK') && p.timezone) {
+        if (!validTimezone(String(p.timezone))) errors.push({ path, message: `${type}.timezone "${p.timezone}" is not a valid IANA timezone.` });
+    }
+    if (type === 'DAY_OF_WEEK' && p.days !== undefined) {
+        const tokens = Array.isArray(p.days) ? p.days : String(p.days).split(/[\s,;]+/).filter(Boolean);
+        const valid = tokens.filter((t) => DAY_TOKENS[String(t).trim().toLowerCase()] !== undefined || /^[0-6]$/.test(String(t).trim()));
+        if (!tokens.length || valid.length !== tokens.length) {
+            errors.push({ path, message: 'DAY_OF_WEEK.days must list valid days (e.g. "Mon,Tue,Wed,Thu,Fri"); empty or unknown days are not defaulted.' });
+        }
+    }
+}
+
+// STRAT-15: custom-indicator blocks must reference an existing indicator the
+// user owns, and a zone-output indicator can never drive a numeric condition.
+function collectCustomBlocks(blocks, out = []) {
+    const visitList = (list) => {
+        for (const block of list || []) {
+            if (block && isCustomType(block.type)) out.push(block);
+        }
+    };
+    const visitChain = (chain) => {
+        for (const branch of chain || []) {
+            visitList(branch.conditions);
+            visitChain(branch.children);
+        }
+    };
+    if (blocks && typeof blocks === 'object') {
+        visitList(blocks.filters);
+        visitList(blocks.exitConditions);
+        visitList(blocks.conditions);
+        visitChain(blocks.ifBlocks);
+    }
+    return out;
+}
+function customOutputStyle(def) {
+    const out = [...(def?.steps || [])].reverse().find((step) => step.type === 'OUTPUT');
+    return out?.params?.style || 'line';
+}
+function validateCustomBlocks(blocks, defsById) {
+    const errors = [];
+    for (const block of collectCustomBlocks(blocks)) {
+        const id = String(block.type).slice('CUSTOM:'.length);
+        const def = defsById?.get ? defsById.get(id) : defsById?.[id];
+        if (!def) {
+            errors.push({ path: 'blocks', message: `Custom indicator block references a deleted or unknown indicator (${id}). Remove it or re-add the indicator before saving.` });
+        } else if (customOutputStyle(def) === 'zone') {
+            errors.push({ path: 'blocks', message: `Custom indicator "${def.name || id}" has a zone output, which cannot drive a numeric condition. Use a line/oscillator/band output or an SMC zone block.` });
+        }
+    }
+    return errors;
 }
 
 // Validate the strategy rules object. Returns { errors: [{path, message}], hasEntry }.
@@ -199,6 +288,7 @@ function validateBlocks(blocks, { cls = 'crypto' } = {}) {
                 fail(bp, `Unknown timeframe "${block.timeframe}" on ${type} — use 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h or 1d.`);
             }
             validateParams(type, block.params, bp, errors);
+            validateTimeBlocks(type, block.params, bp, errors);
         });
     };
 
@@ -208,6 +298,10 @@ function validateBlocks(blocks, { cls = 'crypto' } = {}) {
     let hasEntry = false;
     const checkActions = (list, path) => {
         if (!Array.isArray(list)) { fail(path, 'Actions must be a list.'); return; }
+        // STRAT-14: exactly one entry action per branch; a second entry would
+        // be silently ignored by the engine's first-match lookup.
+        const entryCount = list.filter((b) => b && ENTRY_ACTION_TYPES.has(b.type)).length;
+        if (entryCount > 1) fail(path, 'A branch can contain only one entry action (Enter Position / Enter Long / Enter Short). Split extra entries into their own IF / ELSE IF branch.');
         list.forEach((block, i) => {
             const bp = `${path}[${i}]`;
             if (!block || typeof block !== 'object' || Array.isArray(block) || typeof block.type !== 'string' || !block.type.trim()) { fail(bp, 'Invalid action block.'); return; }
@@ -298,5 +392,8 @@ module.exports = {
     validateParams,
     validateBlocks,
     validateCoins,
+    collectCustomBlocks,
+    validateCustomBlocks,
+    customOutputStyle,
     _internal: { optionValues },
 };

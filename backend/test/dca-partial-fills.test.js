@@ -181,7 +181,9 @@ test('DCA-02: safety + TP filling in the same poll nets correctly (TP first → 
         const tpNew = broker.calls.filter((c) => c.m === 'placeLimit' && c.reduceOnly);
         const slNew = broker.calls.filter((c) => c.m === 'placeStop');
         assert.equal(tpNew.length, 1); assert.ok(Math.abs(tpNew[0].qty - 0.5) < 1e-9);
-        assert.ok(Math.abs(tpNew[0].price - ((100 + 47.5) / 1.5) * 1.03) < 1e-2, `TP price ${tpNew[0].price}`); // avg * 1.03
+        // DCA-15 net TP: avg 98.3333, fees 0.15/1.5 = 0.1 per qty, demo exit
+        // fee 0.1% → (98.3333*1.03 + 0.1) / 0.999 = 101.4848 → tick-up 101.49.
+        assert.ok(Math.abs(tpNew[0].price - 101.49) < 1e-9, `TP price ${tpNew[0].price}`);
         assert.equal(slNew.length, 1); assert.ok(Math.abs(slNew[0].qty - 0.5) < 1e-9);
         assert.equal(broker.calls.filter((c) => c.m === 'placeMarket').length, 0);
         assert.equal(d.safetyOrders.length, 1);

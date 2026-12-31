@@ -6,6 +6,33 @@ const { CopilotChat } = require('./models');
 
 const router = express.Router();
 
+// AI-12: chat storage must not accept arbitrary proposal objects verbatim.
+// Proposals are allowlisted to the normalized shape, size-capped, and the
+// strategy save path re-validates blocks server-side regardless.
+const PROPOSAL_KEYS = ['kind', 'name', 'pairs', 'pair', 'isForex', 'market', 'timeframe',
+    'summary', 'entry', 'exit', 'risk', 'protection', 'canvas', 'description', 'steps', 'warnings'];
+function cleanProposal(proposal) {
+    if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)) return null;
+    let bytes = 0;
+    try { bytes = Buffer.byteLength(JSON.stringify(proposal), 'utf8'); } catch (_) { return null; }
+    if (bytes > 200000) return null;
+    const out = {};
+    for (const key of PROPOSAL_KEYS) {
+        if (proposal[key] !== undefined) out[key] = proposal[key];
+    }
+    if (out.kind !== undefined && out.kind !== 'strategy' && out.kind !== 'indicator') return null;
+    if (typeof out.name !== 'string' || !out.name.trim()) return null;
+    return out;
+}
+function cleanBuilt(built) {
+    if (!built || typeof built !== 'object' || Array.isArray(built)) return null;
+    const out = {};
+    for (const key of ['strategyId', 'indicatorId', 'name', 'kind', 'edited']) {
+        if (built[key] !== undefined) out[key] = typeof built[key] === 'string' ? built[key].slice(0, 120) : built[key];
+    }
+    return out;
+}
+
 function cleanMessages(list) {
     if (!Array.isArray(list)) return [];
     return list.slice(-200).map((m, i) => {
@@ -16,12 +43,15 @@ function cleanMessages(list) {
             role,
             text: String(m.text || '').slice(0, 20000),
             suggestions: Array.isArray(m.suggestions) ? m.suggestions.slice(0, 6).map((s) => String(s).slice(0, 300)) : [],
-            proposal: (m.proposal && typeof m.proposal === 'object' && !Array.isArray(m.proposal)) ? m.proposal : null,
-            built: (m.built && typeof m.built === 'object' && !Array.isArray(m.built)) ? m.built : null,
+            proposal: cleanProposal(m.proposal),
+            built: cleanBuilt(m.built),
             error: m.error ? String(m.error).slice(0, 500) : null,
             retry: typeof m.retry === 'string' ? m.retry.slice(0, 4000) : null,
             editTargetId: m.editTargetId ? String(m.editTargetId).slice(0, 80) : null,
             editTargetKind: m.editTargetKind === 'indicator' || m.editTargetKind === 'strategy' ? m.editTargetKind : null,
+            // AI-15: target version the proposal was drafted against.
+            editTargetVersion: m.editTargetVersion ? String(m.editTargetVersion).slice(0, 40) : null,
+            proposalCreatedAt: Number.isFinite(Number(m.proposalCreatedAt)) && Number(m.proposalCreatedAt) > 0 ? Number(m.proposalCreatedAt) : null,
         };
         return out;
     }).filter(Boolean);
@@ -157,3 +187,4 @@ router.delete('/chats/:id', async (req, res) => {
 });
 
 module.exports = router;
+module.exports._internal = { cleanMessages, cleanProposal, cleanBuilt };

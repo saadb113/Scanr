@@ -57,6 +57,9 @@ function parseConfig(body = {}) {
         maxActiveDeals: 1,
         cooldownAfterCloseMinutes: Math.round(clamp(num(body.cooldownAfterCloseMinutes, 15), 0, 10080)),
         leverage: Math.round(clamp(num(body.leverage, 1), 1, 125)),
+        allowUnderfunded: body.allowUnderfunded === true, // DCA-14 explicit override only
+        netTakeProfit: body.netTakeProfit !== false, // DCA-15 default on
+        feeRatePct: clamp(num(body.feeRatePct, 0), 0, 5),
         ...normalizeEntryTriggerConfig(body),
     };
     if (!(cfg.baseOrderSize > 0)) throw new Error('Base order size must be greater than 0.');
@@ -80,6 +83,11 @@ function parseConfig(body = {}) {
     }
     if (!(plan.takeProfitAtBase > 0) || !(plan.takeProfitIfAllFilled > 0)) throw new Error('Take profit % is too large for this direction — it would set a zero or negative take-profit price.');
     if (cfg.stopLossPct > 0 && (!(plan.stopLossAtBase > 0) || !(plan.stopLossIfAllFilled > 0))) throw new Error('Stop loss % is too large for this direction — it would set a zero or negative stop price.');
+    // DCA-13: hard ceiling on total ladder notional — per-field clamps alone
+    // accepted astronomical ladders (1e8 base × scaled safeties) that could
+    // never be funded and would fail on margin every poll.
+    const ladderCap = Math.max(1000, Number(process.env.DCA_MAX_LADDER_NOTIONAL) || 1e8);
+    if (plan.totalCapital > ladderCap) throw new Error(`Total ladder notional ${Math.round(plan.totalCapital)} exceeds the maximum of ${ladderCap}. Reduce base/safety sizes, size scale, or safety orders.`);
     return cfg;
 }
 
@@ -126,14 +134,19 @@ router.post('/', async (req, res) => {
         await dcaBot.assertNoConflict(req.session.userId, cfg.symbol, cfg.venue, cfg.exchangeAccount);
         bot = await DcaBot.create({ userId: req.session.userId, ...cfg, status: 'stopped' });
         const result = await dcaBot.startBot(req.session.userId, bot._id);
+        // DCA-30: surface the explicit outcome; a failed first poll keeps the
+        // bot in error state (returned here) instead of deleting it.
+        if (result && result.ok === false) return res.status(400).json({ ok: false, outcome: result.outcome || 'error', error: result.error, bot: result.bot || await DcaBot.findById(bot._id).lean() });
         res.json({ ok: true, ...result });
     } catch (e) {
-        // Only remove the freshly created bot when no deal was opened. If a base order
-        // filled (a deal exists), keep the bot so its position stays tracked and protected.
+        // DCA-30: never delete a freshly created bot on failure — its config and
+        // logs are kept (stopped/error) for inspection and retry. Only an
+        // explicit user delete removes it.
         if (bot) {
-            const active = await DcaDeal.exists({ dcaBotId: String(bot._id), status: 'active' }).catch(() => null);
-            if (!active) await DcaBot.deleteOne({ _id: bot._id }).catch(() => {});
-            else return res.json({ ok: true, bot: await DcaBot.findById(bot._id).lean(), activeDeal: await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' }).lean(), warning: e.message });
+            const activeDeal = await DcaDeal.findOne({ dcaBotId: String(bot._id), status: 'active' }).lean().catch(() => null);
+            if (activeDeal) return res.json({ ok: true, outcome: 'deal_opened', bot: await DcaBot.findById(bot._id).lean(), activeDeal, warning: e.message });
+            await DcaBot.updateOne({ _id: bot._id }, { $set: { status: 'error', lastError: e.message } }).catch(() => {});
+            return res.status(400).json({ ok: false, outcome: 'error', error: e.message, bot: await DcaBot.findById(bot._id).lean() });
         }
         res.status(400).json({ ok: false, error: e.message });
     }
@@ -189,6 +202,10 @@ router.post('/:id/stop', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
     try { res.json(await dcaBot.stopBot(req.session.userId, req.params.id)); } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
+router.post('/:id/protection', async (req, res) => {
+    if (!isObjectId(req.params.id)) return notFound(res);
+    try { res.json(await dcaBot.setProtectionDisabled(req.session.userId, req.params.id, req.body?.disabled === true)); } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
+});
 router.post('/:id/close-deal', async (req, res) => {
     if (!isObjectId(req.params.id)) return notFound(res);
     try { res.json(await dcaBot.closeDealNow(req.session.userId, req.params.id)); } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
@@ -213,7 +230,7 @@ router.post('/preview', async (req, res) => {
         const cfg = parseConfig(req.body);
         const price = num(req.body.price, 0);
         if (!(price > 0)) return res.status(400).json({ ok: false, error: 'price is required for the preview.' });
-        res.json({ ok: true, preview: dcaBot.__test.previewDca(cfg, price) });
+        res.json({ ok: true, preview: dcaBot.__test.previewDca(cfg, price, req.body.filters || null) });
     } catch (e) { res.status(400).json({ ok: false, error: e.message }); }
 });
 

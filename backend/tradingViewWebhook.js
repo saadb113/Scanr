@@ -239,7 +239,7 @@ async function notifyUser(userId, text) {
     try {
         const settings = await Settings.findOne({ userId }).lean();
         const discord = settings?.discord;
-        const webhook = require('./utils/secretBox').open(discord?.webhookUrl || '');
+        const webhook = require('./utils/secretBox').open(discord?.webhookUrl || '', require('./utils/credentials').aadFor(userId, 'settings', 'discord.webhookUrl'));
         if (webhook && discord?.alerts?.strategyBotAlerts !== false) {
             sendDiscordAlert(webhook, {
                 title: '📡 TradingView Signal',

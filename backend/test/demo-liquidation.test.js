@@ -106,19 +106,22 @@ test('TERM-21: 10x long falls through liquidation → closed at/near liquidation
     h.setMark('BTCUSDT', 90); // below liq 90.4523
     try {
         const st = await demo.status('u-demo');
-        const liq = (100 * 0.9) / 0.995;
-        const expectedExit = liq * (1 - demo._internal.LIQUIDATION_SLIPPAGE_RATE);
-        const expectedPnl = (expectedExit - 100) * 100;
+        // TERM-22 gap model: mark 90 is already through liq 90.4523, so the
+        // fill is at the first available price (90) less liquidation slippage
+        // (0.1% -> 89.91) less spread+slippage (2bp -> 89.892018). Gross PnL
+        // -1010.80 less exit commission 3.60 = -1014.39, capped at the
+        // isolated margin of 1000.
+        const expectedExit = 89.892018;
+        const expectedPnl = -1000;
 
         assert.equal(st.openPositions, 0, 'position was liquidated');
         assert.equal(h.state.positions.length, 0);
         assert.equal(h.state.trades.length, 1);
         const trade = h.state.trades[0];
         assert.equal(trade.closeReason, 'liquidation');
-        assert.equal(trade.exitPrice, expectedExit);
-        assert.ok(Math.abs(trade.exitPrice - liq) / liq < 0.002, 'exit is within 0.2% of the liquidation price');
-        assert.ok(Math.abs(trade.pnl - expectedPnl) < 1e-6);
-        assert.ok(trade.pnl > -LONG_10X.margin, 'loss is below the posted margin');
+        assert.ok(Math.abs(trade.exitPrice - expectedExit) < 1e-9, `exit ${trade.exitPrice}`);
+        assert.equal(trade.pnl, expectedPnl, 'loss capped at isolated margin');
+        assert.ok(trade.fee > 0, 'exit commission recorded');
         assert.ok(Math.abs(st.balance - (10000 + expectedPnl)) < 1e-6, 'balance reflects the liquidation loss');
         assert.ok(Math.abs(st.equity - st.balance) < 1e-6);
         assert.ok(st.equity > 0, 'equity is positive after the liquidation');
@@ -132,7 +135,7 @@ test('TERM-21: 10x long falls through liquidation → closed at/near liquidation
         const hist = await demo.history('u-demo', 90);
         assert.equal(hist.trades.length, 1);
         assert.equal(hist.trades[0].closeReason, 'liquidation');
-        assert.equal(hist.trades[0].exitPrice, expectedExit);
+        assert.ok(Math.abs(hist.trades[0].exitPrice - expectedExit) < 1e-9);
     } finally {
         h.restore();
     }
@@ -161,11 +164,11 @@ test('TERM-21: 10x short is liquidated when price rises through its liquidation 
     h.setMark('BTCUSDT', 110); // above short liq 109.4527
     try {
         const st = await demo.status('u-demo');
-        const liq = (100 * 1.1) / 1.005;
         assert.equal(st.openPositions, 0);
         assert.equal(h.state.trades[0].closeReason, 'liquidation');
-        assert.ok(Math.abs(h.state.trades[0].exitPrice - liq * (1 + demo._internal.LIQUIDATION_SLIPPAGE_RATE)) < 1e-9);
-        assert.ok(h.state.trades[0].pnl < 0);
+        // TERM-22: gap fill at mark 110 + 0.1% liq slippage (110.11) + spread/slippage.
+        assert.ok(Math.abs(h.state.trades[0].exitPrice - 110.132022) < 1e-9, `exit ${h.state.trades[0].exitPrice}`);
+        assert.equal(h.state.trades[0].pnl, -1000, 'capped at isolated margin');
         assert.ok(st.equity > 0);
     } finally {
         h.restore();
@@ -205,7 +208,8 @@ test('TERM-21: a protective stop above the liquidation price still fires as SL (
     try {
         const st = await demo.status('u-demo');
         assert.equal(h.state.trades[0].closeReason, 'sl');
-        assert.equal(h.state.trades[0].exitPrice, 92);
+        // TERM-22: gap through the 92 stop fills at the mark (90) less costs.
+        assert.ok(Math.abs(h.state.trades[0].exitPrice - 89.982) < 1e-9, `exit ${h.state.trades[0].exitPrice}`);
         assert.equal(h.notificationsSent.length, 0, 'no liquidation notification for a normal stop-out');
         assert.ok(st.equity > 0);
     } finally {

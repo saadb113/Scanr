@@ -42,8 +42,8 @@ async function binanceCredsFor(userId) {
     const doc = await BinanceStore.findOne({ userId });
     if (!doc?.connected || !doc.apiKey || !doc.apiSecret) return null;
     try {
-        const apiKey = credentials.decrypt(doc.apiKey);
-        const apiSecret = credentials.decrypt(doc.apiSecret);
+        const apiKey = credentials.decrypt(doc.apiKey, credentials.aadFor(userId, 'binance', 'apiKey'));
+        const apiSecret = credentials.decrypt(doc.apiSecret, credentials.aadFor(userId, 'binance', 'apiSecret'));
         if (!apiKey || !apiSecret) return null;
         return { apiKey, apiSecret, testnet: false };
     } catch (_) {

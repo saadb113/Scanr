@@ -126,7 +126,7 @@ export default function Home() {
             <FadeIn className="feature-card">
               <span className="fc-icon">🔍</span>
               <h3>Smart Scanner</h3>
-              <p>Scan 100+ coins simultaneously with RSI, MACD and divergence detection. Find high quality setups in seconds.</p>
+              <p>Watch up to 35 live charts at once from a 100+ coin universe — price, volume, % change and calendar badges in one view.</p>
             </FadeIn>
             <FadeIn className="feature-card">
               <span className="fc-icon">🧑‍💻</span>
@@ -147,7 +147,7 @@ export default function Home() {
               <FadeIn className="home-step">
                 <div className="step-badge">1</div>
                 <h3>Scan the Market</h3>
-                <p>Launch the real-time scanner and get instant signals across 100+ coins. RSI, MACD, divergences — all surfaced in one view, live.</p>
+                <p>Launch the real-time scanner and watch up to 35 charts at once from a 100+ coin universe — live prices, volume and % change in one view.</p>
               </FadeIn>
               <FadeIn className="home-step">
                 <div className="step-badge">2</div>

@@ -35,8 +35,8 @@ test('DASH-02: dashboard close sends side + quantity + active accountId, and onl
     assert.match(closeOne, /quantity: closeQty/);
     assert.match(closeOne, /accountId: activeAccountId \|\| undefined/);
     const closeAll = details.slice(details.indexOf('async function closeAllPositions'), details.indexOf('useEffect(() => {\n    if (!positionMenu)'));
-    assert.match(closeAll, /side: position\.side/);
-    assert.match(closeAll, /quantity: Math\.abs\(num\(position\.size \?\? position\.qty \?\? position\.units \?\? position\.amount\)\)/);
+    // DASH-15: close-all is one server-side call over fresh positions.
+    assert.match(closeAll, /api\.post\('\/api\/dashboard\/close-all'/);
     assert.match(closeAll, /accountId: activeAccountId \|\| undefined/);
 
     const src = read('backend', 'server.js');
@@ -50,6 +50,6 @@ test('DASH-02: dashboard close sends side + quantity + active accountId, and onl
     // Every venue gets the side/quantity — never a symbol-only close.
     assert.match(route, /demoBroker\.closePosition\(req\.appUserId, \{ symbol, side: side === 'long' \? 'Buy' : 'Sell', units: qty, assetClass: mode \}\)/);
     assert.match(route, /oanda\.closePosition\(store, symbol, \{ side: side === 'long' \? 'buy' : 'sell', units: qty \}\)/);
-    assert.match(route, /terminalOps\.closePositionScoped\(opsCtx, \{ symbol, side: side === 'long' \? 'Buy' : 'Sell', quantity: qty, cleanupProtection: false \}\)/);
+    assert.match(route, /terminalOps\.closePositionScoped\(opsCtx, \{ symbol, side: side === 'long' \? 'Buy' : 'Sell', quantity: qty, cleanupProtection: true \}\)/);
     assert.ok(!/strategyBot\.closeExternalPosition\(req\.appUserId, symbol, store\)/.test(route), 'old symbol-only close path removed');
 });

@@ -18,7 +18,7 @@ export default function OrdersList({ creds, exchange = 'bybit', demo = false, de
         const data = await api.get(demo ? `/api/demo/terminal/orders${demoClass ? `?assetClass=${demoClass}` : ''}` : '/api/binance/terminal/orders');
         const orders = data?.orders || [];
         setState({ loading: false, error: null, orders });
-        onCountChange?.(orders.length);
+        onCountChange?.(orders.filter((o) => o.orderStatus !== 'REJECTED').length);
       } catch (e) {
         setState({ loading: false, error: e.message, orders: [] });
       }
@@ -48,7 +48,9 @@ export default function OrdersList({ creds, exchange = 'bybit', demo = false, de
     return () => clearInterval(id);
   }, [load]);
 
-  async function cancelOrder(orderId, sym) {
+  async function cancelOrder(order) {
+    const orderId = String(order.orderId || '');
+    const sym = order.symbol;
     const ok = await confirm({
       title: `Cancel order ${orderId.slice(0, 8)}…?`,
       message: `${sym} · the pending order is removed from the exchange.`,
@@ -59,7 +61,10 @@ export default function OrdersList({ creds, exchange = 'bybit', demo = false, de
     if (!ok) return;
     if (exchange === 'binance' || demo) {
       try {
-        const res = await api.post(demo ? '/api/demo/terminal/cancel' : '/api/binance/terminal/cancel', { symbol: sym, orderId });
+        // TERM-16: cancel via the route matching the order's market/kind.
+        const res = await api.post(demo ? '/api/demo/terminal/cancel' : '/api/binance/terminal/cancel', {
+          symbol: sym, orderId, market: order.market || 'futures', kind: order.kind || 'regular',
+        });
         if (res?.ok) { onCancelled?.('Order cancelled'); setTimeout(load, 800); }
         else onCancelled?.(res?.error || 'Cancel failed', true);
       } catch (e) { onCancelled?.(e.message, true); }
@@ -88,20 +93,25 @@ export default function OrdersList({ creds, exchange = 'bybit', demo = false, de
                 <CoinIcon symbol={o.symbol} size={22} />
                 <span className="trd-ord-sym">{o.symbol}</span>
                 <span style={{ fontSize: 11, fontWeight: 700, color: isLong ? 'var(--accent-bull)' : 'var(--accent-red)' }}>{isLong ? '▲ LONG' : '▼ SHORT'}</span>
-                <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{o.orderType}</span>
+                <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{o.orderType}{o.market ? ` · ${o.market}` : ''}{o.kind === 'algo' ? ' · protection' : ''}</span>
               </div>
               <div className="trd-ord-detail">
                 Price: {parseFloat(o.price) > 0 ? o.price : 'Market'} · Qty: {o.qty}
                 {parseFloat(o.stopLoss) > 0 && <> · SL: <span style={{ color: 'var(--accent-red)' }}>{o.stopLoss}</span></>}
                 {parseFloat(o.takeProfit) > 0 && <> · TP: <span style={{ color: 'var(--accent-bull)' }}>{o.takeProfit}</span></>}
               </div>
-              <div style={{ fontSize: 10, color: 'var(--text-dim)' }}>{o.orderStatus} · {new Date(parseInt(o.createdTime, 10)).toLocaleTimeString()}</div>
+              <div style={{ fontSize: 10, color: 'var(--text-dim)' }}>
+                {o.orderStatus}{o.rejectReason ? ` (${o.rejectReason})` : ''} · {o.createdTime ? new Date(o.createdTime).toLocaleTimeString() : ''}
+                {Number(o.reservedMargin) > 0 ? ` · reserved $${Number(o.reservedMargin).toFixed(2)}` : ''}
+              </div>
             </div>
             <div className="trd-ord-actions">
-              {allowModify && (
+              {o.orderStatus !== 'REJECTED' && allowModify && o.kind !== 'algo' && (
                 <button type="button" className="trd-act-btn modify" onClick={() => onModify?.(o)}>Edit</button>
               )}
-              <button type="button" className="trd-act-btn close" onClick={() => cancelOrder(o.orderId, o.symbol)}>✗ Cancel</button>
+              {o.orderStatus !== 'REJECTED' && (
+                <button type="button" className="trd-act-btn close" onClick={() => cancelOrder(o)}>✗ Cancel</button>
+              )}
             </div>
           </div>
         );

@@ -3,6 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
+import { BLOCK_DEFS, aiBlockSpec, aiBlockRules, aiBlockLabels } from '../utils/strategyBlocks';
+import { capEntryParams, entryProtectionLabel, entrySizeLabel } from '../utils/aiProposalRisk';
 import './StrategyAI.css';
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -15,50 +17,9 @@ import './StrategyAI.css';
 //  in a mock-up.
 // ═══════════════════════════════════════════════════════════════════════
 
-// The exact block vocabulary of the visual builder (pages/Strategy.jsx).
-// Anything the model invents outside this list is dropped before saving.
-const BLOCK_SPEC = `
-FILTER / CONDITION blocks (zone: filters and/or conditions)
-  RSI                 { period 2-500, condition "<"|">"|"="|"<="|">=", value 0-100 }
-  RSI_CROSS           { period, level 0-100, direction "cross_above"|"cross_below" }   // conditions only
-  MACD_CROSS          { direction "bullish"|"bearish" }                                 // conditions only
-  MACD_HIST           { condition "above"|"below" }
-  EMA_CROSS           { maType "EMA"|"SMA", fastPeriod, slowPeriod, direction "above"|"below" } // conditions only
-  PRICE_EMA           { maType "EMA"|"SMA", period 1-500, direction "above"|"below" }
-  BB                  { period 2-200, condition "above_upper"|"below_lower" }            // conditions only
-  DONCHIAN            { period 2-300, condition "breakout_high"|"breakout_low" }
-  VOLUME_SPIKE        { multiplier 1-20 }
-  ATR                 { period 1-100, condition ">"|"<"|">="|"<=", value }
-  STOCHASTIC          { kPeriod 2-200, dPeriod 1-50, condition "k_cross_above_d"|"k_cross_below_d"|"k_below"|"k_above"|"kd_both_below"|"kd_both_above", value 0-100 }
-  ADX                 { period 2-200, condition ">"|"<"|">="|"<=", value 0-100 }
-  DMI                 { period 2-200, direction "bullish"|"bearish" }
-  SUPERTREND          { period 1-100, multiplier 0.5-10, condition "bullish"|"bearish"|"flip_bullish"|"flip_bearish" }
-  ICHIMOKU            { tenkan 2-100, kijun 2-100, senkouB 2-200, condition "above_cloud"|"below_cloud"|"in_cloud"|"tk_cross_above"|"tk_cross_below" }
-  VWAP                { period 2-500, condition "above"|"below"|"cross_above"|"cross_below" }
-  STOCH_RSI           { rsiPeriod 2-100, stochPeriod 2-100, kPeriod 1-50, dPeriod 1-50, condition "k_cross_above_d"|"k_cross_below_d"|"k_below"|"k_above"|"kd_both_below"|"kd_both_above", value 0-100 }
-  CCI                 { period 2-200, condition "above"|"below"|"cross_above"|"cross_below", value -500..500 }
-  WILLIAMS_R          { period 2-200, condition "above"|"below", value -100..0 }
-  MFI                 { period 2-200, condition "above"|"below", value 0-100 }
-  OBV                 { emaPeriod 2-200, condition "above_ema"|"below_ema"|"rising"|"falling" }
-  PSAR                { step 0.001-1, max 0.01-2, condition "bullish"|"bearish"|"flip_bullish"|"flip_bearish" }
-  CANDLE_PATTERN      { pattern "hammer"|"shooting_star"|"doji"|"bullish_engulfing"|"bearish_engulfing"|"morning_star"|"evening_star"|"pinbar" } // conditions only
-  NEAR_SUPPORT        { pct 0.1-20 }                                                     // conditions only
-  NEAR_RESISTANCE     { pct 0.1-20 }                                                     // conditions only
-  HIGHER_HIGH         { }                                                                // conditions only
-  LOWER_LOW           { }                                                                // conditions only
-  TREND_4H            { direction "bullish"|"bearish"|"neutral" }
-  TREND_1H            { direction "bullish"|"bearish"|"neutral" }
-  TREND_MTF           { timeframe "15m"|"30m"|"1h"|"2h"|"4h"|"1D"|"1W", direction "bullish"|"bearish"|"any" }
-  TREND_ALIGN         { tfA, tfB, alignment "full"|"partial" }
-  TRADING_HOURS       { timezone "Asia/Karachi", startHour 0-23, endHour 0-23 }           // filters only
-  DAY_OF_WEEK         { days "Mon,Tue,Wed,Thu,Fri" }                                     // filters only
-  TRADINGVIEW_SIGNAL  { signal "alert-name", direction "buy"|"sell"|"close"|"any", maxAge 1-10 } // fed by the TradingView webhook
-
-ACTION / RISK blocks (zone: actions only)
-  ENTER_POSITION      { direction "long"|"short", sizeType "pct_capital"|"fixed_usdt"|"risk_pct", sizeValue 0.01-10000000, leverage 1-125, stopMode "pnl"|"atr"|"percent", slPnl, slPct 0.01-50, atrPeriod 1-100, atrMult 0.1-10, tpMode "pnl"|"rr"|"atr", tpPnl, tpRr 0.1-100, tpAtrMult 0.1-20, timeExitBars 0-10000 }
-  EXIT_POSITION       { }
-  ALERT_ONLY          { }
-`;
+// STRAT-18/20: vocabulary is generated from the canonical BLOCK_DEFS catalogue
+// (including SMC blocks and every param/default), never hand-maintained here.
+const BLOCK_SPEC = aiBlockSpec();
 
 const INDICATOR_SPEC = `
 CUSTOM INDICATOR BUILDER vocabulary (vertical chain of max 20 steps, last step MUST be OUTPUT).
@@ -200,213 +161,21 @@ function suggestionsFor(isForex) {
 }
 
 // ── Block sanitising ──────────────────────────────────────────────────
-// Mirrors Strategy.jsx: which params exist, and which zones accept a type.
-const numRule = (def, min, max) => ({ kind: 'number', def, min, max });
-const enumRule = (def, options) => ({ kind: 'enum', def, options });
-const textRule = (def, maxLength = 200) => ({ kind: 'string', def, maxLength });
-const TF_OPTIONS = ['15m', '30m', '1h', '2h', '4h', '1D', '1W'];
-const PATTERN_OPTIONS = [
-  'hammer', 'shooting_star', 'doji', 'bullish_engulfing', 'bearish_engulfing',
-  'morning_star', 'evening_star', 'pinbar',
-];
-
-// Defaults, ranges and allowed values mirror Strategy.jsx's BLOCK_DEFS, so a
-// value the model invents is clamped or replaced instead of stored broken.
-const BLOCK_PARAMS = {
-  RSI: {
-    period: numRule(14, 2, 500),
-    condition: enumRule('<', ['<', '>', '=', '<=', '>=']),
-    value: numRule(30, 0, 100),
-  },
-  RSI_CROSS: {
-    period: numRule(14, 2, 500),
-    level: numRule(50, 0, 100),
-    direction: enumRule('cross_above', ['cross_above', 'cross_below']),
-  },
-  MACD_CROSS: { direction: enumRule('bullish', ['bullish', 'bearish']) },
-  MACD_HIST: { condition: enumRule('above', ['above', 'below']) },
-  EMA_CROSS: {
-    maType: enumRule('EMA', ['EMA', 'SMA']),
-    fastPeriod: numRule(12, 1, 500),
-    slowPeriod: numRule(26, 1, 500),
-    direction: enumRule('above', ['above', 'below']),
-  },
-  PRICE_EMA: {
-    maType: enumRule('EMA', ['EMA', 'SMA']),
-    period: numRule(200, 1, 500),
-    direction: enumRule('above', ['above', 'below']),
-  },
-  BB: {
-    period: numRule(20, 2, 200),
-    condition: enumRule('below_lower', ['above_upper', 'below_lower']),
-  },
-  DONCHIAN: {
-    period: numRule(55, 2, 300),
-    condition: enumRule('breakout_high', ['breakout_high', 'breakout_low']),
-  },
-  VOLUME_SPIKE: { multiplier: numRule(2, 1, 20) },
-  ATR: {
-    period: numRule(14, 1, 100),
-    condition: enumRule('>', ['>', '<', '>=', '<=']),
-    value: numRule(0.5, 0, 9999999),
-  },
-  STOCHASTIC: {
-    kPeriod: numRule(14, 2, 200),
-    dPeriod: numRule(3, 1, 50),
-    condition: enumRule('k_below', ['k_cross_above_d', 'k_cross_below_d', 'k_below', 'k_above', 'kd_both_below', 'kd_both_above']),
-    value: numRule(20, 0, 100),
-  },
-  ADX: {
-    period: numRule(14, 2, 200),
-    condition: enumRule('>', ['>', '<', '>=', '<=']),
-    value: numRule(25, 0, 100),
-  },
-  DMI: {
-    period: numRule(14, 2, 200),
-    direction: enumRule('bullish', ['bullish', 'bearish']),
-  },
-  SUPERTREND: {
-    period: numRule(10, 1, 100),
-    multiplier: numRule(3, 0.5, 10),
-    condition: enumRule('bullish', ['bullish', 'bearish', 'flip_bullish', 'flip_bearish']),
-  },
-  ICHIMOKU: {
-    tenkan: numRule(9, 2, 100),
-    kijun: numRule(26, 2, 100),
-    senkouB: numRule(52, 2, 200),
-    condition: enumRule('above_cloud', ['above_cloud', 'below_cloud', 'in_cloud', 'tk_cross_above', 'tk_cross_below']),
-  },
-  VWAP: {
-    period: numRule(20, 2, 500),
-    condition: enumRule('above', ['above', 'below', 'cross_above', 'cross_below']),
-  },
-  STOCH_RSI: {
-    rsiPeriod: numRule(14, 2, 100),
-    stochPeriod: numRule(14, 2, 100),
-    kPeriod: numRule(3, 1, 50),
-    dPeriod: numRule(3, 1, 50),
-    condition: enumRule('k_below', ['k_cross_above_d', 'k_cross_below_d', 'k_below', 'k_above', 'kd_both_below', 'kd_both_above']),
-    value: numRule(20, 0, 100),
-  },
-  CCI: {
-    period: numRule(20, 2, 200),
-    condition: enumRule('above', ['above', 'below', 'cross_above', 'cross_below']),
-    value: numRule(100, -500, 500),
-  },
-  WILLIAMS_R: {
-    period: numRule(14, 2, 200),
-    condition: enumRule('below', ['above', 'below']),
-    value: numRule(-80, -100, 0),
-  },
-  MFI: {
-    period: numRule(14, 2, 200),
-    condition: enumRule('above', ['above', 'below']),
-    value: numRule(80, 0, 100),
-  },
-  OBV: {
-    emaPeriod: numRule(20, 2, 200),
-    condition: enumRule('above_ema', ['above_ema', 'below_ema', 'rising', 'falling']),
-  },
-  PSAR: {
-    step: numRule(0.02, 0.001, 1),
-    max: numRule(0.2, 0.01, 2),
-    condition: enumRule('bullish', ['bullish', 'bearish', 'flip_bullish', 'flip_bearish']),
-  },
-  CANDLE_PATTERN: { pattern: enumRule('hammer', PATTERN_OPTIONS) },
-  NEAR_SUPPORT: { pct: numRule(1.5, 0.1, 20) },
-  NEAR_RESISTANCE: { pct: numRule(1.5, 0.1, 20) },
-  HIGHER_HIGH: {},
-  LOWER_LOW: {},
-  TREND_4H: { direction: enumRule('bullish', ['bullish', 'bearish', 'neutral']) },
-  TREND_1H: { direction: enumRule('bullish', ['bullish', 'bearish', 'neutral']) },
-  TREND_MTF: {
-    timeframe: enumRule('4h', TF_OPTIONS),
-    direction: enumRule('bullish', ['bullish', 'bearish', 'any']),
-  },
-  TREND_ALIGN: {
-    tfA: enumRule('1h', TF_OPTIONS),
-    tfB: enumRule('4h', TF_OPTIONS),
-    alignment: enumRule('full', ['full', 'partial']),
-  },
-  TRADING_HOURS: {
-    timezone: textRule('Asia/Karachi', 64),
-    startHour: numRule(8, 0, 23),
-    endHour: numRule(18, 0, 23),
-  },
-  DAY_OF_WEEK: { days: textRule('Mon,Tue,Wed,Thu,Fri', 64) },
-  TRADINGVIEW_SIGNAL: {
-    signal: textRule('', 80),
-    direction: enumRule('buy', ['buy', 'sell', 'close', 'any']),
-    maxAge: numRule(10, 1, 10),
-  },
-  ENTER_POSITION: {
-    direction: enumRule('long', ['long', 'short']),
-    sizeType: enumRule('pct_capital', ['pct_capital', 'fixed_usdt', 'risk_pct']),
-    sizeValue: numRule(2, 0.01, 10000000),
-    leverage: numRule(1, 1, 125),
-    stopMode: enumRule('pnl', ['pnl', 'atr', 'percent']),
-    slPnl: numRule(50, 0, 10000000),
-    slPct: numRule(1, 0.01, 50),
-    atrPeriod: numRule(20, 1, 100),
-    atrMult: numRule(2, 0.1, 10),
-    tpMode: enumRule('pnl', ['pnl', 'rr', 'atr']),
-    tpPnl: numRule(100, 0, 10000000),
-    tpRr: numRule(2, 0.1, 100),
-    tpAtrMult: numRule(2, 0.1, 20),
-    timeExitBars: numRule(0, 0, 10000),
-  },
-  EXIT_POSITION: {},
-  ALERT_ONLY: {},
-};
-
-const BLOCK_LABELS = {
-  RSI: 'RSI',
-  RSI_CROSS: 'RSI cross',
-  MACD_CROSS: 'MACD cross',
-  MACD_HIST: 'MACD histogram',
-  EMA_CROSS: 'MA cross',
-  PRICE_EMA: 'Price vs MA',
-  BB: 'Bollinger Band',
-  DONCHIAN: 'Donchian breakout',
-  VOLUME_SPIKE: 'Volume spike',
-  ATR: 'ATR',
-  STOCHASTIC: 'Stochastic',
-  ADX: 'ADX',
-  DMI: 'DMI',
-  SUPERTREND: 'Supertrend',
-  ICHIMOKU: 'Ichimoku',
-  VWAP: 'VWAP',
-  STOCH_RSI: 'Stoch RSI',
-  CCI: 'CCI',
-  WILLIAMS_R: 'Williams %R',
-  MFI: 'MFI',
-  OBV: 'OBV',
-  PSAR: 'Parabolic SAR',
-  CANDLE_PATTERN: 'Candle pattern',
-  NEAR_SUPPORT: 'Near support',
-  NEAR_RESISTANCE: 'Near resistance',
-  HIGHER_HIGH: 'Higher high',
-  LOWER_LOW: 'Lower low',
-  TREND_4H: '4H trend',
-  TREND_1H: '1H trend',
-  TREND_MTF: 'Multi-timeframe trend',
-  TREND_ALIGN: 'Trend alignment',
-  TRADING_HOURS: 'Trading hours',
-  DAY_OF_WEEK: 'Day of week',
-  TRADINGVIEW_SIGNAL: 'TradingView signal',
-  ENTER_POSITION: 'Enter position',
-  EXIT_POSITION: 'Exit position',
-  ALERT_ONLY: 'Alert only',
-};
-
-const FILTER_ONLY = new Set(['TRADING_HOURS', 'DAY_OF_WEEK']);
-const CONDITION_ONLY = new Set([
-  'RSI_CROSS', 'MACD_CROSS', 'EMA_CROSS', 'BB', 'CANDLE_PATTERN',
-  'NEAR_SUPPORT', 'NEAR_RESISTANCE', 'HIGHER_HIGH', 'LOWER_LOW',
-]);
-const ACTION_ONLY = new Set([
-  'ENTER_POSITION', 'EXIT_POSITION', 'ALERT_ONLY',
-]);
+// STRAT-18/20: rules, labels and zone sets are derived from BLOCK_DEFS, so a
+// new block/param (SMC, BB mult, MACD periods, ...) reaches the Copilot and
+// its sanitiser automatically. Server-side registry validation remains the
+// authority on save.
+const BLOCK_PARAMS = aiBlockRules();
+const BLOCK_LABELS = aiBlockLabels();
+const FILTER_ONLY = new Set(Object.entries(BLOCK_DEFS)
+  .filter(([, def]) => def.zones?.length === 1 && def.zones[0] === 'filters')
+  .map(([type]) => type));
+const CONDITION_ONLY = new Set(Object.entries(BLOCK_DEFS)
+  .filter(([, def]) => def.zones?.includes('conditions') && !def.zones?.includes('filters'))
+  .map(([type]) => type));
+const ACTION_ONLY = new Set(Object.entries(BLOCK_DEFS)
+  .filter(([, def]) => def.category !== 'LOGIC' && def.zones?.includes('actions'))
+  .map(([type]) => type));
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 
@@ -665,8 +434,26 @@ function normalizeProposal(raw, opts = {}) {
     // Exit-only rule with no entry is still valid (it manages open positions).
   }
 
+  // AI-13: semantic per-size-type caps with visible warnings (server
+  // registry enforces the same caps on save).
+  const warnings = [];
+  const capEntries = (list) => {
+    for (const branch of list || []) {
+      for (const block of branch.actions || []) {
+        if (block.type === 'ENTER_POSITION') {
+          const capped = capEntryParams(block.params);
+          block.params = capped.params;
+          warnings.push(...capped.warnings);
+        }
+      }
+      capEntries(branch.children || []);
+    }
+  };
+  capEntries(ifBlocks);
+
   return {
     name,
+    warnings,
     pairs,
     pair: pairs[0],
     isForex,
@@ -766,7 +553,11 @@ function blockSummary(block) {
     }
     case 'EXIT_POSITION': return 'Close the open position';
     case 'ALERT_ONLY': return 'Send an alert without placing an order';
-    default: return BLOCK_LABELS[block?.type] || block?.type || 'Block';
+    default: {
+      const def = BLOCK_DEFS[block?.type];
+      try { return def?.summary ? def.summary({ ...(def.defaults || {}), ...p }) : (BLOCK_LABELS[block?.type] || block?.type || 'Block'); }
+      catch { return BLOCK_LABELS[block?.type] || block?.type || 'Block'; }
+    }
   }
 }
 
@@ -918,18 +709,8 @@ function summarizeBranches(branches) {
   const entries = actions.filter((block) => block.type === 'ENTER_POSITION');
   const directions = [...new Set(entries.map((b) => (b.params?.direction === 'short' ? 'Short' : 'Long')))];
   const leverages = [...new Set(entries.map((b) => `${Math.max(1, Number(b.params?.leverage) || 1)}x`))];
-  const sizes = [...new Set(entries.map((b) => {
-    const value = Number(b.params?.sizeValue) || 0;
-    return b.params?.sizeType === 'fixed_usdt' ? `${value} USDT margin` : `${value}% of capital as margin`;
-  }))];
-  const stops = [...new Set(entries.map((b) => {
-    const p = b.params || {};
-    if (p.stopMode === 'atr') return `${Number(p.atrMult) || 2}× ATR(${Number(p.atrPeriod) || 20}) stop`;
-    if (p.stopMode === 'percent') return `${Number(p.slPct) || 0}% stop`;
-    const sl = Number(p.slPnl) || 0;
-    const tp = Number(p.tpPnl) || 0;
-    return `${sl > 0 ? `$${sl} stop` : 'No stop'} · ${tp > 0 ? `$${tp} target` : 'No target'}`;
-  }))];
+  const sizes = [...new Set(entries.map((b) => entrySizeLabel(b.params)))];
+  const stops = [...new Set(entries.map((b) => entryProtectionLabel(b.params)))];
   return {
     entry: entries[0] || null,
     directions,
@@ -956,7 +737,9 @@ function ProposalCard({ proposal, busy, onBuild, onAdjust, editingName = '' }) {
   const pairs = (proposal.pairs?.length ? proposal.pairs : [proposal.pair]).filter(Boolean);
   const pairLabel = pairs.map(formatPair).join(' · ');
   const positionSize = summary.sizeText || proposal.risk;
-  const protection = summary.protection || proposal.protection || 'Stop loss on every entry';
+  // AI-13: protection is derived from validated params only — a model
+  // claim never overrides a missing stop.
+  const protection = summary.protection || 'No stop loss';
   return (
     <>
       <div className="proposal-card">
@@ -977,6 +760,12 @@ function ProposalCard({ proposal, busy, onBuild, onAdjust, editingName = '' }) {
           <div><small>Position size</small><strong>{positionSize}</strong></div>
           <div><small>Protection</small><strong>{protection}</strong></div>
         </div>
+        {Array.isArray(proposal.warnings) && proposal.warnings.length > 0 && (
+          <div className="proposal-foot" role="alert">
+            <i className="fa-solid fa-triangle-exclamation" />
+            {proposal.warnings.join(' ')}
+          </div>
+        )}
         <ProposalRules proposal={proposal} />
         <div className="proposal-foot">
           <i className="fa-solid fa-circle-info" />
@@ -1304,6 +1093,19 @@ export default function StrategyAI() {
     return () => clearTimeout(saveTimerRef.current);
   }, [chatsLoaded, messages, editing, editingIndicator, activeChatId]);
 
+  // AI-12: restored proposals are re-normalized through the same sanitiser
+  // as fresh ones — stored/crafted/old proposal objects never build raw.
+  function renormalizeRestored(messages) {
+    return (Array.isArray(messages) ? messages : []).map((m) => {
+      if (!m?.proposal) return m;
+      const raw = m.proposal.canvas
+        ? { ...m.proposal, blocks: m.proposal.canvas }
+        : m.proposal;
+      const proposal = normalizeProposal(raw, { isForex });
+      return { ...m, proposal: proposal || null };
+    });
+  }
+
   async function openChat(chatId) {
     if (!chatId || chatId === activeChatId || chatLoading) return;
     setHistoryOpen(false);
@@ -1313,7 +1115,7 @@ export default function StrategyAI() {
       if (!j?.ok || !j.chat) throw new Error(j?.error || 'Could not load that conversation.');
       const chat = j.chat;
       setActiveChatId(chat._id);
-      setMessages(Array.isArray(chat.messages) && chat.messages.length ? chat.messages : [greeting(isForex)]);
+      setMessages(Array.isArray(chat.messages) && chat.messages.length ? renormalizeRestored(chat.messages) : [greeting(isForex)]);
       setEditing(null);
       setRestoreEditingId(chat.editingStrategyId || null);
       setEditingIndicator(null);
@@ -1690,6 +1492,9 @@ export default function StrategyAI() {
         // for. Building it later must update that record, not create a new one.
         editTargetId: target?.item?._id ? String(target.item._id) : null,
         editTargetKind: target?.kind || null,
+        // AI-15: version this proposal was drafted against + draft time.
+        editTargetVersion: target?.item?.updatedAt ? String(target.item.updatedAt) : null,
+        proposalCreatedAt: proposal ? Date.now() : null,
       }]);
     } catch (e) {
       if (e?.data?.copilot) setCopilot(e.data.copilot);
@@ -1708,11 +1513,43 @@ export default function StrategyAI() {
     }
   }
 
-  async function build(messageId, proposal, editTargetId = null) {
+  async function build(messageId, rawProposal, editTargetId = null, editTargetVersion = null, proposalCreatedAt = null) {
     if (buildingRef.current) return;
     buildingRef.current = true;
     setBuildingId(messageId);
     try {
+      // AI-12: re-normalize at build time too (restored/crafted cards).
+      const proposal = normalizeProposal(
+        rawProposal?.canvas ? { ...rawProposal, blocks: rawProposal.canvas } : rawProposal,
+        { isForex },
+      );
+      if (!proposal) throw new Error('This proposal is no longer valid. Ask the Copilot to redraft it.');
+      // AI-15: stale cards never silently roll back live configuration.
+      if (proposalCreatedAt && Date.now() - proposalCreatedAt > 7 * 86400000) {
+        const okStale = await confirm({
+          title: 'Build an old proposal?',
+          message: 'This proposal was drafted more than 7 days ago. Market and strategy state may have changed since.',
+          confirmLabel: 'Build anyway',
+        });
+        if (!okStale) return;
+      }
+      if (editTargetId && proposal.kind !== 'indicator') {
+        const current = strategies.find((x) => String(x._id) === String(editTargetId))
+          || (String(editing?._id) === String(editTargetId) ? editing : null);
+        const changedSinceDraft = editTargetVersion && current?.updatedAt
+          && String(current.updatedAt) !== String(editTargetVersion);
+        if (changedSinceDraft || current?.isActive) {
+          const okBuild = await confirm({
+            title: current?.isActive ? 'Overwrite a running bot?' : 'Strategy changed since this proposal',
+            message: current?.isActive
+              ? `"${current.name}" is currently active. Building this proposal will replace its rules while the bot is running. Pause it first unless you are sure.`
+              : `"${current?.name || 'This strategy'}" was modified after this proposal was drafted. Building will overwrite those newer changes.`,
+            confirmLabel: 'Overwrite anyway',
+            tone: 'danger',
+          });
+          if (!okBuild) return;
+        }
+      }
       if (proposal.kind === 'indicator') {
         const targetIndicator = editTargetId
           ? (indicators.find((item) => String(item._id) === String(editTargetId))
@@ -1800,6 +1637,8 @@ export default function StrategyAI() {
         // Editing a bot must keep its connected execution account (for example
         // Binance Demo / Live); only a brand-new strategy starts unbound.
         exchangeAccount: target ? (target.exchangeAccount || '') : '',
+        // AI-15: atomic version check + running-bot confirmation (server).
+        ...(target ? { expectedConfigVersion: Number(target.configVersion) || 0, confirmActiveBot: true } : {}),
       };
       let strategyId = editTargetId ? String(editTargetId) : null;
       let savedStrategy = null;
@@ -2068,14 +1907,14 @@ export default function StrategyAI() {
                         <IndicatorProposalCard
                           proposal={message.proposal}
                           busy={buildingId === message.id}
-                          onBuild={() => build(message.id, message.proposal, message.editTargetId)}
+                          onBuild={() => build(message.id, message.proposal, message.editTargetId, message.editTargetVersion, message.proposalCreatedAt)}
                           onAdjust={adjust}
                         />
                       ) : (
                         <ProposalCard
                           proposal={message.proposal}
                           busy={buildingId === message.id}
-                          onBuild={() => build(message.id, message.proposal, message.editTargetId)}
+                          onBuild={() => build(message.id, message.proposal, message.editTargetId, message.editTargetVersion, message.proposalCreatedAt)}
                           onAdjust={adjust}
                         />
                       )

@@ -232,7 +232,9 @@ test('SYS-33: approving an affiliate stores only the token digest, returns the r
         assert.equal(doc.token, undefined, 'no plaintext token stored');
         assert.ok(doc.payoutDetails && doc.payoutDetails !== '0300-1234567', 'payout details encrypted at rest');
         assert.ok(credentials.isEncrypted(doc.payoutDetails));
-        assert.equal(credentials.decrypt(doc.payoutDetails), '0300-1234567');
+        // SYS-09: ciphertext is AAD-bound to this affiliate/field.
+        assert.equal(credentials.decrypt(doc.payoutDetails), '');
+        assert.equal(credentials.decrypt(doc.payoutDetails, credentials.aadFor(doc._id, 'affiliate', 'payoutDetails')), '0300-1234567');
 
         // Re-reading the admin detail later never returns the token.
         const detail = await affiliates.getAdminDetail(doc._id);

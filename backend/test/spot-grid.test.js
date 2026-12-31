@@ -65,7 +65,7 @@ test('spot config: defaults, normalisation and validation', () => {
     const c = routes.parseSpotConfig({ exchangeAccount: 'binance:mainnet', symbol: 'SOLUSDT', lowerPrice: 46.51, upperPrice: 71.71, gridCount: 100, investmentAmount: 1000 });
     assert.equal(c.spotGrid, true); assert.equal(c.gridCount, 100); assert.equal(c.gridMode, 'geometric'); assert.equal(c.fundingMode, 'quote');
     assert.equal(c.takeProfitEnabled, true); assert.equal(c.stopLossEnabled, true); assert.equal(c.autoTopUpFees, false);
-    assert.equal(c.baseAsset, 'SOL'); assert.equal(c.quoteAsset, 'USDT'); assert.equal(c.leverage, 1); assert.equal(c.direction, 'neutral');
+    assert.equal(c.baseAsset, 'SOL'); assert.equal(c.quoteAsset, 'USDT'); assert.equal(c.leverage, 1); assert.equal(c.direction, 'long') // GRID-14: spot grid is long-only, formerly mislabelled neutral;
     assert.equal(c.name, 'SOLUSDT Grid Bot'); assert.equal(c.behaviorOnTp, 'convert_quote'); assert.equal(c.behaviorOnSl, 'convert_quote');
     assert.throws(() => routes.parseSpotConfig({ exchangeAccount: 'binance:mainnet', symbol: 'SOLUSDT', lowerPrice: 46.51, upperPrice: 71.71, gridCount: 1, investmentAmount: 100 }), /Grid quantity must be between 2 and 100/);
     const c2 = routes.parseSpotConfig({ exchangeAccount: 'binance:mainnet', symbol: 'SOLUSDT', lowerPrice: 46.51, upperPrice: 71.71, gridCount: 2, investmentAmount: 100, fundingMode: 'both', takeProfitEnabled: false, stopLossEnabled: false, autoCloseEnabled: true, autoCloseHours: 50000, autoTopUpFees: true, behaviorOnTp: 'convert_base', behaviorOnSl: 'cancel', gridMode: 'arithmetic', name: '  My SOL grid  ' });

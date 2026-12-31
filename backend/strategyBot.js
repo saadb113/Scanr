@@ -34,6 +34,7 @@ const {
     calcSupertrend,
     calcIchimoku,
     calcVWAP,
+    calcSessionVWAP,
     calcStochRSI,
     calcCCI,
     calcWilliamsR,
@@ -55,7 +56,9 @@ function getPKTDayStart() {
 // ── Local helpers (not in shared indicators) ─────────────────
 
 function getTrend(candles) {
-    if (candles.length < 26) return 'neutral';
+    // STRAT-12: EMA26 needs real warmup; <78 closed candles is neutral, not
+    // a fabricated trend from a first-value seed.
+    if (!Array.isArray(candles) || candles.length < 78) return 'neutral';
     const closes = candles.map(c => c.close);
     const ema12s = calcEMASeries(closes, 12);
     const ema26s = calcEMASeries(closes, 26);
@@ -80,7 +83,12 @@ function _cp(c) {
     };
 }
 
-function detectCandlePattern(candles, pattern) {
+// Exact definitions [STRAT-11]: hammer = lower wick >= 2x body, upper <= 0.5x
+// body; shooting_star mirrored; doji = body <= 10% of range; engulfing =
+// strict body engulf of the prior opposite candle; morning/evening star =
+// prior strong candle, small middle body (<=40% range), close past midpoint;
+// pinbar = dominant wick >= 2.5x body (direction param selects the wick).
+function detectCandlePattern(candles, pattern, direction = 'any') {
     if (candles.length < 3) return false;
     const c  = candles[candles.length - 1];
     const c1 = candles[candles.length - 2];
@@ -106,7 +114,10 @@ function detectCandlePattern(candles, pattern) {
             return p2.bull && p1.body <= p1.range * 0.4 && !p.bull && c.close < mid;
         }
         case 'pinbar':
-            return Math.max(p.upper, p.lower) >= p.body * 2.5 && p.body > 0;
+            if (!(p.body > 0)) return false;
+            if (direction === 'bullish') return p.lower >= p.body * 2.5 && p.lower > p.upper;
+            if (direction === 'bearish') return p.upper >= p.body * 2.5 && p.upper > p.lower;
+            return Math.max(p.upper, p.lower) >= p.body * 2.5;
         // legacy aliases
         case 'engulfing': return detectCandlePattern(candles, 'bullish_engulfing') || detectCandlePattern(candles, 'bearish_engulfing');
         case 'pin_bar':   return detectCandlePattern(candles, 'pinbar');
@@ -115,8 +126,16 @@ function detectCandlePattern(candles, pattern) {
 }
 
 // ── Support / Resistance ──────────────────────────────────────
-function calcSupportLevel(candles)    { return Math.min(...candles.slice(-50).map(c => c.low));  }
-function calcResistanceLevel(candles) { return Math.max(...candles.slice(-50).map(c => c.high)); }
+// STRAT-02: prior structure only — the evaluated (last closed) candle is
+// excluded, so making a new 50-bar extreme cannot trigger NEAR_* by itself.
+function calcSupportLevel(candles) {
+    const prior = (candles || []).slice(-51, -1);
+    return prior.length ? Math.min(...prior.map(c => c.low)) : null;
+}
+function calcResistanceLevel(candles) {
+    const prior = (candles || []).slice(-51, -1);
+    return prior.length ? Math.max(...prior.map(c => c.high)) : null;
+}
 
 // ── Swing highs / lows ────────────────────────────────────────
 function getSwingHighs(candles, lookback = 20) {
@@ -127,6 +146,27 @@ function getSwingHighs(candles, lookback = 20) {
             w[i].high > w[i+1].high && w[i].high > w[i+2].high) highs.push(w[i].high);
     }
     return highs;
+}
+
+function getSwingHighsWithIndex(candles, lookback = 60) {
+    const w = candles.slice(-lookback);
+    const offset = candles.length - w.length;
+    const out = [];
+    for (let i = 2; i < w.length - 2; i++) {
+        if (w[i].high > w[i-1].high && w[i].high > w[i-2].high &&
+            w[i].high > w[i+1].high && w[i].high > w[i+2].high) out.push({ index: offset + i, value: w[i].high });
+    }
+    return out;
+}
+function getSwingLowsWithIndex(candles, lookback = 60) {
+    const w = candles.slice(-lookback);
+    const offset = candles.length - w.length;
+    const out = [];
+    for (let i = 2; i < w.length - 2; i++) {
+        if (w[i].low < w[i-1].low && w[i].low < w[i-2].low &&
+            w[i].low < w[i+1].low && w[i].low < w[i+2].low) out.push({ index: offset + i, value: w[i].low });
+    }
+    return out;
 }
 
 function getSwingLows(candles, lookback = 20) {
@@ -145,7 +185,7 @@ function getSwingLows(candles, lookback = 20) {
 // klines while executing on Demo makes entries/TP/SL look wrong on the chart.
 const BYBIT_INTERVALS = {
     '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30',
-    '1h': '60', '2h': '120', '4h': '240', '1d': 'D',
+    '1h': '60', '2h': '120', '4h': '240', '1d': 'D', '1w': 'W',
 };
 
 function marketFromStore(store) {
@@ -222,7 +262,8 @@ async function fetchBinanceCandles(market, symbol, interval, limit) {
 
 async function fetchBybitCandles(market, symbol, interval, limit) {
     const base = market.testnet ? 'https://api-demo.bybit.com' : 'https://api.bybit.com';
-    const bybitInterval = BYBIT_INTERVALS[String(interval || '').toLowerCase()] || '5';
+    const bybitInterval = BYBIT_INTERVALS[String(interval || '').toLowerCase()];
+    if (!bybitInterval) throw new Error(`Unsupported Bybit interval "${interval}" — refusing to substitute another timeframe.`);
     const capped = Math.min(1000, Math.max(2, Number(limit) || 100));
     const response = await fetch(
         `${base}/v5/market/kline?category=linear&symbol=${symbol}&interval=${bybitInterval}&limit=${capped}`,
@@ -270,30 +311,49 @@ async function fetchCandlesForMarket(market, symbol, interval, limit) {
 }
 
 // ── Multi-timeframe trend cache ───────────────────────────────
-const _mtfCache = new Map(); // key: `${market}:${symbol}:${tf}` → { trend, cachedAt }
-const TF_TTL_MS   = { '15m':900000,'30m':1800000,'1h':3600000,'2h':7200000,'4h':14400000,'1D':86400000,'1W':604800000 };
+const _mtfCache = new Map(); // key: `${market}:${symbol}:${tf}` → { trend, cachedAt, candleTime }
+const TF_MS = { '15m': 900000, '30m': 1800000, '1h': 3600000, '2h': 7200000, '4h': 14400000, '1d': 86400000, '1w': 604800000 };
+
+// STRAT-17: UI timeframes (1D/1W) are not Binance intervals (1d/1w).
+// Normalize per venue in one place; forexData accepts the same lowercase set.
+function normalizeTimeframe(tf) {
+    const t = String(tf || '').trim();
+    if (t === '1D') return '1d';
+    if (t === '1W') return '1w';
+    return t.toLowerCase();
+}
 
 async function getMtfTrend(symbol, tf, candlesFetcher = fetchCandles, cachePrefix = '') {
-    const key    = `${cachePrefix}:${symbol}:${tf}`;
+    const interval = normalizeTimeframe(tf);
+    const key    = `${cachePrefix}:${symbol}:${interval}`;
     const cached = _mtfCache.get(key);
-    const ttl    = TF_TTL_MS[tf] || 3600000;
-    if (cached && (Date.now() - cached.cachedAt) < ttl) return cached.trend;
+    const tfMs   = TF_MS[interval] || 3600000;
+    // STRAT-12: cache expires at the next candle boundary, not a full
+    // timeframe after the fetch, so a fresh closed candle is picked up.
+    const now = Date.now();
+    const nextBoundary = Math.floor(now / tfMs) * tfMs + tfMs;
+    if (cached && now < Math.min(cached.cachedAt + tfMs, nextBoundary)) return cached.trend;
     try {
-        // Always slice the last open candle.
-        const candles = (await candlesFetcher(symbol, tf, 62)).slice(0, -1);
+        // Always slice the last open candle. 200 bars: EMA50 warmup [STRAT-12].
+        const candles = (await candlesFetcher(symbol, interval, 201)).slice(0, -1);
         const closes  = candles.map(c => c.close);
-        const ema50   = calcEMASeries(closes, 50);
-        const last    = closes[closes.length - 1];
-        const e50     = ema50[ema50.length - 1];
         let trend = 'neutral';
-        if (e50 != null) {
-            const diff = (last - e50) / e50;
-            if (diff > 0.002) trend = 'bullish';
-            else if (diff < -0.002) trend = 'bearish';
+        if (closes.length >= 100) {
+            const ema50 = calcEMASeries(closes, 50);
+            const last  = closes[closes.length - 1];
+            const e50   = ema50[ema50.length - 1];
+            if (e50 != null && e50 !== 0) {
+                const diff = (last - e50) / e50;
+                if (diff > 0.002) trend = 'bullish';
+                else if (diff < -0.002) trend = 'bearish';
+            }
         }
-        _mtfCache.set(key, { trend, cachedAt: Date.now() });
+        _mtfCache.set(key, { trend, cachedAt: now, candleTime: candles.length ? candles[candles.length - 1].time : null });
         return trend;
-    } catch (_) { return 'neutral'; }
+    } catch (e) {
+        console.warn(`[strategyBot] MTF trend fetch failed ${symbol}/${interval}: ${e.message}`);
+        return 'neutral';
+    }
 }
 
 // ── Bybit API (server-side) ──────────────────────────────────
@@ -427,6 +487,26 @@ function isWithinTradingHours(hour, start, end) {
     return start <= end ? (hour >= start && hour <= end) : (hour >= start || hour <= end);
 }
 
+// STRAT-13: minute precision, end-exclusive [start, end), overnight windows,
+// start == end means the full 24 hours.
+function isWithinTradingMinutes(minutes, startMinutes, endMinutes) {
+    const t = ((minutes % 1440) + 1440) % 1440;
+    const start = ((startMinutes % 1440) + 1440) % 1440;
+    const end = ((endMinutes % 1440) + 1440) % 1440;
+    if (start === end) return true;
+    return start < end ? (t >= start && t < end) : (t >= start || t < end);
+}
+
+function zonedWeekday(ms, timezone) {
+    const tz = timezone || DEFAULT_TRADING_TIMEZONE;
+    try {
+        const name = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short' }).format(new Date(ms));
+        return { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[name];
+    } catch (_) {
+        return new Date(ms + 5 * 3600000).getUTCDay();
+    }
+}
+
 const DEFAULT_TRADING_TIMEZONE = 'Asia/Karachi';
 
 // Resolve the wall-clock hour/minute for a timestamp in an IANA timezone.
@@ -534,7 +614,7 @@ function blockSummary(block) {
     switch (block.type) {
         case 'RSI':           return `RSI(${p.period || 14}) ${p.condition || '<'} ${p.value ?? 30}`;
         case 'RSI_CROSS':     return `RSI cross ${p.direction === 'cross_above' ? 'above' : 'below'} ${p.level ?? 50}`;
-        case 'MACD_CROSS':    return `MACD Cross ${p.direction || 'bullish'}`;
+        case 'MACD_CROSS':    return `MACD(${p.fastPeriod ?? 12},${p.slowPeriod ?? 26},${p.signalPeriod ?? 9}) Cross ${p.direction || 'bullish'}`;
         case 'MACD_HIST':     return `MACD Hist ${(p.condition || 'above') === 'above' ? '> 0' : '< 0'}`;
         case 'EMA_CROSS':
         case 'MA_CROSS':      return `${p.maType || 'EMA'}(${p.fastPeriod ?? 12}) ${p.direction === 'above' ? 'above' : 'below'} ${p.maType || 'EMA'}(${p.slowPeriod ?? 26})`;
@@ -559,13 +639,13 @@ function blockSummary(block) {
         case 'OBV':           return `OBV ${(p.condition || 'above_ema').replace(/_/g, ' ')}${p.condition?.includes('ema') ? ` EMA(${p.emaPeriod ?? 20})` : ''}`;
         case 'PSAR':          return `Parabolic SAR ${(p.condition || 'bullish').replace(/_/g, ' ')}`;
         case 'CANDLE_PATTERN':return `Candle Pattern: ${p.pattern || 'any'}`;
-        case 'NEAR_SUPPORT':  return `Price near Support (tol: ${p.tolerance ?? 1}%)`;
-        case 'NEAR_RESISTANCE':return `Price near Resistance (tol: ${p.tolerance ?? 1}%)`;
+        case 'NEAR_SUPPORT':  return `Price near Support (tol: ${p.pct ?? p.tolerance ?? 1.5}%)`;
+        case 'NEAR_RESISTANCE':return `Price near Resistance (tol: ${p.pct ?? p.tolerance ?? 1.5}%)`;
         case 'HIGHER_HIGH':   return `Higher High formed`;
         case 'LOWER_LOW':     return `Lower Low formed`;
         case 'TREND_MTF':     return `Trend(${p.timeframe || '4h'}): ${p.direction || 'bullish'}`;
         case 'TREND_ALIGN':   return `Trend Alignment: ${p.tfA || '1h'} + ${p.tfB || '4h'}`;
-        case 'TRADING_HOURS': return `Trading Hours: ${p.startHour ?? 8}:00-${p.endHour ?? 18}:00 ${p.timezone || DEFAULT_TRADING_TIMEZONE}`;
+        case 'TRADING_HOURS': return `Trading Hours: ${p.startHour ?? 8}:${String(p.startMinute ?? 0).padStart(2, '0')}-${p.endHour ?? 18}:${String(p.endMinute ?? 0).padStart(2, '0')} ${p.timezone || DEFAULT_TRADING_TIMEZONE}`;
         case 'DAY_OF_WEEK':   return `Day of Week: ${Array.isArray(p.days) ? p.days.join('/') : (p.days || 'Mon-Fri')}`;
         case 'TRADINGVIEW_SIGNAL': {
             const name = p.signal ? `"${p.signal}" ` : '';
@@ -660,6 +740,7 @@ function attachCustomToByTimeframe(byTimeframe, defsById) {
     for (const snapshot of Object.values(byTimeframe)) {
         customEngine.attachCustomIndicators(snapshot, defs, {
             timeoutMs: customEngine.LIMITS.COMPUTE_TIMEOUT_MS,
+            candles: snapshot.candles5m,
         });
     }
 }
@@ -678,6 +759,15 @@ function evaluateCustomIndicatorBlock(block, ind) {
         ind._logMsgs?.push(`Custom indicator ${entry.label || id}: ${entry.error} ✗`);
         return false;
     }
+    if (!entry) {
+        // STRAT-15: deleted/renamed indicator is visible, never silent.
+        ind._logMsgs?.push(`Custom indicator ${id} is missing (deleted?) — condition cannot fire ✗`);
+        return false;
+    }
+    if (entry.meta?.style === 'zone' && (!entry.meta.projection || entry.meta.projection === 'none')) {
+        ind._logMsgs?.push(`Custom indicator ${entry.label || id} has a zone output with no strategy projection and cannot drive a numeric condition ✗`);
+        return false;
+    }
     if (value != null && Number.isFinite(value)) {
         const tol = Math.max(1e-9, Math.abs(thr) * 0.005);
         switch (op) {
@@ -686,14 +776,17 @@ function evaluateCustomIndicatorBlock(block, ind) {
             case '>=': result = value >= thr; break;
             case '<=': result = value <= thr; break;
             case '=': result = Math.abs(value - thr) <= tol; break;
-            case 'cross_above': result = prev != null && Number.isFinite(prev) && prev < thr && value >= thr; break;
-            case 'cross_below': result = prev != null && Number.isFinite(prev) && prev > thr && value <= thr; break;
+            // IND-15: unified cross semantics — prev ≤ thr < now (mirrored),
+            // so boolean 0→1 fires cross_above 0 exactly once.
+            case 'cross_above': result = prev != null && Number.isFinite(prev) && prev <= thr && value > thr; break;
+            case 'cross_below': result = prev != null && Number.isFinite(prev) && prev >= thr && value < thr; break;
             case 'rising': result = prev != null && Number.isFinite(prev) && value > prev; break;
             case 'falling': result = prev != null && Number.isFinite(prev) && value < prev; break;
             default: result = false;
         }
     }
-    ind._logMsgs?.push(`${entry?.label || 'Custom indicator'} ${value != null ? Number(value).toFixed(4) : 'n/a'} ${op} ${thr} ${result ? '✓' : '✗'}`);
+    const bandNote = entry.meta?.style === 'band' ? ` (band ${entry.meta.bandRead || 'upper'})` : entry.meta?.style === 'zone' ? ` (zone ${entry.meta.projection})` : '';
+    ind._logMsgs?.push(`${entry?.label || 'Custom indicator'}${bandNote} ${value != null ? Number(value).toFixed(4) : 'n/a'} ${op} ${thr} ${result ? '✓' : '✗'}`);
     return result;
 }
 
@@ -744,27 +837,40 @@ function evaluateBlockInternal(block, ind) {
             const prev = historyRsi?.prev != null
                 ? historyRsi.prev
                 : (precomputed ? ind.prevRsi : calcRSI(closes.slice(0, -1), period));
-            let result;
-            if (dir === 'cross_above') result = prev < lvl && value >= lvl;
-            else if (dir === 'cross_below') result = prev > lvl && value <= lvl;
-            else result = false;
+            let result = false;
+            if (value != null && prev != null) {
+                if (dir === 'cross_above') result = prev < lvl && value >= lvl;
+                else if (dir === 'cross_below') result = prev > lvl && value <= lvl;
+            }
             ind._logMsgs?.push(`RSI(${period}) ${dir === 'cross_above' ? '↑' : '↓'}${lvl}(${value?.toFixed(1)}) ${result ? '✓' : '✗'}`);
             return result;
         }
-        case 'MACD_CROSS': {
-            const dir = block.params.direction || 'bullish';
-            let result = false;
-            if (dir === 'bullish') result = ind.macd.hist > 0 && ind.macd.histPrev <= 0;
-            else if (dir === 'bearish') result = ind.macd.hist < 0 && ind.macd.histPrev >= 0;
-            ind._logMsgs?.push(`MACD ${dir} cross ${result ? '✓' : '✗'}`);
-            return result;
-        }
+        case 'MACD_CROSS':
         case 'MACD_HIST': {
-            const cond = block.params.condition || 'above';
+            // STRAT-08: fast/slow/signal are real params; warmup hist is null.
+            const fast = Math.max(1, Math.round(+(block.params.fastPeriod ?? 12)) || 12);
+            const slow = Math.max(2, Math.round(+(block.params.slowPeriod ?? 26)) || 26);
+            const signal = Math.max(1, Math.round(+(block.params.signalPeriod ?? 9)) || 9);
+            const candles = candlesForCalc(ind);
+            const macd = (fast === 12 && slow === 26 && signal === 9) || !candles
+                ? (ind.macd || {})
+                : calcMACD(candles.map((c) => c.close), fast, slow, signal);
             let result = false;
-            if (cond === 'above') result = ind.macd.hist > 0;
-            else if (cond === 'below') result = ind.macd.hist < 0;
-            ind._logMsgs?.push(`MACD hist ${cond} 0(${ind.macd.hist?.toFixed(4)}) ${result ? '✓' : '✗'}`);
+            if (block.type === 'MACD_CROSS') {
+                const dir = block.params.direction || 'bullish';
+                if (macd.hist != null && macd.histPrev != null) {
+                    if (dir === 'bullish') result = macd.hist > 0 && macd.histPrev <= 0;
+                    else if (dir === 'bearish') result = macd.hist < 0 && macd.histPrev >= 0;
+                }
+                ind._logMsgs?.push(`MACD(${fast},${slow},${signal}) ${dir} cross ${result ? '✓' : '✗'}`);
+            } else {
+                const cond = block.params.condition || 'above';
+                if (macd.hist != null) {
+                    if (cond === 'above') result = macd.hist > 0;
+                    else if (cond === 'below') result = macd.hist < 0;
+                }
+                ind._logMsgs?.push(`MACD hist ${cond} 0(${macd.hist?.toFixed(4) ?? 'n/a'}) ${result ? '✓' : '✗'}`);
+            }
             return result;
         }
         case 'EMA_CROSS':
@@ -773,13 +879,22 @@ function evaluateBlockInternal(block, ind) {
             const sp     = +(block.params.slowPeriod ?? 26);
             const maType = block.params.maType || 'EMA';
             const lookup = maType === 'SMA' ? ind.smas : ind.emas;
+            const prevLookup = maType === 'SMA' ? (ind.smasPrev || {}) : (ind.emasPrev || {});
             const fast   = lookup[fp], slow = lookup[sp];
             if (fast == null || slow == null) return false;
             const dir = block.params.direction || 'above';
+            // STRAT-07: mode 'state' (default, legacy) = fast is above/below;
+            // mode 'cross' = true crossover event on this candle only.
+            const mode = block.params.mode === 'cross' ? 'cross' : 'state';
             let result = false;
-            if (dir === 'above') result = fast > slow;
+            if (mode === 'cross') {
+                const pf = prevLookup[fp], ps = prevLookup[sp];
+                if (pf != null && ps != null) {
+                    result = dir === 'above' ? (pf <= ps && fast > slow) : (pf >= ps && fast < slow);
+                }
+            } else if (dir === 'above') result = fast > slow;
             else if (dir === 'below') result = fast < slow;
-            ind._logMsgs?.push(`${maType}${fp} ${dir} ${maType}${sp} ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`${maType}${fp} ${mode === 'cross' ? 'crosses' : ''} ${dir} ${maType}${sp} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'PRICE_EMA':
@@ -787,13 +902,22 @@ function evaluateBlockInternal(block, ind) {
             const p      = +(block.params.period ?? 200);
             const maType = block.params.maType || 'EMA';
             const lookup = maType === 'SMA' ? ind.smas : ind.emas;
+            const prevLookup = maType === 'SMA' ? (ind.smasPrev || {}) : (ind.emasPrev || {});
             const ma     = lookup[p];
             if (ma == null) return false;
             const dir = block.params.direction || 'above';
+            const mode = block.params.mode === 'cross' ? 'cross' : 'state';
             let result = false;
-            if (dir === 'above') result = ind.price > ma;
+            if (mode === 'cross') {
+                const prevMa = prevLookup[p];
+                const closes = ind.candles5m || [];
+                const prevPrice = closes.length >= 2 ? closes[closes.length - 2].close : null;
+                if (prevMa != null && prevPrice != null) {
+                    result = dir === 'above' ? (prevPrice <= prevMa && ind.price > ma) : (prevPrice >= prevMa && ind.price < ma);
+                }
+            } else if (dir === 'above') result = ind.price > ma;
             else if (dir === 'below') result = ind.price < ma;
-            ind._logMsgs?.push(`Price ${dir} ${maType}${p}(${ma?.toFixed(2)}) ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`Price ${mode === 'cross' ? 'crosses' : ''} ${dir} ${maType}${p}(${ma?.toFixed(2)}) ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'BB': {
@@ -825,8 +949,13 @@ function evaluateBlockInternal(block, ind) {
             const level = breakoutLow
                 ? Math.min(...prior.map((c) => c.low))
                 : Math.max(...prior.map((c) => c.high));
-            const result = breakoutLow ? last.low < level : last.high > level;
-            ind._logMsgs?.push(`Donchian ${period}-bar ${breakoutLow ? 'low' : 'high'} ${level.toFixed(2)} ${result ? '✓' : '✗'}`);
+            // STRAT-09: confirm='close' requires a close through the level;
+            // default 'wick' preserves legacy breakout semantics.
+            const confirmClose = block.params.confirm === 'close';
+            const result = breakoutLow
+                ? (confirmClose ? last.close < level : last.low < level)
+                : (confirmClose ? last.close > level : last.high > level);
+            ind._logMsgs?.push(`Donchian ${period}-bar ${breakoutLow ? 'low' : 'high'} ${level.toFixed(2)}${confirmClose ? ' (close confirm)' : ''} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'STOCHASTIC': {            const cond = block.params.condition || 'k_below';
@@ -837,15 +966,16 @@ function evaluateBlockInternal(block, ind) {
             const stoch = (usesPrecomputed(ind, { stochKPeriod: kPeriod, stochDPeriod: dPeriod }) || !candles)
                 ? ind.stoch
                 : calcStochastic(candles, kPeriod, dPeriod);
-            const { k, d, prevK, prevD } = stoch;
+            const { k, d, prevK, prevD } = stoch || {};
+            if (k == null) { ind._logMsgs?.push(`Stoch n/a (warmup/flat) ✗`); return false; }
             let result;
             switch (cond) {
-                case 'k_cross_above_d': result = prevK < prevD && k >= d; break;
-                case 'k_cross_below_d': result = prevK > prevD && k <= d; break;
+                case 'k_cross_above_d': result = d != null && prevK != null && prevD != null && prevK < prevD && k >= d; break;
+                case 'k_cross_below_d': result = d != null && prevK != null && prevD != null && prevK > prevD && k <= d; break;
                 case 'k_below':         result = k < val; break;
                 case 'k_above':         result = k > val; break;
-                case 'kd_both_below':   result = k < val && d < val; break;
-                case 'kd_both_above':   result = k > val && d > val; break;
+                case 'kd_both_below':   result = d != null && k < val && d < val; break;
+                case 'kd_both_above':   result = d != null && k > val && d > val; break;
                 default:                result = false;
             }
             ind._logMsgs?.push(`Stoch K${k?.toFixed(1)} ${cond}(${val}) ${result ? '✓' : '✗'}`);
@@ -859,9 +989,9 @@ function evaluateBlockInternal(block, ind) {
             const adxData = (usesPrecomputed(ind, { adxPeriod: period }) || !candles)
                 ? ind.adx
                 : calcADX(candles, period);
-            const value  = adxData?.adx ?? 0;
+            const value  = adxData?.adx ?? null;
             const result = compareValue(value, op, thr);
-            ind._logMsgs?.push(`ADX(${period}) ${value.toFixed(1)} ${op} ${thr} ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`ADX(${period}) ${value?.toFixed(1) ?? 'n/a'} ${op} ${thr} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'DMI': {
@@ -871,12 +1001,14 @@ function evaluateBlockInternal(block, ind) {
             const adxData = (usesPrecomputed(ind, { adxPeriod: period }) || !candles)
                 ? ind.adx
                 : calcADX(candles, period);
-            const plus  = adxData?.plusDI ?? 0;
-            const minus = adxData?.minusDI ?? 0;
+            const plus  = adxData?.plusDI ?? null;
+            const minus = adxData?.minusDI ?? null;
             let result = false;
-            if (dir === 'bullish') result = plus > minus;
-            else if (dir === 'bearish') result = minus > plus;
-            ind._logMsgs?.push(`DMI +${plus.toFixed(1)} / -${minus.toFixed(1)} ${result ? '✓' : '✗'}`);
+            if (plus != null && minus != null) {
+                if (dir === 'bullish') result = plus > minus;
+                else if (dir === 'bearish') result = minus > plus;
+            }
+            ind._logMsgs?.push(`DMI +${plus?.toFixed(1) ?? 'n/a'} / -${minus?.toFixed(1) ?? 'n/a'} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'SUPERTREND': {
@@ -930,9 +1062,11 @@ function evaluateBlockInternal(block, ind) {
             const cond = block.params.condition || 'above';
             const period = +(block.params.period ?? 20);
             const candles = candlesForCalc(ind);
-            const vwapData = (usesPrecomputed(ind, { vwapPeriod: period }) || !candles)
-                ? ind.vwap
-                : calcVWAP(candles, period);
+            const vwapData = block.params.vwapType === 'session' && candles
+                ? calcSessionVWAP(candles)
+                : ((usesPrecomputed(ind, { vwapPeriod: period }) || !candles)
+                    ? ind.vwap
+                    : calcVWAP(candles, period));
             const vwap = vwapData?.value;
             const prev = vwapData?.prev;
             const closes = ind.candles5m || [];
@@ -958,15 +1092,17 @@ function evaluateBlockInternal(block, ind) {
                 stochRsiRsiPeriod: rsiPeriod, stochRsiStochPeriod: stochPeriod,
                 stochRsiKPeriod: kPeriod, stochRsiDPeriod: dPeriod,
             }) || !candles)
-                ? (ind.stochRsi || { k: 50, d: 50, prevK: 50, prevD: 50 })
+                ? (ind.stochRsi || { k: null, d: null, prevK: null, prevD: null })
                 : calcStochRSI(candles, rsiPeriod, stochPeriod, kPeriod, dPeriod);
             let result = false;
-            if (cond === 'k_cross_above_d') result = st.prevK < st.prevD && st.k >= st.d;
-            else if (cond === 'k_cross_below_d') result = st.prevK > st.prevD && st.k <= st.d;
-            else if (cond === 'k_below') result = st.k < val;
-            else if (cond === 'k_above') result = st.k > val;
-            else if (cond === 'kd_both_below') result = st.k < val && st.d < val;
-            else if (cond === 'kd_both_above') result = st.k > val && st.d > val;
+            if (st.k != null) {
+                if (cond === 'k_cross_above_d') result = st.d != null && st.prevK != null && st.prevD != null && st.prevK < st.prevD && st.k >= st.d;
+                else if (cond === 'k_cross_below_d') result = st.d != null && st.prevK != null && st.prevD != null && st.prevK > st.prevD && st.k <= st.d;
+                else if (cond === 'k_below') result = st.k < val;
+                else if (cond === 'k_above') result = st.k > val;
+                else if (cond === 'kd_both_below') result = st.d != null && st.k < val && st.d < val;
+                else if (cond === 'kd_both_above') result = st.d != null && st.k > val && st.d > val;
+            }
             ind._logMsgs?.push(`StochRSI K${st.k?.toFixed(1)} ${cond} ${result ? '✓' : '✗'}`);
             return result;
         }
@@ -976,14 +1112,16 @@ function evaluateBlockInternal(block, ind) {
             const period = +(block.params.period ?? 20);
             const candles = candlesForCalc(ind);
             const cci = (usesPrecomputed(ind, { cciPeriod: period }) || !candles)
-                ? (ind.cci || { value: 0, prev: 0 })
+                ? (ind.cci || { value: null, prev: null })
                 : calcCCI(candles, period);
             let result = false;
-            if (cond === 'above') result = cci.value > val;
-            else if (cond === 'below') result = cci.value < val;
-            else if (cond === 'cross_above') result = cci.prev <= val && cci.value > val;
-            else if (cond === 'cross_below') result = cci.prev >= val && cci.value < val;
-            ind._logMsgs?.push(`CCI ${cci.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
+            if (cci.value != null) {
+                if (cond === 'above') result = cci.value > val;
+                else if (cond === 'below') result = cci.value < val;
+                else if (cond === 'cross_above') result = cci.prev != null && cci.prev <= val && cci.value > val;
+                else if (cond === 'cross_below') result = cci.prev != null && cci.prev >= val && cci.value < val;
+            }
+            ind._logMsgs?.push(`CCI ${cci.value?.toFixed(1) ?? 'n/a'} ${cond} ${val} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'WILLIAMS_R': {
@@ -992,12 +1130,14 @@ function evaluateBlockInternal(block, ind) {
             const period = +(block.params.period ?? 14);
             const candles = candlesForCalc(ind);
             const wr = (usesPrecomputed(ind, { williamsPeriod: period }) || !candles)
-                ? (ind.williamsR || { value: -50, prev: -50 })
+                ? (ind.williamsR || { value: null, prev: null })
                 : calcWilliamsR(candles, period);
             let result = false;
-            if (cond === 'below') result = wr.value < val;
-            else if (cond === 'above') result = wr.value > val;
-            ind._logMsgs?.push(`Williams %R ${wr.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
+            if (wr.value != null) {
+                if (cond === 'below') result = wr.value < val;
+                else if (cond === 'above') result = wr.value > val;
+            }
+            ind._logMsgs?.push(`Williams %R ${wr.value?.toFixed(1) ?? 'n/a'} ${cond} ${val} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'MFI': {
@@ -1006,12 +1146,14 @@ function evaluateBlockInternal(block, ind) {
             const period = +(block.params.period ?? 14);
             const candles = candlesForCalc(ind);
             const mfi = (usesPrecomputed(ind, { mfiPeriod: period }) || !candles)
-                ? (ind.mfi || { value: 50, prev: 50 })
+                ? (ind.mfi || { value: null, prev: null })
                 : calcMFI(candles, period);
             let result = false;
-            if (cond === 'below') result = mfi.value < val;
-            else if (cond === 'above') result = mfi.value > val;
-            ind._logMsgs?.push(`MFI ${mfi.value?.toFixed(1)} ${cond} ${val} ${result ? '✓' : '✗'}`);
+            if (mfi.value != null) {
+                if (cond === 'below') result = mfi.value < val;
+                else if (cond === 'above') result = mfi.value > val;
+            }
+            ind._logMsgs?.push(`MFI ${mfi.value?.toFixed(1) ?? 'n/a'} ${cond} ${val} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'OBV': {
@@ -1019,13 +1161,15 @@ function evaluateBlockInternal(block, ind) {
             const period = +(block.params.emaPeriod ?? 20);
             const candles = candlesForCalc(ind);
             const obv = (usesPrecomputed(ind, { obvEmaPeriod: period }) || !candles)
-                ? (ind.obv || { obv: 0, prevObv: 0, ema: 0 })
+                ? (ind.obv || { obv: null, prevObv: null, ema: null })
                 : calcOBV(candles, period);
             let result = false;
-            if (cond === 'above_ema') result = obv.obv > obv.ema;
-            else if (cond === 'below_ema') result = obv.obv < obv.ema;
-            else if (cond === 'rising') result = obv.obv > obv.prevObv;
-            else if (cond === 'falling') result = obv.obv < obv.prevObv;
+            if (obv.obv != null) {
+                if (cond === 'above_ema') result = obv.ema != null && obv.obv > obv.ema;
+                else if (cond === 'below_ema') result = obv.ema != null && obv.obv < obv.ema;
+                else if (cond === 'rising') result = obv.prevObv != null && obv.obv > obv.prevObv;
+                else if (cond === 'falling') result = obv.prevObv != null && obv.obv < obv.prevObv;
+            }
             ind._logMsgs?.push(`OBV ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
             return result;
         }
@@ -1035,7 +1179,7 @@ function evaluateBlockInternal(block, ind) {
             const max = +(block.params.max ?? 0.2);
             const candles = candlesForCalc(ind);
             const psar = (usesPrecomputed(ind, { psarStep: step, psarMax: max }) || !candles)
-                ? (ind.psar || { trendUp: true, prevTrendUp: true })
+                ? (ind.psar || { trendUp: null, prevTrendUp: null })
                 : calcPSAR(candles, step, max);
             let result = false;
             if (cond === 'bullish') result = psar.trendUp === true;
@@ -1045,13 +1189,21 @@ function evaluateBlockInternal(block, ind) {
             ind._logMsgs?.push(`PSAR ${cond.replace(/_/g, ' ')} ${result ? '✓' : '✗'}`);
             return result;
         }
-        case 'VOLUME_SPIKE': {
+        case 'VOLUME_SPIKE':
+        case 'VOLUME': {
             const mult   = +(block.params.multiplier ?? 2);
-            const result = ind.volumeRatio >= mult;
-            ind._logMsgs?.push(`Vol ${ind.volumeRatio?.toFixed(2)}x ≥ ${mult}x ${result ? '✓' : '✗'}`);
+            // STRAT-09: forex (Yahoo) volume is not real traded volume.
+            const isForexSymbol = typeof ind.symbol === 'string' && ind.symbol.includes('_');
+            if (isForexSymbol) {
+                ind._logMsgs?.push(`Vol spike unavailable for forex symbols (no real volume) ✗`);
+                return false;
+            }
+            const result = ind.volumeRatio != null && ind.volumeRatio >= mult;
+            ind._logMsgs?.push(`Vol ${ind.volumeRatio?.toFixed(2) ?? 'n/a'}x ≥ ${mult}x ${result ? '✓' : '✗'}`);
             return result;
         }
-        case 'ATR': {
+        case 'ATR':
+        case 'ATR_FILTER': {
             const op     = block.params.condition || '>';
             const thr    = +(block.params.value ?? 0);
             const period = +(block.params.period ?? 14);
@@ -1061,8 +1213,12 @@ function evaluateBlockInternal(block, ind) {
             const value = (perPeriod != null && Number.isFinite(Number(perPeriod)))
                 ? Number(perPeriod)
                 : ((usesPrecomputed(ind, { atrPeriod: period }) || !candles) ? ind.atr : calcATR(candles, period));
-            const result = compareValue(value, op, thr);
-            ind._logMsgs?.push(`ATR(${period}) ${value?.toFixed(2)} ${op} ${thr} ${result ? '✓' : '✗'}`);
+            // STRAT-09: mode 'pct' compares ATR as % of price (scale-free).
+            const compared = block.params.mode === 'pct'
+                ? (value != null && ind.price > 0 ? (value / ind.price) * 100 : null)
+                : value;
+            const result = compareValue(compared, op, thr);
+            ind._logMsgs?.push(`ATR(${period}) ${compared?.toFixed(2) ?? 'n/a'}${block.params.mode === 'pct' ? '%' : ''} ${op} ${thr} ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'TREND_4H': {
@@ -1080,8 +1236,8 @@ function evaluateBlockInternal(block, ind) {
         case 'TREND_ALIGN': {
             const tfA = block.params.tfA, tfB = block.params.tfB;
             if (tfA && tfB) {
-                const tA       = (ind.trendMtf || {})[tfA] || 'neutral';
-                const tB       = (ind.trendMtf || {})[tfB] || 'neutral';
+                const tA       = (ind.trendMtf || {})[tfA] || (ind.trendMtf || {})[normalizeTimeframe(tfA)] || 'neutral';
+                const tB       = (ind.trendMtf || {})[tfB] || (ind.trendMtf || {})[normalizeTimeframe(tfB)] || 'neutral';
                 const align    = block.params.alignment || 'full';
                 const tradeDir = ind.tradeDir || 'bullish';
                 const matchA   = tA === tradeDir;
@@ -1094,40 +1250,48 @@ function evaluateBlockInternal(block, ind) {
         }
         case 'CANDLE_PATTERN': {
             const pat    = block.params.pattern || 'hammer';
-            const result = detectCandlePattern(ind.candles5m || [], pat);
+            const result = detectCandlePattern(ind.candles5m || [], pat, block.params.direction || 'any');
             ind._logMsgs?.push(`${pat} pattern ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'NEAR_SUPPORT': {
             const support = calcSupportLevel(ind.candles5m || []);
-            const pct     = +(block.params.pct ?? 1);
-            const result  = ind.price >= support && ind.price <= support * (1 + pct / 100);
-            ind._logMsgs?.push(`Near Support(${support.toFixed(2)}) ±${pct}% ${result ? '✓' : '✗'}`);
+            const pct     = +(block.params.pct ?? block.params.tolerance ?? 1.5);
+            const result  = support != null && ind.price >= support && ind.price <= support * (1 + pct / 100);
+            ind._logMsgs?.push(`Near Support(${support?.toFixed(2) ?? 'n/a'}) ±${pct}% ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'NEAR_RESISTANCE': {
             const resistance = calcResistanceLevel(ind.candles5m || []);
-            const pct        = +(block.params.pct ?? 1);
-            const result     = ind.price <= resistance && ind.price >= resistance * (1 - pct / 100);
-            ind._logMsgs?.push(`Near Resist(${resistance.toFixed(2)}) ±${pct}% ${result ? '✓' : '✗'}`);
+            const pct        = +(block.params.pct ?? block.params.tolerance ?? 1.5);
+            const result     = resistance != null && ind.price <= resistance && ind.price >= resistance * (1 - pct / 100);
+            ind._logMsgs?.push(`Near Resist(${resistance?.toFixed(2) ?? 'n/a'}) ±${pct}% ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'HIGHER_HIGH': {
-            const highs  = getSwingHighs(ind.candles5m || []);
-            const result = highs.length >= 2 && highs[highs.length - 1] > highs[highs.length - 2];
+            // STRAT-11: formation event — true only on the confirmation
+            // candle (swing pivot at len-3, confirmed by 2 right bars).
+            const candles = ind.candles5m || [];
+            const highs = getSwingHighsWithIndex(candles);
+            const last = highs[highs.length - 1];
+            const prev = highs[highs.length - 2];
+            const result = Boolean(last && prev && last.index === candles.length - 3 && last.value > prev.value);
             ind._logMsgs?.push(`Higher High ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'LOWER_LOW': {
-            const lows   = getSwingLows(ind.candles5m || []);
-            const result = lows.length >= 2 && lows[lows.length - 1] < lows[lows.length - 2];
+            const candles = ind.candles5m || [];
+            const lows = getSwingLowsWithIndex(candles);
+            const last = lows[lows.length - 1];
+            const prev = lows[lows.length - 2];
+            const result = Boolean(last && prev && last.index === candles.length - 3 && last.value < prev.value);
             ind._logMsgs?.push(`Lower Low ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'TREND_MTF': {
             const tf     = block.params.timeframe || '4h';
             const dir    = block.params.direction || 'bullish';
-            const trend  = (ind.trendMtf || {})[tf] || 'neutral';
+            const trend  = (ind.trendMtf || {})[tf] || (ind.trendMtf || {})[normalizeTimeframe(tf)] || 'neutral';
             const result = dir === 'any' ? trend !== 'neutral' : trend === dir;
             ind._logMsgs?.push(`${tf} ${trend} ${result ? '✓' : '✗'}`);
             return result;
@@ -1135,12 +1299,11 @@ function evaluateBlockInternal(block, ind) {
         case 'TRADING_HOURS': {
             const nowMs  = Number.isFinite(ind.now) ? ind.now : Date.now();
             const zoned  = zonedHourMinute(nowMs, block.params.timezone);
-            const hour   = zoned.hour;
-            const start  = +(block.params.startHour ?? 8);
-            const end    = +(block.params.endHour ?? 18);
-            const result = isWithinTradingHours(hour, start, end);
+            const start  = (+(block.params.startHour ?? 8)) * 60 + (+(block.params.startMinute ?? 0));
+            const end    = (+(block.params.endHour ?? 18)) * 60 + (+(block.params.endMinute ?? 0));
+            const result = isWithinTradingMinutes(zoned.hour * 60 + zoned.minute, start, end);
             const timeStr = `${String(zoned.hour).padStart(2, '0')}:${String(zoned.minute).padStart(2, '0')} ${zoned.timezone}`;
-            ind._logMsgs?.push(`${timeStr} ∈ [${start}:00-${end}:00] ${result ? '✓' : '✗'}`);
+            ind._logMsgs?.push(`${timeStr} in trading window ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'DAY_OF_WEEK': {
@@ -1154,14 +1317,20 @@ function evaluateBlockInternal(block, ind) {
                     const asNumber = Number(part);
                     return Number.isFinite(asNumber) ? asNumber : names[part.slice(0, 3)];
                 }).filter((value) => value != null);
+            } else if (raw === undefined || raw === null) {
+                days = [1, 2, 3, 4, 5]; // legacy blocks without the param
             } else {
-                days = [1, 2, 3, 4, 5];
+                days = [];
             }
-            if (!days.length) days = [1, 2, 3, 4, 5];
             const nowMs = Number.isFinite(ind.now) ? ind.now : Date.now();
-            const pkt = new Date(nowMs + 5 * 3600000);
-            const result = days.includes(pkt.getUTCDay());
-            ind._logMsgs?.push(`Day ${pkt.getUTCDay()} ${result ? '✓' : '✗'}`);
+            if (!days.length) {
+                // STRAT-13: invalid/empty days never silently default Mon-Fri.
+                ind._logMsgs?.push(`Day of week: no valid days configured ✗`);
+                return false;
+            }
+            const weekday = zonedWeekday(nowMs, block.params.timezone);
+            const result = days.includes(weekday);
+            ind._logMsgs?.push(`Day ${weekday} (${block.params.timezone || DEFAULT_TRADING_TIMEZONE}) ${result ? '✓' : '✗'}`);
             return result;
         }
         case 'TRADINGVIEW_SIGNAL': {
@@ -1172,7 +1341,8 @@ function evaluateBlockInternal(block, ind) {
             return Boolean(signal);
         }
         default:
-            // Unknown/unsupported condition blocks must never pass silently.
+            // STRAT-19: unknown blocks fail visibly in the bot log, never pass.
+            ind._logMsgs?.push(`Unknown block "${block.type}" — not evaluated ✗`);
             return false;
     }
 }
@@ -1264,7 +1434,10 @@ function getEntryBlock(actions) {
 function getEntryDirection(entryBlock) {
     if (!entryBlock) return null;
     if (entryBlock.type === 'ENTER_POSITION') {
-        return entryBlock.params?.direction === 'short' ? 'bearish' : 'bullish';
+        // STRAT-14: an invalid direction fails closed instead of defaulting long.
+        if (entryBlock.params?.direction === 'short') return 'bearish';
+        if (entryBlock.params?.direction === 'long' || entryBlock.params?.direction == null) return 'bullish';
+        return null;
     }
     return entryBlock.type === 'ENTER_SHORT' ? 'bearish' : 'bullish';
 }
@@ -1661,8 +1834,8 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     // last open candle via slice(0, -1).
     const [cRaw, c1hRaw, c4hRaw] = await Promise.all([
         candlesFetcher(symbol, timeframe, 1200),
-        candlesFetcher(symbol, '1h', 61),
-        candlesFetcher(symbol, '4h', 61),
+        candlesFetcher(symbol, '1h', 201),
+        candlesFetcher(symbol, '4h', 201),
     ]);
 
     // Always drop last (currently open) candle — matches scanner behavior
@@ -1701,7 +1874,7 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
 
     const rsi    = calcRSI(closes, ip.rsiPeriod);
     const prevRsi = calcRSI(closes.slice(0, -1), ip.rsiPeriod);
-    const macd   = calcMACD(closes);
+    const macd   = calcMACD(closes, ip.macdFast ?? 12, ip.macdSlow ?? 26, ip.macdSignal ?? 9);
     const atr    = calcATR(candles, ip.atrPeriod);
     // BOT-30: precompute ATR for every period the strategy uses (ATR condition
     // blocks and Enter Position ATR stops/targets) so each block reads its own
@@ -1729,27 +1902,32 @@ async function calcIndicators(symbol, timeframe, emaPeriods, smaPeriods, mtfTime
     const obv        = calcOBV(candles, ip.obvEmaPeriod);
     const psar       = calcPSAR(candles, ip.psarStep, ip.psarMax);
 
-    const emas = {};
+    // STRAT-01/07: warmup MAs are null; prev values enable cross events.
+    const emas = {}; const emasPrev = {};
     for (const p of emaPeriods) {
         const ser = calcEMASeries(closes, p);
-        emas[p] = ser[ser.length - 1];
+        emas[p] = closes.length >= p ? ser[ser.length - 1] : null;
+        emasPrev[p] = closes.length - 1 >= p ? ser[ser.length - 2] : null;
     }
-    const smas = {};
+    const smas = {}; const smasPrev = {};
     for (const p of smaPeriods) {
         const ser = calcSMASeries(closes, p);
-        smas[p] = ser[ser.length - 1];
+        smas[p] = ser[ser.length - 1] ?? null;
+        smasPrev[p] = ser[ser.length - 2] ?? null;
     }
 
     // MTF trend — fetched with per-timeframe caching
     const trendMtf = {};
     if (mtfTimeframes.length > 0) {
         await Promise.all(mtfTimeframes.map(async tf => {
-            trendMtf[tf] = await getMtfTrend(symbol, tf, candlesFetcher, cachePrefix);
+            const trend = await getMtfTrend(symbol, tf, candlesFetcher, cachePrefix);
+            trendMtf[tf] = trend;
+            trendMtf[normalizeTimeframe(tf)] = trend;
         }));
     }
 
     return {
-        price, rsi, prevRsi, macd, atr, atrByPeriod, volumeRatio, emas, smas, stoch, bb,
+        symbol, price, rsi, prevRsi, macd, atr, atrByPeriod, volumeRatio, emas, emasPrev, smas, smasPrev, stoch, bb,
         adx, supertrend, ichimoku, vwap, stochRsi, cci, williamsR, mfi, obv, psar,
         indicatorParams: ip,
         trend4h:  getTrend(c4h),
@@ -1787,7 +1965,12 @@ function getNeededPeriods(allBlocks) {
             indicatorParams.rsiPeriod = period;
             rsiPeriods.add(period);
         }
-        if (b.type === 'ATR') {
+        if (b.type === 'MACD_CROSS' || b.type === 'MACD_HIST') {
+            indicatorParams.macdFast = +(b.params.fastPeriod ?? 12);
+            indicatorParams.macdSlow = +(b.params.slowPeriod ?? 26);
+            indicatorParams.macdSignal = +(b.params.signalPeriod ?? 9);
+        }
+        if (b.type === 'ATR' || b.type === 'ATR_FILTER') {
             const period = Math.max(1, Math.round(Number(b.params.period ?? 14) || 14));
             atrPeriods.add(period);
             indicatorParams.atrPeriod = period;
@@ -2706,8 +2889,8 @@ async function getBinanceStoreForUser(userId, envOverride = null) {
     if (envOverride === 'testnet') return null; // Binance Demo Trading was removed
     const raw = await BinanceStore.findOne({ userId }).lean();
     if (!raw?.apiKey || !raw?.apiSecret) return null;
-    const apiKey = credentials.decrypt(raw.apiKey);
-    const apiSecret = credentials.decrypt(raw.apiSecret);
+    const apiKey = credentials.decrypt(raw.apiKey, credentials.aadFor(userId, 'binance', 'apiKey'));
+    const apiSecret = credentials.decrypt(raw.apiSecret, credentials.aadFor(userId, 'binance', 'apiSecret'));
     if (!apiKey || !apiSecret) return null;
     return {
         exchange: 'binance',
@@ -3146,7 +3329,7 @@ async function getStrategyBotWebhook(userId) {
     try {
         const settings = await Settings.findOne({ userId }).lean();
         const discord  = settings?.discord;
-        const webhook = require('./utils/secretBox').open(discord?.webhookUrl || '');
+        const webhook = require('./utils/secretBox').open(discord?.webhookUrl || '', credentials.aadFor(userId, 'settings', 'discord.webhookUrl'));
         if (!webhook) return null;
         if (discord?.alerts?.strategyBotAlerts === false) return null;
         return webhook;
@@ -4254,7 +4437,11 @@ async function runScanCycle(userId, candlesFetcherOverride = null) {
                             }
                         }
 
-                        const entryDir = getEntryDirection(entryBlock) || 'bullish';
+                        const entryDir = getEntryDirection(entryBlock);
+                        if (!entryDir) {
+                            addLog(userId, 'error', `${sym} entry direction is invalid — entry rejected (fail closed)`);
+                            continue;
+                        }
                         const side = entryDir === 'bearish' ? 'Sell' : 'Buy';
                         const dir  = entryDir === 'bearish' ? 'SHORT' : 'LONG';
                         const leverage = getEntryLeverage(entryBlock);
@@ -4948,6 +5135,9 @@ async function evaluateIndicatorConditions({
         detail: logs.length ? logs.join(' AND ') : fallback,
         logs,
         price: Number(ind.price) || 0,
+        // DCA-23: identity of the actual latest CLOSED candle evaluated, so
+        // callers key edge detection to candle data, not wall-clock buckets.
+        closedCandleTs: lastClosedCandleTime(ind),
     };
 }
 
@@ -4959,6 +5149,7 @@ module.exports = {
     __test: {
         evaluateBlock, evaluateFilterBlocks, evaluateConditionBlocks,
         blockSummary, getNeededPeriods, calcIndicators, calcIndicatorsForTimeframes, findExternalSignal, signalActionMatchesBranch,
+        normalizeTimeframe, isWithinTradingMinutes, zonedWeekday, getMtfTrend, getTrend, detectCandlePattern,
         findExitAction, findMatchingIfBranch, resolveProtection, calculateQuantity, calculateEntryQuantity,
         getEntryBlock, getEntryDirection, getEntryLeverage, isWithinTradingHours, zonedHourMinute,
         getTrend, getStrategyTimeframes, runScanCycle, pollCandle, bots,
