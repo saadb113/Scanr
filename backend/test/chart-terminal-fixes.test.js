@@ -57,3 +57,30 @@ test('no TDZ: isForex/displaySymbol/fxPrecision declared before render-time aler
   assert.equal((chart.match(/const displaySymbol =/g) || []).length, 1);
   assert.equal((chart.match(/const fxPrecision =/g) || []).length, 1);
 });
+
+test('mobile tradebar reserve, TP/SL x remove, alert lines with x', () => {
+  const chart = read('frontend/src/components/chart/ScanrChart.jsx');
+  const css = read('frontend/src/components/chart/ScanrChart.css');
+  const termCss = read('frontend/src/pages/Terminal.css');
+  const term = read('frontend/src/pages/Terminal.jsx');
+  // 1. mobile: chart height reserves strip+tradebar, safe-area padding
+  assert.match(termCss, /padding-bottom: calc\(92px \+ env\(safe-area-inset-bottom/);
+  assert.match(termCss, /bottom: calc\(10px \+ env\(safe-area-inset-bottom/);
+  assert.match(termCss, /\.term-chart-col \{ height: clamp\(380px, calc\(100dvh - 348px\), 560px\)/);
+  // 2. TP/SL x: confirm, clear via null, restore on failure; Bybit clears with '0'
+  assert.match(chart, /aria-label="Remove stop loss"/);
+  assert.match(chart, /aria-label="Remove take profit"/);
+  assert.match(chart, /window\.confirm\(`Remove \$\{label\}/);
+  assert.match(chart, /onUpdateProtection\(type === 'sl' \? \{ sl: null \} : \{ tp: null \}\)/);
+  assert.match(chart, /setLevels\(\(cur\) => \(\{ \.\.\.cur, \[type\]: prev \}\)\)/);
+  assert.match(term, /body\.stopLoss = '0'/);
+  assert.match(term, /body\.takeProfit = '0'/);
+  assert.match(css, /\.term-level-pill \.term-level-x \{[^}]*pointer-events: auto/);
+  // 3. alert lines + x, persist via server list, delete helper
+  assert.match(chart, /alertLinesRef\.current\.push\(series\.createPriceLine/);
+  assert.match(chart, /title: 'ALERT'/);
+  assert.match(chart, /className="sc-alert-line-x"/);
+  assert.match(chart, /deletePriceAlert = useCallback/);
+  assert.match(chart, /api\.del\(`\/api\/alerts\/price\/\$\{a\._id\}`\)/);
+  assert.match(css, /@media \(max-width: 760px\) \{[^}]*\.sc-alert-line-x \{ width: 28px/);
+});

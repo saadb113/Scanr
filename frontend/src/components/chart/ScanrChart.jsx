@@ -414,6 +414,8 @@ export default function ScanrChart({
   const gridLinesRef = useRef([]);
   const builtinSeriesRef = useRef(new Map());
   const priceLinesRef = useRef([]);
+  const alertLinesRef = useRef([]);
+  const alertRowRefs = useRef({});
   const slRowRef = useRef(null);
   const tpRowRef = useRef(null);
   const levelDragRef = useRef(null);
@@ -618,6 +620,11 @@ export default function ScanrChart({
       return false;
     }
   }, [alertSymbol, displaySymbol, fxPrecision, isForex, livePriceNow, loadPriceAlerts, showToast]);
+  const deletePriceAlert = useCallback(async (a) => {
+    setPriceAlerts((cur) => cur.filter((x) => x._id !== a._id));
+    try { if (a._id) await api.del(`/api/alerts/price/${a._id}`); showToast('Price alert removed'); }
+    catch { showToast('Could not remove alert'); loadPriceAlerts(); }
+  }, [loadPriceAlerts, showToast]);
   const copyPriceAt = useCallback(async (price) => {
     const text = formatCopyPrice(price, isForex ? fxPrecision : precisionForPrice(price));
     if (!text) { showToast('No price to copy'); return; }
@@ -1019,6 +1026,7 @@ export default function ScanrChart({
     }
     priceLinesRef.current = [];
     gridLinesRef.current = [];
+    alertLinesRef.current = [];
     if (lastPriceLineRef.current && old) {
       try { old.removePriceLine(lastPriceLineRef.current); } catch { /* already gone */ }
       lastPriceLineRef.current = null;
@@ -1914,11 +1922,12 @@ export default function ScanrChart({
       try { candlesSeriesRef.current.removePriceLine(lastPriceLineRef.current); } catch { /* gone */ }
       lastPriceLineRef.current = null;
     }
-    for (const line of [...priceLinesRef.current, ...gridLinesRef.current]) {
+    for (const line of [...priceLinesRef.current, ...gridLinesRef.current, ...alertLinesRef.current]) {
       try { candlesSeriesRef.current?.removePriceLine(line); } catch { /* gone */ }
     }
     priceLinesRef.current = [];
     gridLinesRef.current = [];
+    alertLinesRef.current = [];
     setCandlesRev((v) => v + 1);
     try { candlesSeriesRef.current?.setData([]); } catch { /* series not ready */ }
     try { volumeRef.current?.setData([]); volumeMaRef.current?.setData([]); } catch { /* ignore */ }
@@ -2098,6 +2107,51 @@ export default function ScanrChart({
   }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp, seriesVersion,
     chartSettings.tradingPositions, chartSettings.tradingOrderLabels, chartSettings.tradingPositionColor]); // CHART-08 re-attach after series recreation
 
+  // Price-alert lines: one dashed line per active alert at its price,
+  // with an HTML x button (rendered below) to delete it. Reloads from
+  // the server list, disappears on trigger/delete.
+  useEffect(() => {
+    const series = candlesSeriesRef.current;
+    if (!series) return;
+    for (const line of alertLinesRef.current) {
+      try { series.removePriceLine(line); } catch { /* already removed */ }
+    }
+    alertLinesRef.current = [];
+    if (!chartSettings.tradingAlerts) return;
+    for (const a of priceAlerts) {
+      const price = Number(a.targetPrice) || 0;
+      if (!(price > 0)) continue;
+      try {
+        alertLinesRef.current.push(series.createPriceLine({
+          price, color: '#f0b90b', lineWidth: 1, lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true, title: 'ALERT',
+        }));
+      } catch { /* series recreated next pass */ }
+    }
+  }, [priceAlerts, seriesVersion, chartSettings.tradingAlerts]);
+
+  // Position alert x buttons on their lines (rAF, clamped to stage).
+  useEffect(() => {
+    if (!priceAlerts.length || !chartSettings.tradingAlerts) return undefined;
+    let frame = 0;
+    const place = () => {
+      const series = candlesSeriesRef.current;
+      const stageH = stageRef.current?.clientHeight || 0;
+      for (const a of priceAlerts) {
+        const node = alertRowRefs.current[a._id];
+        if (!node) continue;
+        const y = series?.priceToCoordinate(Number(a.targetPrice) || 0);
+        if (y == null) { node.style.display = 'none'; continue; }
+        node.style.display = 'flex';
+        const cy = stageH ? Math.max(14, Math.min(y, stageH - 14)) : y;
+        node.style.transform = `translateY(${Math.round(cy - node.offsetHeight / 2)}px)`;
+      }
+      frame = window.requestAnimationFrame(place);
+    };
+    frame = window.requestAnimationFrame(place);
+    return () => window.cancelAnimationFrame(frame);
+  }, [priceAlerts, chartSettings.tradingAlerts]);
+
   // ── Spot Grid overlays (buy/sell levels + TP/SL) on top of the Terminal chart ──
   const gridOverlayKey = useMemo(() => {
     if (!gridOverlay) return '';
@@ -2220,6 +2274,21 @@ export default function ScanrChart({
     return () => window.cancelAnimationFrame(frame);
   }, [levels, position]);
 
+  async function removeLevel(type) {
+    if (!position || !onUpdateProtection || savingProtection) return;
+    const label = type === 'sl' ? 'stop loss' : 'take profit';
+    if (typeof window !== 'undefined' && window.confirm && !window.confirm(`Remove ${label}? The position will have no ${label}.`)) return;
+    const prev = levelsRef.current[type];
+    setLevels((cur) => ({ ...cur, [type]: 0 }));
+    setSavingProtection(true);
+    try {
+      await onUpdateProtection(type === 'sl' ? { sl: null } : { tp: null });
+      onProtectionNotice?.(`${type.toUpperCase()} removed`, false);
+    } catch (e) {
+      setLevels((cur) => ({ ...cur, [type]: prev }));
+      onProtectionNotice?.(e?.message || `Could not remove ${label} — level restored.`, true);
+    } finally { setSavingProtection(false); }
+  }
   function beginDrag(type, event) {
     event.preventDefault();
     event.stopPropagation();
@@ -4045,7 +4114,7 @@ export default function ScanrChart({
                 onPointerCancel={cancelLevelDrag}
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="term-level-pill sl"><span className="k">SL</span><b>{fmtLevel(levels.sl)}</b>{pnlAt(levels.sl) == null ? <small>—</small> : <small className={pnlAt(levels.sl) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.sl)).toFixed(2)}</small>}</div>
+                <div className="term-level-pill sl"><span className="k">SL</span><b>{fmtLevel(levels.sl)}</b>{pnlAt(levels.sl) == null ? <small>—</small> : <small className={pnlAt(levels.sl) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.sl)).toFixed(2)}</small>}<button type="button" className="term-level-x" aria-label="Remove stop loss" title="Remove stop loss" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); removeLevel('sl'); }}>✕</button></div>
               </div>
             )}
             {position && chartSettings.tradingPositions && levels.tp > 0 && (
@@ -4059,9 +4128,17 @@ export default function ScanrChart({
                 onPointerCancel={cancelLevelDrag}
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="term-level-pill tp"><span className="k">TP</span><b>{fmtLevel(levels.tp)}</b>{pnlAt(levels.tp) == null ? <small>—</small> : <small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small>}</div>
+                <div className="term-level-pill tp"><span className="k">TP</span><b>{fmtLevel(levels.tp)}</b>{pnlAt(levels.tp) == null ? <small>—</small> : <small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small>}<button type="button" className="term-level-x" aria-label="Remove take profit" title="Remove take profit" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); removeLevel('tp'); }}>✕</button></div>
               </div>
             )}
+            {chartSettings.tradingAlerts && priceAlerts.map((a) => (
+              <div key={a._id} ref={(node) => { if (node) alertRowRefs.current[a._id] = node; else delete alertRowRefs.current[a._id]; }}
+                className="sc-alert-line-row" style={{ display: 'none' }}>
+                <span className="sc-alert-line-tag">{a.direction === 'above' ? '▲' : '▼'} {formatCopyPrice(a.targetPrice, isForex ? fxPrecision : precisionForPrice(a.targetPrice))}</span>
+                <button type="button" className="sc-alert-line-x" aria-label="Delete price alert" title="Delete price alert"
+                  onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); deletePriceAlert(a); }}>✕</button>
+              </div>
+            ))}
             {position && chartSettings.tradingPositions && (levels.sl <= 0 || levels.tp <= 0) && (
               <div ref={bracketBtnRef} className="sc-bracket-btns" style={{ display: 'none' }}>
                 {levels.tp <= 0 && (
@@ -4088,7 +4165,7 @@ export default function ScanrChart({
                     <b>{formatCopyPrice(a.targetPrice, isForex ? fxPrecision : precisionForPrice(a.targetPrice))}</b>
                     <span className="sc-alerts-dir">{a.direction}</span>
                     <button type="button" aria-label="Delete alert" title="Delete alert"
-                      onClick={async () => { try { await api.del(`/api/alerts/price/${a._id}`); } catch { /* ignore */ } loadPriceAlerts(); }}>✕</button>
+                      onClick={() => deletePriceAlert(a)}>✕</button>
                   </div>
                 ))}
               </div>

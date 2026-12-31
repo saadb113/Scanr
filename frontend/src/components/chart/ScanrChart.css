@@ -1369,3 +1369,31 @@
 .sc-alerts-row .up { color: #22c585; } .sc-alerts-row .down { color: #f4495f; }
 .sc-alerts-row b { flex: 1; }
 .sc-alerts-dir { color: var(--sc-text2); font-family: var(--sc-font); font-size: 11px; }
+
+/* TP/SL pill remove (x) + price-alert line tag/x */
+.term-level-pill .term-level-x {
+  pointer-events: auto; flex: 0 0 auto; width: 20px; height: 20px; margin-right: -4px;
+  display: inline-grid; place-items: center; border: 0; border-radius: 5px;
+  background: rgba(255,255,255,.08); color: #dbe4ef; font-size: 10px; line-height: 1; cursor: pointer;
+}
+.term-level-pill .term-level-x:hover { background: rgba(244,73,95,.35); color: #fff; }
+.sc-alert-line-row {
+  position: absolute; top: 0; right: 64px; z-index: 7; display: flex; align-items: center; gap: 4px;
+  pointer-events: none;
+}
+.sc-alert-line-tag {
+  height: 20px; padding: 0 7px; display: inline-flex; align-items: center; border-radius: 5px;
+  border: 1px solid rgba(240,185,11,.72); background: rgba(15,23,42,.96); color: #f0b90b;
+  font: 700 9.5px var(--sc-font); white-space: nowrap;
+}
+.sc-alert-line-x {
+  pointer-events: auto; width: 20px; height: 20px; display: inline-grid; place-items: center;
+  border: 1px solid rgba(240,185,11,.72); border-radius: 5px; background: rgba(15,23,42,.96);
+  color: #f0b90b; font-size: 10px; line-height: 1; cursor: pointer;
+}
+.sc-alert-line-x:hover { background: rgba(244,73,95,.35); color: #fff; }
+@media (max-width: 760px) {
+  .term-level-pill .term-level-x, .sc-alert-line-x { width: 28px; height: 28px; font-size: 12px; }
+  .sc-alert-line-row { right: 56px; }
+  .sc-alert-line-tag { height: 28px; font-size: 10.5px; }
+}

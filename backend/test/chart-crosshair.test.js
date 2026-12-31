@@ -73,6 +73,6 @@ test('chart height increased desktop/tablet/mobile', () => {
   const css = read(path.join(CHART, 'ScanrChart.css'));
   const term = read(path.join(SRC, 'pages', 'Terminal.css'));
   assert.match(css, /height: calc\(100dvh - 118px\);\s*\n\s*min-height: 480px/);
-  assert.match(term, /height: clamp\(420px, 66dvh, 640px\)/);
+  assert.match(term, /height: clamp\(380px, calc\(100dvh - 348px\), 560px\)/);
   assert.doesNotMatch(term, /clamp\(360px, 58vh, 560px\)/);
 });

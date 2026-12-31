@@ -299,8 +299,10 @@ function TerminalContent({ isForex = false }) {
       if (!result?.ok) throw new Error(result?.error || 'Could not update SL/TP');
     } else {
       const body = { category: 'linear', symbol: chartPosition.symbol, positionIdx: 0 };
-      if (Number(sl) > 0) { body.stopLoss = String(sl); body.slTriggerBy = 'MarkPrice'; }
-      if (Number(tp) > 0) { body.takeProfit = String(tp); body.tpTriggerBy = 'MarkPrice'; }
+      if (sl === null) { body.stopLoss = '0'; body.slTriggerBy = 'MarkPrice'; }
+      else if (Number(sl) > 0) { body.stopLoss = String(sl); body.slTriggerBy = 'MarkPrice'; }
+      if (tp === null) { body.takeProfit = '0'; body.tpTriggerBy = 'MarkPrice'; }
+      else if (Number(tp) > 0) { body.takeProfit = String(tp); body.tpTriggerBy = 'MarkPrice'; }
       const result = await bybitRequest(creds, 'POST', '/v5/position/trading-stop', null, body, clockOffset);
       if (result.retCode !== 0) throw new Error(result.retMsg || 'Could not update SL/TP');
     }

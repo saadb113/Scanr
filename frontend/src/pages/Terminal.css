@@ -643,7 +643,7 @@
   .tms-ident { min-width: 0; flex: 0 1 auto; }
   .tms-stat { min-width: 0; flex: 1 1 64px; }
   .tms-right { margin-left: auto; gap: 8px; }
-  .term-chart-col { height: clamp(420px, 66dvh, 640px); min-height: 420px; }
+  .term-chart-col { height: clamp(380px, calc(100dvh - 348px), 560px); min-height: 380px; }
   .term-chart-modebar { flex: 0 0 30px; padding: 0 8px; }
   .term-chart-toolbar { gap: 8px; padding: 0 8px; }
   .term-chart-tool { padding: 0 6px; }
@@ -696,7 +696,7 @@
 .term-mobile-tradebar,
 .term-mobile-trade-head { display: none; }
 @media (max-width: 760px) {
-  .terminal-page { padding-bottom: 72px; }
+  .terminal-page { padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
   .terminal-page.mobile-trade-open { padding-bottom: 24px; }
   .terminal-page.mobile-trade-open .term-top-layout { display: none; }
   .terminal-page.mobile-trade-open .term-mobile-tradebar { display: none; }
@@ -706,7 +706,7 @@
     position: fixed;
     left: 10px;
     right: 10px;
-    bottom: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
     z-index: 75;
     gap: 8px;
     padding: 8px;
