@@ -1450,3 +1450,16 @@
   .sc-alert-line-tag { height: 22px; padding: 0 5px; font-size: 9px; }
   .sc-alert-line-row { gap: 3px; }
 }
+
+/* Mobile legend: indicator name only (no values/params), tight rows.
+   Labels are collapsed by default on mobile (arrow expands) — when
+   expanded they must not cover the chart. */
+@media (max-width: 760px) {
+  .sc-legend-vals { display: none; }
+  .sc-legend-name em { display: none; }
+  .sc-legend-col { gap: 2px; }
+  .sc-legend-rows { gap: 1px; }
+  .sc-legend-row, .sc-pane-label { min-height: 0; height: auto; gap: 4px; padding: 1px 0; }
+  .sc-legend-name { font-size: 11px; line-height: 14px; max-width: 44vw; }
+  .sc-legend-collapse { min-width: 28px; min-height: 22px; }
+}

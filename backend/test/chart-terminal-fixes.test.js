@@ -66,11 +66,11 @@ test('mobile tradebar reserve, TP/SL x remove, alert lines with x', () => {
   // 1. mobile: chart height reserves strip+tradebar, safe-area padding
   assert.match(termCss, /padding-bottom: calc\(92px \+ env\(safe-area-inset-bottom/);
   assert.match(termCss, /bottom: calc\(10px \+ env\(safe-area-inset-bottom/);
-  assert.match(termCss, /\.term-chart-col \{ height: clamp\(400px, calc\(100dvh - 323px\), 600px\)/);
+  assert.match(termCss, /height: clamp\(440px, calc\(100dvh - 270px\), 680px\)/);
   // 2. TP/SL x: confirm, clear via null, restore on failure; Bybit clears with '0'
   assert.match(chart, /aria-label="Remove stop loss"/);
   assert.match(chart, /aria-label="Remove take profit"/);
-  assert.match(chart, /window\.confirm\(`Remove \$\{label\}/);
+  assert.match(chart, /title: `Remove \$\{label\}\?`/);
   assert.match(chart, /onUpdateProtection\(type === 'sl' \? \{ sl: null \} : \{ tp: null \}\)/);
   assert.match(chart, /setLevels\(\(cur\) => \(\{ \.\.\.cur, \[type\]: prev \}\)\)/);
   assert.match(term, /body\.stopLoss = '0'/);
@@ -100,7 +100,7 @@ test('entry x close + live PnL, draggable alert, smooth rAF drags', async () => 
   assert.match(chart, /entryPnl = size > 0 && liveForPnl > 0/);
   assert.match(chart, /entryPnlPct/);
   assert.match(chart, /aria-label="Close position"/);
-  assert.match(chart, /window\.confirm\(`Close the entire \$\{displaySymbol\} position at market\?`\)/);
+  assert.match(chart, /title: 'Close position\?'/);
   assert.match(term, /onClosePosition=\{closeChartPosition\}/);
   assert.match(term, /reduceOnly: true/);
   assert.match(term, /units: 'ALL'/);
@@ -126,4 +126,30 @@ test('entry x close + live PnL, draggable alert, smooth rAF drags', async () => 
   assert.match(css, /\.term-level-pill \.term-level-price \{ display: none; \}/);
   assert.match(css, /\.sc-entry-price \{ display: none; \}/);
   assert.match(css, /\.sc-bracket-btns \{ right: calc\(var\(--sc-axis-w, 56px\) \+ 132px\); \}/);
+});
+
+test('styled confirm popups, mobile name-only collapsed labels, tradebar stacking', () => {
+  const chart = read('frontend/src/components/chart/ScanrChart.jsx');
+  const css = read('frontend/src/components/chart/ScanrChart.css');
+  const termCss = read('frontend/src/pages/Terminal.css');
+  // 1. No native confirm/alert in chart; website ConfirmDialog for all x buttons
+  assert.ok(!/window\.(confirm|alert)\s*\(/.test(chart), 'no native popup calls');
+  assert.match(chart, /import \{ useConfirm \} from '\.\.\/ConfirmDialog';/);
+  assert.match(chart, /const \{ confirm \} = useConfirm\(\);/);
+  assert.match(chart, /title: `Remove \$\{label\}\?`/);
+  assert.match(chart, /confirmLabel: `Remove \$\{type\.toUpperCase\(\)\}`/);
+  assert.match(chart, /title: 'Close position\?'/);
+  assert.match(chart, /title: 'Delete price alert\?'/);
+  // 2. Mobile: name only, tight gap, labels collapsed by default (arrow expands,
+  //    arrow present even with only oscillator pane labels)
+  assert.match(css, /@media \(max-width: 760px\) \{\n  \.sc-legend-vals \{ display: none; \}/);
+  assert.match(css, /\.sc-legend-name em \{ display: none; \}/);
+  assert.match(css, /\.sc-legend-rows \{ gap: 1px; \}/);
+  assert.match(chart, /useState\(\(\) => \(\n    typeof window !== 'undefined'.*matchMedia\('\(max-width: 760px\)'\)\.matches/s);
+  assert.match(chart, /!legendCollapsed && paneLabelRows\.map/);
+  assert.match(chart, /paneLabelRows\.length > 0\) && \(\n                  <button/);
+  // 3+4. Taller mobile chart + reserve + tradebar above range row (z 90)
+  assert.match(termCss, /height: clamp\(440px, calc\(100dvh - 270px\), 680px\)/);
+  assert.match(termCss, /margin-bottom: calc\(84px \+ env\(safe-area-inset-bottom/);
+  assert.match(termCss, /z-index: 200;/);
 });

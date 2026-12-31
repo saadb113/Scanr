@@ -643,7 +643,12 @@
   .tms-ident { min-width: 0; flex: 0 1 auto; }
   .tms-stat { min-width: 0; flex: 1 1 64px; }
   .tms-right { margin-left: auto; gap: 8px; }
-  .term-chart-col { height: clamp(400px, calc(100dvh - 323px), 600px); min-height: 400px; }
+  /* Taller chart, ending above the fixed tradebar; margin reserve lets
+     the range row scroll fully clear of Trade/AI buttons. */
+  .term-chart-col {
+    height: clamp(440px, calc(100dvh - 270px), 680px); min-height: 440px;
+    margin-bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+  }
   .term-chart-modebar { flex: 0 0 30px; padding: 0 8px; }
   .term-chart-toolbar { gap: 8px; padding: 0 8px; }
   .term-chart-tool { padding: 0 6px; }
@@ -707,7 +712,9 @@
     left: 10px;
     right: 10px;
     bottom: calc(10px + env(safe-area-inset-bottom, 0px));
-    z-index: 75;
+    /* Above the chart bottom range row (z 90) so Trade/AI buttons are
+       never hidden behind it; below confirm dialogs (z 1200). */
+    z-index: 200;
     gap: 8px;
     padding: 8px;
     border: 1px solid var(--border-default);

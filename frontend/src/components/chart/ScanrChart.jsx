@@ -77,6 +77,7 @@ import {
   scaleControlsAnchor, reconcilePaneBoxes,
 } from './paneLayout.js';
 import { alertDirection, alertCrossed, alertMovePayload, formatCopyPrice, suggestedBracketPrice, normalizeAlertSymbol } from './priceAlerts.js';
+import { useConfirm } from '../ConfirmDialog';
 import './ScanrChart.css';
 
 const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
@@ -448,6 +449,8 @@ export default function ScanrChart({
   const panesCollapsedRef = useRef(false);
 
   const localPrefs = useMemo(() => readLocalPrefs(), []);
+  // Styled website confirmation popup (never native window.confirm).
+  const { confirm } = useConfirm();
   const forcedTf = forcedTimeframe && CHART_TIMEFRAMES.some((t) => t.label === forcedTimeframe) ? forcedTimeframe : null;
   const savedTimeframeRef = useRef(CHART_TIMEFRAMES.some((t) => t.label === localPrefs.timeframe) ? localPrefs.timeframe : null);
   const [timeframe, setTimeframe] = useState(() => (
@@ -489,7 +492,11 @@ export default function ScanrChart({
   const [stylePop, setStylePop] = useState(null); // 'color' | 'text' | null
   const [railMenuPos, setRailMenuPos] = useState({ top: 0, left: 0, maxH: 400 });
   const [railHidden, setRailHidden] = useState(false);
-  const [legendCollapsed, setLegendCollapsed] = useState(false);
+  // Mobile: indicator labels hidden by default (arrow expands); desktop shown.
+  const [legendCollapsed, setLegendCollapsed] = useState(() => (
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 760px)').matches
+  ));
   const [legendRows, setLegendRows] = useState([]);
   const [customRows, setCustomRows] = useState([]);
   const [customIndicators, setCustomIndicators] = useState([]);
@@ -627,10 +634,16 @@ export default function ScanrChart({
     }
   }, [alertSymbol, displaySymbol, fxPrecision, isForex, livePriceNow, loadPriceAlerts, showToast]);
   const deletePriceAlert = useCallback(async (a) => {
+    const ok = await confirm({
+      title: 'Delete price alert?',
+      message: `The ${displaySymbol} alert at ${formatCopyPrice(a.targetPrice, isForex ? fxPrecision : precisionForPrice(a.targetPrice))} will be removed.`,
+      confirmLabel: 'Delete alert', tone: 'danger',
+    });
+    if (!ok) return;
     setPriceAlerts((cur) => cur.filter((x) => x._id !== a._id));
     try { if (a._id) await api.del(`/api/alerts/price/${a._id}`); showToast('Price alert removed'); }
     catch { showToast('Could not remove alert'); loadPriceAlerts(); }
-  }, [loadPriceAlerts, showToast]);
+  }, [confirm, displaySymbol, fxPrecision, isForex, loadPriceAlerts, showToast]);
   const copyPriceAt = useCallback(async (price) => {
     const text = formatCopyPrice(price, isForex ? fxPrecision : precisionForPrice(price));
     if (!text) { showToast('No price to copy'); return; }
@@ -2307,7 +2320,12 @@ export default function ScanrChart({
   async function removeLevel(type) {
     if (!position || !onUpdateProtection || savingProtection) return;
     const label = type === 'sl' ? 'stop loss' : 'take profit';
-    if (typeof window !== 'undefined' && window.confirm && !window.confirm(`Remove ${label}? The position will have no ${label}.`)) return;
+    const ok = await confirm({
+      title: `Remove ${label}?`,
+      message: `The position will have no ${label}.`,
+      confirmLabel: `Remove ${type.toUpperCase()}`, tone: 'danger',
+    });
+    if (!ok) return;
     const prev = levelsRef.current[type];
     setLevels((cur) => ({ ...cur, [type]: 0 }));
     setSavingProtection(true);
@@ -2486,8 +2504,12 @@ export default function ScanrChart({
   // single-leg only — chartPosition is null with both hedge legs open).
   async function closeEntryPosition() {
     if (!position || !onClosePosition || closingPosition) return;
-    if (typeof window !== 'undefined' && window.confirm
-      && !window.confirm(`Close the entire ${displaySymbol} position at market?`)) return;
+    const ok = await confirm({
+      title: 'Close position?',
+      message: `Close the entire ${displaySymbol} position at market?`,
+      confirmLabel: 'Close position', tone: 'danger',
+    });
+    if (!ok) return;
     setClosingPosition(true);
     try { await onClosePosition(); }
     catch (e) { onProtectionNotice?.(e?.message || 'Could not close position — nothing sent or check Positions tab.', true); }
@@ -3872,7 +3894,7 @@ export default function ScanrChart({
                     ))}
                   </div>
                 )}
-                {chartSettings.statusIndicators && (topLegendRows.length > 0 || topCustomRows.length > 0) && (
+                {chartSettings.statusIndicators && (topLegendRows.length > 0 || topCustomRows.length > 0 || paneLabelRows.length > 0) && (
                   <button
                     type="button"
                     className="sc-legend-collapse"
@@ -3889,7 +3911,7 @@ export default function ScanrChart({
 
             {/* In-pane oscillator labels (Altrady): name/params/values at the
                 pane's top-left; hover (or tap on touch) shows options. */}
-            {chartSettings.statusIndicators && paneLabelRows.map(({ row, top }) => (
+            {chartSettings.statusIndicators && !legendCollapsed && paneLabelRows.map(({ row, top }) => (
               <div
                 key={row.id}
                 className={`sc-pane-label sc-legend-row${activeLegendRowId === row.id ? ' is-active' : ''}${legendMoreId === row.id ? ' is-menu-open' : ''}`}
