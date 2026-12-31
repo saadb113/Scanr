@@ -40,3 +40,12 @@ export function normalizeAlertSymbol(symbol, isForex) {
   if (isForex && /^[A-Z]{6}$/.test(s)) return `${s.slice(0, 3)}_${s.slice(3)}`;
   return s;
 }
+
+// Payload for moving an alert by dragging its chart line: direction is
+// re-derived against the live price (dragging across it flips above/below).
+// Null when the drop price is invalid or equals the live price.
+export function alertMovePayload(target, live) {
+  const direction = alertDirection(target, live);
+  if (!direction) return null;
+  return { targetPrice: Number(target), direction, currentPriceWhenSet: Number(live) || 0 };
+}

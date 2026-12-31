@@ -311,6 +311,39 @@ function TerminalContent({ isForex = false }) {
     api.post('/api/journal/sync', { symbol: chartPosition.symbol }).catch(() => {});
   }
 
+  // ENTRY pill x: close the whole chart position. chartPosition is the
+  // single leg on this symbol (null with both hedge legs open), and the
+  // venue calls mirror PositionsList / ForexDockPanel exactly.
+  async function closeChartPosition() {
+    if (!chartPosition) throw new Error('No single open position on this symbol — close per leg in the Positions tab.');
+    const qty = parseFloat(chartPosition.size);
+    if (!isForex && !(qty > 0)) throw new Error('Position size unknown — no close sent. Refresh and retry.');
+    handlePositionClosing({ symbol: chartPosition.symbol, side: chartPosition.side, qty, label: 'all' });
+    if (isForex) {
+      const res = await api.post(demo ? '/api/demo/terminal/close' : '/api/oanda/terminal/close', {
+        symbol: chartPosition.symbol, side: chartPosition.side, units: 'ALL',
+        accountId: activeAccountId, assetClass: 'forex',
+      });
+      if (!res?.ok) throw new Error(res?.error || 'Close failed');
+    } else if (exchange === 'binance' || demo) {
+      const res = await api.post(demo ? '/api/demo/terminal/close' : '/api/binance/terminal/close', {
+        symbol: chartPosition.symbol, side: chartPosition.side, units: qty, quantity: qty,
+        accountId: activeAccountId, assetClass: 'crypto',
+      });
+      if (!res?.ok) throw new Error(res?.error || 'Close failed');
+    } else {
+      const closeSide = chartPosition.side === 'Buy' ? 'Sell' : 'Buy';
+      const res = await bybitRequest(creds, 'POST', '/v5/order/create', null, {
+        category, symbol: chartPosition.symbol, side: closeSide, orderType: 'Market',
+        qty: String(qty), timeInForce: 'GTC', reduceOnly: true,
+      }, clockOffset);
+      if (res.retCode !== 0) throw new Error(res.retMsg || 'Close failed');
+    }
+    showToast('Close order placed');
+    setLiveRefresh((value) => value + 1);
+    syncJournalSoon();
+  }
+
   function openMobileTrade(tab) {
     setSideTab(tab);
     setMobileTradeOpen(true);
@@ -766,6 +799,7 @@ function TerminalContent({ isForex = false }) {
             testnet={false}
             position={chartPosition}
             onUpdateProtection={updateChartProtection}
+            onClosePosition={closeChartPosition}
             onProtectionNotice={(message, isError) => showToast((isError ? '✗ ' : '⚠ ') + message)}
           />
           {demo ? (

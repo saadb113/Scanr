@@ -3398,6 +3398,33 @@ app.post('/api/alerts/price', requireActiveAuth, async (req, res) => {
     } catch(e) { res.status(400).json({ error: e.message }); }
 });
 
+// Move an existing alert (dragged on the chart): same validation as create,
+// scoped to the owner and to still-active alerts only.
+app.patch('/api/alerts/price/:id', requireActiveAuth, async (req, res) => {
+    try {
+        if (!/^[a-f0-9]{24}$/i.test(String(req.params.id || ''))) return res.status(404).json({ error: 'Alert not found.' });
+        const price = Number(req.body?.targetPrice);
+        if (!Number.isFinite(price) || price <= 0) return res.status(400).json({ error: 'Enter a valid target price above zero.' });
+        const dir = String(req.body?.direction || '').toLowerCase();
+        if (!['above', 'below'].includes(dir)) return res.status(400).json({ error: 'Direction must be above or below.' });
+        const ref = Number(req.body?.currentPriceWhenSet);
+        const current = await PriceAlert.findOne({ _id: req.params.id, userId: req.appUserId, triggered: false }).lean();
+        if (!current) return res.status(404).json({ error: 'Alert not found.' });
+        const duplicate = await PriceAlert.findOne({
+            _id: { $ne: req.params.id }, userId: req.appUserId, symbol: current.symbol,
+            targetPrice: price, direction: dir, triggered: false,
+        }).lean();
+        if (duplicate) return res.status(400).json({ error: 'An alert already exists at that price.' });
+        const alert = await PriceAlert.findOneAndUpdate(
+            { _id: req.params.id, userId: req.appUserId, triggered: false },
+            { $set: { targetPrice: price, direction: dir, currentPriceWhenSet: Number.isFinite(ref) && ref > 0 ? ref : current.currentPriceWhenSet } },
+            { new: true },
+        ).lean();
+        if (!alert) return res.status(404).json({ error: 'Alert not found.' });
+        res.json({ ok: true, alert });
+    } catch(e) { res.status(400).json({ error: e.message }); }
+});
+
 app.delete('/api/alerts/price/:id', requireActiveAuth, async (req, res) => {
     try {
         if (!/^[a-f0-9]{24}$/i.test(String(req.params.id || ''))) return res.status(404).json({ error: 'Alert not found.' });

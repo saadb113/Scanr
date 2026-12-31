@@ -643,7 +643,7 @@
   .tms-ident { min-width: 0; flex: 0 1 auto; }
   .tms-stat { min-width: 0; flex: 1 1 64px; }
   .tms-right { margin-left: auto; gap: 8px; }
-  .term-chart-col { height: clamp(380px, calc(100dvh - 348px), 560px); min-height: 380px; }
+  .term-chart-col { height: clamp(400px, calc(100dvh - 323px), 600px); min-height: 400px; }
   .term-chart-modebar { flex: 0 0 30px; padding: 0 8px; }
   .term-chart-toolbar { gap: 8px; padding: 0 8px; }
   .term-chart-tool { padding: 0 6px; }

@@ -90,6 +90,7 @@ export const api = {
   },
   post: (path, body, options = {}) => request(path, { method: 'POST', body: body ? JSON.stringify(body) : undefined, ...options }),
   put: (path, body, options = {}) => request(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined, ...options }),
+  patch: (path, body, options = {}) => request(path, { method: 'PATCH', body: body ? JSON.stringify(body) : undefined, ...options }),
   del: (path, body, options = {}) => request(path, { method: 'DELETE', body: body ? JSON.stringify(body) : undefined, ...options }),
   reset: resetApiCache,
 };

@@ -1397,3 +1397,56 @@
   .sc-alert-line-row { right: 56px; }
   .sc-alert-line-tag { height: 28px; font-size: 10.5px; }
 }
+
+/* ENTRY pill (price + live PnL + x close) + draggable alert rows.
+   Right offset is inline (axisW + 8) so pills never cover axis tags. */
+.sc-entry-row {
+  position: absolute; top: 0; z-index: 7; display: flex; align-items: center;
+  pointer-events: none; will-change: transform;
+}
+.sc-entry-pill {
+  display: inline-flex; align-items: center; gap: 7px; height: 24px; padding: 0 8px;
+  border: 1px solid rgba(43,127,255,.72); border-radius: 6px; background: rgba(15,23,42,.96);
+  box-shadow: 0 4px 14px rgba(0,0,0,.45); color: #dbe4ef;
+  font: 600 9px var(--font-mono, monospace); white-space: nowrap; pointer-events: none;
+}
+.sc-entry-pill .k { font-size: 8px; font-weight: 800; letter-spacing: .08em; color: #2b7fff; }
+.sc-entry-pill b { color: #fff; font-weight: 600; }
+.sc-entry-pill small { font-size: 8.5px; }
+.sc-entry-pill small.up { color: #22c585; }
+.sc-entry-pill small.down { color: #f4495f; }
+.sc-entry-x {
+  pointer-events: auto; flex: 0 0 auto; width: 20px; height: 20px; margin-right: -4px;
+  display: inline-grid; place-items: center; border: 0; border-radius: 5px;
+  background: rgba(255,255,255,.08); color: #dbe4ef; font-size: 10px; line-height: 1; cursor: pointer;
+}
+.sc-entry-x:hover { background: rgba(244,73,95,.35); color: #fff; }
+.sc-entry-x:disabled { opacity: .45; cursor: wait; }
+.sc-alert-line-row { pointer-events: auto; cursor: ns-resize; touch-action: none; will-change: transform; }
+.sc-alert-line-row.dragging .sc-alert-line-tag,
+.sc-alert-line-row.dragging .sc-alert-line-x { border-color: #f0b90b; box-shadow: 0 0 0 2px rgba(240,185,11,.25); }
+.term-level-row { will-change: transform; }
+@media (max-width: 760px) {
+  .sc-entry-x { width: 28px; height: 28px; font-size: 12px; }
+  .sc-entry-pill { height: 28px; }
+  .sc-entry-pct { display: none; }
+}
+
+/* Bracket buttons clear the ENTRY pill (width differs mobile/desktop). */
+.sc-bracket-btns { right: calc(var(--sc-axis-w, 56px) + 242px); }
+@media (max-width: 760px) {
+  .sc-bracket-btns { right: calc(var(--sc-axis-w, 56px) + 132px); }
+  .sc-chart .sc-bracket-btn { height: 26px; padding: 0 8px; font-size: 9px; }
+  /* Compact pills on mobile: TP/SL keep $ PnL + x (axis tag shows the
+     price), ENTRY keeps PnL + x, alert pill shrinks. */
+  .term-level-pill { height: 22px; padding: 0 5px; gap: 4px; font-size: 8.5px; }
+  .term-level-pill .term-level-price { display: none; }
+  .term-level-pill .term-level-x, .sc-alert-line-x, .sc-entry-x {
+    width: 24px; height: 24px; font-size: 11px;
+  }
+  .sc-entry-pill { height: 22px; padding: 0 5px; gap: 4px; font-size: 8.5px; }
+  .sc-entry-pill .k { font-size: 7px; }
+  .sc-entry-price { display: none; }
+  .sc-alert-line-tag { height: 22px; padding: 0 5px; font-size: 9px; }
+  .sc-alert-line-row { gap: 3px; }
+}

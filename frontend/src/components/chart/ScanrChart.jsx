@@ -76,7 +76,7 @@ import {
   paneStretchFactors, separatorIndexAtY, paneLabelTop, shouldApplyServerPrefs,
   scaleControlsAnchor, reconcilePaneBoxes,
 } from './paneLayout.js';
-import { alertDirection, alertCrossed, formatCopyPrice, suggestedBracketPrice, normalizeAlertSymbol } from './priceAlerts.js';
+import { alertDirection, alertCrossed, alertMovePayload, formatCopyPrice, suggestedBracketPrice, normalizeAlertSymbol } from './priceAlerts.js';
 import './ScanrChart.css';
 
 const LW_LINE_STYLE = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted };
@@ -328,6 +328,7 @@ export default function ScanrChart({
   testnet = false,
   position = null,
   onUpdateProtection = null,
+  onClosePosition = null,
   onProtectionNotice = null,
   gridOverlay = null,
   onGridLevelChange = null,
@@ -416,6 +417,10 @@ export default function ScanrChart({
   const priceLinesRef = useRef([]);
   const alertLinesRef = useRef([]);
   const alertRowRefs = useRef({});
+  const alertDragRef = useRef(null);
+  const alertLineMapRef = useRef(new Map());
+  const levelLineRefs = useRef({});
+  const entryRowRef = useRef(null);
   const slRowRef = useRef(null);
   const tpRowRef = useRef(null);
   const levelDragRef = useRef(null);
@@ -514,6 +519,7 @@ export default function ScanrChart({
   const customLegendDataRef = useRef(new Map());
   const [levels, setLevels] = useState({ sl: 0, tp: 0 });
   const [savingProtection, setSavingProtection] = useState(false);
+  const [closingPosition, setClosingPosition] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [drawTool, setDrawTool] = useState('cursor');
   const [drawColor, setDrawColor] = useState(() => migrateDrawColor(localPrefs));
@@ -593,7 +599,7 @@ export default function ScanrChart({
     const price = livePriceNow();
     if (!(price > 0) || !priceAlerts.length) { if (price > 0) prevLivePriceRef.current = price; return; }
     const prev = prevLivePriceRef.current;
-    const hit = priceAlerts.filter((a) => alertCrossed(a, prev, price));
+    const hit = priceAlerts.filter((a) => a._id !== alertDragRef.current?.id && alertCrossed(a, prev, price));
     prevLivePriceRef.current = price;
     if (!hit.length) return;
     setPriceAlerts((cur) => cur.filter((a) => !hit.some((h) => h._id === a._id)));
@@ -2090,20 +2096,25 @@ export default function ScanrChart({
       try { series.removePriceLine(line); } catch { /* already removed */ }
     }
     priceLinesRef.current = [];
+    levelLineRefs.current = {};
     // Settings > Trading > Positions / Order labels.
     if (!chartSettings.tradingPositions) return;
     const entry = Number(position?.avgPrice ?? position?.entryPrice) || 0;
-    const addLine = (price, color, title, style) => {
+    const addLine = (key, price, color, title, style) => {
       if (!(price > 0)) return;
-      priceLinesRef.current.push(series.createPriceLine({
+      const line = series.createPriceLine({
         price, color, lineWidth: 1, lineStyle: style,
         axisLabelVisible: chartSettings.tradingOrderLabels,
         title: chartSettings.tradingOrderLabels ? title : '',
-      }));
+      });
+      priceLinesRef.current.push(line);
+      // Kept so drags can move the line via applyOptions without a
+      // React re-render (the old setLevels-per-pointermove was the jank).
+      levelLineRefs.current[key] = line;
     };
-    addLine(entry, chartSettings.tradingPositionColor, 'ENTRY', LineStyle.Solid);
-    addLine(levels.sl, '#ef5350', 'SL', LineStyle.Dashed);
-    addLine(levels.tp, '#26a69a', 'TP', LineStyle.Dashed);
+    addLine('entry', entry, chartSettings.tradingPositionColor, 'ENTRY', LineStyle.Solid);
+    addLine('sl', levels.sl, '#ef5350', 'SL', LineStyle.Dashed);
+    addLine('tp', levels.tp, '#26a69a', 'TP', LineStyle.Dashed);
   }, [position?.avgPrice, position?.entryPrice, levels.sl, levels.tp, seriesVersion,
     chartSettings.tradingPositions, chartSettings.tradingOrderLabels, chartSettings.tradingPositionColor]); // CHART-08 re-attach after series recreation
 
@@ -2117,15 +2128,20 @@ export default function ScanrChart({
       try { series.removePriceLine(line); } catch { /* already removed */ }
     }
     alertLinesRef.current = [];
+    alertLineMapRef.current = new Map();
     if (!chartSettings.tradingAlerts) return;
     for (const a of priceAlerts) {
       const price = Number(a.targetPrice) || 0;
       if (!(price > 0)) continue;
       try {
-        alertLinesRef.current.push(series.createPriceLine({
+        // No axis label: the HTML pill (price + x) sits left of the axis
+        // gutter; the LW axis tag overlapped it (garbled R/RTX screenshot).
+        const line = series.createPriceLine({
           price, color: '#f0b90b', lineWidth: 1, lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true, title: 'ALERT',
-        }));
+          axisLabelVisible: false, title: 'ALERT',
+        });
+        alertLinesRef.current.push(line);
+        alertLineMapRef.current.set(a._id, line);
       } catch { /* series recreated next pass */ }
     }
   }, [priceAlerts, seriesVersion, chartSettings.tradingAlerts]);
@@ -2138,13 +2154,14 @@ export default function ScanrChart({
       const series = candlesSeriesRef.current;
       const stageH = stageRef.current?.clientHeight || 0;
       for (const a of priceAlerts) {
+        if (alertDragRef.current?.id === a._id) continue; // drag owns it
         const node = alertRowRefs.current[a._id];
         if (!node) continue;
         const y = series?.priceToCoordinate(Number(a.targetPrice) || 0);
         if (y == null) { node.style.display = 'none'; continue; }
         node.style.display = 'flex';
         const cy = stageH ? Math.max(14, Math.min(y, stageH - 14)) : y;
-        node.style.transform = `translateY(${Math.round(cy - node.offsetHeight / 2)}px)`;
+        node.style.transform = `translate3d(0, ${cy - node.offsetHeight / 2}px, 0)`;
       }
       frame = window.requestAnimationFrame(place);
     };
@@ -2232,6 +2249,7 @@ export default function ScanrChart({
   }, [pickPrice, onPickPrice, candlesRev]);
 
   useEffect(() => {
+    if (levelDragRef.current) return; // poll must not fight an active drag
     setLevels({
       sl: Number(position?.stopLoss ?? position?.sl) || 0,
       tp: Number(position?.takeProfit ?? position?.tp) || 0,
@@ -2254,7 +2272,19 @@ export default function ScanrChart({
         // stays visible and draggable instead of being clipped away.
         const stageH = stageRef.current?.clientHeight || 0;
         const cy = stageH ? Math.max(13, Math.min(y, stageH - 13)) : y;
-        node.style.transform = `translateY(${Math.round(cy - node.offsetHeight / 2)}px)`;
+        node.style.transform = `translate3d(0, ${cy - node.offsetHeight / 2}px, 0)`;
+      }
+      const entryNode = entryRowRef.current;
+      if (entryNode) {
+        const entryPrice = Number(position?.avgPrice ?? position?.entryPrice) || 0;
+        const ey = entryPrice > 0 ? series?.priceToCoordinate(entryPrice) : null;
+        if (ey == null) entryNode.style.display = 'none';
+        else {
+          const stageH = stageRef.current?.clientHeight || 0;
+          const cy = stageH ? Math.max(14, Math.min(ey, stageH - 14)) : ey;
+          entryNode.style.display = 'flex';
+          entryNode.style.transform = `translate3d(0, ${cy - entryNode.offsetHeight / 2}px, 0)`;
+        }
       }
       const btns = bracketBtnRef.current;
       if (btns) {
@@ -2265,7 +2295,7 @@ export default function ScanrChart({
           const stageH = stageRef.current?.clientHeight || 0;
           const cy = stageH ? Math.max(14, Math.min(ey, stageH - 14)) : ey;
           btns.style.display = 'flex';
-          btns.style.transform = `translateY(${Math.round(cy - btns.offsetHeight / 2)}px)`;
+          btns.style.transform = `translate3d(0, ${cy - btns.offsetHeight / 2}px, 0)`;
         }
       }
       frame = window.requestAnimationFrame(place);
@@ -2289,6 +2319,66 @@ export default function ScanrChart({
       onProtectionNotice?.(e?.message || `Could not remove ${label} — level restored.`, true);
     } finally { setSavingProtection(false); }
   }
+  // ── Smooth drag engine (TP/SL, bracket-create, alert lines, grid) ──
+  // Pointermove only records the latest Y; one rAF per frame applies
+  // transform + pill text + price-line applyOptions directly on the DOM.
+  // No setState during a drag: the old setLevels-per-move re-rendered the
+  // whole chart and recreated price lines every event — that was the lag.
+  function scheduleDragFrame(drag, clientY, apply) {
+    drag.clientY = clientY;
+    if (drag.raf) return;
+    drag.raf = window.requestAnimationFrame(() => { drag.raf = 0; apply(drag.clientY); });
+  }
+  function cancelDragFrame(drag) {
+    if (drag?.raf) window.cancelAnimationFrame(drag.raf);
+    if (drag) drag.raf = 0;
+  }
+  function paintLevelPill(node, type, price) {
+    if (!node) return;
+    const priceEl = node.querySelector('.term-level-price');
+    if (priceEl) {
+      const text = fmtSmartPrice(price, isForex, fxPrecision);
+      if (priceEl.textContent !== text) priceEl.textContent = text;
+    }
+    const pnlEl = node.querySelector('.term-level-pnl');
+    if (pnlEl && position) {
+      const value = pnlAtPrice({
+        entry: Number(position.avgPrice ?? position.entryPrice) || 0, price,
+        size: Number(position.size) || 0, side: position.side,
+        quoteToAccount: position.quoteToAccountRate === undefined ? 1 : position.quoteToAccountRate,
+      });
+      if (value == null) { pnlEl.textContent = '—'; pnlEl.className = 'term-level-pnl'; }
+      else {
+        pnlEl.textContent = `$${Math.abs(value).toFixed(2)}`;
+        pnlEl.className = `term-level-pnl ${value >= 0 ? 'up' : 'down'}`;
+      }
+    }
+    try { levelLineRefs.current[type]?.applyOptions({ price }); } catch { /* line recreated on release */ }
+  }
+  function applyLevelDragY(drag, clientY) {
+    const series = candlesSeriesRef.current;
+    if (!series || !position) return;
+    const y = Math.max(0, Math.min(drag.rect.height - 28, clientY - drag.rect.top));
+    const raw = series.coordinateToPrice(y);
+    if (raw == null || !(raw > 0)) return;
+    const entry = Number(position.avgPrice ?? position.entryPrice) || 0;
+    // TERM-38: clamp against executable mark, not just entry — a long SL
+    // dragged above mark (but below entry) would close immediately on save.
+    const mark = Number(position.markPrice) || livePriceNow();
+    const clamped = clampDragLevel({
+      type: drag.type, side: position.side, price: raw, entry, mark,
+      tick: Math.max(Math.abs(entry) * 0.000005, 0.000001),
+    });
+    drag.clampMessage = clamped.message;
+    drag.price = clamped.price;
+    const node = drag.node || (drag.type === 'sl' ? slRowRef.current : tpRowRef.current);
+    drag.node = node;
+    if (node) {
+      node.style.display = 'block';
+      node.style.transform = `translate3d(0, ${y - node.offsetHeight / 2}px, 0)`;
+      paintLevelPill(node, drag.type, drag.price);
+    }
+  }
   function beginDrag(type, event) {
     event.preventDefault();
     event.stopPropagation();
@@ -2296,46 +2386,31 @@ export default function ScanrChart({
     const rect = stageRef.current?.getBoundingClientRect();
     const price = levelsRef.current[type];
     if (!node || !rect || !(price > 0) || !position) return;
-    levelDragRef.current = { type, node, price, rect };
+    levelDragRef.current = { type, node, price, startPrice: price, rect, raf: 0, clientY: event.clientY };
     node.classList.add('dragging');
     try { node.setPointerCapture(event.pointerId); } catch { /* ignore */ }
   }
   function moveDrag(event) {
     const drag = levelDragRef.current;
-    if (!drag) return;
+    if (!drag || drag.bracket) return;
     event.preventDefault();
-    const series = candlesSeriesRef.current;
-    if (!series || !position) return;
-    const y = Math.max(0, Math.min(drag.rect.height - 28, event.clientY - drag.rect.top));
-    let price = series.coordinateToPrice(y);
-    if (price == null) return;
-    const entry = Number(position.avgPrice ?? position.entryPrice) || 0;
-    // TERM-38: clamp against executable mark, not just entry — a long SL
-    // dragged above mark (but below entry) would close immediately on save.
-    const mark = Number(position.markPrice) || 0;
-    const clamped = clampDragLevel({
-      type: drag.type, side: position.side, price, entry, mark,
-      tick: Math.max(Math.abs(entry) * 0.000005, 0.000001),
-    });
-    price = clamped.price;
-    drag.clampMessage = clamped.message;
-    drag.price = price;
-    drag.node.style.transform = `translateY(${Math.round(y - drag.node.offsetHeight / 2)}px)`;
-    setLevels((current) => ({ ...current, [drag.type]: price }));
+    scheduleDragFrame(drag, event.clientY, (y) => applyLevelDragY(drag, y));
   }
   async function endDrag(event) {
     const drag = levelDragRef.current;
-    if (!drag) return;
+    if (!drag || drag.bracket) return;
+    cancelDragFrame(drag);
+    applyLevelDragY(drag, event.clientY); // exact release price
     levelDragRef.current = null;
-    drag.node.classList.remove('dragging');
-    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
-    // TERM-38: save only the dragged leg; absent = keep the other leg.
-    const next = drag.type === 'sl' ? { sl: drag.price } : { tp: drag.price };
-    if (!(drag.price > 0)) return;
-    if (!onUpdateProtection) return;
+    drag.node?.classList.remove('dragging');
+    try { drag.node?.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    if (!(drag.price > 0) || !onUpdateProtection) return;
+    if (drag.price === drag.startPrice) return; // click, no move: nothing to save
+    setLevels((cur) => ({ ...cur, [drag.type]: drag.price }));
     setSavingProtection(true);
     try {
-      await onUpdateProtection(next);
+      // TERM-38: save only the dragged leg; absent = keep the other leg.
+      await onUpdateProtection(drag.type === 'sl' ? { sl: drag.price } : { tp: drag.price });
       if (drag.clampMessage) onProtectionNotice?.(drag.clampMessage, false);
     } catch (e) {
       setLevels({ sl: Number(position?.stopLoss ?? position?.sl) || 0, tp: Number(position?.takeProfit ?? position?.tp) || 0 });
@@ -2344,17 +2419,18 @@ export default function ScanrChart({
   }
   function cancelLevelDrag(event) {
     const drag = levelDragRef.current;
-    if (!drag) return;
+    if (!drag || drag.bracket) return;
+    cancelDragFrame(drag);
     levelDragRef.current = null;
-    drag.node.classList.remove('dragging');
-    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
-    setLevels({ sl: Number(position?.stopLoss ?? position?.sl) || 0, tp: Number(position?.takeProfit ?? position?.tp) || 0 });
+    drag.node?.classList.remove('dragging');
+    try { drag.node?.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    paintLevelPill(drag.node, drag.type, drag.startPrice); // placement rAF repositions
   }
 
   // Press-and-drag TP/SL creation (manual-backtest pattern): pressing the
   // +TP/+SL button creates the level at a suggested price, it follows the
-  // pointer, and releasing saves through the same amend path as dragging
-  // an existing level. Pointer-cancel reverts to unset; nothing is sent.
+  // pointer (DOM-only, rAF), releasing saves via the same amend path.
+  // Pointer-cancel reverts to unset; nothing is sent.
   function startBracketDrag(type, event) {
     event.preventDefault();
     event.stopPropagation();
@@ -2363,44 +2439,143 @@ export default function ScanrChart({
     if (!rect || !series || !position || !onUpdateProtection) return;
     const entry = Number(position.avgPrice ?? position.entryPrice) || 0;
     const mark = Number(position.markPrice) || livePriceNow();
-    let price = suggestedBracketPrice({ type, side: position.side, entry, mark });
+    const price = suggestedBracketPrice({ type, side: position.side, entry, mark });
     if (!(price > 0)) return;
-    setLevels((cur) => ({ ...cur, [type]: price }));
+    const drag = { type, bracket: true, node: null, price, startPrice: 0, rect, raf: 0, clientY: event.clientY };
+    levelDragRef.current = drag;
+    setLevels((cur) => ({ ...cur, [type]: price })); // mount the pill once
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
     const onMove = (moveEvent) => {
-      const y = Math.max(0, Math.min(rect.height - 28, moveEvent.clientY - rect.top));
-      const raw = series.coordinateToPrice(y);
-      if (raw == null) return;
-      const clamped = clampDragLevel({
-        type, side: position.side, price: raw, entry, mark,
-        tick: Math.max(Math.abs(entry) * 0.000005, 0.000001),
-      });
-      price = clamped.price;
-      setLevels((cur) => ({ ...cur, [type]: price }));
+      moveEvent.preventDefault();
+      scheduleDragFrame(drag, moveEvent.clientY, (y) => applyLevelDragY(drag, y));
     };
     const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
     };
-    const onUp = async () => {
+    const onUp = async (upEvent) => {
       cleanup();
-      if (!(price > 0)) return;
+      cancelDragFrame(drag);
+      applyLevelDragY(drag, upEvent.clientY);
+      if (levelDragRef.current === drag) levelDragRef.current = null;
+      drag.node?.classList.remove('dragging');
+      if (!(drag.price > 0)) { setLevels((cur) => ({ ...cur, [type]: 0 })); return; }
+      setLevels((cur) => ({ ...cur, [type]: drag.price }));
       setSavingProtection(true);
       try {
-        await onUpdateProtection(type === 'sl' ? { sl: price } : { tp: price });
-        onProtectionNotice?.(`${type.toUpperCase()} set at ${formatCopyPrice(price, isForex ? fxPrecision : precisionForPrice(price))}`, false);
+        await onUpdateProtection(type === 'sl' ? { sl: drag.price } : { tp: drag.price });
+        onProtectionNotice?.(`${type.toUpperCase()} set at ${formatCopyPrice(drag.price, isForex ? fxPrecision : precisionForPrice(drag.price))}`, false);
       } catch (e) {
         setLevels((cur) => ({ ...cur, [type]: 0 }));
         onProtectionNotice?.(e?.message || `Could not set ${type.toUpperCase()} — nothing saved.`, true);
       } finally { setSavingProtection(false); }
     };
-    const onCancel = () => { cleanup(); setLevels((cur) => ({ ...cur, [type]: 0 })); };
+    const onCancel = () => {
+      cleanup();
+      cancelDragFrame(drag);
+      if (levelDragRef.current === drag) levelDragRef.current = null;
+      setLevels((cur) => ({ ...cur, [type]: 0 }));
+    };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
   }
 
-  // ── UI helpers ──────────────────────────────────────────────────────────────
+  // ENTRY x: close the whole position (Terminal owns the venue call,
+  // single-leg only — chartPosition is null with both hedge legs open).
+  async function closeEntryPosition() {
+    if (!position || !onClosePosition || closingPosition) return;
+    if (typeof window !== 'undefined' && window.confirm
+      && !window.confirm(`Close the entire ${displaySymbol} position at market?`)) return;
+    setClosingPosition(true);
+    try { await onClosePosition(); }
+    catch (e) { onProtectionNotice?.(e?.message || 'Could not close position — nothing sent or check Positions tab.', true); }
+    finally { setClosingPosition(false); }
+  }
+
+  // Draggable price-alert line: grab the pill, move up/down, release saves
+  // the new price (direction re-derived vs live). Failure restores.
+  function paintAlertPill(node, price) {
+    const tag = node?.querySelector('.sc-alert-line-tag');
+    if (!tag) return;
+    const dir = alertDirection(price, livePriceNow());
+    tag.textContent = `${dir === 'below' ? '▼' : '▲'} ${formatCopyPrice(price, isForex ? fxPrecision : precisionForPrice(price))}`;
+  }
+  function applyAlertDragY(drag, clientY) {
+    const series = candlesSeriesRef.current;
+    if (!series) return;
+    const y = Math.max(0, Math.min(drag.rect.height - 20, clientY - drag.rect.top));
+    const price = series.coordinateToPrice(y);
+    if (price == null || !(price > 0)) return;
+    if (Math.abs(clientY - drag.startClientY) > 3) drag.moved = true;
+    drag.price = price;
+    drag.node.style.transform = `translate3d(0, ${y - drag.node.offsetHeight / 2}px, 0)`;
+    paintAlertPill(drag.node, price);
+    try { alertLineMapRef.current.get(drag.id)?.applyOptions({ price }); } catch { /* recreated on release */ }
+  }
+  function beginAlertDrag(alert, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const node = alertRowRefs.current[alert._id];
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!node || !rect) return;
+    alertDragRef.current = {
+      id: alert._id, node, rect, raf: 0, moved: false,
+      price: Number(alert.targetPrice) || 0, startPrice: Number(alert.targetPrice) || 0,
+      startDirection: alert.direction, startClientY: event.clientY, clientY: event.clientY,
+    };
+    node.classList.add('dragging');
+    try { node.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+  }
+  function moveAlertDrag(event) {
+    const drag = alertDragRef.current;
+    if (!drag) return;
+    event.preventDefault();
+    scheduleDragFrame(drag, event.clientY, (y) => applyAlertDragY(drag, y));
+  }
+  async function endAlertDrag(event) {
+    const drag = alertDragRef.current;
+    if (!drag) return;
+    cancelDragFrame(drag);
+    applyAlertDragY(drag, event.clientY);
+    alertDragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    if (!drag.moved || drag.price === drag.startPrice) { paintAlertPill(drag.node, drag.startPrice); return; }
+    const payload = alertMovePayload(drag.price, livePriceNow());
+    if (!payload) {
+      paintAlertPill(drag.node, drag.startPrice);
+      try { alertLineMapRef.current.get(drag.id)?.applyOptions({ price: drag.startPrice }); } catch { /* ignore */ }
+      showToast('Alert price must differ from the current price — alert restored');
+      return;
+    }
+    setPriceAlerts((cur) => cur.map((a) => (a._id === drag.id
+      ? { ...a, targetPrice: payload.targetPrice, direction: payload.direction } : a)));
+    try {
+      const res = await api.patch(`/api/alerts/price/${drag.id}`, payload);
+      if (res?.alert) {
+        setPriceAlerts((cur) => cur.map((a) => (a._id === drag.id ? res.alert : a)));
+      }
+      showToast(`Alert moved: ${displaySymbol} ${payload.direction} ${formatCopyPrice(payload.targetPrice, isForex ? fxPrecision : precisionForPrice(payload.targetPrice))}`);
+    } catch (e) {
+      setPriceAlerts((cur) => cur.map((a) => (a._id === drag.id
+        ? { ...a, targetPrice: drag.startPrice, direction: drag.startDirection } : a)));
+      showToast(e?.data?.error || e?.message || 'Could not move alert — restored');
+      loadPriceAlerts();
+    }
+  }
+  function cancelAlertDrag(event) {
+    const drag = alertDragRef.current;
+    if (!drag) return;
+    cancelDragFrame(drag);
+    alertDragRef.current = null;
+    drag.node.classList.remove('dragging');
+    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    paintAlertPill(drag.node, drag.startPrice);
+    try { alertLineMapRef.current.get(drag.id)?.applyOptions({ price: drag.startPrice }); } catch { /* ignore */ }
+  }
+
   // ── Spot Grid execution arrows: green up for buys, red down for sells ──
   const gridTradeArrows = useMemo(() => (
     (chartSettings.tradingClosedOrders ? (gridOverlay?.trades || []) : []).slice(-120).map((t, idx) => ({
@@ -2487,15 +2662,19 @@ export default function ScanrChart({
     const node = gridHandleRefs.current[type]; const rect = stageRef.current?.getBoundingClientRect();
     const price = Number(gridOverlay[type]) || 0;
     if (!node || !rect || !(price > 0)) return;
-    gridDragRef.current = { type, node, price, rect };
+    gridDragRef.current = { type, node, price, rect, raf: 0, clientY: event.clientY };
     node.classList.add('dragging');
     try { node.setPointerCapture(event.pointerId); } catch { /* ignore */ }
   }
   function moveGridDrag(event) {
     const drag = gridDragRef.current; if (!drag || !gridOverlay || !onGridLevelChange) return;
     event.preventDefault(); event.stopPropagation();
+    scheduleDragFrame(drag, event.clientY, (clientY) => applyGridDragY(drag, clientY));
+  }
+  function applyGridDragY(drag, clientY) {
+    if (!gridOverlay || !onGridLevelChange) return;
     const series = candlesSeriesRef.current; if (!series) return;
-    const y = Math.max(0, Math.min(drag.rect.height - 20, event.clientY - drag.rect.top));
+    const y = Math.max(0, Math.min(drag.rect.height - 20, clientY - drag.rect.top));
     let price = series.coordinateToPrice(y); if (price == null || !Number.isFinite(price)) return;
     const live = Number(gridOverlay.price) || 0;
     const tick = Number(gridOverlay.tickSize) || 0;
@@ -2515,11 +2694,13 @@ export default function ScanrChart({
     }
     if (!(price > 0)) return;
     drag.price = price;
-    drag.node.style.transform = `translateY(${Math.round(y - drag.node.offsetHeight / 2)}px)`;
+    drag.node.style.transform = `translate3d(0, ${y - drag.node.offsetHeight / 2}px, 0)`;
     onGridLevelChange(drag.type, price);
   }
   function endGridDrag(event) {
     const drag = gridDragRef.current; if (!drag) return;
+    cancelDragFrame(drag);
+    applyGridDragY(drag, event.clientY);
     gridDragRef.current = null;
     drag.node.classList.remove('dragging');
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
@@ -2527,6 +2708,7 @@ export default function ScanrChart({
   }
   function cancelGridDrag(event) {
     const drag = gridDragRef.current; if (!drag) return;
+    cancelDragFrame(drag);
     gridDragRef.current = null;
     drag.node.classList.remove('dragging');
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
@@ -2900,6 +3082,11 @@ export default function ScanrChart({
     entry, price, size, side: position?.side,
     quoteToAccount: position?.quoteToAccountRate === undefined ? 1 : position.quoteToAccountRate,
   });
+  // ENTRY pill PnL: live from the last candle (re-renders on candlesRev),
+  // falling back to the venue-reported unrealised PnL between ticks.
+  const liveForPnl = livePriceNow();
+  const entryPnl = size > 0 && liveForPnl > 0 && entry > 0 ? pnlAt(liveForPnl) : pnl;
+  const entryPnlPct = entryPnl != null && margin > 0 ? (entryPnl / margin) * 100 : roe;
   const fmtLevel = (value) => fmtSmartPrice(value, isForex, fxPrecision);
 
   // Last-bar legend readout follows the chart type (Heikin Ashi shows its HA values).
@@ -4114,7 +4301,7 @@ export default function ScanrChart({
                 onPointerCancel={cancelLevelDrag}
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="term-level-pill sl"><span className="k">SL</span><b>{fmtLevel(levels.sl)}</b>{pnlAt(levels.sl) == null ? <small>—</small> : <small className={pnlAt(levels.sl) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.sl)).toFixed(2)}</small>}<button type="button" className="term-level-x" aria-label="Remove stop loss" title="Remove stop loss" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); removeLevel('sl'); }}>✕</button></div>
+                <div className="term-level-pill sl" style={{ right: axisW + 8 }}><span className="k">SL</span><b className="term-level-price">{fmtLevel(levels.sl)}</b>{pnlAt(levels.sl) == null ? <small className="term-level-pnl">—</small> : <small className={`term-level-pnl ${pnlAt(levels.sl) >= 0 ? 'up' : 'down'}`}>${Math.abs(pnlAt(levels.sl)).toFixed(2)}</small>}<button type="button" className="term-level-x" aria-label="Remove stop loss" title="Remove stop loss" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); removeLevel('sl'); }}>✕</button></div>
               </div>
             )}
             {position && chartSettings.tradingPositions && levels.tp > 0 && (
@@ -4128,19 +4315,45 @@ export default function ScanrChart({
                 onPointerCancel={cancelLevelDrag}
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="term-level-pill tp"><span className="k">TP</span><b>{fmtLevel(levels.tp)}</b>{pnlAt(levels.tp) == null ? <small>—</small> : <small className={pnlAt(levels.tp) >= 0 ? 'up' : 'down'}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small>}<button type="button" className="term-level-x" aria-label="Remove take profit" title="Remove take profit" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); removeLevel('tp'); }}>✕</button></div>
+                <div className="term-level-pill tp" style={{ right: axisW + 8 }}><span className="k">TP</span><b className="term-level-price">{fmtLevel(levels.tp)}</b>{pnlAt(levels.tp) == null ? <small className="term-level-pnl">—</small> : <small className={`term-level-pnl ${pnlAt(levels.tp) >= 0 ? 'up' : 'down'}`}>${Math.abs(pnlAt(levels.tp)).toFixed(2)}</small>}<button type="button" className="term-level-x" aria-label="Remove take profit" title="Remove take profit" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); removeLevel('tp'); }}>✕</button></div>
+              </div>
+            )}
+            {position && chartSettings.tradingPositions && entry > 0 && (
+              <div ref={entryRowRef} className="sc-entry-row" style={{ display: 'none', right: axisW + 8 }}>
+                <span className="sc-entry-pill">
+                  <span className="k">ENTRY</span>
+                  <b className="sc-entry-price">{fmtLevel(entry)}</b>
+                  {entryPnl != null && (
+                    <small className={entryPnl >= 0 ? 'up' : 'down'}>
+                      {entryPnl >= 0 ? '+' : '-'}${Math.abs(entryPnl).toFixed(2)}
+                      {entryPnlPct != null && <span className="sc-entry-pct"> ({entryPnlPct >= 0 ? '+' : ''}{entryPnlPct.toFixed(2)}%)</span>}
+                    </small>
+                  )}
+                  {onClosePosition && (
+                    <button type="button" className="sc-entry-x" aria-label="Close position" title="Close position"
+                      disabled={closingPosition}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => { e.stopPropagation(); closeEntryPosition(); }}>✕</button>
+                  )}
+                </span>
               </div>
             )}
             {chartSettings.tradingAlerts && priceAlerts.map((a) => (
               <div key={a._id} ref={(node) => { if (node) alertRowRefs.current[a._id] = node; else delete alertRowRefs.current[a._id]; }}
-                className="sc-alert-line-row" style={{ display: 'none' }}>
+                className="sc-alert-line-row" style={{ display: 'none', right: axisW + 8 }}
+                title="Drag to move alert"
+                onPointerDown={(event) => beginAlertDrag(a, event)}
+                onPointerMove={moveAlertDrag}
+                onPointerUp={endAlertDrag}
+                onPointerCancel={cancelAlertDrag}
+                onClick={(event) => event.stopPropagation()}>
                 <span className="sc-alert-line-tag">{a.direction === 'above' ? '▲' : '▼'} {formatCopyPrice(a.targetPrice, isForex ? fxPrecision : precisionForPrice(a.targetPrice))}</span>
                 <button type="button" className="sc-alert-line-x" aria-label="Delete price alert" title="Delete price alert"
                   onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); deletePriceAlert(a); }}>✕</button>
               </div>
             ))}
             {position && chartSettings.tradingPositions && (levels.sl <= 0 || levels.tp <= 0) && (
-              <div ref={bracketBtnRef} className="sc-bracket-btns" style={{ display: 'none' }}>
+              <div ref={bracketBtnRef} className="sc-bracket-btns" style={{ display: 'none', '--sc-axis-w': `${axisW}px` }}>
                 {levels.tp <= 0 && (
                   <button type="button" className="sc-bracket-btn tp" title="Press and drag to place take profit"
                     onPointerDown={(e) => startBracketDrag('tp', e)}>+ TP</button>

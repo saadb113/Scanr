@@ -31,7 +31,7 @@ test('chart wiring: chip removed, bracket buttons, copy price, alerts, no Indica
   assert.ok(!chart.includes('term-chart-position sc-position-chip'), 'position chip removed');
   assert.ok(chart.includes('startBracketDrag'), 'bracket press-drag exists');
   assert.ok(chart.includes('+ TP') && chart.includes('+ SL'), 'TP/SL buttons when unset');
-  assert.ok(chart.includes('onUpdateProtection(type === \'sl\' ? { sl: price } : { tp: price })'), 'amend save on release');
+  assert.ok(chart.includes('onUpdateProtection(type === \'sl\' ? { sl: drag.price } : { tp: drag.price })'), 'amend save on release');
   assert.ok(chart.includes('Copy price'), 'copy price menu item');
   assert.ok(chart.includes("api.post('/api/alerts/price'"), 'alerts persisted server-side');
   assert.ok(chart.includes('alertCrossed'), 'trigger detection wired');
@@ -66,7 +66,7 @@ test('mobile tradebar reserve, TP/SL x remove, alert lines with x', () => {
   // 1. mobile: chart height reserves strip+tradebar, safe-area padding
   assert.match(termCss, /padding-bottom: calc\(92px \+ env\(safe-area-inset-bottom/);
   assert.match(termCss, /bottom: calc\(10px \+ env\(safe-area-inset-bottom/);
-  assert.match(termCss, /\.term-chart-col \{ height: clamp\(380px, calc\(100dvh - 348px\), 560px\)/);
+  assert.match(termCss, /\.term-chart-col \{ height: clamp\(400px, calc\(100dvh - 323px\), 600px\)/);
   // 2. TP/SL x: confirm, clear via null, restore on failure; Bybit clears with '0'
   assert.match(chart, /aria-label="Remove stop loss"/);
   assert.match(chart, /aria-label="Remove take profit"/);
@@ -77,10 +77,53 @@ test('mobile tradebar reserve, TP/SL x remove, alert lines with x', () => {
   assert.match(term, /body\.takeProfit = '0'/);
   assert.match(css, /\.term-level-pill \.term-level-x \{[^}]*pointer-events: auto/);
   // 3. alert lines + x, persist via server list, delete helper
-  assert.match(chart, /alertLinesRef\.current\.push\(series\.createPriceLine/);
+  assert.match(chart, /alertLinesRef\.current\.push\(line\)/);
   assert.match(chart, /title: 'ALERT'/);
   assert.match(chart, /className="sc-alert-line-x"/);
   assert.match(chart, /deletePriceAlert = useCallback/);
   assert.match(chart, /api\.del\(`\/api\/alerts\/price\/\$\{a\._id\}`\)/);
-  assert.match(css, /@media \(max-width: 760px\) \{[^}]*\.sc-alert-line-x \{ width: 28px/);
+  assert.match(css, /\.term-level-pill \.term-level-x, \.sc-alert-line-x, \.sc-entry-x \{\n    width: 24px/);
+});
+
+test('entry x close + live PnL, draggable alert, smooth rAF drags', async () => {
+  const m = await import(path.join(root, 'frontend/src/components/chart/priceAlerts.js'));
+  assert.deepEqual(m.alertMovePayload(110, 100), { targetPrice: 110, direction: 'above', currentPriceWhenSet: 100 });
+  assert.deepEqual(m.alertMovePayload(90, 100), { targetPrice: 90, direction: 'below', currentPriceWhenSet: 100 });
+  assert.equal(m.alertMovePayload(100, 100), null);
+  assert.equal(m.alertMovePayload(0, 100), null);
+  const chart = read('frontend/src/components/chart/ScanrChart.jsx');
+  const css = read('frontend/src/components/chart/ScanrChart.css');
+  const term = read('frontend/src/pages/Terminal.jsx');
+  const server = read('backend/server.js');
+  // ENTRY pill: price + live PnL $/% green-red + x close with confirm
+  assert.match(chart, /className="sc-entry-pill"/);
+  assert.match(chart, /entryPnl = size > 0 && liveForPnl > 0/);
+  assert.match(chart, /entryPnlPct/);
+  assert.match(chart, /aria-label="Close position"/);
+  assert.match(chart, /window\.confirm\(`Close the entire \$\{displaySymbol\} position at market\?`\)/);
+  assert.match(term, /onClosePosition=\{closeChartPosition\}/);
+  assert.match(term, /reduceOnly: true/);
+  assert.match(term, /units: 'ALL'/);
+  assert.match(term, /No single open position on this symbol — close per leg/);
+  assert.match(css, /\.sc-entry-pill small\.up \{ color: #22c585; \}/);
+  assert.match(css, /\.term-level-x, \.sc-alert-line-x, \.sc-entry-x/);
+  // alert pill no axis-tag collision + draggable with server move
+  assert.match(chart, /axisLabelVisible: false, title: 'ALERT'/);
+  assert.match(chart, /className="sc-alert-line-row" style=\{\{ display: 'none', right: axisW \+ 8 \}\}/);
+  assert.match(chart, /beginAlertDrag\(a, event\)/);
+  assert.match(chart, /api\.patch\(`\/api\/alerts\/price\/\$\{drag\.id\}`, payload\)/);
+  assert.match(chart, /a\._id !== alertDragRef\.current\?\.id && alertCrossed/);
+  assert.match(server, /app\.patch\('\/api\/alerts\/price\/:id'/);
+  assert.match(server, /\$set: \{ targetPrice: price, direction: dir/);
+  // smoothness: rAF-coalesced DOM-only drags, no setLevels per move
+  assert.match(chart, /function scheduleDragFrame\(drag, clientY, apply\)/);
+  assert.match(chart, /levelLineRefs\.current\[type\]\?\.applyOptions\(\{ price \}\)/);
+  assert.match(chart, /alertLineMapRef\.current\.get\(drag\.id\)\?\.applyOptions\(\{ price \}\)/);
+  const moveDrag = chart.slice(chart.indexOf('function moveDrag'), chart.indexOf('async function endDrag'));
+  assert.ok(!moveDrag.includes('setLevels'), 'no React state during TP/SL drag');
+  assert.match(chart, /if \(levelDragRef\.current\) return; \/\/ poll must not fight/);
+  assert.match(css, /\.sc-alert-line-row \{ pointer-events: auto; cursor: ns-resize; touch-action: none; will-change: transform; \}/);
+  assert.match(css, /\.term-level-pill \.term-level-price \{ display: none; \}/);
+  assert.match(css, /\.sc-entry-price \{ display: none; \}/);
+  assert.match(css, /\.sc-bracket-btns \{ right: calc\(var\(--sc-axis-w, 56px\) \+ 132px\); \}/);
 });
