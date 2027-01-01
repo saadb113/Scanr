@@ -25,17 +25,27 @@ test('ScanrChart static mode: caller candles only, no live fetch/poll/older', ()
   }
 });
 
-test('strategy backtest view uses Terminal ScanrChart with period candles + trades', () => {
+test('backtest replay (strategy + manual) uses Terminal ScanrChart with period candles + trades', () => {
   const page = read('frontend/src/pages/Backtest.jsx');
   assert.ok(page.includes("import ScanrChart from '../components/chart/ScanrChart';"));
   assert.ok(page.includes('createReplayFeed(revealedCandles'), 'only revealed backtest-period candles via replay feed');
-  assert.ok(page.includes('chartMarkers={strategyMarkers}'), 'trade markers passed');
-  assert.ok(page.includes('chartPriceLines={strategyPriceLines}'), 'selected trade Entry/SL/TP/Exit lines');
+  assert.ok(page.includes('chartMarkers={chartMarkers}'), 'trade markers passed');
+  assert.ok(page.includes('chartPriceLines={chartPriceLines}'), 'Entry/SL/TP/Exit price lines passed');
   assert.ok(!page.includes('disablePriceAlerts'), 'alerts off via replay feed capabilities, no prop needed');
   assert.ok(page.includes("drawingsScope: 'BT'"), 'backtest drawings scoped via feed');
-  assert.ok(page.includes('forcedTimeframe={timeframe}'), 'strategy timeframe locked');
-  // Manual replay keeps its own chart/order ticket (not strategyMode).
-  assert.ok(page.includes('<div className="btv-chart" ref={containerRef} />'), 'manual replay chart retained');
+  assert.ok(page.includes('forcedTimeframe={timeframe}'), 'replay timeframe locked to session');
+  // Manual replay uses the same reusable Terminal chart (legacy bespoke chart gone).
+  assert.ok(!page.includes('<div className="btv-chart" ref={containerRef} />'), 'legacy manual chart element removed');
+  assert.ok(!page.includes('createChart('), 'no bespoke lightweight-charts setup left in Backtest');
+  assert.ok(page.includes('onTimeframeRequest={strategyMode ? null : changeTimeframe}'), 'chart toolbar switches replay timeframe');
+  assert.ok(page.includes('position={primaryPosition}'), 'manual open-position Entry/SL/TP overlay wired');
+  assert.ok(page.includes("'Back to session summary'") && page.includes("'Back to strategy results'"), 'replay back button lives in the right rail');
+  assert.ok(!page.includes('btv-topbar'), 'replay header row removed (both modes use the Terminal chart toolbar)');
+  assert.ok(page.includes('btv-strategy-bar'), 'strategy trade picker lives in the footer');
+  assert.ok(page.includes('strategyMode ? initialStrategyView(candleData, trades) : null'), 'strategy chart opens in a normal view at the first trade');
+  assert.ok(page.includes('function initialStrategyView(candles, trades)'), 'normal-view range helper present');
+  assert.ok(page.includes('onUpdateProtection={strategyMode ? null : updatePrimaryProtection}'), 'draggable SL/TP saves to replay position');
+  assert.ok(page.includes('onClosePosition={strategyMode ? null : closePrimaryPosition}'), 'Entry x closes replay position');
 });
 
 test('challenge chart is Terminal ScanrChart, TradingView widget removed', () => {
@@ -57,15 +67,23 @@ test('challenge protection endpoint validates owner, open trade, mark-side level
   assert.ok(routes.includes('take profit must be below the current price'), 'short TP mark validation');
 });
 
-test('indicators popup nav stays a list, +Add stays a pill (all surfaces)', () => {
+test('ScanrChart SL/TP pills are self-contained (positioned at the right axis)', () => {
   const css = read('frontend/src/components/chart/ScanrChart.css');
-  assert.ok(css.includes('.sc-chart .sc-ind-nav, .sc-chart .sc-settings-nav {\n  display: flex; flex-direction: column; flex: 0 0 190px;'), 'desktop nav column scoped');
-  assert.ok(css.includes('.sc-chart .sc-ind-nav-count { flex: 0 0 auto; margin-left: auto; }'), 'count spaced from label');
-  assert.ok(css.includes('min-width: 76px; height: 30px; min-height: 30px;'), 'add pill fixed height');
-  assert.ok(css.includes('border-radius: 999px; white-space: nowrap;'), 'add pill shape');
-  // Small-chart row mode: buttons size to content, never shrink/glue.
-  assert.ok(css.includes('flex: 0 0 auto; width: auto; min-height: 36px; padding: 5px 12px;'), 'row-mode nav chips');
-  assert.ok(!css.includes('.sc-ind-add { opacity: 1; min-height: 40px; }'), 'touch rule no longer inflates add button');
+  assert.ok(css.includes('.sc-chart .term-level-row {\n  position: absolute; left: 0; right: 0; top: 0; z-index: 7;\n  display: none;'), 'level rows absolutely positioned + hidden until placed');
+  assert.ok(css.includes('.sc-chart .term-level-pill {\n  position: absolute; top: 50%; right: 64px;'), 'level pill anchored to the right');
+  assert.ok(css.includes('.sc-chart .term-level-pill.sl { border-color: rgba(244, 73, 95, .72); }'), 'SL pill colour');
+  assert.ok(css.includes('.sc-chart .term-level-pill.tp { border-color: rgba(34, 197, 133, .72); }'), 'TP pill colour');
+});
+
+test('indicators popup keeps the redesigned chip tabs + round add buttons', () => {
+  const css = read('frontend/src/components/chart/ScanrChart.css');
+  assert.ok(css.includes('.sc-ind-chips') || css.includes('.sc-ind-chip'), 'category chip strip present');
+  assert.ok(css.includes('.sc-ind-chip.active'), 'active chip style present');
+  assert.ok(css.includes('.sc-draw-modal'), 'drawing tools sheet styles present');
+  // Phones: full-screen portalled sheets, no content-visibility skip on rows.
+  assert.ok(css.includes('.sc-chart.sc-ind-portal'), 'indicator sheet portal wrapper');
+  assert.ok(css.includes('.sc-chart.sc-draw-portal'), 'drawing sheet portal wrapper');
+  assert.ok(!/\.sc-ind-row \{[^}]*content-visibility/.test(css), 'indicator rows never skip paint');
 });
 
 test('strategy backtest + challenge charts taller, panels keep their space', () => {

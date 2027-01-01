@@ -59,9 +59,10 @@ test('CHART-08 series recreation re-attaches lines; create-before-remove', () =>
 test('CHART-10 forced timeframe disables controls and is authoritative', () => {
   const chart = read('frontend/src/components/chart/ScanrChart.jsx');
   assert.match(chart, /if \(forcedTf && timeframe !== forcedTf\) setTimeframe\(forcedTf\);/);
-  assert.match(chart, /disabled=\{!!forcedTf\}/);
+  assert.match(chart, /const tfLocked = !!forcedTf && !onTimeframeRequest;/);
+  assert.match(chart, /disabled=\{tfLocked\}/);
   assert.match(chart, /Timeframe fixed at \$\{forcedTf\} for this setup/);
-  assert.match(chart, /if \(!forcedTf\) \{ setTimeframe\(tf\)/);
+  assert.match(chart, /if \(onTimeframeRequest\) \{ onTimeframeRequest\(label\); setTfMenuOpen\(false\); return; \}/);
   assert.match(chart, /if \(!forcedTf\) setTimeframe\(p\.timeframe\)/, 'prefs cannot override forced TF');
 });
 

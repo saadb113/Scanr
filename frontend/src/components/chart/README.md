@@ -43,8 +43,8 @@ Never fetches/polls; no live alerts; drawings scoped away from Terminal.
 ## Replay (caller reveals candles over time)
 
 Same as static but `createReplayFeed(revealedCandles, {...})` — pass a
-growing slice; the chart follows the revealed edge. Strategy backtest
-View-on-chart works exactly this way.
+growing slice; the chart follows the revealed edge. Both strategy backtest
+replay and manual paper-trade backtest replay work exactly this way.
 
 ## Custom dynamic source (any API / websocket / computed series)
 
@@ -84,7 +84,5 @@ Candle shape: `{ time, open, high, low, close, volume }`, `time` in unix
 
 ## Not yet migrated (intentionally)
 
-- Manual backtest replay: own lightweight chart + order ticket with
-  position handles wired to its series; migrating needs ticket rework.
 - CoinDetail: TradingView widget (different product surface).
 - Scanner `CoinChartModal`: small preview chart, not the full terminal UI.

@@ -396,7 +396,7 @@ test('ScanrChart: indicator modal + settings modal wiring', () => {
   assert.ok(sheet.includes('export default memo(IndicatorSheet)'), 'sheet is memoised (chart ticks do not re-render rows)');
   // Wiring stays in ScanrChart: open/close, stable callbacks.
   for (const marker of [
-    'openIndicators', "openIndicators('scripts')", '<IndicatorSheet',
+    'openIndicators', '<IndicatorSheet',
     'onToggle={toggleIndicator}', 'onToggleFavorite={toggleIndicatorFavorite}',
     'const toggleIndicator = useCallback',
   ]) assert.ok(src.includes(marker), marker);

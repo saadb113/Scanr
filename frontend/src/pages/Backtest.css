@@ -793,11 +793,24 @@ body.bt-modal-open { overflow: hidden; }
   padding: 0 6px;
 }
 .btv-strategy-select:focus { outline: none; border-color: #2b7fff; }
+/* Strategy replay footer: trade picker + marker legend (replaces the old
+   header row so the Terminal chart gets the full height). */
+.btv-strategy-bar {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.btv-strategy-bar .btv-strategy-legend { flex: 0 0 auto; }
+.btv-strategy-bar .btv-strategy-select { flex: 0 1 220px; min-width: 0; }
 @media (max-width: 1000px) {
   .btv-strategy-legend { display: none; }
   .btv-strategy-select { max-width: 150px; }
 }
 @media (max-width: 680px) {
+  .btv-strategy-bar { flex: 1 1 100%; justify-content: center; }
+  .btv-strategy-bar .btv-strategy-select { flex: 1 1 auto; max-width: none; height: 32px; font-size: 11px; }
   /* Strategy replays keep the trade picker and the marker legend on a second
      row under the toolbar, so a phone user can still jump to any trade. */
   .btv-topbar.is-strategy { flex: 0 0 auto; flex-wrap: wrap; row-gap: 0; padding-top: 5px; }

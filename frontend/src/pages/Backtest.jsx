@@ -1,9 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import {
-  createChart, CandlestickSeries, HistogramSeries, LineSeries,
-  ColorType, CrosshairMode, LineStyle, createSeriesMarkers,
-} from 'lightweight-charts';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
@@ -13,12 +9,6 @@ import { createReplayFeed } from '../components/chart/chartFeed';
 import { fetchBinanceKlinesRange } from '../utils/bybit';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import useFocusTrap from '../utils/useFocusTrap';
-import {
-  emaSeries, smaSeries, rsiSeries, macdSeries, atrSeries, bollingerSeries,
-  stochasticSeries, adxSeries, supertrendSeries, ichimokuSeries, vwapSeries,
-  stochRsiSeries, cciSeries, williamsRSeries, mfiSeries, obvSeries, psarSeries,
-  volumeRatioSeries, toLineData,
-} from '../utils/indicators';
 import './Backtest.css';
 
 // Binance's own interval strings — this page fetches klines straight from
@@ -1387,501 +1377,6 @@ function SessionDetail({ session, onBack, onOpenChart, opening }) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  Chart indicators
-// ═══════════════════════════════════════════════════════════════════════
-// ── Chart indicators ───────────────────────────────────────────────────
-// Every chartable block from the Strategy Builder. The math lives in
-// utils/indicators.js and mirrors backend/utils/indicators.js, so the values
-// drawn here are the same numbers the live bot and backtester evaluate.
-//   group: 'Overlays'    → drawn on the price pane
-//   group: 'Oscillators' → drawn in their own sub-pane
-const INDICATOR_DEFS = {
-  volume: { label: 'Volume', short: 'Volume', group: 'Volume', color: '#64748b' },
-
-  ema20: { label: 'EMA 20', short: 'EMA 20', group: 'Overlays', color: '#f59e0b' },
-  ema50: { label: 'EMA 50', short: 'EMA 50', group: 'Overlays', color: '#2b7fff' },
-  ema200: { label: 'EMA 200', short: 'EMA 200', group: 'Overlays', color: '#5598ff' },
-  sma20: { label: 'SMA 20', short: 'SMA 20', group: 'Overlays', color: '#22c55e' },
-  sma50: { label: 'SMA 50', short: 'SMA 50', group: 'Overlays', color: '#fb923c' },
-  vwap: { label: 'VWAP (rolling 20)', short: 'VWAP', group: 'Overlays', color: '#14b8a6' },
-  bb20: { label: 'Bollinger Bands 20, 2', short: 'BB 20', group: 'Overlays', color: '#2b7fff' },
-  supertrend: { label: 'Supertrend 10, 3', short: 'Supertrend', group: 'Overlays', color: '#22c585' },
-  ichimoku: { label: 'Ichimoku Cloud 9, 26, 52', short: 'Ichimoku', group: 'Overlays', color: '#f59e0b' },
-  psar: { label: 'Parabolic SAR 0.02, 0.2', short: 'PSAR', group: 'Overlays', color: '#f0b90b' },
-
-  rsi: { label: 'RSI 14', short: 'RSI', group: 'Oscillators', pane: 'osc', color: '#5598ff', guides: [70, 30] },
-  macd: { label: 'MACD 12, 26, 9', short: 'MACD', group: 'Oscillators', pane: 'osc', color: '#2b7fff' },
-  atr: { label: 'ATR 14', short: 'ATR', group: 'Oscillators', pane: 'osc', color: '#f59e0b' },
-  stochastic: { label: 'Stochastic 14, 3', short: 'Stoch', group: 'Oscillators', pane: 'osc', color: '#2b7fff', guides: [80, 20] },
-  adx: { label: 'ADX 14', short: 'ADX', group: 'Oscillators', pane: 'osc', color: '#f0b90b', guides: [25] },
-  dmi: { label: 'DMI (+DI / −DI) 14', short: 'DMI', group: 'Oscillators', pane: 'osc', color: '#22c585' },
-  stochRsi: { label: 'Stochastic RSI 14, 14', short: 'StochRSI', group: 'Oscillators', pane: 'osc', color: '#5598ff', guides: [80, 20] },
-  cci: { label: 'CCI 20', short: 'CCI', group: 'Oscillators', pane: 'osc', color: '#2b7fff', guides: [100, -100] },
-  williamsR: { label: 'Williams %R 14', short: 'W%R', group: 'Oscillators', pane: 'osc', color: '#fb923c', guides: [-20, -80] },
-  mfi: { label: 'MFI 14', short: 'MFI', group: 'Oscillators', pane: 'osc', color: '#22c585', guides: [80, 20] },
-  obv: { label: 'OBV + EMA 20', short: 'OBV', group: 'Oscillators', pane: 'osc', color: '#2b7fff' },
-  volumeRatio: { label: 'Volume ratio (20)', short: 'Vol ×', group: 'Oscillators', pane: 'osc', color: '#f59e0b', guides: [1] },
-};
-const INDICATOR_GROUPS = ['Overlays', 'Oscillators', 'Volume'];
-const DEFAULT_INDICATORS = ['volume', 'ema50'];
-
-// Returns the line/histogram series an indicator needs. `data` is already in
-// lightweight-charts form (nulls become whitespace points).
-function indicatorSpecs(id, candles) {
-  const closes = candles.map((c) => c.close);
-  const line = (key, color, values, extra = {}) => ({
-    key, color, width: 2, data: toLineData(candles, values), ...extra,
-  });
-
-  switch (id) {
-    case 'ema20': return [line('ema20', '#f59e0b', emaSeries(closes, 20))];
-    case 'ema50': return [line('ema50', '#2b7fff', emaSeries(closes, 50))];
-    case 'ema200': return [line('ema200', '#5598ff', emaSeries(closes, 200))];
-    case 'sma20': return [line('sma20', '#22c55e', smaSeries(closes, 20))];
-    case 'sma50': return [line('sma50', '#fb923c', smaSeries(closes, 50))];
-    case 'vwap': return [line('vwap', '#14b8a6', vwapSeries(candles, 20))];
-
-    case 'bb20': {
-      const bands = bollingerSeries(closes, 20, 2);
-      return [
-        line('bb20:upper', 'rgba(43, 127, 255, 0.75)', bands.upper, { width: 1, style: LineStyle.Dashed }),
-        line('bb20:middle', '#2b7fff', bands.middle),
-        line('bb20:lower', 'rgba(43, 127, 255, 0.75)', bands.lower, { width: 1, style: LineStyle.Dashed }),
-      ];
-    }
-
-    case 'supertrend': {
-      const trend = supertrendSeries(candles, 10, 3);
-      const up = trend.line.map((v, i) => (
-        trend.direction[i] === 'bullish' && v != null ? { time: candles[i].time, value: v } : { time: candles[i].time }
-      ));
-      const down = trend.line.map((v, i) => (
-        trend.direction[i] === 'bearish' && v != null ? { time: candles[i].time, value: v } : { time: candles[i].time }
-      ));
-      return [
-        { key: 'supertrend:up', color: '#22c585', width: 2, data: up },
-        { key: 'supertrend:down', color: '#f4495f', width: 2, data: down },
-      ];
-    }
-
-    case 'ichimoku': {
-      const cloud = ichimokuSeries(candles, 9, 26, 52);
-      return [
-        line('ichimoku:tenkan', '#f59e0b', cloud.tenkan, { width: 1 }),
-        line('ichimoku:kijun', '#2b7fff', cloud.kijun, { width: 1 }),
-        line('ichimoku:senkouA', 'rgba(34,197,133,0.85)', cloud.senkouA, { width: 1, style: LineStyle.Dotted }),
-        line('ichimoku:senkouB', 'rgba(244,73,95,0.85)', cloud.senkouB, { width: 1, style: LineStyle.Dotted }),
-      ];
-    }
-
-    case 'psar': {
-      const psar = psarSeries(candles, 0.02, 0.2);
-      return [{
-        key: 'psar',
-        color: '#f0b90b',
-        width: 1,
-        style: LineStyle.Dotted,
-        data: toLineData(candles, psar.sar),
-        markers: true,
-      }];
-    }
-
-    case 'rsi': return [line('rsi', '#5598ff', rsiSeries(closes, 14))];
-    case 'atr': return [line('atr', '#f59e0b', atrSeries(candles, 14))];
-
-    case 'macd': {
-      const macd = macdSeries(closes, 12, 26, 9);
-      return [
-        {
-          key: 'macd:hist',
-          type: 'histogram',
-          data: candles.map((c, i) => (
-            macd.hist[i] == null
-              ? { time: c.time }
-              : { time: c.time, value: macd.hist[i], color: macd.hist[i] >= 0 ? 'rgba(34,197,133,0.55)' : 'rgba(244,73,95,0.55)' }
-          )),
-        },
-        line('macd:line', '#2b7fff', macd.macd, { width: 2 }),
-        line('macd:signal', '#f59e0b', macd.signal, { width: 1, style: LineStyle.Dashed }),
-      ];
-    }
-
-    case 'stochastic': {
-      const stoch = stochasticSeries(candles, 14, 3);
-      return [
-        line('stochastic:k', '#2b7fff', stoch.k),
-        line('stochastic:d', '#f59e0b', stoch.d, { width: 1, style: LineStyle.Dashed }),
-      ];
-    }
-
-    case 'adx': {
-      const dmi = adxSeries(candles, 14);
-      return [line('adx', '#f0b90b', dmi.adx)];
-    }
-
-    case 'dmi': {
-      const dmi = adxSeries(candles, 14);
-      return [
-        line('dmi:plus', '#22c585', dmi.plusDI),
-        line('dmi:minus', '#f4495f', dmi.minusDI),
-      ];
-    }
-
-    case 'stochRsi': {
-      const stoch = stochRsiSeries(candles, 14, 14, 3, 3);
-      return [
-        line('stochRsi:k', '#5598ff', stoch.k),
-        line('stochRsi:d', '#f59e0b', stoch.d, { width: 1, style: LineStyle.Dashed }),
-      ];
-    }
-
-    case 'cci': return [line('cci', '#2b7fff', cciSeries(candles, 20))];
-    case 'williamsR': return [line('williamsR', '#fb923c', williamsRSeries(candles, 14))];
-    case 'mfi': return [line('mfi', '#22c585', mfiSeries(candles, 14))];
-
-    case 'obv': {
-      const obv = obvSeries(candles, 20);
-      return [
-        line('obv', '#2b7fff', obv.obv),
-        line('obv:ema', '#f59e0b', obv.ema, { width: 1, style: LineStyle.Dashed }),
-      ];
-    }
-
-    case 'volumeRatio': return [line('volumeRatio', '#f59e0b', volumeRatioSeries(candles, 20))];
-
-    default: return [];
-  }
-}
-
-// Last non-null value for the legend chip.
-function indicatorPrimaryValue(id, candles) {
-  const closes = candles.map((c) => c.close);
-  const last = (values) => {
-    for (let i = values.length - 1; i >= 0; i -= 1) if (values[i] != null) return values[i];
-    return null;
-  };
-
-  switch (id) {
-    case 'ema20': return last(emaSeries(closes, 20));
-    case 'ema50': return last(emaSeries(closes, 50));
-    case 'ema200': return last(emaSeries(closes, 200));
-    case 'sma20': return last(smaSeries(closes, 20));
-    case 'sma50': return last(smaSeries(closes, 50));
-    case 'vwap': return last(vwapSeries(candles, 20));
-    case 'bb20': return last(bollingerSeries(closes, 20, 2).middle);
-    case 'supertrend': return last(supertrendSeries(candles, 10, 3).line);
-    case 'ichimoku': return last(ichimokuSeries(candles, 9, 26, 52).kijun);
-    case 'psar': return last(psarSeries(candles, 0.02, 0.2).sar);
-    case 'rsi': return last(rsiSeries(closes, 14));
-    case 'macd': return last(macdSeries(closes, 12, 26, 9).hist);
-    case 'atr': return last(atrSeries(candles, 14));
-    case 'stochastic': return last(stochasticSeries(candles, 14, 3).k);
-    case 'adx': return last(adxSeries(candles, 14).adx);
-    case 'dmi': return last(adxSeries(candles, 14).plusDI);
-    case 'stochRsi': return last(stochRsiSeries(candles, 14, 14, 3, 3).k);
-    case 'cci': return last(cciSeries(candles, 20));
-    case 'williamsR': return last(williamsRSeries(candles, 14));
-    case 'mfi': return last(mfiSeries(candles, 14));
-    case 'obv': return last(obvSeries(candles, 20).obv);
-    case 'volumeRatio': return last(volumeRatioSeries(candles, 20));
-    default: return null;
-  }
-}
-
-function fmtIndicatorValue(value) {
-  const v = Number(value);
-  if (!Number.isFinite(v)) return '';
-  if (Math.abs(v) >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
-  if (Math.abs(v) >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
-  if (Math.abs(v) >= 1e3) return `${(v / 1e3).toFixed(2)}K`;
-  return v.toFixed(2);
-}
-
-function fmtVolume(value) {
-  const v = Number(value);
-  if (!Number.isFinite(v)) return '—';
-  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
-  if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
-  if (v >= 1e3) return `${(v / 1e3).toFixed(2)}K`;
-  return v.toFixed(2);
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-//  Draggable SL / TP handles
-// ═══════════════════════════════════════════════════════════════════════
-function PositionLevelHandles({
-  position, lastPrice, seriesRef, containerRef, priceLinesRef,
-  onCommit, onAddBracket, onRemoveBracket, onClose, fxInfo = null,
-}) {
-  const entryRef = useRef(null);
-  const slRef = useRef(null);
-  const tpRef = useRef(null);
-  const dragRef = useRef(null);
-  const buttonDragRef = useRef(null);
-  const positionRef = useRef(position);
-  positionRef.current = position;
-
-  const fmtSize = (value) => Number(value).toLocaleString('en-US', { maximumFractionDigits: 4 });
-  const fmtMoney = (value) => `${value >= 0 ? '+' : '-'}$${Math.abs(value).toFixed(2)}`;
-  const pnlAt = (price) => replayPnl(Boolean(fxInfo), fxInfo, position.direction, position.entryPrice, price, position.size);
-
-  // The chart can pan/zoom underneath the lines, so their Y position is
-  // updated directly in a rAF loop instead of forcing a React re-render.
-  useEffect(() => {
-    let frame = 0;
-    const place = () => {
-      const series = seriesRef.current;
-      const pos = positionRef.current;
-      if (series && pos) {
-        const drag = dragRef.current || buttonDragRef.current;
-        const levels = [
-          { type: 'entry', price: pos.entryPrice, node: entryRef.current },
-          { type: 'sl', price: pos.sl, node: slRef.current },
-          { type: 'tp', price: pos.tp, node: tpRef.current },
-        ];
-        levels.forEach(({ type, price, node }) => {
-          if (!node) return;
-          if (price == null) { node.style.display = 'none'; return; }
-          if (drag?.type === type) return;
-          const y = series.priceToCoordinate(price);
-          if (y == null) { node.style.display = 'none'; return; }
-          node.style.display = 'block';
-          node.style.transform = `translateY(${Math.round(y - node.offsetHeight / 2)}px)`;
-        });
-      }
-      frame = window.requestAnimationFrame(place);
-    };
-    frame = window.requestAnimationFrame(place);
-    return () => window.cancelAnimationFrame(frame);
-  }, [position, seriesRef, containerRef]);
-
-  if (!position) return null;
-
-  function beginDrag(type, event) {
-    event.preventDefault();
-    event.stopPropagation();
-    const node = type === 'sl' ? slRef.current : tpRef.current;
-    const pos = positionRef.current;
-    const series = seriesRef.current;
-    if (!node || !pos || !series) return;
-    const price = type === 'sl' ? pos.sl : pos.tp;
-    if (price == null) return;
-    dragRef.current = {
-      type,
-      node,
-      price,
-      rect: containerRef.current?.getBoundingClientRect() || null,
-    };
-    node.classList.add('dragging');
-    try { node.setPointerCapture(event.pointerId); } catch { /* ignore */ }
-  }
-
-  function moveDrag(event) {
-    const drag = dragRef.current;
-    if (!drag) return;
-    event.preventDefault();
-    const series = seriesRef.current;
-    const pos = positionRef.current;
-    if (!series || !pos || !drag.rect) return;
-    const y = Math.max(0, Math.min(drag.rect.height - 28, event.clientY - drag.rect.top));
-    let price = series.coordinateToPrice(y);
-    if (price == null) return;
-    const eps = Math.max(Math.abs(pos.entryPrice) * 0.000005, 0.000001);
-    if (drag.type === 'sl') {
-      price = pos.direction === 'long'
-        ? Math.min(price, pos.entryPrice - eps)
-        : Math.max(price, pos.entryPrice + eps);
-    } else {
-      price = pos.direction === 'long'
-        ? Math.max(price, pos.entryPrice + eps)
-        : Math.min(price, pos.entryPrice - eps);
-    }
-    drag.price = price;
-    const node = drag.node;
-    node.style.transform = `translateY(${Math.round(y - node.offsetHeight / 2)}px)`;
-    const pnlEl = node.querySelector('[data-pnl]');
-    if (pnlEl) {
-      const pnl = pos.direction === 'long'
-        ? (price - pos.entryPrice) * pos.size
-        : (pos.entryPrice - price) * pos.size;
-      pnlEl.textContent = `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`;
-      pnlEl.className = `btv-line-pnl ${pnl >= 0 ? 'up' : 'down'}`;
-    }
-    const line = priceLinesRef.current?.[position.positionId]?.[drag.type];
-    if (line) {
-      try { line.applyOptions({ price }); } catch { /* line removed */ }
-    }
-  }
-
-  function endDrag(event) {
-    const drag = dragRef.current;
-    if (!drag) return;
-    dragRef.current = null;
-    drag.node.classList.remove('dragging');
-    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
-    if (drag.price != null) onCommit(position.positionId, drag.type, drag.price);
-  }
-
-  function cancelDrag(event) {
-    const drag = dragRef.current;
-    if (!drag) return;
-    dragRef.current = null;
-    drag.node.classList.remove('dragging');
-    try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
-    const pos = positionRef.current;
-    if (pos) onCommit(position.positionId, drag.type, drag.type === 'sl' ? pos.sl : pos.tp);
-  }
-
-  // Pressing the TP/SL button starts a drag in one gesture. If the level does
-  // not exist yet it is created immediately, then follows the pointer.
-  function startButtonDrag(type, event) {
-    event.preventDefault();
-    event.stopPropagation();
-    if (buttonDragRef.current) return;
-    if (position[type] != null) {
-      beginDrag(type, event);
-      return;
-    }
-    onAddBracket(position.positionId, type);
-    const rect = containerRef.current?.getBoundingClientRect();
-    const series = seriesRef.current;
-    if (!rect || !series) return;
-    const drag = { type, rect, price: null };
-    buttonDragRef.current = drag;
-
-    const onMove = (moveEvent) => {
-      const pos = positionRef.current;
-      if (!pos) return;
-      const y = Math.max(0, Math.min(drag.rect.height - 28, moveEvent.clientY - drag.rect.top));
-      let price = series.coordinateToPrice(y);
-      if (price == null) return;
-      const eps = Math.max(Math.abs(pos.entryPrice) * 0.000005, 0.000001);
-      if (type === 'sl') {
-        price = pos.direction === 'long'
-          ? Math.min(price, pos.entryPrice - eps)
-          : Math.max(price, pos.entryPrice + eps);
-      } else {
-        price = pos.direction === 'long'
-          ? Math.max(price, pos.entryPrice + eps)
-          : Math.min(price, pos.entryPrice - eps);
-      }
-      drag.price = price;
-      const line = priceLinesRef.current?.[position.positionId]?.[type];
-      if (line) {
-        try { line.applyOptions({ price }); } catch { /* line not ready */ }
-      }
-      const row = document.querySelector(
-        `.btv-level-row[data-position-id="${position.positionId}"][data-level="${type}"]`,
-      );
-      if (row) {
-        row.style.transform = `translateY(${Math.round(y - row.offsetHeight / 2)}px)`;
-        const pnlEl = row.querySelector('[data-pnl]');
-        if (pnlEl) {
-          const pnl = pos.direction === 'long'
-            ? (price - pos.entryPrice) * pos.size
-            : (pos.entryPrice - price) * pos.size;
-          pnlEl.textContent = `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`;
-          pnlEl.className = `btv-line-pnl ${pnl >= 0 ? 'up' : 'down'}`;
-        }
-      }
-    };
-
-    const cleanup = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-      if (buttonDragRef.current === drag) buttonDragRef.current = null;
-    };
-    const onUp = () => {
-      const finalPrice = drag.price;
-      cleanup();
-      if (finalPrice != null) onCommit(position.positionId, type, finalPrice);
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-  }
-
-  const stopPointer = (event) => { event.stopPropagation(); };
-
-  const entryPnl = lastPrice == null ? 0 : pnlAt(lastPrice);
-  const level = (type) => {
-    const price = type === 'sl' ? position.sl : position.tp;
-    if (price == null) return null;
-    const pnl = pnlAt(price);
-    return (
-      <div
-        ref={type === 'sl' ? slRef : tpRef}
-        className={`btv-level-row ${type}`}
-        data-position-id={position.positionId}
-        data-level={type}
-        onPointerDown={(event) => beginDrag(type, event)}
-        onPointerMove={moveDrag}
-        onPointerUp={endDrag}
-        onPointerCancel={cancelDrag}
-        title={`Drag the ${type.toUpperCase()} line to move it`}
-      >
-        <div className={`btv-level-pill ${type}`}>
-          <span className="btv-level-tag" aria-hidden="true">{type.toUpperCase()}</span>
-          <span className="btv-line-size">{fmtSize(position.size)}</span>
-          <span data-pnl className={`btv-line-pnl ${pnl >= 0 ? 'up' : 'down'}`}>{fmtMoney(pnl)}</span>
-          <button
-            type="button"
-            className="btv-line-close"
-            onPointerDown={stopPointer}
-            onClick={(event) => { event.stopPropagation(); onRemoveBracket(position.positionId, type); }}
-            title={`Remove ${type.toUpperCase()}`}
-            aria-label={`Remove ${type.toUpperCase()}`}
-          >
-            ×
-          </button>
-        </div>
-      </div>
-    );
-  };
-
-  return (
-    <>
-      <div ref={entryRef} className={`btv-entry-row ${position.direction}`}>
-        <div className={`btv-entry-pill ${position.direction}`}>
-          <button
-            type="button"
-            className={`btv-bracket-btn tp${position.tp != null ? ' active' : ''}`}
-            onPointerDown={(event) => startButtonDrag('tp', event)}
-            title={position.tp == null ? 'Press and drag to place take profit' : 'Press and drag to move take profit'}
-          >
-            {position.tp == null ? '+TP' : 'TP'}
-          </button>
-          <button
-            type="button"
-            className={`btv-bracket-btn sl${position.sl != null ? ' active' : ''}`}
-            onPointerDown={(event) => startButtonDrag('sl', event)}
-            title={position.sl == null ? 'Press and drag to place stop loss' : 'Press and drag to move stop loss'}
-          >
-            {position.sl == null ? '+SL' : 'SL'}
-          </button>
-          <span className="btv-line-size">{fmtSize(position.size)}</span>
-          <span className={`btv-line-pnl ${entryPnl >= 0 ? 'up' : 'down'}`}>{fmtMoney(entryPnl)}</span>
-          <button
-            type="button"
-            className="btv-line-close"
-            onPointerDown={stopPointer}
-            onClick={() => onClose(position.positionId)}
-            title="Close position"
-            aria-label="Close position"
-          >
-            ×
-          </button>
-        </div>
-      </div>
-      {level('sl')}
-      {level('tp')}
-    </>
-  );
-}
-
-// ═══════════════════════════════════════════════════════════════════════
 //  Replay screen — the actual chart-replay + simulation loop
 // ═══════════════════════════════════════════════════════════════════════
 function normalizeOpenPositions(session) {
@@ -1938,13 +1433,27 @@ function replayFxLotsForRisk(fxInfo, riskAmount, dist, price) {
   return riskPerLot > 0 ? riskAmount / riskPerLot : 0;
 }
 
+// Strategy replay opens like a normal chart — a readable window of bars
+// starting at the run's first trade (or the first candle when there are no
+// trades) instead of squeezing the whole backtest period into one view.
+function initialStrategyView(candles, trades) {
+  const total = Array.isArray(candles) ? candles.length : 0;
+  if (!total) return null;
+  const width = typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? Number(window.innerWidth) : 1280;
+  const bars = Math.max(70, Math.min(190, Math.round((width - 140) / 7.2)));
+  const entries = (trades || [])
+    .map((t) => Number(t.entryTime))
+    .filter((v) => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+  let firstIdx = entries.length ? candles.findIndex((c) => c.time >= entries[0]) : -1;
+  if (firstIdx < 0) firstIdx = 0;
+  const lead = Math.min(16, Math.max(4, Math.round(bars * 0.12)));
+  const from = Math.max(0, firstIdx - lead);
+  const to = Math.min(total + 2, from + bars + 2);
+  return { from, to, key: 'initial-start' };
+}
+
 function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCursorTime, initialTrades, initialOpenPositions, onExit, strategyMode = false, initialTradeIndex = null }) {
-  const containerRef = useRef(null);
-  const chartRef = useRef(null);
-  const seriesRef = useRef(null);
-  const priceLinesRef = useRef({});
-  const strategyPriceLinesRef = useRef([]);
-  const colorsRef = useRef({ bull: '#22c585', bear: '#f4495f', grey: '#9aa3b5' });
 
   // ── Timeframe is switchable inside the session. `candleData` is the candle
   //    series for the *currently selected* timeframe; it is re-fetched from
@@ -1955,8 +1464,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const [candleData, setCandleData] = useState(initialCandles);
   const [tfLoading, setTfLoading] = useState(false);
   const [pendingTf, setPendingTf] = useState(null);
-  const pendingScrollRef = useRef(false);
-  const initialFrameRef = useRef(true);
 
   // ── The replay position as a *time* (close time of the last revealed bar,
   //    unix seconds). This is timeframe-independent: switching 15m→1h keeps
@@ -1993,46 +1500,22 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
   // ── Full-screen terminal UI state ──
   const pageRef = useRef(null);
-  const indMenuRef = useRef(null);
-  const drawingsRef = useRef([]);
-  const lineSeriesRef = useRef({});
-  const volumeSeriesRef = useRef(null);
-  const oscSignatureRef = useRef('');
-  const paneIndexRef = useRef({});
-  const markersRef = useRef(null);
-  const candleMapRef = useRef(new Map());
-  const chartToolRef = useRef('cursor');
   const checkpointTimerRef = useRef(null);
   const lastCheckpointRef = useRef('');
   const checkpointDirtyRef = useRef(false);
   const wasPlayingRef = useRef(false);
-  const viewRangeRef = useRef({
-    from: session.viewFrom != null && Number.isFinite(Number(session.viewFrom)) ? Number(session.viewFrom) : null,
-    to: session.viewTo != null && Number.isFinite(Number(session.viewTo)) ? Number(session.viewTo) : null,
-  });
 
-  const [sidePanel, setSidePanel] = useState(null); // 'order' | 'objects' | 'settings'
-  const [indicatorsOpen, setIndicatorsOpen] = useState(false);
-  const [activeIndicators, setActiveIndicators] = useState(DEFAULT_INDICATORS);
-  const [chartTool, setChartToolState] = useState('cursor');
-  const [drawingCount, setDrawingCount] = useState(0);
-  const [hoverCandle, setHoverCandle] = useState(null);
+  const [sidePanel, setSidePanel] = useState(null); // 'order' | 'objects'
   const [quickQty, setQuickQty] = useState('0.01');
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showGrid, setShowGrid] = useState(true);
   const [hideBalance, setHideBalance] = useState(false);
-  // Strategy mode renders the Terminal ScanrChart; zoom-to-trade / fit-all
-  // are passed as a visible-range override (key forces re-apply).
-  const [chartRangeOverride, setChartRangeOverride] = useState(null);
-
-  const setChartTool = useCallback((tool) => {
-    chartToolRef.current = tool;
-    setChartToolState(tool);
-  }, []);
-
-  const toggleIndicator = useCallback((id) => {
-    setActiveIndicators((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
-  }, []);
+  // The Terminal ScanrChart owns indicators, drawings and chart settings;
+  // zoom-to-trade / fit-all are passed as a visible-range override. Strategy
+  // replay opens in a normal-width view at the first trade (not the squeezed
+  // whole-period view) so the first trade is readable right away.
+  const [chartRangeOverride, setChartRangeOverride] = useState(() => (
+    strategyMode ? initialStrategyView(candleData, trades) : null
+  ));
 
   // ── Trade ticket form state ──
   const [direction, setDirection] = useState('long');
@@ -2073,24 +1556,12 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const equity = session.startBalance + realizedPnl + unrealizedPnl;
   useEffect(() => { equityRef.current = equity; }, [equity]);
 
-  // Last values shown next to indicator names in the chart legend.
-  const legendIndicators = useMemo(() => {
-    const candles = candleData.slice(0, revealIndex);
-    return activeIndicators
-      .filter((id) => id !== 'volume')
-      .map((id) => {
-        const def = INDICATOR_DEFS[id];
-        if (!def) return null;
-        return { id, ...def, value: indicatorPrimaryValue(id, candles) };
-      })
-      .filter(Boolean);
-  }, [activeIndicators, candleData, revealIndex]);
-
-  // ── Strategy chart (Terminal ScanrChart) overlays ──
+  // ── Reusable Terminal ScanrChart overlays (manual + strategy replay) ──
   const revealedCandles = useMemo(() => candleData.slice(0, revealIndex), [candleData, revealIndex]);
-  // Same reusable Terminal chart; replay feed = backtest-period candles only
-  // (no live fetch/poll/alerts, drawings scoped away from Terminal).
-  const strategyChartFeed = useMemo(
+  // Same reusable Terminal chart as Terminal/Strategy replay; the replay feed
+  // carries backtest-period candles only (no live fetch/poll/alerts, drawings
+  // scoped away from Terminal).
+  const replayChartFeed = useMemo(
     () => createReplayFeed(revealedCandles, { exchange: isFxSession ? 'oanda' : 'binance', drawingsScope: 'BT' }),
     [revealedCandles, isFxSession],
   );
@@ -2135,6 +1606,39 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     });
     return next.sort((a, b) => a.time - b.time);
   }, [strategyMode, trades, revealedCandles, selectedStrategyTrade, snapToBar]);
+  // Manual replay: buy/sell arrows at paper-trade entries and exits.
+  const manualMarkers = useMemo(() => {
+    if (strategyMode) return null;
+    const lastTime = revealedCandles[revealedCandles.length - 1]?.time ?? 0;
+    const actions = [];
+    const pushAction = (time, action) => {
+      const snapped = snapToBar(Number(time));
+      if (snapped != null && snapped <= lastTime) actions.push({ time: snapped, action });
+    };
+    trades.forEach((trade) => {
+      pushAction(trade.entryTime, trade.direction === 'long' ? 'buy' : 'sell');
+      pushAction(trade.exitTime, trade.direction === 'long' ? 'sell' : 'buy');
+    });
+    openPositions.forEach((position) => {
+      pushAction(position.entryTime, position.direction === 'long' ? 'buy' : 'sell');
+    });
+    const seen = new Set();
+    const next = [];
+    actions.sort((a, b) => a.time - b.time).forEach(({ time, action }) => {
+      const key = `${time}:${action}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const buy = action === 'buy';
+      next.push({
+        time,
+        position: buy ? 'belowBar' : 'aboveBar',
+        color: buy ? '#22c585' : '#f4495f',
+        shape: buy ? 'arrowUp' : 'arrowDown',
+      });
+    });
+    return next;
+  }, [strategyMode, trades, openPositions, revealedCandles, snapToBar]);
+  const chartMarkers = strategyMode ? strategyMarkers : manualMarkers;
   const strategyPriceLines = useMemo(() => {
     if (!strategyMode || selectedStrategyTrade == null) return null;
     const trade = trades[selectedStrategyTrade];
@@ -2145,17 +1649,56 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (trade.exitPrice != null) lines.push({ price: trade.exitPrice, color: '#aacaff', lineStyle: 'dotted', title: 'Exit' });
     return lines;
   }, [strategyMode, selectedStrategyTrade, trades]);
+  // Manual replay: the latest open position is drawn by ScanrChart itself
+  // (Entry pill with close x + draggable SL/TP + +SL/+TP buttons); any other
+  // open legs stay visible as plain price lines.
+  const primaryPositionRaw = strategyMode ? null : (openPositions[openPositions.length - 1] || null);
+  const primaryPosition = useMemo(() => {
+    if (!primaryPositionRaw) return null;
+    const pos = primaryPositionRaw;
+    return {
+      symbol: session.symbol,
+      side: pos.direction === 'long' ? 'Buy' : 'Sell',
+      avgPrice: pos.entryPrice,
+      entryPrice: pos.entryPrice,
+      size: isFxSession ? pos.size * fxInfo.unitsPerLot : pos.size,
+      stopLoss: pos.sl ?? null,
+      takeProfit: pos.tp ?? null,
+      markPrice: lastPrice || pos.entryPrice,
+      quoteToAccountRate: isFxSession ? fxInfo.toUsd(lastPrice || pos.entryPrice) : 1,
+    };
+  }, [primaryPositionRaw, session.symbol, isFxSession, fxInfo, lastPrice]);
+  const manualPriceLines = useMemo(() => {
+    if (strategyMode) return null;
+    const primaryId = primaryPositionRaw?.positionId;
+    const lines = [];
+    openPositions.forEach((pos) => {
+      if (pos.positionId === primaryId) return;
+      lines.push({ price: pos.entryPrice, color: '#2b7fff', lineStyle: 'solid', title: pos.direction === 'long' ? 'Long' : 'Short', axisLabelVisible: false });
+      if (pos.sl != null) lines.push({ price: pos.sl, color: '#f59e0b', lineStyle: 'dashed', title: 'SL' });
+      if (pos.tp != null) lines.push({ price: pos.tp, color: '#22c585', lineStyle: 'dashed', title: 'TP' });
+    });
+    return lines;
+  }, [strategyMode, openPositions, primaryPositionRaw]);
+  const chartPriceLines = strategyMode ? strategyPriceLines : manualPriceLines;
 
-  const displayCandle = hoverCandle || lastCandle;
-  const displayIndex = displayCandle ? candleData.findIndex((c) => c.time === displayCandle.time) : -1;
-  const previousCandle = displayIndex > 0 ? candleData[displayIndex - 1] : null;
-  const displayChange = displayCandle && previousCandle ? displayCandle.close - previousCandle.close : 0;
-  const displayChangePct = previousCandle?.close ? (displayChange / previousCandle.close) * 100 : 0;
+  // Strategy replay: selecting a trade zooms the chart around it so its
+  // Entry/SL/TP/Exit lines and marker are in view; "All trades" fits the run.
+  useEffect(() => {
+    if (!strategyMode || selectedStrategyTrade == null) return;
+    const trade = trades[selectedStrategyTrade];
+    if (!trade) return;
+    const entryIndex = candleData.findIndex((c) => c.time >= trade.entryTime);
+    const exitIndex = candleData.findIndex((c) => c.time >= trade.exitTime);
+    if (entryIndex < 0 && exitIndex < 0) return;
+    const start = Math.max(0, (entryIndex >= 0 ? entryIndex : exitIndex) - 14);
+    const end = Math.min(candleData.length - 1, (exitIndex >= 0 ? exitIndex : entryIndex) + 14);
+    setChartRangeOverride({ from: start, to: end + 1, key: `trade-${selectedStrategyTrade}-${Date.now()}` });
+  }, [strategyMode, selectedStrategyTrade, trades, candleData, timeframe]);
 
   // ── Persist a checkpoint (resume cursor + visible chart range + equity) ──
   const saveCheckpoint = useCallback((status) => {
     if (strategyMode) return;
-    const view = viewRangeRef.current;
     const payload = {
       cursorIndex: revealIndexRef.current,
       cursorTime: anchorSecRef.current,
@@ -2165,10 +1708,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       openPositions: openPositionsRef.current,
       ...(status ? { status } : {}),
     };
-    if (view?.from != null && view?.to != null && view.to > view.from) {
-      payload.viewFrom = Math.round(view.from);
-      payload.viewTo = Math.round(view.to);
-    }
     // Several triggers fire together (mount, chart fit, pause effect, unmount).
     // Skip a save whose payload matches the last one that went out, so opening
     // a replay no longer sends a burst of identical PUTs.
@@ -2196,475 +1735,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     }, 1200);
   }, [saveCheckpoint]);
 
-  // ── Chart setup — created once per session, destroyed on unmount ──
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return undefined;
-    const gridColor = 'rgba(255,255,255,0.045)';
-
-    const chart = createChart(el, {
-      width: el.clientWidth || 800,
-      height: el.clientHeight || 520,
-      layout: {
-        background: { type: ColorType.Solid, color: '#000000' },
-        textColor: '#8a94a6',
-        fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--font-mono') || 'monospace',
-        attributionLogo: false,
-      },
-      grid: {
-        vertLines: { color: gridColor },
-        horzLines: { color: gridColor },
-      },
-      crosshair: {
-        mode: CrosshairMode.Normal,
-        vertLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#14171f' },
-        horzLine: { color: 'rgba(160,175,200,0.32)', width: 1, style: LineStyle.Dashed, labelBackgroundColor: '#14171f' },
-      },
-      rightPriceScale: { borderColor: '#14171f', scaleMargins: { top: 0.08, bottom: 0.24 } },
-      timeScale: { borderColor: '#14171f', timeVisible: true, secondsVisible: false, rightOffset: 5, minBarSpacing: 0.02 },
-    });
-    chart.timeScale().applyOptions({ minBarSpacing: 0.02 });
-    initialFrameRef.current = true;
-    const series = chart.addSeries(CandlestickSeries, {
-      upColor: '#22c585',
-      downColor: '#f4495f',
-      borderUpColor: '#22c585',
-      borderDownColor: '#f4495f',
-      wickUpColor: '#22c585',
-      wickDownColor: '#f4495f',
-    });
-    const volume = chart.addSeries(HistogramSeries, {
-      priceFormat: { type: 'volume' },
-      priceScaleId: 'volume',
-      lastValueVisible: false,
-      priceLineVisible: false,
-      crosshairMarkerVisible: false,
-    });
-    volume.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
-
-    chartRef.current = chart;
-    seriesRef.current = series;
-    volumeSeriesRef.current = volume;
-    lineSeriesRef.current = {};
-    markersRef.current = createSeriesMarkers(series, []);
-
-    // Remember the user's last pan/zoom. The time range is stored in the
-    // session so it survives sign-out, navigation and a full reload.
-    const onVisibleRange = (range) => {
-      if (!range || typeof range.from !== 'number' || typeof range.to !== 'number') return;
-      viewRangeRef.current = { from: Math.round(range.from), to: Math.round(range.to) };
-      scheduleCheckpoint();
-    };
-    chart.timeScale().subscribeVisibleTimeRangeChange(onVisibleRange);
-
-    const resizeObserver = new ResizeObserver(() => {
-      chart.applyOptions({
-        width: el.clientWidth || 800,
-        height: el.clientHeight || 520,
-      });
-    });
-    resizeObserver.observe(el);
-
-    return () => {
-      resizeObserver.disconnect();
-      chart.timeScale().unsubscribeVisibleTimeRangeChange(onVisibleRange);
-      chart.remove();
-      chartRef.current = null;
-      seriesRef.current = null;
-      volumeSeriesRef.current = null;
-      lineSeriesRef.current = {};
-      oscSignatureRef.current = '';
-      paneIndexRef.current = {};
-      markersRef.current = null;
-      drawingsRef.current = [];
-      priceLinesRef.current = {};
-      strategyPriceLinesRef.current = [];
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session._id]);
-
-  // Keep the candle map used by the crosshair legend in sync.
-  useEffect(() => {
-    const map = new Map();
-    candleData.forEach((candle) => map.set(candle.time, candle));
-    candleMapRef.current = map;
-  }, [candleData]);
-
-  // ── (Re)load the series whenever the timeframe's candle set changes: on
-  //    first mount and after every timeframe switch. Keeps the price lines
-  //    (they're attached to the series, not the data) intact. ──
-  useEffect(() => {
-    const s = seriesRef.current;
-    if (!s) return;
-    s.setData(candleData.slice(0, revealIndexRef.current).map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
-    if (pendingScrollRef.current) {
-      pendingScrollRef.current = false;
-      initialFrameRef.current = false;
-      // Re-frame the view for the new interval. The time scale keeps the old
-      // interval's bar spacing otherwise, which leaves a 1h/1d chart looking
-      // like a thin strip of candles against a wall of empty space.
-      try {
-        const ts = chartRef.current?.timeScale();
-        const n = revealIndexRef.current;
-        if (ts) {
-          if (n > INITIAL_VISIBLE_CANDLES) ts.setVisibleLogicalRange({ from: n - INITIAL_VISIBLE_CANDLES, to: n + 2 });
-          else ts.fitContent();
-        }
-      } catch { /* chart gone */ }
-    } else if (initialFrameRef.current) {
-      initialFrameRef.current = false;
-      try {
-        const ts = chartRef.current?.timeScale();
-        const n = revealIndexRef.current;
-        const lastRevealed = candleData[n - 1];
-        const saved = strategyMode ? null : viewRangeRef.current;
-        if (ts && saved?.from != null && saved?.to != null && lastRevealed) {
-          const dataEnd = lastRevealed.time + tfSec(timeframeRef.current);
-          const from = Math.max(saved.from, candleData[0].time);
-          const to = Math.min(saved.to, dataEnd);
-          if (to > from) ts.setVisibleRange({ from, to });
-          else if (n > INITIAL_VISIBLE_CANDLES) ts.setVisibleLogicalRange({ from: n - INITIAL_VISIBLE_CANDLES, to: n + 2 });
-          else ts.fitContent();
-        } else if (ts) {
-          if (strategyMode) {
-            const fullFrom = candleData[0]?.time;
-            const fullTo = candleData[n - 1]?.time;
-            ts.fitContent();
-            // autoSize may still be measuring the container on the first
-            // frame; apply the full range again once it has its real width.
-            if (fullFrom != null && fullTo != null) {
-              setTimeout(() => {
-                try {
-                  const width = ts.width();
-                  const spacing = Math.max(0.02, (width - 24) / Math.max(1, n));
-                  ts.applyOptions({ barSpacing: spacing });
-                  ts.setVisibleRange({ from: fullFrom, to: fullTo });
-                } catch { /* chart gone */ }
-              }, 250);
-            }
-          } else if (n > INITIAL_VISIBLE_CANDLES) {
-            // Never fit the entire revealed history on resume - that makes a
-            // 5,000-candle replay look like it restarted at the first candle.
-            ts.setVisibleLogicalRange({ from: n - INITIAL_VISIBLE_CANDLES, to: n + 2 });
-          } else {
-            ts.fitContent();
-          }
-        }
-      } catch { /* chart gone */ }
-    }
-  }, [candleData, strategyMode]);
-
-  // Indicator overlays, oscillator panes and volume bars are rebuilt from
-  // revealed candles only, so the chart never leaks future data.
-  useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    const candles = candleData.slice(0, revealIndex);
-
-    const volume = volumeSeriesRef.current;
-    if (volume) {
-      volume.applyOptions({ visible: activeIndicators.includes('volume') });
-      volume.setData(candles.map((c) => ({
-        time: c.time,
-        value: c.volume,
-        color: c.close >= c.open ? 'rgba(34,197,133,0.36)' : 'rgba(244,73,95,0.36)',
-      })));
-    }
-
-    let existing = lineSeriesRef.current;
-
-    // Oscillator panes keep a fixed order. When the active set changes the
-    // panes are recreated from scratch so their indices stay valid.
-    const activeOsc = Object.keys(INDICATOR_DEFS)
-      .filter((id) => INDICATOR_DEFS[id].pane === 'osc' && activeIndicators.includes(id));
-    const signature = activeOsc.join('|');
-    if (signature !== oscSignatureRef.current) {
-      Object.keys(existing).forEach((key) => {
-        try { chart.removeSeries(existing[key]); } catch { /* already gone */ }
-      });
-      lineSeriesRef.current = {};
-      existing = lineSeriesRef.current;
-      for (let i = chart.panes().length - 1; i >= 1; i -= 1) {
-        try { chart.removePane(i); } catch { /* already gone */ }
-      }
-      paneIndexRef.current = {};
-      activeOsc.forEach((id) => {
-        try {
-          chart.addPane();
-          const index = chart.panes().length - 1;
-          chart.panes()[index].setStretchFactor(0.42);
-          paneIndexRef.current[id] = index;
-        } catch { /* chart gone */ }
-      });
-      try { chart.panes()[0].setStretchFactor(1); } catch { /* chart gone */ }
-      oscSignatureRef.current = signature;
-    }
-
-    const specs = [];
-    for (const id of activeIndicators) {
-      const def = INDICATOR_DEFS[id];
-      if (!def || def.group === 'Volume') continue;
-      const paneIndex = def.pane === 'osc' ? (paneIndexRef.current[id] ?? 0) : 0;
-      indicatorSpecs(id, candles).forEach((spec, index) => {
-        specs.push({ ...spec, paneIndex, guides: index === 0 ? def.guides : null });
-      });
-    }
-
-    const wanted = new Set(specs.map((spec) => spec.key));
-    Object.keys(existing).forEach((key) => {
-      if (!wanted.has(key)) {
-        try { chart.removeSeries(existing[key]); } catch { /* already removed */ }
-        delete existing[key];
-      }
-    });
-
-    specs.forEach((spec) => {
-      let line = existing[spec.key];
-      if (!line) {
-        if (spec.type === 'histogram') {
-          line = chart.addSeries(HistogramSeries, {
-            color: spec.color,
-            priceLineVisible: false,
-            lastValueVisible: false,
-            base: 0,
-          }, spec.paneIndex);
-        } else {
-          line = chart.addSeries(LineSeries, {
-            color: spec.color,
-            lineWidth: spec.width ?? 2,
-            lineStyle: spec.style ?? LineStyle.Solid,
-            priceLineVisible: false,
-            lastValueVisible: false,
-            crosshairMarkerVisible: false,
-            ...(spec.markers ? { lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: 2 } : {}),
-          }, spec.paneIndex);
-        }
-        existing[spec.key] = line;
-
-        // Reference levels for bounded oscillators (RSI 30/70, Stoch 20/80…).
-        (spec.guides || []).forEach((price) => {
-          try {
-            line.createPriceLine({
-              price,
-              color: 'rgba(148,163,184,0.42)',
-              lineWidth: 1,
-              lineStyle: LineStyle.Dashed,
-              axisLabelVisible: false,
-              title: '',
-            });
-          } catch { /* series gone */ }
-        });
-      }
-
-      if (spec.type === 'histogram') {
-        line.applyOptions({ color: spec.color });
-      } else {
-        line.applyOptions({
-          color: spec.color,
-          lineWidth: spec.width ?? 2,
-          lineStyle: spec.style ?? LineStyle.Solid,
-        });
-      }
-      line.setData(spec.data);
-    });
-  }, [candleData, revealIndex, activeIndicators]);
-
-  // Buy = green up arrow, sell = red down arrow. Open positions are marked
-  // immediately, and closing a trade produces the opposite arrow at the exit.
-  useEffect(() => {
-    const markers = markersRef.current;
-    if (!markers) return;
-    const lastTime = candleData[revealIndex - 1]?.time ?? 0;
-
-    if (strategyMode) {
-      const next = [];
-      trades.forEach((trade, index) => {
-        const entry = Number(trade.entryTime);
-        const exit = Number(trade.exitTime);
-        if (!Number.isFinite(entry) || entry <= 0 || entry > lastTime) return;
-        const long = trade.direction === 'long';
-        const selected = selectedStrategyTrade === index;
-        const reason = String(trade.closeReason || 'manual').toLowerCase();
-        const exitColor = reason === 'tp' ? '#22c585' : reason === 'sl' ? '#f4495f' : '#9aa3b5';
-        const exitPosition = reason === 'tp'
-          ? (long ? 'aboveBar' : 'belowBar')
-          : reason === 'sl'
-            ? (long ? 'belowBar' : 'aboveBar')
-            : 'inBar';
-        const exitText = selected ? (reason === 'tp' ? 'TP' : reason === 'sl' ? 'SL' : 'EXIT') : '';
-
-        if (Number.isFinite(exit) && exit === entry) {
-          next.push({
-            time: entry,
-            position: exitPosition,
-            color: exitColor,
-            shape: 'circle',
-            text: selected ? `${long ? 'LONG' : 'SHORT'}→${exitText || 'EXIT'}` : '',
-            size: selected ? 1.4 : 0.75,
-          });
-          return;
-        }
-
-        next.push({
-          time: entry,
-          position: long ? 'belowBar' : 'aboveBar',
-          color: long ? '#2b7fff' : '#f4495f',
-          shape: long ? 'arrowUp' : 'arrowDown',
-          text: selected ? (long ? 'LONG' : 'SHORT') : '',
-          size: selected ? 1.4 : 0.8,
-        });
-
-        if (Number.isFinite(exit) && exit <= lastTime) {
-          next.push({
-            time: exit,
-            position: exitPosition,
-            color: exitColor,
-            shape: reason === 'tp' || reason === 'sl' ? 'circle' : 'square',
-            text: exitText,
-            size: selected ? 1.3 : 0.7,
-          });
-        }
-      });
-      next.sort((a, b) => a.time - b.time);
-      markers.setMarkers(next);
-      return;
-    }
-
-    const actions = [];
-    const pushAction = (time, action) => {
-      if (time && time <= lastTime) actions.push({ time, action });
-    };
-
-    trades.forEach((trade) => {
-      // Entering a long is a buy; entering a short is a sell.
-      pushAction(trade.entryTime, trade.direction === 'long' ? 'buy' : 'sell');
-      // Closing flips the action: long exit is a sell, short exit is a buy.
-      pushAction(trade.exitTime, trade.direction === 'long' ? 'sell' : 'buy');
-    });
-    openPositions.forEach((position) => {
-      pushAction(position.entryTime, position.direction === 'long' ? 'buy' : 'sell');
-    });
-
-    const seen = new Set();
-    const next = [];
-    actions
-      .sort((a, b) => a.time - b.time)
-      .forEach(({ time, action }) => {
-        const key = `${time}:${action}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        const buy = action === 'buy';
-        next.push({
-          time,
-          position: buy ? 'belowBar' : 'aboveBar',
-          color: buy ? '#22c585' : '#f4495f',
-          shape: buy ? 'arrowUp' : 'arrowDown',
-        });
-      });
-    markers.setMarkers(next);
-  }, [trades, openPositions, candleData, revealIndex, strategyMode, selectedStrategyTrade]);
-
-  // Strategy replay: draw the selected trade's entry/SL/TP/exit levels and
-  // zoom the chart around it.
-  useEffect(() => {
-    if (!strategyMode) return;
-    // Terminal ScanrChart is mounted in strategy mode; zoom via override.
-    const trade0 = selectedStrategyTrade == null ? null : trades[selectedStrategyTrade];
-    if (trade0) {
-      const entryIndex = candleData.findIndex((c) => c.time >= trade0.entryTime);
-      const exitIndex = candleData.findIndex((c) => c.time >= trade0.exitTime);
-      if (entryIndex >= 0 || exitIndex >= 0) {
-        const start = Math.max(0, (entryIndex >= 0 ? entryIndex : exitIndex) - 14);
-        const end = Math.min(candleData.length - 1, (exitIndex >= 0 ? exitIndex : entryIndex) + 14);
-        setChartRangeOverride({ from: start, to: end + 1, key: `trade-${selectedStrategyTrade}-${Date.now()}` });
-      }
-    }
-    const chart = chartRef.current;
-    const series = seriesRef.current;
-    if (!chart || !series) return;
-
-    for (const line of strategyPriceLinesRef.current) {
-      try { series.removePriceLine(line); } catch { /* already gone */ }
-    }
-    strategyPriceLinesRef.current = [];
-
-    const trade = selectedStrategyTrade == null ? null : trades[selectedStrategyTrade];
-    if (!trade) return;
-
-    const lines = [];
-    lines.push(series.createPriceLine({
-      price: trade.entryPrice,
-      color: '#2b7fff',
-      lineWidth: 1,
-      lineStyle: LineStyle.Solid,
-      axisLabelVisible: true,
-      title: 'Entry',
-    }));
-    if (trade.sl != null) {
-      lines.push(series.createPriceLine({
-        price: trade.sl,
-        color: '#f4495f',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: 'SL',
-      }));
-    }
-    if (trade.tp != null) {
-      lines.push(series.createPriceLine({
-        price: trade.tp,
-        color: '#22c585',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: 'TP',
-      }));
-    }
-    if (trade.exitPrice != null) {
-      lines.push(series.createPriceLine({
-        price: trade.exitPrice,
-        color: '#aacaff',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: true,
-        title: 'Exit',
-      }));
-    }
-    strategyPriceLinesRef.current = lines;
-
-    const entryIndex = candleData.findIndex((c) => c.time >= trade.entryTime);
-    const exitIndex = candleData.findIndex((c) => c.time >= trade.exitTime);
-    if (entryIndex < 0 && exitIndex < 0) return;
-    const start = Math.max(0, (entryIndex >= 0 ? entryIndex : exitIndex) - 14);
-    const end = Math.min(candleData.length - 1, (exitIndex >= 0 ? exitIndex : entryIndex) + 14);
-    chart.timeScale().setVisibleLogicalRange({ from: start, to: end + 1 });
-  }, [strategyMode, selectedStrategyTrade, trades, candleData, timeframe]);
-
-  // Hovered OHLC readout.
-  useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart) return undefined;
-    const onMove = (param) => {
-      if (!param?.time) { setHoverCandle(null); return; }
-      const bar = param.seriesData?.get(seriesRef.current);
-      if (!bar || bar.open == null) { setHoverCandle(null); return; }
-      const full = candleMapRef.current.get(param.time);
-      setHoverCandle({ ...bar, volume: full?.volume });
-    };
-    chart.subscribeCrosshairMove(onMove);
-    return () => chart.unsubscribeCrosshairMove(onMove);
-  }, []);
-
-  // Grid toggle from chart settings.
-  useEffect(() => {
-    chartRef.current?.applyOptions({
-      grid: {
-        vertLines: { color: showGrid ? 'rgba(255,255,255,0.045)' : 'transparent' },
-        horzLines: { color: showGrid ? 'rgba(255,255,255,0.045)' : 'transparent' },
-      },
-    });
-  }, [showGrid]);
-
   // Browser fullscreen state for the top-bar button.
   useEffect(() => {
     const onFullscreen = () => setIsFullscreen(document.fullscreenElement === pageRef.current);
@@ -2672,85 +1742,16 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     return () => document.removeEventListener('fullscreenchange', onFullscreen);
   }, []);
 
-  // Close the indicators popover when clicking elsewhere.
-  useEffect(() => {
-    if (!indicatorsOpen) return undefined;
-    const onDown = (event) => {
-      if (indMenuRef.current && !indMenuRef.current.contains(event.target)) setIndicatorsOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, [indicatorsOpen]);
-
-  // Escape cancels drawing mode and closes transient panels.
+  // Escape closes transient replay panels.
   useEffect(() => {
     const onKey = (event) => {
       if (event.key !== 'Escape') return;
-      if (chartToolRef.current !== 'cursor') setChartTool('cursor');
       setSidePanel(null);
-      setIndicatorsOpen(false);
       if (isFullscreen && !document.fullscreenElement) setIsFullscreen(false);
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [setChartTool, isFullscreen]);
-
-  // Re-draw price lines for resumed open positions once the chart exists.
-  useEffect(() => {
-    if (openPositionsRef.current.length && seriesRef.current) syncPositionLines(openPositionsRef.current);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  function placePriceLines(position) {
-    const s = seriesRef.current;
-    if (!s || !position?.positionId) return;
-    const entryColor = '#2b7fff';
-    const lines = {};
-    lines.entry = s.createPriceLine({
-      price: position.entryPrice,
-      color: entryColor,
-      lineWidth: 1,
-      lineStyle: LineStyle.Solid,
-      axisLabelVisible: false,
-      title: position.direction === 'long' ? 'Long' : 'Short',
-    });
-    // SL/TP get their own draggable labels, so the built-in axis labels stay
-    // hidden to avoid drawing two tags on the price scale.
-    if (position.sl != null) lines.sl = s.createPriceLine({ price: position.sl, color: '#f59e0b', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'SL' });
-    if (position.tp != null) lines.tp = s.createPriceLine({ price: position.tp, color: '#22c585', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'TP' });
-    priceLinesRef.current[position.positionId] = lines;
-  }
-
-  function syncPositionLines(positions) {
-    removePriceLines();
-    (positions || []).forEach(placePriceLines);
-  }
-
-  function updatePositionLevel(positionId, type, price) {
-    const current = openPositionsRef.current;
-    const pos = current.find((position) => position.positionId === positionId);
-    if (!pos || price == null) return;
-    if (type === 'sl' && pos.sl == null) return;
-    if (type === 'tp' && pos.tp == null) return;
-    const next = { ...pos, [type]: price };
-    next.initialRisk = next.sl != null ? replayRisk(isFxSession, fxInfo, next.entryPrice, next.sl, next.size) : null;
-    const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
-    setOpenPositions(nextPositions);
-    syncPositionLines(nextPositions);
-    saveCheckpoint();
-  }
-
-  function removePriceLines() {
-    const s = seriesRef.current;
-    Object.values(priceLinesRef.current || {}).forEach((lines) => {
-      Object.values(lines || {}).forEach((line) => {
-        if (line) {
-          try { s.removePriceLine(line); } catch { /* already gone */ }
-        }
-      });
-    });
-    priceLinesRef.current = {};
-  }
+  }, [isFullscreen]);
 
   // ── Switch the replay's timeframe in place ──────────────────────────────
   // Re-fetches the same symbol + replay-start date on the new interval, then
@@ -2758,7 +1759,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   // the same moment in history instead of the same bar count.
   const changeTimeframe = useCallback(async (nextTf) => {
     if (nextTf === timeframeRef.current || tfLoading) return;
-    viewRangeRef.current = { from: null, to: null };
     setPlaying(false);
     setTfLoading(true);
     setPendingTf(nextTf);
@@ -2783,7 +1783,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       }
 
       setTimeframe(nextTf);
-      pendingScrollRef.current = true;
       setCandleData(next);
       setRevealIndex(idx);
       // Persist immediately so a refresh reopens on this timeframe + position.
@@ -2851,7 +1850,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     const nextPositions = openPositionsRef.current.filter((position) => position.positionId !== positionId);
     setTrades((prev) => [...prev, tradeRecord]);
     setOpenPositions(nextPositions);
-    syncPositionLines(nextPositions);
     persistTrade(localId, tradeRecord);
     saveCheckpoint();
     if (!silent) {
@@ -2865,7 +1863,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     const idx = revealIndexRef.current;
     if (idx >= candleData.length) { setPlaying(false); return false; }
     const candle = candleData[idx];
-    seriesRef.current?.update({ time: candle.time, open: candle.open, high: candle.high, low: candle.low, close: candle.close });
     checkFillAndClose(candle);
     setRevealIndex(idx + 1);
     anchorSecRef.current = barCloseSec(candle, timeframeRef.current);
@@ -2981,7 +1978,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     };
     const nextPositions = [...openPositionsRef.current, position];
     setOpenPositions(nextPositions);
-    syncPositionLines(nextPositions);
     saveCheckpoint();
     showToast(isFxSession
       ? `${dir.toUpperCase()} opened @ ${fxFmtPrice(entryPrice)} — ${size.toFixed(2)} lots`
@@ -3007,7 +2003,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     };
     const nextPositions = [...openPositionsRef.current, position];
     setOpenPositions(nextPositions);
-    syncPositionLines(nextPositions);
     saveCheckpoint();
     showToast(isFxSession
       ? `${dir.toUpperCase()} opened @ ${fxFmtPrice(lastPrice)} — ${size} lots`
@@ -3021,69 +2016,15 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     setQuickQty(String(next));
   }
 
-  function clearDrawings() {
-    const series = seriesRef.current;
-    drawingsRef.current.forEach((line) => {
-      try { series?.removePriceLine(line); } catch { /* already gone */ }
-    });
-    drawingsRef.current = [];
-    setDrawingCount(0);
-  }
-
-  // The drawing layer only exists while the horizontal-line tool is active.
-  function handleChartDraw(event) {
-    if (chartToolRef.current !== 'hline') return;
-    const series = seriesRef.current;
-    const chartEl = containerRef.current;
-    if (!series || !chartEl) return;
-    const rect = chartEl.getBoundingClientRect();
-    const price = series.coordinateToPrice(event.clientY - rect.top);
-    if (price == null) return;
-    const line = series.createPriceLine({
-      price,
-      color: '#f0b90b',
-      lineWidth: 1,
-      lineStyle: LineStyle.Dashed,
-      axisLabelVisible: true,
-      title: 'Line',
-    });
-    drawingsRef.current.push(line);
-    setDrawingCount(drawingsRef.current.length);
-    setChartTool('cursor');
-    showToast(`Horizontal line at ${fmtPrice(price)}`);
-  }
-
-  function zoomChart(factor) {
-    const timeScale = chartRef.current?.timeScale();
-    const range = timeScale?.getVisibleLogicalRange();
-    if (!range) return;
-    const mid = (range.from + range.to) / 2;
-    const half = Math.max(8, ((range.to - range.from) / 2) * factor);
-    timeScale.setVisibleLogicalRange({ from: mid - half, to: mid + half });
-  }
-
   function resetZoom() {
-    if (strategyMode && candleData.length) {
-      setChartRangeOverride({ from: 0, to: candleData.length + 2, key: `fit-${Date.now()}` });
+    if (strategyMode) {
+      const range = initialStrategyView(candleData, trades);
+      if (range) setChartRangeOverride({ ...range, key: `start-${Date.now()}` });
       return;
     }
-    try {
-      const chart = chartRef.current;
-      if (!chart) return;
-      const ts = chart.timeScale();
-      if (strategyMode && candleData.length) {
-        setChartRangeOverride({ from: 0, to: candleData.length + 2, key: `fit-${Date.now()}` });
-        const width = ts.width();
-        const spacing = Math.max(0.02, (width - 24) / candleData.length);
-        ts.applyOptions({ barSpacing: spacing });
-        ts.setVisibleRange({
-          from: candleData[0].time,
-          to: candleData[candleData.length - 1].time,
-        });
-      } else {
-        ts.fitContent();
-      }
-    } catch { /* chart gone */ }
+    const count = revealIndexRef.current;
+    if (!count) return;
+    setChartRangeOverride({ from: 0, to: count + 2, key: `fit-${Date.now()}` });
   }
 
   async function toggleFullscreen() {
@@ -3126,6 +2067,27 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     closePositionById(positionId, lastPrice, candleData[revealIndexRef.current - 1].time, 'manual');
   }
 
+  // Drag-and-drop SL/TP + Entry-x from the Terminal chart target the latest
+  // open replay position (the one whose pills are drawn on the chart).
+  async function updatePrimaryProtection({ sl, tp }) {
+    const current = openPositionsRef.current;
+    const pos = current[current.length - 1];
+    if (!pos) throw new Error('No open position to protect.');
+    const next = { ...pos };
+    if (sl !== undefined) next.sl = sl;
+    if (tp !== undefined) next.tp = tp;
+    if (sl !== undefined) next.initialRisk = next.sl != null ? replayRisk(isFxSession, fxInfo, next.entryPrice, next.sl, next.size) : null;
+    const nextPositions = current.map((position) => (position.positionId === pos.positionId ? next : position));
+    setOpenPositions(nextPositions);
+    saveCheckpoint();
+  }
+
+  async function closePrimaryPosition() {
+    const current = openPositionsRef.current;
+    const pos = current[current.length - 1];
+    if (pos) handleManualClose(pos.positionId);
+  }
+
   function handleCloseAll() {
     const positions = [...openPositionsRef.current];
     if (!positions.length || lastPrice == null) return;
@@ -3138,14 +2100,10 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   }
 
   function bracketPrice(pos, type) {
-    // Keep a new bracket inside the currently visible price range so the user
-    // can immediately see and drag the line instead of it appearing off-screen.
-    const visible = seriesRef.current?.priceScale('right')?.getVisibleRange();
-    const span = visible ? Math.abs(visible.to - visible.from) : Math.abs(pos.entryPrice) * 0.01;
-    const distance = Math.min(
-      Math.max(span * 0.18, Math.abs(pos.entryPrice) * 0.0005),
-      Math.abs(pos.entryPrice) * 0.01,
-    );
+    // Place a new bracket near the current replay price so it is visible and
+    // draggable right away.
+    const ref = Number(lastPrice) || Number(pos.entryPrice) || 0;
+    const distance = Math.max(Math.abs(ref) * 0.006, Math.abs(pos.entryPrice) * 0.0005);
     if (type === 'sl') {
       return pos.direction === 'long' ? pos.entryPrice - distance : pos.entryPrice + distance;
     }
@@ -3169,7 +2127,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (!pos) return;
     const nextPositions = current.map((position) => (position.positionId === positionId ? bracketPosition(position) : position));
     setOpenPositions(nextPositions);
-    syncPositionLines(nextPositions);
     saveCheckpoint();
     showToast('SL/TP added — drag the lines on the chart to adjust');
   }
@@ -3190,7 +2147,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     };
     const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
     setOpenPositions(nextPositions);
-    syncPositionLines(nextPositions);
     saveCheckpoint();
     showToast(`${type.toUpperCase()} added — drag the line to adjust`);
   }
@@ -3203,7 +2159,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     if (type === 'sl') next.initialRisk = null;
     const nextPositions = current.map((position) => (position.positionId === positionId ? next : position));
     setOpenPositions(nextPositions);
-    syncPositionLines(nextPositions);
     saveCheckpoint();
     showToast(`${type.toUpperCase()} removed`);
   }
@@ -3250,148 +2205,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   return (
     <div className={`btv-page${isFullscreen ? ' is-fullscreen' : ''}`} ref={pageRef}>
       <h1 className="visually-hidden">{strategyMode ? 'Strategy replay' : 'Manual replay'} — {sessionTitle(session)}</h1>
-      <header className={`btv-topbar${strategyMode ? ' is-strategy' : ''}`}>
-        <button
-          type="button"
-          className="btv-icon-btn"
-          onClick={handleExit}
-          title={strategyMode ? 'Back to strategy results' : 'Back to session summary'}
-          aria-label={strategyMode ? 'Back to strategy results' : 'Back to session summary'}
-        >
-          <i className="fa-solid fa-arrow-left" />
-        </button>
-
-        <div className="btv-symbol-block">
-          <strong>{session.assetClass === 'forex' ? session.symbol.replace('_', '/') : <>{session.symbol.replace('USDT', '')}<span>/USDT</span></>}</strong>
-          <small>{session.assetClass === 'forex' ? 'Yahoo Finance · forex' : 'Binance Futures'}</small>
-        </div>
-
-        <select
-          className="btv-tf-select"
-          value={timeframe}
-          onChange={(e) => changeTimeframe(e.target.value)}
-          disabled={tfLoading || strategyMode}
-          aria-label="Chart timeframe"
-          title={strategyMode ? 'Strategy timeframe' : 'Switch replay timeframe'}
-        >
-          {TIMEFRAMES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
-        </select>
-
-        {tfLoading && (
-          <span className="btv-loading"><i className="fa-solid fa-circle-notch fa-spin" /> {pendingTf}</span>
-        )}
-
-        {!strategyMode && (<div className="btv-ind-wrap" ref={indMenuRef}>
-          <button
-            type="button"
-            className={`btv-top-btn${indicatorsOpen ? ' active' : ''}`}
-            onClick={() => setIndicatorsOpen((open) => !open)}
-            aria-expanded={indicatorsOpen}
-          >
-            <i className="fa-solid fa-chart-line" /> Indicators
-            <i className={`fa-solid fa-chevron-${indicatorsOpen ? 'up' : 'down'} btv-chev`} />
-          </button>
-
-          {indicatorsOpen && (
-            <div className="btv-ind-menu">
-              <div className="btv-ind-menu-head">
-                <strong>Indicators <span className="btv-ind-count">{activeIndicators.length}</span></strong>
-                <div className="btv-ind-head-actions">
-                  <button
-                    type="button"
-                    className="btv-ind-clear"
-                    onClick={() => setActiveIndicators([])}
-                    disabled={!activeIndicators.length}
-                    title="Remove all indicators"
-                  >
-                    Clear
-                  </button>
-                  <button type="button" onClick={() => setIndicatorsOpen(false)} aria-label="Close indicators">
-                    <i className="fa-solid fa-xmark" />
-                  </button>
-                </div>
-              </div>
-              <div className="btv-ind-menu-body">
-                {INDICATOR_GROUPS.map((group) => {
-                  const entries = Object.entries(INDICATOR_DEFS).filter(([, def]) => def.group === group);
-                  if (!entries.length) return null;
-                  return (
-                    <Fragment key={group}>
-                      <span className="btv-ind-group">{group}</span>
-                      {entries.map(([id, def]) => {
-                        const on = activeIndicators.includes(id);
-                        return (
-                          <button
-                            key={id}
-                            type="button"
-                            className={`btv-ind-item${on ? ' active' : ''}`}
-                            onClick={() => toggleIndicator(id)}
-                          >
-                            <span className="btv-dot" style={{ background: def.color }} />
-                            <span>{def.label}</span>
-                            <i className={`fa-solid ${on ? 'fa-check' : 'fa-plus'}`} />
-                          </button>
-                        );
-                      })}
-                    </Fragment>
-                  );
-                })}
-              </div>
-              <div className="btv-ind-menu-foot">Calculated from revealed candles only.</div>
-            </div>
-          )}
-        </div>)}
-
-        <span className={`btv-replay-pill${strategyMode ? ' strategy' : ''}`}><i /> {strategyMode ? 'Strategy' : 'Replay'}</span>
-
-        {strategyMode && (
-          <>
-            <div className="btv-strategy-legend" aria-label="Trade markers">
-              <span className="entry">▲▼ Entry</span>
-              <span className="tp">● TP</span>
-              <span className="sl">● SL</span>
-              <span className="rule">■ Rule</span>
-            </div>
-            <select
-              className="btv-strategy-select"
-              value={selectedStrategyTrade == null ? '' : String(selectedStrategyTrade)}
-              onChange={(event) => {
-                const value = event.target.value;
-                if (value === '') {
-                  setSelectedStrategyTrade(null);
-                  resetZoom();
-                } else {
-                  setSelectedStrategyTrade(Number(value));
-                }
-              }}
-              aria-label="Strategy trade"
-              title="Select a strategy trade"
-            >
-              <option value="">All trades · {trades.length}</option>
-              {trades.map((trade, index) => (
-                <option key={index} value={index}>
-                  #{index + 1} {trade.direction.toUpperCase()} · {fmtDate(new Date(trade.entryTime * 1000))} · {signed(trade.pnl)}
-                </option>
-              ))}
-            </select>
-          </>
-        )}
-
-        <div className="btv-topbar-spacer" />
-
-        <div className="btv-session-chip">
-          <strong>{sessionTitle(session)}</strong>
-          <small>{fmtDate(session.startDate)} · {timeframe}</small>
-        </div>
-
-        <button type="button" className="btv-icon-btn" onClick={resetZoom} title="Fit chart to data" aria-label="Fit chart to data">
-          <i className="fa-solid fa-arrows-left-right-to-line" />
-        </button>
-        <button type="button" className="btv-icon-btn" onClick={toggleFullscreen} title="Toggle fullscreen" aria-label="Toggle fullscreen">
-          <i className={`fa-solid ${isFullscreen ? 'fa-compress' : 'fa-expand'}`} />
-        </button>
-      </header>
-
       <div className="btv-mobile-balance">
         <div className="btv-balance-pill" title="Account balance and session P&L">
           <i className="fa-solid fa-wallet" />
@@ -3412,130 +2225,26 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       </div>
 
       <div className="btv-body">
-        {!strategyMode && (<aside className="btv-left-rail" aria-label="Chart tools">
-          <button
-            type="button"
-            className={`btv-tool${chartTool === 'cursor' ? ' active' : ''}`}
-            onClick={() => setChartTool('cursor')}
-            title="Cursor"
-          >
-            <i className="fa-solid fa-arrow-pointer" />
-          </button>
-          <button
-            type="button"
-            className={`btv-tool${chartTool === 'hline' ? ' active' : ''}`}
-            onClick={() => setChartTool(chartTool === 'hline' ? 'cursor' : 'hline')}
-            title="Horizontal line — click the chart to place"
-          >
-            <i className="fa-solid fa-minus" />
-          </button>
-          <button
-            type="button"
-            className="btv-tool"
-            onClick={clearDrawings}
-            disabled={!drawingCount}
-            title="Clear drawings"
-          >
-            <i className="fa-solid fa-trash-can" />
-          </button>
-          <span className="btv-rail-sep" />
-          <button type="button" className="btv-tool" onClick={() => zoomChart(0.8)} title="Zoom in">
-            <i className="fa-solid fa-magnifying-glass-plus" />
-          </button>
-          <button type="button" className="btv-tool" onClick={() => zoomChart(1.25)} title="Zoom out">
-            <i className="fa-solid fa-magnifying-glass-minus" />
-          </button>
-          <button type="button" className="btv-tool" onClick={resetZoom} title="Reset zoom">
-            <i className="fa-solid fa-compress" />
-          </button>
-        </aside>)}
-
         <section className="btv-chart-shell">
-          {strategyMode ? (
-            <div className="btv-scanr-chart sc-host">
-              <ScanrChart
-                symbol={session.symbol}
-                feed={strategyChartFeed}
-                forcedTimeframe={timeframe}
-                chartMarkers={strategyMarkers}
-                chartPriceLines={strategyPriceLines}
-                chartVisibleRange={chartRangeOverride}
-              />
-            </div>
-          ) : (
-            <div className="btv-chart" ref={containerRef} />
-          )}
+          <div className="btv-scanr-chart sc-host">
+            <ScanrChart
+              symbol={session.symbol}
+              feed={replayChartFeed}
+              forcedTimeframe={timeframe}
+              chartMarkers={chartMarkers}
+              chartPriceLines={chartPriceLines}
+              chartVisibleRange={chartRangeOverride}
+              position={primaryPosition}
+              onUpdateProtection={strategyMode ? null : updatePrimaryProtection}
+              onClosePosition={strategyMode ? null : closePrimaryPosition}
+              onProtectionNotice={(message, isError) => showToast(`${isError ? '⚠ ' : ''}${message}`)}
+              onTimeframeRequest={strategyMode ? null : changeTimeframe}
+            />
+          </div>
 
           {tfLoading && (
             <div className="btv-chart-loading" role="status">
               <div><i className="fa-solid fa-circle-notch fa-spin" /> Loading {pendingTf} candles…</div>
-            </div>
-          )}
-
-          {openPositions.map((position) => (
-            <PositionLevelHandles
-              key={position.positionId}
-              position={position}
-              lastPrice={lastPrice}
-              seriesRef={seriesRef}
-              containerRef={containerRef}
-              priceLinesRef={priceLinesRef}
-              fxInfo={isFxSession ? fxInfo : null}
-              onCommit={updatePositionLevel}
-              onAddBracket={addBracket}
-              onRemoveBracket={removeBracket}
-              onClose={handleManualClose}
-            />
-          ))}
-
-          {chartTool === 'hline' && (
-            <div className="btv-draw-layer" onClick={handleChartDraw} role="presentation" />
-          )}
-
-          {!strategyMode && (<div className="btv-legend">
-            <div className="btv-legend-head">
-              <strong>{session.symbol}</strong>
-              <span>{timeframe}</span>
-              <span className="btv-legend-muted">{session.assetClass === 'forex' ? 'Yahoo Finance · Forex' : 'Binance · USDT-M'}</span>
-            </div>
-            {displayCandle ? (
-              <>
-                <div className="btv-legend-ohlc">
-                  <span>O <b>{fmtPrice(displayCandle.open)}</b></span>
-                  <span>H <b>{fmtPrice(displayCandle.high)}</b></span>
-                  <span>L <b>{fmtPrice(displayCandle.low)}</b></span>
-                  <span>C <b>{fmtPrice(displayCandle.close)}</b></span>
-                  <span className={displayChange >= 0 ? 'up' : 'down'}>
-                    {displayChange >= 0 ? '+' : ''}{displayChange.toFixed(2)} ({displayChangePct >= 0 ? '+' : ''}{displayChangePct.toFixed(2)}%)
-                  </span>
-                  <span>Vol <b>{fmtVolume(displayCandle.volume)}</b></span>
-                </div>
-                {legendIndicators.length > 0 && (
-                  <div className="btv-legend-indicators">
-                    {legendIndicators.map((ind) => (
-                      <button
-                        key={ind.id}
-                        type="button"
-                        className="btv-ind-chip"
-                        onClick={() => toggleIndicator(ind.id)}
-                        title="Remove indicator"
-                      >
-                        <span className="btv-dot" style={{ background: ind.color }} />
-                        {ind.short}
-                        {ind.value != null && <b>{fmtIndicatorValue(ind.value)}</b>}
-                        <i className="fa-solid fa-xmark" />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="btv-legend-ohlc"><span>Press play or step to start the replay.</span></div>
-            )}
-          </div>)}
-          {chartTool === 'hline' && !strategyMode && (
-            <div className="btv-draw-hint">
-              Click the chart to place a horizontal line · Esc to cancel
             </div>
           )}
 
@@ -3669,7 +2378,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           {!strategyMode && sidePanel === 'objects' && (
             <aside className="btv-side-panel">
               <header className="btv-panel-head">
-                <div><strong>Object tree</strong><span>Positions and drawings</span></div>
+                <div><strong>Object tree</strong><span>Open positions</span></div>
                 <button type="button" className="btv-panel-close" onClick={() => setSidePanel(null)} aria-label="Close object tree">
                   <i className="fa-solid fa-xmark" />
                 </button>
@@ -3689,74 +2398,46 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
                     </div>
                   </div>
                 ))}
-                <span className="btv-panel-sub">Drawings</span>
-                <div className="btv-object-row"><span>Horizontal lines</span><strong>{drawingCount}</strong></div>
-                {drawingCount > 0 && <button type="button" className="btv-text-btn" onClick={clearDrawings}>Clear drawings</button>}
               </div>
             </aside>
           )}
 
-          {!strategyMode && sidePanel === 'settings' && (
-            <aside className="btv-side-panel">
-              <header className="btv-panel-head">
-                <div><strong>Chart settings</strong><span>Replay workspace</span></div>
-                <button type="button" className="btv-panel-close" onClick={() => setSidePanel(null)} aria-label="Close settings">
-                  <i className="fa-solid fa-xmark" />
-                </button>
-              </header>
-              <div className="btv-panel-body">
-                <label className="btv-toggle-row">
-                  <span>Grid lines</span>
-                  <input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} />
-                </label>
-                <label className="btv-toggle-row">
-                  <span>Volume</span>
-                  <input type="checkbox" checked={activeIndicators.includes('volume')} onChange={() => toggleIndicator('volume')} />
-                </label>
-                <button type="button" className="btv-text-btn" onClick={resetZoom}>Fit chart to data</button>
-                <button type="button" className="btv-text-btn" onClick={toggleFullscreen}>{isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}</button>
-                <div className="btv-settings-meta">
-                  <span>Session</span><strong>{sessionTitle(session)}</strong>
-                  <span>Replay</span><strong>{revealIndex} / {candleData.length} candles</strong>
-                  <span>Started</span><strong>{fmtDate(session.startDate)}</strong>
-                </div>
-              </div>
-            </aside>
-          )}
         </section>
 
-        {!strategyMode && (<aside className="btv-right-rail" aria-label="Chart panels">
+        <aside className="btv-right-rail" aria-label="Chart panels">
+          <button
+            type="button"
+            className="btv-rail-btn"
+            onClick={handleExit}
+            title={strategyMode ? 'Back to strategy results' : 'Back to session summary'}
+          >
+            <i className="fa-solid fa-arrow-left" /><span>Back</span>
+          </button>
           {!strategyMode && (
-            <button
-              type="button"
-              className={`btv-rail-btn${sidePanel === 'order' ? ' active' : ''}`}
-              onClick={() => setSidePanel(sidePanel === 'order' ? null : 'order')}
-              title="Order ticket"
-            >
-              <i className="fa-solid fa-right-left" /><span>Order</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className={`btv-rail-btn${sidePanel === 'order' ? ' active' : ''}`}
+                onClick={() => setSidePanel(sidePanel === 'order' ? null : 'order')}
+                title="Order ticket"
+              >
+                <i className="fa-solid fa-right-left" /><span>Order</span>
+              </button>
+              <button
+                type="button"
+                className={`btv-rail-btn${sidePanel === 'objects' ? ' active' : ''}`}
+                onClick={() => setSidePanel(sidePanel === 'objects' ? null : 'objects')}
+                title="Object tree"
+              >
+                <i className="fa-solid fa-layer-group" /><span>Objects</span>
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            className={`btv-rail-btn${sidePanel === 'objects' ? ' active' : ''}`}
-            onClick={() => setSidePanel(sidePanel === 'objects' ? null : 'objects')}
-            title="Object tree"
-          >
-            <i className="fa-solid fa-layer-group" /><span>Objects</span>
-          </button>
-          <button
-            type="button"
-            className={`btv-rail-btn${sidePanel === 'settings' ? ' active' : ''}`}
-            onClick={() => setSidePanel(sidePanel === 'settings' ? null : 'settings')}
-            title="Chart settings"
-          >
-            <i className="fa-solid fa-sliders" /><span>Settings</span>
-          </button>
           <div className="btv-rail-spacer" />
           <button type="button" className="btv-rail-btn" onClick={toggleFullscreen} title="Toggle fullscreen">
             <i className={`fa-solid ${isFullscreen ? 'fa-compress' : 'fa-expand'}`} /><span>{isFullscreen ? 'Exit' : 'Full'}</span>
           </button>
-        </aside>)}
+        </aside>
       </div>
 
       <footer className="btv-bottombar">
@@ -3795,6 +2476,40 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           </div>
         )}
 
+        {strategyMode && (
+          <div className="btv-strategy-bar">
+            <div className="btv-strategy-legend" aria-label="Trade markers">
+              <span className="entry">▲▼ Entry</span>
+              <span className="tp">● TP</span>
+              <span className="sl">● SL</span>
+              <span className="rule">■ Rule</span>
+            </div>
+            <select
+              className="btv-strategy-select"
+              value={selectedStrategyTrade == null ? '' : String(selectedStrategyTrade)}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (value === '') {
+                  setSelectedStrategyTrade(null);
+                  resetZoom();
+                } else {
+                  setSelectedStrategyTrade(Number(value));
+                }
+              }}
+              aria-label="Strategy trade"
+              title="Select a strategy trade"
+            >
+              <option value="">All trades · {trades.length}</option>
+              {trades.map((trade, index) => (
+                <option key={index} value={index}>
+                  #{index + 1} {trade.direction.toUpperCase()} · {fmtDate(new Date(trade.entryTime * 1000))} · {signed(trade.pnl)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {!strategyMode && (
         <div className="btv-playback">
           <button
             type="button"
@@ -3829,6 +2544,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             {SPEEDS.map((s) => <option key={s} value={s}>{s}x</option>)}
           </select>
         </div>
+        )}
 
         <div className="btv-bottom-meta">
           <div className="btv-balance-pill" title="Account balance and session P&L">
