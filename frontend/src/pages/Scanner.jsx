@@ -10,6 +10,7 @@ import { canPersistScannerDoc, isValidSettingsDoc, isValidWatchlistDoc, approx24
 import './Scanner.css';
 
 const CoinChartModal = lazy(() => import('../components/scanner/CoinChartModal'));
+const Screener = lazy(() => import('../components/scanner/Screener'));
 
 // Scanner — the core free+premium product page (not premium-gated, confirmed
 // by the absence of data-premium-page/enforcePremiumAccess in the legacy
@@ -166,6 +167,13 @@ function ScannerBoard({ isForex }) {
   // as an empty board — persistence stays off until that document loads.
   const [loadStatus, setLoadStatus] = useState({ settings: 'loading', watchlist: 'loading' });
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [tab, setTab] = useState(() => {
+    try { return localStorage.getItem('scanr.scanner.tab') === 'screener' ? 'screener' : 'charts'; }
+    catch { return 'charts'; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('scanr.scanner.tab', tab); } catch { /* ignore */ }
+  }, [tab]);
   const [calendarEvents, setCalendarEvents] = useState([]);
 
   const cardsRef = useRef(cards);
@@ -799,6 +807,27 @@ function ScannerBoard({ isForex }) {
           </button>
         </div>
       )}
+      <div className="scn-tabs" role="tablist" aria-label="Scanner views">
+        <button type="button" role="tab" aria-selected={tab === 'charts'}
+          className={`scn-tab${tab === 'charts' ? ' active' : ''}`} onClick={() => setTab('charts')}>
+          <i className="fa-solid fa-chart-line" /> Charts
+        </button>
+        <button type="button" role="tab" aria-selected={tab === 'screener'}
+          className={`scn-tab${tab === 'screener' ? ' active' : ''}`} onClick={() => setTab('screener')}>
+          <i className="fa-solid fa-table-list" /> Screener
+        </button>
+      </div>
+      {tab === 'screener' && (
+        <Suspense fallback={<div className="scn-empty">Loading screener…</div>}>
+          <Screener
+            isForex={isForex}
+            watchlist={watchlist}
+            onToggleWatchlist={toggleWatchlist}
+            onAddCard={(symbol, tf) => addCard(symbol, tf)}
+          />
+        </Suspense>
+      )}
+      {tab === 'charts' && (<>
       <div className="scn-toolbar">
         <div className="scn-search" onClick={(event) => event.stopPropagation()}>
           <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
@@ -981,6 +1010,7 @@ function ScannerBoard({ isForex }) {
         )}
       </div>
 
+      </>)}
       {openCard && (
         <Suspense fallback={(
           <div className="modal-scrim">
