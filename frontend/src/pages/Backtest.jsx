@@ -8,6 +8,7 @@ import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
 import StrategyBacktest from '../components/backtest/StrategyBacktest';
+import ScanrChart from '../components/chart/ScanrChart';
 import { fetchBinanceKlinesRange } from '../utils/bybit';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import useFocusTrap from '../utils/useFocusTrap';
@@ -2019,6 +2020,9 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [hideBalance, setHideBalance] = useState(false);
+  // Strategy mode renders the Terminal ScanrChart; zoom-to-trade / fit-all
+  // are passed as a visible-range override (key forces re-apply).
+  const [chartRangeOverride, setChartRangeOverride] = useState(null);
 
   const setChartTool = useCallback((tool) => {
     chartToolRef.current = tool;
@@ -2055,16 +2059,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const lastPrice = lastCandle?.close ?? null;
   const atEnd = revealIndex >= candleData.length;
 
-  // Strategy mode: index of the first candle inside the run's "from → to"
-  // window (candles before it are the ~100-bar pre-roll).
-  const strategyStartIdx = useMemo(() => {
-    if (!strategyMode || !candleData.length) return 0;
-    const startSec = Math.floor(new Date(session.startDate).getTime() / 1000);
-    if (!Number.isFinite(startSec)) return 0;
-    const i = candleData.findIndex((c) => c.time >= startSec);
-    return i < 0 ? candleData.length - 1 : i;
-  }, [strategyMode, session.startDate, candleData]);
-
   // ── Derived numbers (equity, stats) — always recomputed from trades + the
   //    live open position, never stored as separate state that could drift. ──
   const realizedPnl = useMemo(() => trades.reduce((sum, t) => sum + (t.pnl || 0), 0), [trades]);
@@ -2090,6 +2084,60 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       })
       .filter(Boolean);
   }, [activeIndicators, candleData, revealIndex]);
+
+  // ── Strategy chart (Terminal ScanrChart) overlays ──
+  const revealedCandles = useMemo(() => candleData.slice(0, revealIndex), [candleData, revealIndex]);
+  const snapToBar = useCallback((time) => {
+    let snapped = null;
+    for (const c of revealedCandles) { if (c.time <= time) snapped = c.time; else break; }
+    return snapped;
+  }, [revealedCandles]);
+  const strategyMarkers = useMemo(() => {
+    if (!strategyMode) return null;
+    const lastTime = revealedCandles[revealedCandles.length - 1]?.time ?? 0;
+    const next = [];
+    trades.forEach((trade, index) => {
+      const entry = Number(trade.entryTime);
+      const exit = Number(trade.exitTime);
+      if (!Number.isFinite(entry) || entry <= 0 || entry > lastTime) return;
+      const entryBar = snapToBar(entry);
+      if (entryBar == null) return;
+      const long = trade.direction === 'long';
+      const selected = selectedStrategyTrade === index;
+      const reason = String(trade.closeReason || 'manual').toLowerCase();
+      const exitColor = reason === 'tp' ? '#22c585' : reason === 'sl' ? '#f4495f' : '#9aa3b5';
+      const exitPosition = reason === 'tp' ? (long ? 'aboveBar' : 'belowBar')
+        : reason === 'sl' ? (long ? 'belowBar' : 'aboveBar') : 'inBar';
+      const exitText = selected ? (reason === 'tp' ? 'TP' : reason === 'sl' ? 'SL' : 'EXIT') : '';
+      if (Number.isFinite(exit) && exit === entry) {
+        next.push({ time: entryBar, position: exitPosition, color: exitColor, shape: 'circle',
+          text: selected ? `${long ? 'LONG' : 'SHORT'}→${exitText || 'EXIT'}` : '', size: selected ? 1.4 : 0.75 });
+        return;
+      }
+      next.push({ time: entryBar, position: long ? 'belowBar' : 'aboveBar',
+        color: long ? '#2b7fff' : '#f4495f', shape: long ? 'arrowUp' : 'arrowDown',
+        text: selected ? (long ? 'LONG' : 'SHORT') : '', size: selected ? 1.4 : 0.8 });
+      if (Number.isFinite(exit) && exit <= lastTime) {
+        const exitBar = snapToBar(exit);
+        if (exitBar != null) {
+          next.push({ time: exitBar, position: exitPosition, color: exitColor,
+            shape: reason === 'tp' || reason === 'sl' ? 'circle' : 'square',
+            text: exitText, size: selected ? 1.3 : 0.7 });
+        }
+      }
+    });
+    return next.sort((a, b) => a.time - b.time);
+  }, [strategyMode, trades, revealedCandles, selectedStrategyTrade, snapToBar]);
+  const strategyPriceLines = useMemo(() => {
+    if (!strategyMode || selectedStrategyTrade == null) return null;
+    const trade = trades[selectedStrategyTrade];
+    if (!trade) return null;
+    const lines = [{ price: trade.entryPrice, color: '#2b7fff', lineStyle: 'solid', title: 'Entry' }];
+    if (trade.sl != null) lines.push({ price: trade.sl, color: '#f4495f', lineStyle: 'dashed', title: 'SL' });
+    if (trade.tp != null) lines.push({ price: trade.tp, color: '#22c585', lineStyle: 'dashed', title: 'TP' });
+    if (trade.exitPrice != null) lines.push({ price: trade.exitPrice, color: '#aacaff', lineStyle: 'dotted', title: 'Exit' });
+    return lines;
+  }, [strategyMode, selectedStrategyTrade, trades]);
 
   const displayCandle = hoverCandle || lastCandle;
   const displayIndex = displayCandle ? candleData.findIndex((c) => c.time === displayCandle.time) : -1;
@@ -2272,20 +2320,21 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           else ts.fitContent();
         } else if (ts) {
           if (strategyMode) {
-            // Open at the strategy start: the ~100 pre-roll candles plus the
-            // first bars of the run, at a normal zoom — not the whole run
-            // squeezed into one screen.
-            const frameStart = () => {
-              try {
-                const width = ts.width() || 360;
-                const targetBars = width < 520 ? 70 : 140;
-                const endIdx = Math.max(1, Math.min(n, strategyStartIdx + 12));
-                ts.setVisibleLogicalRange({ from: Math.max(0, endIdx - targetBars), to: endIdx });
-              } catch { /* chart gone */ }
-            };
-            frameStart();
-            // autoSize may still be measuring the container on the first frame.
-            setTimeout(frameStart, 250);
+            const fullFrom = candleData[0]?.time;
+            const fullTo = candleData[n - 1]?.time;
+            ts.fitContent();
+            // autoSize may still be measuring the container on the first
+            // frame; apply the full range again once it has its real width.
+            if (fullFrom != null && fullTo != null) {
+              setTimeout(() => {
+                try {
+                  const width = ts.width();
+                  const spacing = Math.max(0.02, (width - 24) / Math.max(1, n));
+                  ts.applyOptions({ barSpacing: spacing });
+                  ts.setVisibleRange({ from: fullFrom, to: fullTo });
+                } catch { /* chart gone */ }
+              }, 250);
+            }
           } else if (n > INITIAL_VISIBLE_CANDLES) {
             // Never fit the entire revealed history on resume - that makes a
             // 5,000-candle replay look like it restarted at the first candle.
@@ -2296,7 +2345,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         }
       } catch { /* chart gone */ }
     }
-  }, [candleData, strategyMode, strategyStartIdx]);
+  }, [candleData, strategyMode]);
 
   // Indicator overlays, oscillator panes and volume bars are rebuilt from
   // revealed candles only, so the chart never leaks future data.
@@ -2512,6 +2561,17 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   // zoom the chart around it.
   useEffect(() => {
     if (!strategyMode) return;
+    // Terminal ScanrChart is mounted in strategy mode; zoom via override.
+    const trade0 = selectedStrategyTrade == null ? null : trades[selectedStrategyTrade];
+    if (trade0) {
+      const entryIndex = candleData.findIndex((c) => c.time >= trade0.entryTime);
+      const exitIndex = candleData.findIndex((c) => c.time >= trade0.exitTime);
+      if (entryIndex >= 0 || exitIndex >= 0) {
+        const start = Math.max(0, (entryIndex >= 0 ? entryIndex : exitIndex) - 14);
+        const end = Math.min(candleData.length - 1, (exitIndex >= 0 ? exitIndex : entryIndex) + 14);
+        setChartRangeOverride({ from: start, to: end + 1, key: `trade-${selectedStrategyTrade}-${Date.now()}` });
+      }
+    }
     const chart = chartRef.current;
     const series = seriesRef.current;
     if (!chart || !series) return;
@@ -2996,18 +3056,23 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   }
 
   function resetZoom() {
+    if (strategyMode && candleData.length) {
+      setChartRangeOverride({ from: 0, to: candleData.length + 2, key: `fit-${Date.now()}` });
+      return;
+    }
     try {
       const chart = chartRef.current;
       if (!chart) return;
       const ts = chart.timeScale();
       if (strategyMode && candleData.length) {
-        // Reset returns to the strategy-start view (pre-roll + first bars),
-        // never the whole run squeezed onto one screen.
-        const width = ts.width() || 360;
-        const targetBars = width < 520 ? 70 : 140;
-        const n = revealIndexRef.current || candleData.length;
-        const endIdx = Math.max(1, Math.min(n, strategyStartIdx + 12));
-        ts.setVisibleLogicalRange({ from: Math.max(0, endIdx - targetBars), to: endIdx });
+        setChartRangeOverride({ from: 0, to: candleData.length + 2, key: `fit-${Date.now()}` });
+        const width = ts.width();
+        const spacing = Math.max(0.02, (width - 24) / candleData.length);
+        ts.applyOptions({ barSpacing: spacing });
+        ts.setVisibleRange({
+          from: candleData[0].time,
+          to: candleData[candleData.length - 1].time,
+        });
       } else {
         ts.fitContent();
       }
@@ -3209,7 +3274,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           <span className="btv-loading"><i className="fa-solid fa-circle-notch fa-spin" /> {pendingTf}</span>
         )}
 
-        <div className="btv-ind-wrap" ref={indMenuRef}>
+        {!strategyMode && (<div className="btv-ind-wrap" ref={indMenuRef}>
           <button
             type="button"
             className={`btv-top-btn${indicatorsOpen ? ' active' : ''}`}
@@ -3268,7 +3333,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
               <div className="btv-ind-menu-foot">Calculated from revealed candles only.</div>
             </div>
           )}
-        </div>
+        </div>)}
 
         <span className={`btv-replay-pill${strategyMode ? ' strategy' : ''}`}><i /> {strategyMode ? 'Strategy' : 'Replay'}</span>
 
@@ -3340,7 +3405,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       </div>
 
       <div className="btv-body">
-        <aside className="btv-left-rail" aria-label="Chart tools">
+        {!strategyMode && (<aside className="btv-left-rail" aria-label="Chart tools">
           <button
             type="button"
             className={`btv-tool${chartTool === 'cursor' ? ' active' : ''}`}
@@ -3376,10 +3441,28 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           <button type="button" className="btv-tool" onClick={resetZoom} title="Reset zoom">
             <i className="fa-solid fa-compress" />
           </button>
-        </aside>
+        </aside>)}
 
         <section className="btv-chart-shell">
-          <div className="btv-chart" ref={containerRef} />
+          {strategyMode ? (
+            <div className="btv-scanr-chart sc-host">
+              <ScanrChart
+                symbol={session.symbol}
+                exchange={isFxSession ? 'oanda' : 'binance'}
+                category="linear"
+                testnet={false}
+                forcedTimeframe={timeframe}
+                staticCandles={revealedCandles}
+                chartMarkers={strategyMarkers}
+                chartPriceLines={strategyPriceLines}
+                chartVisibleRange={chartRangeOverride}
+                disablePriceAlerts
+                drawingsScope="BT"
+              />
+            </div>
+          ) : (
+            <div className="btv-chart" ref={containerRef} />
+          )}
 
           {tfLoading && (
             <div className="btv-chart-loading" role="status">
@@ -3407,7 +3490,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             <div className="btv-draw-layer" onClick={handleChartDraw} role="presentation" />
           )}
 
-          <div className="btv-legend">
+          {!strategyMode && (<div className="btv-legend">
             <div className="btv-legend-head">
               <strong>{session.symbol}</strong>
               <span>{timeframe}</span>
@@ -3447,9 +3530,8 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             ) : (
               <div className="btv-legend-ohlc"><span>Press play or step to start the replay.</span></div>
             )}
-          </div>
-
-          {chartTool === 'hline' && (
+          </div>)}
+          {chartTool === 'hline' && !strategyMode && (
             <div className="btv-draw-hint">
               Click the chart to place a horizontal line · Esc to cancel
             </div>
@@ -3582,7 +3664,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             </aside>
           )}
 
-          {sidePanel === 'objects' && (
+          {!strategyMode && sidePanel === 'objects' && (
             <aside className="btv-side-panel">
               <header className="btv-panel-head">
                 <div><strong>Object tree</strong><span>Positions and drawings</span></div>
@@ -3612,7 +3694,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             </aside>
           )}
 
-          {sidePanel === 'settings' && (
+          {!strategyMode && sidePanel === 'settings' && (
             <aside className="btv-side-panel">
               <header className="btv-panel-head">
                 <div><strong>Chart settings</strong><span>Replay workspace</span></div>
@@ -3641,6 +3723,38 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           )}
         </section>
 
+        {!strategyMode && (<aside className="btv-right-rail" aria-label="Chart panels">
+          {!strategyMode && (
+            <button
+              type="button"
+              className={`btv-rail-btn${sidePanel === 'order' ? ' active' : ''}`}
+              onClick={() => setSidePanel(sidePanel === 'order' ? null : 'order')}
+              title="Order ticket"
+            >
+              <i className="fa-solid fa-right-left" /><span>Order</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`btv-rail-btn${sidePanel === 'objects' ? ' active' : ''}`}
+            onClick={() => setSidePanel(sidePanel === 'objects' ? null : 'objects')}
+            title="Object tree"
+          >
+            <i className="fa-solid fa-layer-group" /><span>Objects</span>
+          </button>
+          <button
+            type="button"
+            className={`btv-rail-btn${sidePanel === 'settings' ? ' active' : ''}`}
+            onClick={() => setSidePanel(sidePanel === 'settings' ? null : 'settings')}
+            title="Chart settings"
+          >
+            <i className="fa-solid fa-sliders" /><span>Settings</span>
+          </button>
+          <div className="btv-rail-spacer" />
+          <button type="button" className="btv-rail-btn" onClick={toggleFullscreen} title="Toggle fullscreen">
+            <i className={`fa-solid ${isFullscreen ? 'fa-compress' : 'fa-expand'}`} /><span>{isFullscreen ? 'Exit' : 'Full'}</span>
+          </button>
+        </aside>)}
       </div>
 
       <footer className="btv-bottombar">
@@ -3765,14 +3879,10 @@ function StrategyReplayLoader({ runId, initialTradeIndex, onBack }) {
         if (run.status !== 'complete') throw new Error('This backtest run is not complete yet.');
         const runSettings = run.settings || {};
         const isFxRun = runSettings.assetClass === 'forex' || run.venue === 'oanda';
-        // Load ~100 extra candles BEFORE the strategy's "from" date so the
-        // chart can open at the strategy start with normal context/warm-up
-        // (and still only show the from → to window of the run).
-        const preRollMs = tfSec(run.timeframe) * 1000 * 100;
         const candles = await fetchReplayCandlesRange(
           run.symbol,
           run.timeframe,
-          new Date(run.dateFrom).getTime() - preRollMs,
+          new Date(run.dateFrom).getTime(),
           new Date(run.dateTo).getTime(),
           isFxRun ? 'forex' : 'crypto',
         );
@@ -3844,6 +3954,8 @@ function StrategyReplayLoader({ runId, initialTradeIndex, onBack }) {
   const session = {
     _id: run._id,
     name: run.strategyName || 'Strategy replay',
+    assetClass: run.settings?.assetClass || (run.venue === 'oanda' ? 'forex' : 'crypto'),
+    venue: run.venue,
     symbol: run.symbol,
     timeframe: run.timeframe,
     startDate: run.dateFrom,

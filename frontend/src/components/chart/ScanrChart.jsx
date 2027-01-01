@@ -22,10 +22,9 @@
 //     drag rows, live polling and automatic history up to 20,000 candles.
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   createChart, CandlestickSeries, HistogramSeries, LineSeries,
-  ColorType, CrosshairMode, LineStyle, PriceScaleMode, TrackingModeExitMode,
+  ColorType, CrosshairMode, LineStyle, PriceScaleMode, TrackingModeExitMode, createSeriesMarkers,
 } from 'lightweight-charts';
 import { api } from '../../api/client';
 import {
@@ -61,11 +60,10 @@ import {
   barCloseCountdown, paletteFromSettings,
 } from './chartTypes';
 import {
+  buildIndicatorRows, indicatorNav, filterIndicatorRows,
   loadIndicatorFavorites, saveIndicatorFavorites, toggleIndicatorFavorite as toggleFavoriteId,
   normalizeIndicatorFavorites,
 } from './indicatorCatalog.js';
-import IndicatorSheet from './IndicatorSheet.jsx';
-import DrawingToolsSheet from './DrawingToolsSheet.jsx';
 import {
   CHART_SETTINGS_DEFAULTS, normalizeChartSettings, effectiveChartSettings,
   formatPriceWithPrecision, SETTINGS_NAV, searchSettingsPages, settingsFieldMatches,
@@ -139,9 +137,9 @@ const CHART_RANGES = [
 const DEFAULT_TF_FAVORITES = ['1m', '5m', '15m', '1h', '4h', '1d'];
 // Timeframe sheet sections (Altrady groups its timeframe dropdown; Scanr lists the intervals its feed supports).
 const TF_SECTIONS = [
-  { id: 'minutes', title: 'Minutes', labels: ['1m', '5m', '15m', '30m'] },
-  { id: 'hours', title: 'Hours', labels: ['1h', '4h'] },
-  { id: 'days', title: 'Days', labels: ['1d'] },
+  { id: 'minutes', title: 'Minutes', labels: ['1m', '3m', '5m', '15m', '30m'] },
+  { id: 'hours', title: 'Hours', labels: ['1h', '2h', '4h'] },
+  { id: 'days', title: 'Days', labels: ['1d', '1w'] },
 ];
 // Volume MA(20) points for the volume overlay (Altrady shows MA20 line).
 function volumeMaPoints(list) {
@@ -338,12 +336,23 @@ export default function ScanrChart({
   pickPrice = false,
   onPickPrice = null,
   forcedTimeframe = null,
+  // Static (backtest) mode: caller supplies the exact candle window; the
+  // chart never fetches/polls live data or loads older history, so the
+  // candles shown are only the backtest period. All indicators, drawings
+  // and chart options work exactly as on the Terminal.
+  staticCandles = null,
+  chartMarkers = null,
+  chartPriceLines = null,
+  chartVisibleRange = null,
+  disablePriceAlerts = false,
+  drawingsScope = '',
 }) {
+  const isStatic = Array.isArray(staticCandles);
   const rootRef = useRef(null);
   const containerRef = useRef(null);
   const stageRef = useRef(null);
-  const sideRef = useRef(null);
   const svgRef = useRef(null);
+  const sideRef = useRef(null);
   // Bounds every overlay must stay inside: chart window ∩ viewport.
   const overlayBounds = useCallback(() => {
     const root = rootRef.current?.getBoundingClientRect();
@@ -419,6 +428,9 @@ export default function ScanrChart({
   const builtinSeriesRef = useRef(new Map());
   const priceLinesRef = useRef([]);
   const alertLinesRef = useRef([]);
+  const overlayLinesRef = useRef([]);
+  const markersPluginRef = useRef(null);
+  const staticAppliedRef = useRef('');
   const alertRowRefs = useRef({});
   const alertDragRef = useRef(null);
   const alertLineMapRef = useRef(new Map());
@@ -466,7 +478,8 @@ export default function ScanrChart({
       : DEFAULT_INDICATORS
   ));
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
-  const [indicatorOpenCategory, setIndicatorOpenCategory] = useState('all');
+  const [indicatorQuery, setIndicatorQuery] = useState('');
+  const [indicatorCategory, setIndicatorCategory] = useState('Moving Average');
   const [indicatorSettings, setIndicatorSettings] = useState(() => normalizeIndicatorSettings(localPrefs.indicatorSettings));
   const [indSettingsId, setIndSettingsId] = useState(null);
   const [indSettingsDraft, setIndSettingsDraft] = useState(null);
@@ -488,12 +501,11 @@ export default function ScanrChart({
   const [tfFavorites, setTfFavorites] = useState(() => (
     Array.isArray(localPrefs.tfFavorites) ? normalizeTfFavorites(localPrefs.tfFavorites) : DEFAULT_TF_FAVORITES
   ));
-  const [drawToolsOpen, setDrawToolsOpen] = useState(false);
+  const [railOpen, setRailOpen] = useState(null);
   const [groupTools, setGroupTools] = useState({});
+  const [stylePop, setStylePop] = useState(null); // 'color' | 'text' | null
   const [railMenuPos, setRailMenuPos] = useState({ top: 0, left: 0, maxH: 400 });
   const [railHidden, setRailHidden] = useState(false);
-  const [railOpen, setRailOpen] = useState(null);
-  const [stylePop, setStylePop] = useState(null); // 'color' | 'text' | null
   // Mobile: indicator labels hidden by default (arrow expands); desktop shown.
   const [legendCollapsed, setLegendCollapsed] = useState(() => (
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -590,7 +602,7 @@ export default function ScanrChart({
       setPriceAlerts((Array.isArray(list) ? list : []).filter((a) => normalizeAlertSymbol(a.symbol, String(a.symbol || '').includes('_')) === alertSymbol));
     } catch { /* alerts are best-effort in the chart */ }
   }, [alertSymbol]);
-  useEffect(() => { loadPriceAlerts(); }, [loadPriceAlerts]);
+  useEffect(() => { if (!disablePriceAlerts) loadPriceAlerts(); }, [loadPriceAlerts, disablePriceAlerts]);
   const beepAlert = useCallback(() => {
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -712,7 +724,9 @@ export default function ScanrChart({
 
   const layer = useDrawingLayer({
     stageRef, svgRef, chartRef, seriesRef: candlesSeriesRef, candlesRef: candlesDataRef,
-    symbol, timeframe, timeframeMinutes,
+    // Scoped surfaces (backtest) keep their own drawing set so period
+    // drawings never pollute the Terminal symbol drawings.
+    symbol: drawingsScope ? `${symbol}_${drawingsScope}`.slice(0, 24) : symbol, timeframe, timeframeMinutes,
     tool: layerTool,
     setTool: (next) => setDrawTool(next),
     color: drawColor, width: drawWidth,
@@ -1427,7 +1441,7 @@ export default function ScanrChart({
       const t = event.target;
       if (tfMenuRef.current && !tfMenuRef.current.contains(t)) setTfMenuOpen(false);
       if (ctypeRef.current && !ctypeRef.current.contains(t)) setCtypeOpen(false);
-      if (!(t && typeof t.closest === 'function' && t.closest('.sc-confirm')) && !(sideRef.current && sideRef.current.contains(t))) { setRailOpen(null); setConfirmDeleteAll(false); }
+      if (sideRef.current && !sideRef.current.contains(t) && !(t && typeof t.closest === 'function' && t.closest('.sc-confirm'))) { setRailOpen(null); setConfirmDeleteAll(false); }
       if (gotoRef.current && !gotoRef.current.contains(t)) setGotoOpen(false);
       if (!(t && typeof t.closest === 'function' && t.closest('.sc-legend-more-wrap'))) setLegendMoreId(null);
       if (!(t && typeof t.closest === 'function' && t.closest('.sc-legend-row'))) setActiveLegendRowId(null);
@@ -1450,7 +1464,6 @@ export default function ScanrChart({
       if (legendMoreId) { setLegendMoreId(null); return; }
       if (activeLegendRowId) { setActiveLegendRowId(null); return; }
       if (stylePop) { setStylePop(null); return; }
-      if (drawToolsOpen) { setDrawToolsOpen(false); return; }
       if (indicatorsOpen) { setIndicatorsOpen(false); return; }
       if (tfMenuOpen) { setTfMenuOpen(false); return; }
       if (ctypeOpen) { setCtypeOpen(false); return; }
@@ -1464,7 +1477,7 @@ export default function ScanrChart({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [drawToolsOpen, indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen, contextMenu, settingsId, chartSettingsOpen, objectTreeOpen, indSettingsId, confirmDeleteAll, legendMoreId, stylePop, activeLegendRowId]); // cancelDrawingSettings via closure
+  }, [indicatorsOpen, railOpen, tfMenuOpen, ctypeOpen, gotoOpen, scaleSettingsOpen, contextMenu, settingsId, chartSettingsOpen, objectTreeOpen, indSettingsId, confirmDeleteAll, legendMoreId, stylePop, activeLegendRowId]); // cancelDrawingSettings via closure
 
   // Price scale mode (A = auto fit, L = logarithmic).
   useEffect(() => {
@@ -1537,6 +1550,7 @@ export default function ScanrChart({
   const compareKey = compareSymbols.join(',');
   useEffect(() => {
     if (!compareKey) { compareCandlesRef.current = new Map(); setCompareError(''); return undefined; }
+    if (isStatic) { compareCandlesRef.current = new Map(); setCompareError('Comparison data is unavailable on the backtest chart'); return undefined; }
     let alive = true;
     (async () => {
       const next = new Map();
@@ -1557,7 +1571,7 @@ export default function ScanrChart({
       setCompareRev((v) => v + 1);
     })();
     return () => { alive = false; };
-  }, [compareKey, exchange, category, testnet, timeframe]);
+  }, [compareKey, exchange, category, testnet, timeframe, isStatic]);
 
   // ── built-in indicators (all Strategy Builder indicator types) ─────────────
   const applyBuiltinIndicators = useCallback(() => {
@@ -1925,7 +1939,7 @@ export default function ScanrChart({
 
   // Initial history load (deep) + live poll that keeps older bars intact.
   useEffect(() => {
-    if (!symbol) return undefined;
+    if (!symbol || isStatic) return undefined;
     let cancelled = false;
     // CHART-01/02: bump identity generation; stale async completions for
     // the previous symbol/timeframe are discarded, and old candles are
@@ -2016,7 +2030,65 @@ export default function ScanrChart({
     }, 6000);
 
     return () => { cancelled = true; clearInterval(timer); };
-  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision, applyCandles]);
+  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision, applyCandles, isStatic]);
+
+  // Static (backtest) candles: apply exactly the caller's window, reveal
+  // growth follows the live edge like replay; never fetch or poll.
+  useEffect(() => {
+    if (!isStatic || !candlesSeriesRef.current) return;
+    hasMoreRef.current = false;
+    const identity = `${symbol}|${timeframe}|${staticCandles[0]?.time || 0}`;
+    const firstApply = staticAppliedRef.current !== identity;
+    staticAppliedRef.current = identity;
+    applyCandles(staticCandles, { resetView: firstApply });
+    setLoading(false);
+    setChartError(staticCandles.length ? '' : 'No candles in this backtest period');
+  }, [isStatic, staticCandles, symbol, timeframe, seriesVersion, applyCandles]);
+
+  // Caller trade markers (backtest entry/TP/SL/rule arrows).
+  useEffect(() => {
+    const series = candlesSeriesRef.current;
+    if (!series) return;
+    try {
+      if (!markersPluginRef.current || markersPluginRef.current.series !== series) {
+        markersPluginRef.current = { series, plugin: createSeriesMarkers(series, []) };
+      }
+      const markers = [...(chartMarkers || [])]
+        .filter((m) => Number.isFinite(Number(m.time)))
+        .sort((a, b) => a.time - b.time);
+      markersPluginRef.current.plugin.setMarkers(markers);
+    } catch { /* markers are best-effort */ }
+  }, [chartMarkers, seriesVersion, candlesRev]);
+
+  // Caller price lines (selected backtest trade Entry/SL/TP/Exit).
+  useEffect(() => {
+    const series = candlesSeriesRef.current;
+    if (!series) return;
+    for (const line of overlayLinesRef.current) {
+      try { series.removePriceLine(line); } catch { /* gone */ }
+    }
+    overlayLinesRef.current = [];
+    for (const spec of chartPriceLines || []) {
+      if (!(Number(spec.price) > 0)) continue;
+      try {
+        overlayLinesRef.current.push(series.createPriceLine({
+          price: Number(spec.price), color: spec.color || '#2b7fff',
+          lineWidth: spec.lineWidth || 1,
+          lineStyle: LW_LINE_STYLE[spec.lineStyle] ?? LineStyle.Dashed,
+          axisLabelVisible: spec.axisLabelVisible !== false,
+          title: spec.title || '',
+        }));
+      } catch { /* series recreated next pass */ }
+    }
+  }, [chartPriceLines, seriesVersion]);
+
+  // Caller visible logical range (zoom to selected trade / fit all).
+  useEffect(() => {
+    if (!chartVisibleRange || !chartRef.current) return;
+    const { from, to } = chartVisibleRange;
+    if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return;
+    try { chartRef.current.timeScale().setVisibleLogicalRange({ from, to }); } catch { /* ignore */ }
+  }, [chartVisibleRange, seriesVersion]);
 
   // Load one older page (1,000 bars) while preserving the visible window.
   // Hard cap: 20,000 candles per chart.
@@ -2025,7 +2097,7 @@ export default function ScanrChart({
     const current = candlesDataRef.current;
     const guard = generationGuardRef.current;
     const gen = guard.current();
-    if (loadingOlderRef.current || !hasMoreRef.current || current.length >= MAX_HISTORY || !chart) return 0;
+    if (isStatic || loadingOlderRef.current || !hasMoreRef.current || current.length >= MAX_HISTORY || !chart) return 0;
     const wantCount = Math.min(OLDER_PAGE, MAX_HISTORY - current.length);
     loadingOlderRef.current = true;
     setOlderBusy(true);
@@ -2056,7 +2128,7 @@ export default function ScanrChart({
         setOlderBusy(false);
       }
     }
-  }, [symbol, timeframe, exchange, category, testnet, applyCandles]);
+  }, [symbol, timeframe, exchange, category, testnet, applyCandles, isStatic]);
   loadOlderRef.current = loadOlderHistory;
 
   // Altrady-style bottom range shortcuts. Loads older history when needed
@@ -2739,7 +2811,7 @@ export default function ScanrChart({
     try { drag.node.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
   }
 
-  const toggleIndicator = useCallback((id) => {
+  function toggleIndicator(id) {
     if (!activeIndicators.includes(id)) {
       if (activeIndicators.length >= 40) { showToast('Indicator limit reached (40 on chart)'); return; }
       const isPane = INDICATOR_DEFS[id]?.pane && id !== 'volume';
@@ -2748,7 +2820,7 @@ export default function ScanrChart({
     }
     setActiveLegendRowId((v) => (v === id ? null : v));
     setActiveIndicators((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id].slice(0, 40)));
-  }, [activeIndicators, showToast]);
+  }
   function openIndicatorSettings(id) {
     if (!INDICATOR_DEFS[id]) return;
     setIndSettingsId(id);
@@ -2827,67 +2899,25 @@ export default function ScanrChart({
       </span>
     );
   }
-  // Indicator modal: reopening resets search + chip to "All" (every indicator).
-  // The sheet itself is a memoised child (IndicatorSheet.jsx) with its own
-  // search/category/template state so chart ticks never re-render its rows.
-  function openIndicators(category = 'all') {
-    setIndicatorOpenCategory(category);
+  // Indicator modal: reopening resets search + category (catalog).
+  function openIndicators(category = 'Moving Average') {
+    setIndicatorQuery('');
+    setIndicatorCategory(category);
     setIndicatorsOpen(true);
-    setDrawToolsOpen(false);
     setTfMenuOpen(false);
     setRailOpen(null);
   }
-  const closeIndicators = useCallback(() => setIndicatorsOpen(false), []);
-  const removeAllIndicators = useCallback(() => setActiveIndicators([]), []);
-  const applyIndicators = useCallback((ids) => setActiveIndicators(ids), []);
-  // Drawing tools sheet (replaces the old left drawing rail).
-  function openDrawingTools() {
-    setDrawToolsOpen(true);
-    setIndicatorsOpen(false);
-    setTfMenuOpen(false);
-    setCtypeOpen(false);
-    setRailOpen(null);
-    setContextMenu(null);
-  }
-  function toggleDrawingToolsMenu() {
-    if (drawToolsOpen) setDrawToolsOpen(false);
-    else openDrawingTools();
-  }
-  // The Drawing tools sheet is a phone-only popup (desktop keeps the sidebar
-  // rail); close it if the window grows back to the desktop layout.
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
-    const mq = window.matchMedia('(min-width: 761px)');
-    const onChange = (e) => { if (e.matches) setDrawToolsOpen(false); };
-    mq.addEventListener?.('change', onChange);
-    return () => mq.removeEventListener?.('change', onChange);
-  }, []);
-  const closeDrawingTools = useCallback(() => setDrawToolsOpen(false), []);
-  const pickDrawingTool = useCallback((id) => { setDrawTool(id); setDrawToolsOpen(false); }, []);
-  const toggleFavBar = useCallback(() => setFavBarVisible((v) => !v), []);
-  const setMagnet = useCallback((mode) => setMagnetMode(mode), []);
-  const toggleStayInDrawing = useCallback(() => setStayInDrawing((v) => !v), []);
-  const toggleLockAllDrawings = useCallback(() => {
-    setDrawingsLocked((v) => !v);
-    if (!drawingsLocked) select(null);
-  }, [drawingsLocked, select]);
-  const toggleHideAllDrawings = useCallback(() => {
-    setDrawingsHidden((v) => !v);
-    if (!drawingsHidden) select(null);
-  }, [drawingsHidden, select]);
-  const openObjectTreeFromSheet = useCallback(() => { setObjectTreeOpen(true); setDrawToolsOpen(false); }, []);
-  const deleteAllDrawings = useCallback(() => { clearAll(); setDrawToolsOpen(false); }, [clearAll]);
   function toggleIndicatorsMenu() {
     if (indicatorsOpen) setIndicatorsOpen(false);
     else openIndicators();
   }
-  const toggleIndicatorFavorite = useCallback((id) => {
+  function toggleIndicatorFavorite(id) {
     setIndicatorFavorites((prev) => {
       const next = toggleFavoriteId(prev, id);
       saveIndicatorFavorites(typeof localStorage !== 'undefined' ? localStorage : null, next);
       return next;
     });
-  }, []);
+  }
   // Settings modal draft lifecycle: open snapshots applied state, Apply
   // commits it live, Cancel/Esc/backdrop discard it untouched.
   function openChartSettings(page = 'symbol') {
@@ -2978,9 +3008,9 @@ export default function ScanrChart({
     });
     setRailOpen(id);
   }
-  // Delete-all confirm (context menu / object tree): anchored to the click
-  // point, always inside the chart window and above every other overlay
-  // (rendered at chart root).
+  // Delete-all confirm: anchored to the rail trash button or to the
+  // context-menu point, always inside the chart window and above every
+  // other overlay (rendered at chart root, not inside the rail).
   function openDeleteAllConfirm(anchorRect, placement = 'right-start') {
     const placed = placeOverlay({
       anchor: anchorRect, size: { width: 264, height: 118 },
@@ -3027,13 +3057,13 @@ export default function ScanrChart({
     setDrawWidth(w);
     if (selectedId) applyStyleToSelected({ width: w });
   }
-  const toggleToolFavorite = useCallback((id) => {
-    if (toolFavorites.length >= 24 && !toolFavorites.includes(id)) {
+  function toggleToolFavorite(id) {
+    if (!toolFavorites.includes(id) && toolFavorites.length >= 24) {
       showToast('Tool favourites limit reached (24)');
       return;
     }
     setToolFavorites((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id].slice(0, 24)));
-  }, [toolFavorites, showToast]);
+  }
   function deleteTemplate(index) {
     const next = templates.filter((_, i) => i !== index);
     setTemplates(next);
@@ -3045,7 +3075,6 @@ export default function ScanrChart({
     setRecentEmojis((prev) => [glyph, ...prev.filter((v) => v !== glyph)].slice(0, 16));
     setDrawTool('emoji');
     setRailOpen(null);
-    setDrawToolsOpen(false);
   }
   function saveTemplate() { saveTemplateFor(drawings.find((v) => v.id === selectedId)); }
   function applyTemplate(tpl) { applyTemplateTo(selectedId, tpl); }
@@ -3221,20 +3250,23 @@ export default function ScanrChart({
   const fmtLegendPrice = (v) => formatPriceWithPrecision(v, chartSettings.precision)
     ?? fmtSmartPrice(v, isForex, fxPrecision);
 
-  // Custom-indicator labels only change when the custom list does; memoised
-  // so the memoised indicator sheet sees stable props on chart ticks.
-  const customMenuLabel = useMemo(() => {
-    const counts = {};
-    for (const ind of customIndicators) {
-      const key = ind.output?.label || ind.name;
-      counts[key] = (counts[key] || 0) + 1;
-    }
-    return (ind) => {
-      const base = ind.output?.label || ind.name;
-      return counts[base] > 1 && ind.name && ind.name !== base ? `${base} · ${ind.name}` : base;
-    };
-  }, [customIndicators]);
+  const customLabelCounts = {};
+  for (const ind of customIndicators) {
+    const key = ind.output?.label || ind.name;
+    customLabelCounts[key] = (customLabelCounts[key] || 0) + 1;
+  }
+  const customMenuLabel = (ind) => {
+    const base = ind.output?.label || ind.name;
+    return customLabelCounts[base] > 1 && ind.name && ind.name !== base ? `${base} · ${ind.name}` : base;
+  };
   const activeTool = DRAW_TOOLS.find((t) => t.id === drawTool) || { hint: TOOL_SPECS[drawTool]?.hint || TOOL_SPECS[drawTool]?.label || '' };
+  const indicatorRows = buildIndicatorRows({
+    builtins: CHART_INDICATORS, customIndicators, customLabel: customMenuLabel,
+  });
+  const indicatorNavItems = indicatorNav(indicatorRows, indicatorFavorites);
+  const visibleIndicatorRows = filterIndicatorRows(indicatorRows, {
+    query: indicatorQuery, navId: indicatorCategory, favorites: indicatorFavorites,
+  });
   const syncTitle = syncState === 'saving' ? 'Saving drawings…'
     : syncState === 'error' ? 'Drawings could not be saved — click Retry'
       : syncState === 'saved' ? `Drawings saved · ${drawingCount} on ${displaySymbol} ${timeframe}`
@@ -3303,7 +3335,7 @@ export default function ScanrChart({
         <div className="sc-topbar-left">
           <button
             type="button"
-            className="sc-tb-btn sc-tb-icon sc-rail-toggle-btn"
+            className="sc-tb-btn sc-tb-icon"
             aria-label="Toggle drawing toolbar"
             title={railHidden ? 'Show drawing toolbar' : 'Hide drawing toolbar'}
             aria-pressed={!railHidden}
@@ -3440,18 +3472,6 @@ export default function ScanrChart({
           >
             <AdcIcon name="indicator" />
             <span className="sc-tb-label">Indicators</span>
-          </button>
-          <button
-            type="button"
-            className={`sc-tb-btn sc-tb-icon sc-tb-labelled sc-draw-tools-btn${drawToolsOpen ? ' active' : ''}`}
-            aria-label="Drawing tools"
-            title="Drawing tools"
-            aria-expanded={drawToolsOpen}
-            aria-haspopup="dialog"
-            onClick={toggleDrawingToolsMenu}
-          >
-            <ChartIcon name="brush" size={18} />
-            <span className="sc-tb-label">Draw</span>
           </button>
           <button type="button" className="sc-tb-btn sc-tb-icon sc-tb-optional" aria-label="Custom formula" title="Custom indicators (Indicator Builder)" onClick={() => openIndicators('scripts')}>
             <AdcIcon name="customFormula" />
@@ -3854,28 +3874,6 @@ export default function ScanrChart({
               <div className="sc-crosshair-axis-label" style={{ top: hoverAxis.top }} aria-hidden="true">{hoverAxis.text}</div>
             )}
             <svg ref={svgRef} className="sc-draw-svg" aria-hidden="true" />
-            {favBarVisible && toolFavorites.length > 0 && (
-              <div className="sc-fav-bar" role="toolbar" aria-label="Favourite drawing tools">
-                {toolFavorites.map((id) => {
-                  const spec = TOOL_SPECS[id];
-                  if (!spec) return null;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`sc-fav-btn${drawTool === id ? ' active' : ''}`}
-                      data-fav-tool={id}
-                      aria-label={spec.label}
-                      title={`${spec.label}${spec.shortcut ? ` (${spec.shortcut})` : ''}`}
-                      aria-pressed={drawTool === id}
-                      onClick={() => setDrawTool(id)}
-                    >
-                      {id === 'measure' ? <AdcIcon name="measure" /> : <ToolIcon id={id} />}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
             {textEditor && (
               <input
                 className="sc-text-editor"
@@ -4126,7 +4124,7 @@ export default function ScanrChart({
                 {selCaps.addText && TOOL_SPECS[selectedDrawing.type]?.editable && (
                   <button type="button" className="sc-sel-btn sc-sel-addtext" title="Add text" aria-label="Add text" onClick={() => openTextEditor(selectedDrawing.id)}>+ Add text</button>
                 )}
-                {selCaps.alert && (
+                {selCaps.alert && !disablePriceAlerts && (
                   <button
                     type="button"
                     className={`sc-sel-btn${selectedDrawing.alert ? ' active' : ''}`}
@@ -4206,13 +4204,13 @@ export default function ScanrChart({
                       {item(ctxDrawing.locked ? 'Unlock' : 'Lock', () => updateDrawing(ctxDrawing.id, { locked: !ctxDrawing.locked }))}
                       {item(ctxDrawing.hidden ? 'Show' : 'Hide', () => updateDrawing(ctxDrawing.id, { hidden: !ctxDrawing.hidden }))}
                       {item('Remove', () => deleteDrawing(ctxDrawing.id))}
-                      {item(ctxDrawing.alert ? 'Remove alert' : 'Add alert…', () => (ctxDrawing.alert
+                      {!disablePriceAlerts && item(ctxDrawing.alert ? 'Remove alert' : 'Add alert…', () => (ctxDrawing.alert
                         ? updateDrawing(ctxDrawing.id, { alert: false }) : addAlertFor(ctxDrawing.id)))}
                     </>
                   ) : (
                     <>
-                      {contextMenu.price > 0 && item(`Add alert at ${formatCopyPrice(contextMenu.price, isForex ? fxPrecision : precisionForPrice(contextMenu.price))}…`, () => createPriceAlert(contextMenu.price))}
-                      {item(`Price alerts${priceAlerts.length ? ` (${priceAlerts.length})` : ''}…`, () => { loadPriceAlerts(); setAlertsPanelOpen(true); })}
+                      {!disablePriceAlerts && contextMenu.price > 0 && item(`Add alert at ${formatCopyPrice(contextMenu.price, isForex ? fxPrecision : precisionForPrice(contextMenu.price))}…`, () => createPriceAlert(contextMenu.price))}
+                      {!disablePriceAlerts && item(`Price alerts${priceAlerts.length ? ` (${priceAlerts.length})` : ''}…`, () => { loadPriceAlerts(); setAlertsPanelOpen(true); })}
                       {item('Object tree', () => setObjectTreeOpen(true))}
                       {item(drawingsHidden ? 'Show drawings' : 'Hide drawings', () => { setDrawingsHidden((v) => !v); if (!drawingsHidden) select(null); })}
                       {item(indicatorsHidden ? 'Show indicators' : 'Hide indicators', () => setIndicatorsHidden((v) => !v))}
@@ -5043,23 +5041,18 @@ export default function ScanrChart({
             {colourPickerFor(label, k)}
           </div>
         ) : null);
-        if (typeof document === 'undefined') return null;
-        // Portalled to <body> inside a .sc-chart wrapper (for the chart theme
-        // variables). On phones it becomes a true full-screen popup like the
-        // indicator sheet, covering the navbar and trade bar.
-        return createPortal(
-          <div className="sc-chart sc-settings-portal">
-            <div className="sc-dialog-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) closeChartSettings(); }}>
-              <div
-                className="sc-dialog sc-settings-modal" role="dialog" aria-modal="true" aria-label="Settings"
-              >
-              <span className="sc-ind-grip" aria-hidden="true" />
+        return (
+          <div className="sc-dialog-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) closeChartSettings(); }}>
+            <div
+              className="sc-dialog sc-settings-modal" role="dialog" aria-modal="true" aria-label="Settings"
+              ref={overlayRef}
+            >
               <div className="sc-dialog-head">
                 <span>Settings</span>
                 <button type="button" aria-label="Close settings" onClick={closeChartSettings}>✕</button>
               </div>
               <div className="sc-ind-search-wrap sc-settings-search">
-                <ChartIcon name="search" size={16} />
+                <ChartIcon name="search" size={14} />
                 <input
                   className="sc-ind-search" type="search" placeholder="Search settings"
                   aria-label="Search settings" value={settingsQuery}
@@ -5321,8 +5314,6 @@ export default function ScanrChart({
               </div>
             </div>
           </div>
-          </div>,
-          document.body,
         );
       })()}
       {/* Per-indicator settings (Altrady): Inputs | Style | Visibility */}
@@ -5415,46 +5406,114 @@ export default function ScanrChart({
           </div>
         );
       })()}
+      {/* Indicator modal (Altrady/TV): centered ~800x560, search, left
+          category nav, two-line rows with favourite star + Add. Rendered
+          at chart root so it sits on the dialog stacking level and the
+          backdrop + overlay clamp keep it inside the chart window. */}
       {indicatorsOpen && (
-        <IndicatorSheet
-          initialCategory={indicatorOpenCategory}
-          builtins={CHART_INDICATORS}
-          customIndicators={customIndicators}
-          customLabel={customMenuLabel}
-          activeIndicators={activeIndicators}
-          favorites={indicatorFavorites}
-          onToggle={toggleIndicator}
-          onToggleFavorite={toggleIndicatorFavorite}
-          onRemoveAll={removeAllIndicators}
-          onApplyIndicators={applyIndicators}
-          onClose={closeIndicators}
-          onToast={showToast}
-        />
-      )}
-      {drawToolsOpen && (
-        <DrawingToolsSheet
-          drawTool={drawTool}
-          toolFavorites={toolFavorites}
-          favBarVisible={favBarVisible}
-          drawingsLocked={drawingsLocked}
-          drawingsHidden={drawingsHidden}
-          magnetMode={magnetMode}
-          stayInDrawing={stayInDrawing}
-          drawingCount={drawingCount}
-          emojiGlyph={emojiGlyph}
-          recentEmojis={recentEmojis}
-          onPickTool={pickDrawingTool}
-          onToggleFavorite={toggleToolFavorite}
-          onToggleFavBar={toggleFavBar}
-          onToggleLock={toggleLockAllDrawings}
-          onToggleHidden={toggleHideAllDrawings}
-          onSetMagnet={setMagnet}
-          onToggleStay={toggleStayInDrawing}
-          onOpenObjectTree={openObjectTreeFromSheet}
-          onDeleteAll={deleteAllDrawings}
-          onPickEmoji={pickEmoji}
-          onClose={closeDrawingTools}
-        />
+        <div
+          className="sc-dialog-backdrop sc-ind-backdrop"
+          onPointerDown={(e) => { if (e.target === e.currentTarget) setIndicatorsOpen(false); }}
+        >
+          <div
+            className="sc-dialog sc-ind-modal"
+            role="dialog" aria-modal="true" aria-label="Indicator"
+            ref={overlayRef}
+          >
+            <div className="sc-dialog-head sc-ind-head">
+              <span>Indicator</span>
+              <span className="sc-ind-head-actions">
+                <a className="sc-ind-head-link" href="/indicators">Script editor</a>
+                <button type="button" aria-label="Close indicators" onClick={() => setIndicatorsOpen(false)}>✕</button>
+              </span>
+            </div>
+            <div className="sc-ind-search-wrap">
+              <ChartIcon name="search" size={14} />
+              <input
+                className="sc-ind-search"
+                type="search"
+                placeholder="Search"
+                aria-label="Search indicators"
+                value={indicatorQuery}
+                autoFocus
+                onChange={(e) => setIndicatorQuery(e.target.value)}
+              />
+            </div>
+            <div className="sc-ind-modal-body">
+              {!indicatorQuery.trim() && (
+                <nav className="sc-ind-nav" aria-label="Indicator categories">
+                  {indicatorNavItems.map((item, i) => (
+                    <Fragment key={item.id}>
+                      {(i === 1 || item.id === 'scripts') && <div className="sc-ind-nav-sep" role="separator" />}
+                      <button
+                        type="button"
+                        data-ind-category={item.id}
+                        className={indicatorCategory === item.id ? 'active' : ''}
+                        aria-current={indicatorCategory === item.id || undefined}
+                        onClick={() => setIndicatorCategory(item.id)}
+                      >
+                        <span>{item.label}</span>
+                        <span className="sc-ind-nav-count">{item.count}</span>
+                      </button>
+                    </Fragment>
+                  ))}
+                </nav>
+              )}
+              <div className="sc-ind-scroll sc-ind-rows" role="list" aria-label="Indicators">
+                {visibleIndicatorRows.map((row) => {
+                  const on = activeIndicators.includes(row.id);
+                  const fav = indicatorFavorites.includes(row.id);
+                  return (
+                    <div key={row.id} className={`sc-ind-row${on ? ' active' : ''}`} role="listitem" data-ind-id={row.id}>
+                      <button
+                        type="button"
+                        className={`sc-ind-star${fav ? ' on' : ''}`}
+                        aria-label={`${fav ? 'Remove' : 'Add'} ${row.label} ${fav ? 'from' : 'to'} favourites`}
+                        aria-pressed={fav}
+                        title={fav ? 'Remove from favourites' : 'Add to favourites'}
+                        onClick={() => toggleIndicatorFavorite(row.id)}
+                      >
+                        <StarGlyph filled={fav} />
+                      </button>
+                      <span className="dot" style={{ background: row.color }} aria-hidden="true" />
+                      <span className="sc-ind-row-text">
+                        <span className="sc-ind-label">{row.label}</span>
+                        <span className="sc-ind-desc">{row.description}</span>
+                      </span>
+                      <span className="sc-ind-info" title={`${row.label} — ${row.description} (${row.category})`} aria-label={`About ${row.label}`}><ChartIcon name="info" size={15} /></span>
+                      <button
+                        type="button"
+                        className={`sc-ind-add${on ? ' added' : ''}`}
+                        aria-pressed={on}
+                        aria-label={on ? `Remove ${row.label} from chart` : `Add ${row.label} to chart`}
+                        onClick={() => toggleIndicator(row.id)}
+                      >
+                        {on ? '✓ Added' : '+ Add'}
+                      </button>
+                    </div>
+                  );
+                })}
+                {visibleIndicatorRows.length === 0 && (
+                  <div className="sc-ind-none">
+                    {indicatorQuery.trim()
+                      ? `No indicators match “${indicatorQuery}”`
+                      : indicatorCategory === 'favorites'
+                        ? 'No favourites yet — star an indicator to pin it here.'
+                        : indicatorCategory === 'scripts'
+                          ? 'No custom indicators yet — build one in the Indicator Builder.'
+                          : 'No indicators in this category.'}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="sc-ind-foot">
+              <span className="sc-ind-foot-count">
+                {activeIndicators.length} on chart · {indicatorRows.length} available
+              </span>
+              <button type="button" onClick={() => setActiveIndicators([])}>Remove all</button>
+            </div>
+          </div>
+        </div>
       )}
       {railOpen === 'deleteAll' && confirmDeleteAll && (
         <div

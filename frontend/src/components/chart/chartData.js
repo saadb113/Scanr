@@ -11,12 +11,15 @@ import { api } from '../../api/client';
 
 export const CHART_TIMEFRAMES = [
   { label: '1m', binance: '1m', bybit: '1', minutes: 1 },
+  { label: '3m', binance: '3m', bybit: '3', minutes: 3 },
   { label: '5m', binance: '5m', bybit: '5', minutes: 5 },
   { label: '15m', binance: '15m', bybit: '15', minutes: 15 },
   { label: '30m', binance: '30m', bybit: '30', minutes: 30 },
   { label: '1h', binance: '1h', bybit: '60', minutes: 60 },
+  { label: '2h', binance: '2h', bybit: '120', minutes: 120 },
   { label: '4h', binance: '4h', bybit: '240', minutes: 240 },
   { label: '1d', binance: '1d', bybit: 'D', minutes: 1440 },
+  { label: '1w', binance: '1w', bybit: 'W', minutes: 10080 },
 ];
 
 export const INITIAL_HISTORY = 1500;

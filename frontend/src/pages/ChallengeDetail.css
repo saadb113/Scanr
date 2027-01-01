@@ -249,6 +249,9 @@
 }
 [data-theme="light"] .cd-chart-bar { background: rgba(255, 255, 255, .78); }
 .cd-tv-chart { flex: 1 1 0; min-height: 0; width: 100%; height: auto; }
+/* Terminal ScanrChart fills the remaining card height. */
+.cd-scanr-chart { flex: 1 1 0; min-height: 0; width: 100%; display: flex; }
+.cd-scanr-chart .sc-chart { flex: 1 1 auto; min-width: 0; min-height: 0; }
 .cd-tv-chart > div,
 .cd-tv-chart iframe { width: 100% !important; height: 100% !important; }
 .cd-chart-loading {

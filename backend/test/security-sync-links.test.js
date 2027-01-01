@@ -63,6 +63,7 @@ test('SYS-15: announcements require explicit confirmation (recipient preview fir
     assert.match(route, /recipients: result\.recipients/);
     const ui = fs.readFileSync(path.join(__dirname, '..', '..', 'frontend', 'src', 'pages', 'admin', 'AdminAnnouncements.jsx'), 'utf8');
     assert.match(ui, /needsConfirmation/);
-    assert.match(ui, /window\.confirm\(`Send this announcement to/);
+    assert.match(ui, /await confirm\(\{ title: 'Send this announcement\?'/);
+    assert.ok(!ui.includes('window.confirm'), 'styled website confirm, never native popup');
     assert.match(ui, /confirm: true/);
 });

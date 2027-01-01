@@ -513,6 +513,57 @@ router.post('/:id/trade/cancel', async (req, res) => {
     }
 });
 
+// POST /api/challenge/:id/trade/protection — amend SL/TP of an open
+// position (draggable TP/SL pills on the Terminal ScanrChart). Absent leg
+// = keep; null removal is rejected because challenge trades require both
+// SL and TP. Levels validate against the live market price so a drag can
+// never save a level that would trigger immediately.
+router.post('/:id/trade/protection', async (req, res) => {
+    try {
+        const challenge = await loadOwnedChallenge(req, res);
+        if (!challenge) return undefined;
+        const body = req.body || {};
+        const tradeId = String(body.tradeId || '');
+        if (!isObjectId(tradeId)) return sendError(res, 400, 'Valid tradeId required.');
+        const hasSl = Object.prototype.hasOwnProperty.call(body, 'sl');
+        const hasTp = Object.prototype.hasOwnProperty.call(body, 'tp');
+        if (!hasSl && !hasTp) return sendError(res, 400, 'Nothing to update.');
+        if ((hasSl && body.sl === null) || (hasTp && body.tp === null)) {
+            return sendError(res, 400, 'Challenge positions must keep both stop loss and take profit — drag to move them instead.');
+        }
+        const trade = await ChallengeTrade.findOne({
+            _id: tradeId, challengeId: req.params.id, userId: req.appUserId, status: 'open',
+        }).lean();
+        if (!trade) return sendError(res, 404, 'Open position not found.');
+        const quote = await fetchPrice(trade.symbol, { fresh: true });
+        const mark = quote.price;
+        const update = {};
+        if (hasSl) {
+            const sl = finiteNumber(body.sl);
+            if (!Number.isFinite(sl) || sl <= 0) return sendError(res, 400, 'A valid stop loss is required.');
+            if (trade.side === 'long' && !(sl < mark)) return sendError(res, 400, 'For a long position, stop loss must be below the current price.');
+            if (trade.side === 'short' && !(sl > mark)) return sendError(res, 400, 'For a short position, stop loss must be above the current price.');
+            update.sl = sl;
+        }
+        if (hasTp) {
+            const tp = finiteNumber(body.tp);
+            if (!Number.isFinite(tp) || tp <= 0) return sendError(res, 400, 'A valid take profit is required.');
+            if (trade.side === 'long' && !(tp > mark)) return sendError(res, 400, 'For a long position, take profit must be above the current price.');
+            if (trade.side === 'short' && !(tp < mark)) return sendError(res, 400, 'For a short position, take profit must be below the current price.');
+            update.tp = tp;
+        }
+        const updated = await ChallengeTrade.findOneAndUpdate(
+            { _id: tradeId, challengeId: req.params.id, userId: req.appUserId, status: 'open' },
+            { $set: update },
+            { new: true },
+        ).lean();
+        if (!updated) return sendError(res, 404, 'Open position not found.');
+        res.json({ ok: true, trade: updated, marketPrice: mark });
+    } catch (err) {
+        sendError(res, err.status || 500, err.message || 'Failed to update SL/TP.');
+    }
+});
+
 // POST /api/challenge/:id/trade/close — close an open position at market.
 router.post('/:id/trade/close', async (req, res) => {
     try {

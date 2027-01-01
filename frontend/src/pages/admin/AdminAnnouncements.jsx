@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
+import { useConfirm } from '../../components/ConfirmDialog';
 
 function fmtDate(value) {
   if (!value) return '—';
@@ -9,6 +10,7 @@ function fmtDate(value) {
 }
 
 export default function AdminAnnouncements() {
+  const { confirm } = useConfirm();
   const [title, setTitle] = useState('');
   const [message, setMessage] = useState('');
   const [link, setLink] = useState('');
@@ -53,7 +55,7 @@ export default function AdminAnnouncements() {
         // SYS-15: first attempt returns the recipient count without sending — ask explicitly.
         if (err?.data?.needsConfirmation) {
           const count = Number(err.data.recipients) || 0;
-          const go = window.confirm(`Send this announcement to ${count} user${count === 1 ? '' : 's'}? It will appear in every recipient's notification inbox.`);
+          const go = await confirm({ title: 'Send this announcement?', message: `It will be sent to ${count} user${count === 1 ? '' : 's'} and appear in every recipient's notification inbox.`, confirmLabel: 'Send announcement' });
           if (!go) { setFormMsg({ ok: false, text: 'Announcement not sent.' }); return; }
           d = await api.post('/api/admin/notifications/announcements', { title: t, body: b, link: l, confirm: true });
         } else throw err;
@@ -72,7 +74,7 @@ export default function AdminAnnouncements() {
 
   async function remove(item) {
     if (deleting) return;
-    const ok = window.confirm(`Delete announcement "${item.title}"? It will be removed from every user's notification inbox.`);
+    const ok = await confirm({ title: 'Delete this announcement?', message: `"${item.title}" will be removed from every user's notification inbox.`, confirmLabel: 'Delete', tone: 'danger' });
     if (!ok) return;
     setDeleting(item._id);
     try {

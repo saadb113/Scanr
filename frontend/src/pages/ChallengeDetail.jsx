@@ -4,8 +4,7 @@ import { api } from '../api/client';
 import PnlChart from '../components/challenge/PnlChart';
 import Pagination from '../components/Pagination';
 import { useConfirm } from '../components/ConfirmDialog';
-import { useExternalScript } from '../utils/useExternalScript';
-import { useTradingViewWidget } from '../hooks/useTradingViewWidget';
+import ScanrChart from '../components/chart/ScanrChart';
 import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import {
@@ -112,35 +111,29 @@ function PairPicker({ symbol, onChange }) {
   );
 }
 
-function TVChart({ symbol, onSymbolChange }) {
-  const ready = useExternalScript('https://s3.tradingview.com/tv.js');
-  const containerRef = useRef(null);
-  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-  // Same hook as the Terminal: measures the container and rebuilds the widget
-  // at its exact pixel size, so the chart fills the card on every screen.
-  useTradingViewWidget(containerRef, symbol, {
-    exchange: 'BINANCE',
-    suffix: '.P',
-    interval: '5',
-    theme: isLight ? 'light' : 'dark',
-    hide_side_toolbar: typeof window !== 'undefined' && window.innerWidth < 720,
-    toolbar_bg: isLight ? '#f4f6fa' : '#0b0d12',
-    withdateranges: true,
-    save_image: false,
-    allow_symbol_change: false,
-  });
-
+// Same exact Terminal chart (ScanrChart): all indicators, drawings and
+// options, live Binance data, position Entry/TP/SL pills with drag.
+function ChallengeChart({ symbol, onSymbolChange, position, onUpdateProtection, onClosePosition, onProtectionNotice }) {
   return (
     <div className="cd-chart-wrap">
       <div className="cd-chart-bar">
         <PairPicker symbol={symbol} onChange={onSymbolChange} />
       </div>
-      <div id="cdTradingViewChart" ref={containerRef} className="cd-tv-chart" />
-      {!ready && <div className="cd-chart-loading"><i className="fa-solid fa-spinner fa-spin" /> Loading chart…</div>}
+      <div className="cd-scanr-chart sc-host">
+        <ScanrChart
+          symbol={symbol}
+          exchange="binance"
+          category="linear"
+          testnet={false}
+          position={position}
+          onUpdateProtection={onUpdateProtection}
+          onClosePosition={onClosePosition}
+          onProtectionNotice={onProtectionNotice}
+        />
+      </div>
     </div>
   );
 }
-
 
 function SideBadge({ side }) {
   return <span className={`cd-side-pill ${side}`}>{side === 'long' ? 'LONG' : 'SHORT'}</span>;
@@ -747,6 +740,52 @@ export default function ChallengeDetail() {
     setTab('open');
   }
 
+  // Single open position on the chart symbol drives the Entry/TP/SL pills
+  // (null with multiple legs — edit those in the positions tab).
+  const chartTrades = openTrades.filter((t) => String(t.symbol).toUpperCase() === chartSymbol);
+  const chartTrade = chartTrades.length === 1 ? chartTrades[0] : null;
+  const chartMark = chartTrade ? (Number(priceMap[chartTrade.symbol]) || Number(chartTrade.entryPrice) || 0) : 0;
+  const chartPosition = chartTrade ? {
+    symbol: chartTrade.symbol,
+    side: chartTrade.side,
+    entryPrice: Number(chartTrade.entryPrice) || 0,
+    sl: Number(chartTrade.sl) || 0,
+    tp: Number(chartTrade.tp) || 0,
+    size: (Number(chartTrade.quantity) || 0) * (Number(chartTrade.leverage) || 1) / (Number(chartTrade.entryPrice) || 1),
+    leverage: Number(chartTrade.leverage) || 1,
+    positionIM: Number(chartTrade.quantity) || 0,
+    markPrice: chartMark,
+    unrealisedPnl: chartTrade.entryPrice > 0
+      ? ((chartMark - chartTrade.entryPrice) / chartTrade.entryPrice)
+        * (Number(chartTrade.quantity) || 0) * (Number(chartTrade.leverage) || 1)
+        * (chartTrade.side === 'long' ? 1 : -1)
+      : 0,
+  } : null;
+
+  async function updateChartProtection({ sl, tp }) {
+    if (!chartTrade) throw new Error('No single open position on this symbol — edit SL/TP in the positions tab.');
+    const body = { tradeId: chartTrade._id };
+    if (sl !== undefined) body.sl = sl;
+    if (tp !== undefined) body.tp = tp;
+    const d = await api.post(`/api/challenge/${id}/trade/protection`, body);
+    if (!d.ok) throw new Error(d.error || 'Could not update SL/TP');
+    await refreshOpenPositions({ silent: true }).catch(() => {});
+  }
+
+  async function closeChartPosition() {
+    if (!chartTrade) throw new Error('No single open position on this symbol — close it in the positions tab.');
+    // ScanrChart already confirmed; close directly without a second popup.
+    const d = await api.post(`/api/challenge/${id}/trade/close`, { tradeId: chartTrade._id });
+    if (!d.ok) throw new Error(d.error || 'Close failed');
+    if (d.challenge) setChallenge(d.challenge);
+    else if (d.metrics) setChallenge((c) => (c ? { ...c, ...d.metrics } : c));
+    await Promise.all([
+      loadTrades().catch(() => {}),
+      refreshOpenPositions({ silent: true }).catch(() => {}),
+      loadDailyPnl().catch(() => {}),
+    ]);
+  }
+
   if (loading) {
     return (
       <div className="cd-page">
@@ -790,7 +829,14 @@ export default function ChallengeDetail() {
 
       <div className="cd-layout">
         <div className="cd-left">
-          <TVChart symbol={chartSymbol} onSymbolChange={handleSymbolChange} />
+          <ChallengeChart
+            symbol={chartSymbol}
+            onSymbolChange={handleSymbolChange}
+            position={chartPosition}
+            onUpdateProtection={updateChartProtection}
+            onClosePosition={closeChartPosition}
+            onProtectionNotice={(message, isError) => notify({ title: isError ? 'Chart position' : 'SL/TP updated', message })}
+          />
 
           <div className="cd-tabs" role="tablist" aria-label="Challenge positions and history">
             <button type="button" role="tab" aria-selected={tab === 'open'} className={`cd-tab${tab === 'open' ? ' active' : ''}`} onClick={() => switchTab('open')}>
