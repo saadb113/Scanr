@@ -336,8 +336,12 @@ function validateBlocks(blocks, { cls = 'crypto' } = {}) {
             } else if (Array.isArray(ifBlock.conditions) && ifBlock.conditions.length) {
                 fail(`${bp}.conditions`, 'ELSE branch must not have conditions.');
             }
-            if (!Array.isArray(ifBlock.actions) || ifBlock.actions.length === 0) fail(`${bp}.actions`, `${type.toUpperCase()} branch needs at least one action.`);
-            else checkActions(ifBlock.actions, `${bp}.actions`);
+            // A parent branch may carry no actions of its own when it only
+            // gates nested children (engine: child action wins); a leaf
+            // branch with no actions is a dead rule.
+            const hasChildren = Array.isArray(ifBlock.children) && ifBlock.children.length > 0;
+            if (!Array.isArray(ifBlock.actions) || (ifBlock.actions.length === 0 && !hasChildren)) fail(`${bp}.actions`, `${type.toUpperCase()} branch needs at least one action.`);
+            else if (ifBlock.actions.length) checkActions(ifBlock.actions, `${bp}.actions`);
             if (ifBlock.children !== undefined && ifBlock.children !== null) {
                 if (depth >= 3) fail(`${bp}.children`, 'Nested IF branches are limited to 3 levels.');
                 else if (!Array.isArray(ifBlock.children)) fail(`${bp}.children`, 'Nested IF branches must be a list.');

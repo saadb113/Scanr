@@ -25,10 +25,12 @@ const INDICATOR_SPEC = `
 CUSTOM INDICATOR BUILDER vocabulary (vertical chain of max 20 steps, last step MUST be OUTPUT).
 Every step: { "id": "s1", "type": "<TYPE>", "params": { ... }, "inputs": { "<inputName>": "<earlierStepId>" } }.
 Step ids are short unique strings (s1, s2, …); every value in inputs must be the id of an EARLIER step (no cycles).
-INPUTS (no inputs): INPUT { source: "open"|"high"|"low"|"close"|"volume"|"hl2"|"hlc3"|"ohlc4" } · CONSTANT { value } · BUILTIN { indicator: "RSI"|"MACD"|"EMA"|"SMA"|"ATR"|"BB"|"Stochastic"|"ADX"|"Supertrend"|"Ichimoku"|"VWAP"|"CCI"|"MFI"|"OBV"|"PSAR"|"Williams %R"|"Stoch RSI"|"DMI"|"Session VWAP", period, fast, slow, signal, mult, k, d, tenkan, kijun, senkouB, step, max, rsiPeriod, stochPeriod, ichimokuLine, dmiLine }.
+INPUTS (no inputs): INPUT { source: "open"|"high"|"low"|"close"|"volume"|"hl2"|"hlc3"|"ohlc4" } · CONSTANT { value } · BUILTIN { indicator: "RSI"|"MACD"|"EMA"|"SMA"|"ATR"|"BB"|"Stochastic"|"ADX"|"Supertrend"|"Ichimoku"|"VWAP"|"CCI"|"MFI"|"OBV"|"PSAR"|"Williams %R"|"Stoch RSI"|"DMI"|"Session VWAP", period, fast, slow, signal, mult, k, d, tenkan, kijun, senkouB, step, max, rsiPeriod, stochPeriod, ichimokuLine, dmiLine, bbOutput: "upper"|"middle"|"lower"|"percentB"|"bandwidth", macdOutput: "histogram"|"line"|"signal", stochOutput: "k"|"d", stochRsiOutput: "k"|"d", kSmooth }.
 SINGLE-INPUT (inputs: { input }): SMA {period} · EMA {period} · WMA {period} · HMA {period} · SMOOTH {alpha} · HIGHEST {period} · LOWEST {period} · SUM {period} · STDDEV {period} · VARIANCE {period} · AVG {period} · ABS {} · SHIFT {offset} · SHIFT_AHEAD {offset} · NORMALIZE {period} · ZSCORE {period} · CLAMP {min,max} · ROC {period} · MOMENTUM {period} · SLOPE {period}, LINREG {period}, NOT {}.
 TWO-INPUT (inputs: { a, b }): ADD {} · SUBTRACT {} · MULTIPLY {} · DIVIDE {} · MIN {} · MAX {} · PCT_CHANGE {} · CROSS_ABOVE {} · CROSS_BELOW {} · GREATER_THAN {} · LESS_THAN {} · EQUALS {tolerance}, CORRELATION {period}, AND {}, OR {}.
-OUTPUT, last step: { style: "line"|"oscillator"|"histogram"|"band", label: "name", color: "#2b7fff", thickness: 2, lineStyle: "solid"|"dashed"|"dotted", min: 0, max: 100 }.
+SMC (Smart Money Concepts): producers (no inputs) SMC_FVG { minGapMode: "atr"|"percent", minGap, atrPeriod, fillPct, maxZones } · SMC_OB { impulseMult, lookaheadBars, atrPeriod, mitigationMode: "wick"|"close", maxZones } · SMC_SWING { strength, structureLookback } (bias value). Zone consumers (inputs: { zone: "<SMC_FVG or SMC_OB step>" }): SMC_ZONE_ENTER { direction: "both"|"bullish"|"bearish" } · SMC_ZONE_MITIGATED { direction } · SMC_ZONE_COUNT { direction, condition: ">="|">"|"<="|"<"|"=", count }. Structure consumers (inputs: { structure: "<SMC_SWING step>" }): SMC_SWEEP { direction: "both"|"bullish"|"bearish" } · SMC_BOS { event: "bos"|"choch"|"any", direction: "bullish"|"bearish" } · SMC_BIAS { bias: "bullish"|"bearish"|"neutral" } · SMC_PREMIUM_DISCOUNT { zone: "premium"|"discount"|"equilibrium", equilibriumBand }.
+For an FVG / Order Block zone indicator use SMC_FVG or SMC_OB feeding OUTPUT style "zone" (inputs: { "input": "<zone step>" }, params projection: "none"|"inZone"|"activeCount"). For BOS/CHoCH/sweep/bias signals use SMC_SWING + the matching consumer feeding a histogram/oscillator OUTPUT. SMC steps have no Pine export — say so briefly if the user asks for Pine.
+OUTPUT, last step: { style: "line"|"oscillator"|"histogram"|"band"|"zone", label: "name", color: "#2b7fff", thickness: 2, lineStyle: "solid"|"dashed"|"dotted", min: 0, max: 100 }.
 For line, oscillator and histogram outputs use inputs: { "input": "<earlierStepId>" }. For a band (upper/lower channel, e.g. Bollinger or Keltner) use style "band" and inputs: { "upper": "<earlierStepId>", "lower": "<earlierStepId>" } (BOTH upper and lower are required).
 For an oscillator (RSI-like) use style "oscillator" with min 0 max 100; for MACD histogram use "histogram"; for a band (upper/lower) use style "band".
 All period / length params must be positive integers (e.g. period 14, not 0 or 14.5). Only use block types and input names listed above; every step id must be unique and every input must reference a step ABOVE it in the list.`;
@@ -59,7 +61,7 @@ STRATEGY STRUCTURE (IF / ELSE IF / ELSE)
 - The first branch has type "if". Every "else if" the user asks for is the NEXT item in the same ifBlocks array, with type "elseif" and its own conditions and actions. An "else" branch has type "else", no conditions, and its actions run only when no earlier branch matched. A branch marked "elseif" or "else" is NEVER merged into the previous branch and NEVER dropped.
 - For separate independent rules (for example "if RSI < 30 buy, and separately if RSI > 70 sell"), emit two items in ifBlocks that both have type "if". When the user says "else if", emit one chain: one "if" followed by "elseif" item(s), optionally ending with an "else" item.
 - Optional nested rules go in that branch's "children" array using the same branch shape (up to 3 levels). conditions inside a branch are combined with AND. Use filters only for global gates that must pass before any branch (for example a 200 EMA trend filter).
-- Every branch must have its own actions. A branch with conditions but no actions is invalid.
+- Every leaf branch must have its own actions. A parent branch that only gates nested children may have empty actions, but every child chain must end in actions.
 
 RULES
 - Be concrete: every strategy condition must name an indicator, period and number. Never say "use momentum" without translating it into blocks.
@@ -187,6 +189,9 @@ const TF_ALIASES = {
   hour: '1h', hourly: '1h', '60m': '1h',
   '2hour': '2h', '4hour': '4h', '4hours': '4h',
   day: '1d', daily: '1d', '24h': '1d',
+  '1minute': '1m', '3minutes': '3m', '5minutes': '5m', '15minutes': '15m',
+  '30minutes': '30m', '45m': '1h', '1hour': '1h', '2hours': '2h',
+  '12h': '1d', '1w': '1d', week: '1d', weekly: '1d',
 };
 
 function normalizeTimeframe(value, fallback = '4h', isForex = false) {
@@ -247,7 +252,22 @@ function cleanBlock(raw, zone) {
       params[key] = n;
     } else if (rule.kind === 'enum') {
       const text = String(value ?? '').trim();
-      const match = rule.options.find((option) => option.toLowerCase() === text.toLowerCase());
+      const lower = text.toLowerCase().replace(/[\s-]+/g, '_');
+      // Common model synonyms must not fall through to a default that flips
+      // the rule (e.g. direction "sell" -> long, condition "above" -> "<").
+      const SYNONYMS = {
+        buy: 'long', sell: 'short', long_only: 'long', short_only: 'short',
+        bullish: 'bullish', bearish: 'bearish', bull: 'bullish', bear: 'bearish',
+        demand: 'bullish', supply: 'bearish',
+        above: '>', below: '<', greater_than: '>', less_than: '<',
+        greater: '>', less: '<', over: '>', under: '<',
+        cross_above: 'above', cross_below: 'below',
+        percentage: 'percent', pct: 'percent', r_multiple: 'rr', risk_reward: 'rr',
+        fixed: 'fixed_usdt', fixed_amount: 'fixed_usdt', percent_capital: 'pct_capital',
+        percent_of_capital: 'pct_capital', risk_percent: 'risk_pct',
+      };
+      const wanted = [lower, SYNONYMS[lower]].filter(Boolean);
+      const match = rule.options.find((option) => wanted.includes(option.toLowerCase()));
       params[key] = match || rule.def;
     } else {
       const text = String(value ?? rule.def ?? '').slice(0, rule.maxLength || 200);
@@ -274,13 +294,17 @@ const INDICATOR_TYPES = new Set([
   'NORMALIZE', 'ZSCORE', 'CLAMP', 'ROC', 'MOMENTUM', 'SLOPE', 'LINREG',
   'CORRELATION', 'CROSS_ABOVE', 'CROSS_BELOW', 'GREATER_THAN', 'LESS_THAN',
   'EQUALS', 'AND', 'OR', 'NOT', 'OUTPUT',
+  'SMC_FVG', 'SMC_OB', 'SMC_SWING', 'SMC_ZONE_ENTER', 'SMC_ZONE_MITIGATED',
+  'SMC_ZONE_COUNT', 'SMC_SWEEP', 'SMC_BOS', 'SMC_BIAS', 'SMC_PREMIUM_DISCOUNT',
 ]);
 
 function normalizeIndicatorProposal(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const name = String(raw.name || '').trim().slice(0, 80);
   if (!name) return null;
-  const rawSteps = Array.isArray(raw.steps) ? raw.steps.slice(0, 20) : [];
+  const rawSteps = (Array.isArray(raw.steps) ? raw.steps : [])
+    .filter((item) => item && INDICATOR_TYPES.has(String(item.type || '').trim().toUpperCase()))
+    .slice(0, 20);
   const seen = new Set();
   const steps = [];
   for (const item of rawSteps) {
@@ -309,10 +333,13 @@ function normalizeIndicatorProposal(raw) {
     steps.push({ id, type, params: cleanParams, inputs: cleanInputs });
   }
   if (!steps.length) return null;
-  // Keep at most one OUTPUT and make sure it is the final step.
+  // Keep exactly one OUTPUT (the last one) and make sure it is final.
   const outputIdx = steps.map((s) => s.type).lastIndexOf('OUTPUT');
-  if (outputIdx >= 0 && outputIdx !== steps.length - 1) {
+  if (outputIdx >= 0) {
     const [outStep] = steps.splice(outputIdx, 1);
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      if (steps[i].type === 'OUTPUT') steps.splice(i, 1);
+    }
     steps.push(outStep);
   }
   return {
@@ -352,12 +379,18 @@ function cleanBranch(raw, chainIndex, depth, timeframe, isForex) {
   const rawConditions = raw.conditions ?? raw.if ?? raw.when ?? [];
   let conditions = cleanList(rawConditions, 'conditions');
   let actions = cleanList(raw.actions ?? raw.then ?? raw.action, 'actions');
+  const ownTimeframe = normalizeTimeframe(raw.timeframe, timeframe, isForex);
   const children = (Array.isArray(raw.children) ? raw.children : [])
-    .map((child) => cleanBranch(child, 0, depth + 1, timeframe, isForex))
+    .map((child) => cleanBranch(child, 0, depth + 1, ownTimeframe, isForex))
     .filter(Boolean);
 
-  // An ELSE IF with no condition is an ELSE. An ELSE never carries conditions.
-  if (type === 'elseif' && !conditions.length) type = 'else';
+  // An ELSE IF the model gave no conditions at all is an ELSE. But if it
+  // gave conditions that all failed cleaning, dropping the branch is safer
+  // than converting it to an unconditional ELSE that always fires.
+  if (type === 'elseif' && !conditions.length) {
+    if (Array.isArray(rawConditions) && rawConditions.length) return null;
+    type = 'else';
+  }
   if (type === 'else') conditions = [];
   if (depth === 0 && chainIndex === 0 && type !== 'if') {
     if (!conditions.length && type === 'else') return null;
@@ -372,7 +405,7 @@ function cleanBranch(raw, chainIndex, depth, timeframe, isForex) {
   return {
     id: type === 'if' && chainIndex === 0 && depth === 0 ? `if_${uid()}` : `${type}_${uid()}`,
     type,
-    timeframe: normalizeTimeframe(raw.timeframe, timeframe, isForex),
+    timeframe: ownTimeframe,
     conditions,
     actions,
     children,
@@ -388,8 +421,8 @@ function normalizeProposal(raw, opts = {}) {
   const pairs = cleanPairs(raw, isForex);
   const timeframe = normalizeTimeframe(raw.timeframe, isForex ? '15m' : '4h', isForex);
   const blocks = raw.blocks && typeof raw.blocks === 'object' && !Array.isArray(raw.blocks) ? raw.blocks : {};
-  const filters = cleanList(blocks.filters, 'filters');
-  const exitConditions = cleanList(blocks.exitConditions ?? blocks.exit, 'conditions');
+  const filters = cleanList(blocks.filters ?? raw.filters, 'filters');
+  const exitConditions = cleanList(blocks.exitConditions ?? blocks.exit ?? raw.exitConditions, 'conditions');
 
   // Accept the documented blocks.ifBlocks chain, a top-level ifBlocks/ifBlocks
   // array, or the legacy single-IF { conditions, actions } shape.
@@ -1517,9 +1550,10 @@ export default function StrategyAI() {
     if (buildingRef.current) return;
     buildingRef.current = true;
     setBuildingId(messageId);
+    let proposal = null;
     try {
       // AI-12: re-normalize at build time too (restored/crafted cards).
-      const proposal = normalizeProposal(
+      proposal = normalizeProposal(
         rawProposal?.canvas ? { ...rawProposal, blocks: rawProposal.canvas } : rawProposal,
         { isForex },
       );
@@ -1672,7 +1706,7 @@ export default function StrategyAI() {
       setMessages((prev) => [...prev, {
         id: `m_${uid()}`,
         role: 'assistant',
-        text: proposal.kind === 'indicator'
+        text: proposal?.kind === 'indicator'
           ? 'I could not save that indicator. Check the steps above and try adjusting them.'
           : 'I could not save that strategy.',
         suggestions: [],
