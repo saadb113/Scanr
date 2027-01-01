@@ -646,8 +646,8 @@ body.bt-modal-open { overflow: hidden; }
   flex-direction: column;
   /* Fits the viewport as a rounded workspace card: 16px under the nav and a
      16px gap above the bottom edge. */
-  height: calc(100vh - 106px);
-  height: calc(100dvh - 106px);
+  height: calc(100vh - 76px);
+  height: calc(100dvh - 76px);
   min-height: 0;
   overflow: hidden;
   border: 1px solid var(--btv-border);
@@ -1904,8 +1904,8 @@ body.bt-modal-open { overflow: hidden; }
    gap below the card instead of running to the screen edges. */
 @media (max-width: 760px) {
   .btv-page {
-    height: calc(100vh - 89px);
-    height: calc(100dvh - 89px);
+    height: calc(100vh - 68px);
+    height: calc(100dvh - 68px);
     border-radius: 18px;
   }
   .bts-page {

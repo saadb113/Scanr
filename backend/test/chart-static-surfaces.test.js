@@ -55,3 +55,25 @@ test('challenge protection endpoint validates owner, open trade, mark-side level
   assert.ok(routes.includes('stop loss must be below the current price'), 'long SL mark validation');
   assert.ok(routes.includes('take profit must be below the current price'), 'short TP mark validation');
 });
+
+test('indicators popup nav stays a list, +Add stays a pill (all surfaces)', () => {
+  const css = read('frontend/src/components/chart/ScanrChart.css');
+  assert.ok(css.includes('.sc-chart .sc-ind-nav, .sc-chart .sc-settings-nav {\n  display: flex; flex-direction: column; flex: 0 0 190px;'), 'desktop nav column scoped');
+  assert.ok(css.includes('.sc-chart .sc-ind-nav-count { flex: 0 0 auto; margin-left: auto; }'), 'count spaced from label');
+  assert.ok(css.includes('min-width: 76px; height: 30px; min-height: 30px;'), 'add pill fixed height');
+  assert.ok(css.includes('border-radius: 999px; white-space: nowrap;'), 'add pill shape');
+  // Small-chart row mode: buttons size to content, never shrink/glue.
+  assert.ok(css.includes('flex: 0 0 auto; width: auto; min-height: 36px; padding: 5px 12px;'), 'row-mode nav chips');
+  assert.ok(!css.includes('.sc-ind-add { opacity: 1; min-height: 40px; }'), 'touch rule no longer inflates add button');
+});
+
+test('strategy backtest + challenge charts taller, panels keep their space', () => {
+  const bt = read('frontend/src/pages/Backtest.css');
+  assert.ok(bt.includes('height: calc(100dvh - 76px);'), 'backtest desktop taller');
+  assert.ok(bt.includes('height: calc(100dvh - 68px);'), 'backtest mobile taller');
+  assert.ok(bt.includes('.btv-chart-shell { position: relative; flex: 1;'), 'chart flexes, replay bar below');
+  const cd = read('frontend/src/pages/ChallengeDetail.css');
+  assert.ok(cd.includes('height: calc(100dvh - 104px);'), 'challenge desktop taller');
+  assert.ok(cd.includes('height: clamp(460px, calc(100dvh - 196px), 720px);'), 'challenge mobile taller, tradebar reserve kept');
+  assert.ok(cd.includes('.cd-page { padding-bottom: 78px; }'), 'mobile tradebar clearance retained');
+});

@@ -233,8 +233,8 @@
   border-radius: 18px;
   overflow: hidden;
   margin-bottom: 14px;
-  height: calc(100dvh - 138px);
-  min-height: 460px;
+  height: calc(100dvh - 104px);
+  min-height: 520px;
 }
 [data-theme="light"] .cd-chart-wrap { background: #f4f6fa; border-color: rgba(15, 23, 42, .1); }
 .cd-chart-bar {
@@ -826,7 +826,7 @@
   /* Chart first: the order ticket follows the chart + tabs beneath it. */
   .cd-layout { grid-template-columns: minmax(0, 1fr); }
   .cd-sidebar { position: static; }
-  .cd-chart-wrap { height: calc(100dvh - 158px); min-height: 420px; }
+  .cd-chart-wrap { height: calc(100dvh - 124px); min-height: 480px; }
 }
 @media (max-width: 560px) {
   .cd-page { padding: 0 2px 40px; }
@@ -858,7 +858,7 @@
 @media (max-width: 760px) {
   .cd-page { padding-bottom: 78px; }
   /* Chart fills the screen the same way the Terminal chart does on phones. */
-  .cd-chart-wrap { height: clamp(360px, 58vh, 560px); min-height: 360px; }
+  .cd-chart-wrap { height: clamp(460px, calc(100dvh - 196px), 720px); min-height: 460px; }
   .cd-chart-bar { flex-basis: 44px; height: 44px; padding: 0 8px; }
   .cd-chart-loading { inset: 44px 0 0 0; }
   /* Keep the dropdown inside the chart card on short phone screens. */
