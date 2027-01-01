@@ -48,11 +48,12 @@
 
 .sbt-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 .sbt-grid .field { min-width: 0; }
-.sbt-grid .field-label { font-size: 10px; }
+.sbt-grid .field.sbt-field-full { grid-column: 1 / -1; }
+.sbt-grid .field-label { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 
 .sbt-strategy-summary {
   display: grid;
@@ -535,10 +536,20 @@
 }
 @media (max-width: 720px) {
   .sbt-stats { grid-template-columns: 1fr 1fr; }
-  .sbt-grid { grid-template-columns: 1fr; }
   .sbt-result-head, .sbt-running-head { flex-direction: column; }
   .sbt-history-item { flex-wrap: wrap; }
   .sbt-history-stats { text-align: left; }
+  /* Backtest fields: two per row on phones; only long-label fields (marked
+     .sbt-field-full) span the full row. */
+  .sbt-config { padding: 14px; }
+  .sbt-grid { gap: 8px; }
+  .sbt-chart-cta { flex-wrap: wrap; align-items: stretch; gap: 10px; }
+  .sbt-chart-cta > div { flex: 1 1 170px; min-width: 0; }
+  .sbt-chart-cta .btn { height: 38px; min-height: 38px; padding: 0 14px; font-size: 12.5px; border-radius: 11px; }
+}
+@media (max-width: 330px) {
+  .sbt-grid { grid-template-columns: 1fr; }
+  .sbt-grid .field.sbt-field-full { grid-column: auto; }
 }
 /* Run history: multi-select + delete */
 .sbt-history-head { align-items: flex-start; }

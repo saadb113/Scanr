@@ -180,3 +180,26 @@
   .sgd-foot-btns { justify-content: stretch; }
   .sgd-foot-btns > button { flex: 1; }
 }
+
+/* Grid bot details — Levels tab must fit the phone: the table scrolls inside
+   its own rounded box (never widens the page), the summary wraps freely, and
+   the four tabs share the available width instead of being cut off. */
+.sgd-page .bd-tabpanel > * { min-width: 0; max-width: 100%; }
+.sgd-levels, .sgd-levels-filled { min-width: 0; max-width: 100%; width: 100%; }
+.sgd-table-wrap {
+  overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%;
+  scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .18) transparent;
+}
+.sgd-table-wrap::-webkit-scrollbar { height: 6px; }
+.sgd-table-wrap::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .18); border-radius: 999px; }
+.sgd-table-wrap::-webkit-scrollbar-track { background: transparent; }
+.sgd-levels-sum { white-space: normal; }
+.sgd-levels-sum span { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .sgd-page .bd-tabs.sgd-tabs { gap: 2px; padding: 3px; }
+  .sgd-page .sgd-tabs .bd-tab { flex: 1 1 0; min-width: 0; padding: 0 6px; font-size: 11.5px; gap: 5px; }
+  .sgd-page .sgd-tabs .bd-tab i { font-size: 10px; }
+  .sgd-levels-sum { gap: 6px 14px; padding: 10px 12px; font-size: 12px; }
+  .sgd-table { min-width: 560px; }
+}
+

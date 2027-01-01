@@ -2055,6 +2055,16 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   const lastPrice = lastCandle?.close ?? null;
   const atEnd = revealIndex >= candleData.length;
 
+  // Strategy mode: index of the first candle inside the run's "from → to"
+  // window (candles before it are the ~100-bar pre-roll).
+  const strategyStartIdx = useMemo(() => {
+    if (!strategyMode || !candleData.length) return 0;
+    const startSec = Math.floor(new Date(session.startDate).getTime() / 1000);
+    if (!Number.isFinite(startSec)) return 0;
+    const i = candleData.findIndex((c) => c.time >= startSec);
+    return i < 0 ? candleData.length - 1 : i;
+  }, [strategyMode, session.startDate, candleData]);
+
   // ── Derived numbers (equity, stats) — always recomputed from trades + the
   //    live open position, never stored as separate state that could drift. ──
   const realizedPnl = useMemo(() => trades.reduce((sum, t) => sum + (t.pnl || 0), 0), [trades]);
@@ -2262,21 +2272,20 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           else ts.fitContent();
         } else if (ts) {
           if (strategyMode) {
-            const fullFrom = candleData[0]?.time;
-            const fullTo = candleData[n - 1]?.time;
-            ts.fitContent();
-            // autoSize may still be measuring the container on the first
-            // frame; apply the full range again once it has its real width.
-            if (fullFrom != null && fullTo != null) {
-              setTimeout(() => {
-                try {
-                  const width = ts.width();
-                  const spacing = Math.max(0.02, (width - 24) / Math.max(1, n));
-                  ts.applyOptions({ barSpacing: spacing });
-                  ts.setVisibleRange({ from: fullFrom, to: fullTo });
-                } catch { /* chart gone */ }
-              }, 250);
-            }
+            // Open at the strategy start: the ~100 pre-roll candles plus the
+            // first bars of the run, at a normal zoom — not the whole run
+            // squeezed into one screen.
+            const frameStart = () => {
+              try {
+                const width = ts.width() || 360;
+                const targetBars = width < 520 ? 70 : 140;
+                const endIdx = Math.max(1, Math.min(n, strategyStartIdx + 12));
+                ts.setVisibleLogicalRange({ from: Math.max(0, endIdx - targetBars), to: endIdx });
+              } catch { /* chart gone */ }
+            };
+            frameStart();
+            // autoSize may still be measuring the container on the first frame.
+            setTimeout(frameStart, 250);
           } else if (n > INITIAL_VISIBLE_CANDLES) {
             // Never fit the entire revealed history on resume - that makes a
             // 5,000-candle replay look like it restarted at the first candle.
@@ -2287,7 +2296,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
         }
       } catch { /* chart gone */ }
     }
-  }, [candleData, strategyMode]);
+  }, [candleData, strategyMode, strategyStartIdx]);
 
   // Indicator overlays, oscillator panes and volume bars are rebuilt from
   // revealed candles only, so the chart never leaks future data.
@@ -2992,13 +3001,13 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
       if (!chart) return;
       const ts = chart.timeScale();
       if (strategyMode && candleData.length) {
-        const width = ts.width();
-        const spacing = Math.max(0.02, (width - 24) / candleData.length);
-        ts.applyOptions({ barSpacing: spacing });
-        ts.setVisibleRange({
-          from: candleData[0].time,
-          to: candleData[candleData.length - 1].time,
-        });
+        // Reset returns to the strategy-start view (pre-roll + first bars),
+        // never the whole run squeezed onto one screen.
+        const width = ts.width() || 360;
+        const targetBars = width < 520 ? 70 : 140;
+        const n = revealIndexRef.current || candleData.length;
+        const endIdx = Math.max(1, Math.min(n, strategyStartIdx + 12));
+        ts.setVisibleLogicalRange({ from: Math.max(0, endIdx - targetBars), to: endIdx });
       } else {
         ts.fitContent();
       }
@@ -3632,38 +3641,6 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
           )}
         </section>
 
-        <aside className="btv-right-rail" aria-label="Chart panels">
-          {!strategyMode && (
-            <button
-              type="button"
-              className={`btv-rail-btn${sidePanel === 'order' ? ' active' : ''}`}
-              onClick={() => setSidePanel(sidePanel === 'order' ? null : 'order')}
-              title="Order ticket"
-            >
-              <i className="fa-solid fa-right-left" /><span>Order</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className={`btv-rail-btn${sidePanel === 'objects' ? ' active' : ''}`}
-            onClick={() => setSidePanel(sidePanel === 'objects' ? null : 'objects')}
-            title="Object tree"
-          >
-            <i className="fa-solid fa-layer-group" /><span>Objects</span>
-          </button>
-          <button
-            type="button"
-            className={`btv-rail-btn${sidePanel === 'settings' ? ' active' : ''}`}
-            onClick={() => setSidePanel(sidePanel === 'settings' ? null : 'settings')}
-            title="Chart settings"
-          >
-            <i className="fa-solid fa-sliders" /><span>Settings</span>
-          </button>
-          <div className="btv-rail-spacer" />
-          <button type="button" className="btv-rail-btn" onClick={toggleFullscreen} title="Toggle fullscreen">
-            <i className={`fa-solid ${isFullscreen ? 'fa-compress' : 'fa-expand'}`} /><span>{isFullscreen ? 'Exit' : 'Full'}</span>
-          </button>
-        </aside>
       </div>
 
       <footer className="btv-bottombar">
@@ -3788,10 +3765,14 @@ function StrategyReplayLoader({ runId, initialTradeIndex, onBack }) {
         if (run.status !== 'complete') throw new Error('This backtest run is not complete yet.');
         const runSettings = run.settings || {};
         const isFxRun = runSettings.assetClass === 'forex' || run.venue === 'oanda';
+        // Load ~100 extra candles BEFORE the strategy's "from" date so the
+        // chart can open at the strategy start with normal context/warm-up
+        // (and still only show the from → to window of the run).
+        const preRollMs = tfSec(run.timeframe) * 1000 * 100;
         const candles = await fetchReplayCandlesRange(
           run.symbol,
           run.timeframe,
-          new Date(run.dateFrom).getTime(),
+          new Date(run.dateFrom).getTime() - preRollMs,
           new Date(run.dateTo).getTime(),
           isFxRun ? 'forex' : 'crypto',
         );

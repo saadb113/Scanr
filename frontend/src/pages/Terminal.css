@@ -140,7 +140,9 @@
   grid-row: 1;
   position: sticky;
   top: 0;
-  z-index: 40;
+  /* Above the chart's own overlay scale (ScanrChart --sc-z-dialog: 120) so
+     the coin-search dropdown is never painted under the chart topbar/panes. */
+  z-index: 130;
   display: flex;
   align-items: center;
   gap: 26px;
@@ -643,12 +645,17 @@
   .tms-ident { min-width: 0; flex: 0 1 auto; }
   .tms-stat { min-width: 0; flex: 1 1 64px; }
   .tms-right { margin-left: auto; gap: 8px; }
-  /* Taller chart, ending above the fixed tradebar; margin reserve lets
-     the range row scroll fully clear of Trade/AI buttons. */
+  /* Full-screen chart: fills from the market strip down to just above the
+     fixed Trade/AI bar. 212px = nav (62) + strip margin/border/gap (~73) +
+     tradebar (68) + 9px breathing room; safe-area is added on notched phones. */
   .term-chart-col {
-    height: clamp(440px, calc(100dvh - 270px), 680px); min-height: 440px;
-    margin-bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+    height: calc(100dvh - 212px - env(safe-area-inset-bottom, 0px));
+    min-height: 340px;
+    margin-bottom: 0;
   }
+  /* Phones: the demo/forex note is redundant here — it ate the bottom of the
+     chart and the same info sits in the market details popup. */
+  .term-demo-note { display: none; }
   .term-chart-modebar { flex: 0 0 30px; padding: 0 8px; }
   .term-chart-toolbar { gap: 8px; padding: 0 8px; }
   .term-chart-tool { padding: 0 6px; }
@@ -790,7 +797,9 @@
   .terminal-page { overflow-x: clip; max-width: 100%; min-width: 0; }
 }
 @media (max-width: 760px) {
-  .term-market-strip { overflow: hidden; }
+  /* No overflow clip here: the coin-search dropdown must be able to extend
+     below the strip over the chart. Text spill is handled by ellipsis. */
+  .term-market-strip { overflow: visible; }
   .tms-right { flex: 1 1 100%; min-width: 0; }
   .tms-account { flex: 1 1 auto; min-width: 0; width: 100%; }
   .tms-coin-text, .tms-sym, .tms-exch, .tms-stat span, .tms-stat b {
@@ -826,11 +835,16 @@
   .term-mobile-details {
     position: fixed;
     inset: 0;
-    z-index: 120;
+    /* Above the floating app nav (z 200) so the full-screen popup covers it
+       and its pair/close header is never hidden; below toasts (500) and
+       confirm dialogs (1200). */
+    z-index: 250;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
     padding: 14px 14px 28px;
-    background: var(--bg-base);
+    /* Match the chart popups' surface (theme elevated #14171f) instead of
+       near-black --bg-base, so cards sit lighter than the sheet. */
+    background: var(--bg-elevated);
   }
   .tmd-head {
     position: sticky;
@@ -842,7 +856,7 @@
     gap: 10px;
     margin: -14px -14px 6px;
     padding: 14px;
-    background: var(--bg-base);
+    background: var(--bg-elevated);
     border-bottom: 1px solid var(--border-subtle);
   }
   .tmd-head-pair { display: inline-flex; align-items: center; gap: 9px; min-width: 0; }
@@ -879,7 +893,7 @@
     padding: 13px 14px;
     border: 1px solid var(--border-default);
     border-radius: 14px;
-    background: var(--bg-surface);
+    background: var(--bg-overlay);
   }
   .tmd-card span {
     font-size: 10.5px;
@@ -908,7 +922,7 @@
     padding: 10px 14px;
     border: 1px solid var(--border-default);
     border-radius: 14px;
-    background: var(--bg-surface);
+    background: var(--bg-overlay);
   }
   .tmd-account-row .tms-account { flex: 1; min-width: 0; }
   .tmd-widgets {
@@ -928,7 +942,7 @@
     padding: 12px 6px;
     border: 1px solid var(--border-default);
     border-radius: 14px;
-    background: var(--bg-surface);
+    background: var(--bg-overlay);
     color: var(--text-primary);
     font: 600 11.5px var(--font-ui, sans-serif);
     cursor: pointer;
@@ -953,6 +967,14 @@
   }
   /* The below-chart dock, reused inside the popup: widget buttons replace
      its tab row, and its table scrolls with the popup. */
+  .term-bottom-section.in-mobile-popup { background: var(--bg-overlay); border-color: var(--border-default); }
   .term-bottom-section.in-mobile-popup .trd-tabs { display: none; }
   .term-bottom-section.in-mobile-popup .term-bottom-body .trd-page { padding: 10px; }
+  /* Light theme keeps its light sheet + white cards. */
+  [data-theme="light"] .term-mobile-details,
+  [data-theme="light"] .tmd-head { background: var(--bg-base); }
+  [data-theme="light"] .tmd-card,
+  [data-theme="light"] .tmd-account-row,
+  [data-theme="light"] .tmd-widgets button,
+  [data-theme="light"] .term-bottom-section.in-mobile-popup { background: var(--bg-surface); }
 }

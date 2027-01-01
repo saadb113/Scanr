@@ -189,6 +189,9 @@
     right: 10px;
     width: auto;
     max-width: none;
-    max-height: calc(100vh - 84px);
+    /* Stop above the floating Trade/AI bar (58px + 10px bottom + gap) so the
+       list scrolls inside the panel instead of running under it. */
+    max-height: calc(100vh - 150px);
+    max-height: calc(100dvh - 150px - env(safe-area-inset-bottom, 0px));
   }
 }

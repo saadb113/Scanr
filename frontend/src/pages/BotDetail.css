@@ -80,10 +80,6 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 38px;
-  padding: 0 15px;
-  border-radius: 11px;
-  font: 600 12.5px var(--font-ui);
   white-space: nowrap;
 }
 .bd-actions .btn i, .bd-btn i { font-size: 11px; }
@@ -219,6 +215,7 @@
   align-items: center;
   gap: 7px 8px;
   flex-wrap: wrap;
+  margin-top: 14px;
   color: var(--text-tertiary);
   font: 500 11px/1.3 var(--font-ui);
 }
@@ -310,6 +307,13 @@
 }
 .bd-danger-btn:hover:not(:disabled) { background: rgba(244, 73, 95, .18); border-color: rgba(244, 73, 95, .5); }
 .bd-danger-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* Run status / strategy rules / settings cards: consistent vertical rhythm
+   between the card header, status bar, deal card and key/value tiles. */
+.bd-run, .bd-rules { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.bot-detail .bd-tabpanel > .bots-panel,
+.bot-detail .bd-overview-grid > .bots-panel,
+.bot-detail .bd-settings-grid > .bots-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
 /* ----------------------------------------------------- DCA / Grid specifics */
 .bd-deal {
@@ -545,7 +549,13 @@
   .bd-head-copy p { font-size: 11.5px; }
   .bd-head { gap: 12px; }
   .bd-actions { width: 100%; gap: 6px; }
-  .bd-actions .btn, .bd-actions .bd-btn { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 0 8px; font-size: 12px; gap: 5px; }
+  .bd-actions .btn, .bd-actions .bd-btn { flex: 1 1 0; min-width: 0; gap: 5px; padding: 0 10px; }
+  .bd-run .bd-card-head-actions { width: 100%; gap: 6px; }
+  .bd-run .bd-card-head-actions .bots-btn {
+    flex: 1 1 auto; height: 36px; padding: 0 12px; border-radius: 10px;
+    font: 600 12px var(--font-ui); gap: 6px;
+  }
+  .bd-run .bd-card-head-actions .bots-btn i { font-size: 11px; }
   .bd-tabs { border-radius: 13px; padding: 4px; }
   .bd-tab { height: 36px; padding: 0 12px; font-size: 12px; gap: 6px; flex: 0 0 auto; }
   .bd-tabpanel > .bots-panel { padding: 15px 14px; }

@@ -1908,3 +1908,40 @@
 @media (pointer: coarse) {
   .ai-send-btn, .ai-history-btn { min-width: 40px; min-height: 40px; }
 }
+
+/* ── WhatsApp-style chat bubbles (Scanr Copilot) ──────────────────────────
+   Avatars ("magic wand" / user icon boxes) and author labels removed: just
+   messages from each side, with a different background per side. */
+.ai-messages .message-avatar { display: none !important; }
+.ai-messages .message-author { display: none; }
+.ai-messages .chat-message { gap: 0; width: 100%; max-width: 100%; align-items: flex-end; }
+.ai-messages .message-content { max-width: 84%; min-width: 0; }
+.ai-messages .message-content > p,
+.ai-messages .message-content ul { font-size: 13px; line-height: 1.55; }
+.ai-messages .assistant-message { justify-content: flex-start; }
+.ai-messages .assistant-message .message-content {
+  padding: 10px 13px; border-radius: 16px 16px 16px 4px;
+  background: var(--bg-elevated, #14171f); border: 1px solid var(--border-subtle, rgba(255,255,255,.07));
+  color: var(--text-secondary);
+}
+.ai-messages .assistant-message .message-content > p { max-width: none; color: inherit; }
+.ai-messages .assistant-message .message-content > p + p { margin-top: 8px; }
+.ai-messages .user-message { justify-content: flex-end; }
+.ai-messages .user-message .message-content {
+  order: 0; max-width: 84%; padding: 10px 13px; border: 0;
+  border-radius: 16px 16px 4px 16px;
+  background: linear-gradient(135deg, #2b7fff, #1d6fee);
+  color: #ffffff; box-shadow: 0 10px 22px -14px rgba(43, 127, 255, .9);
+}
+.ai-messages .user-message .message-content > p { color: #ffffff; }
+.ai-messages .user-message .message-content a { color: #ffffff; text-decoration: underline; }
+.ai-messages .user-message .message-content code { background: rgba(255, 255, 255, .18); color: #fff; }
+[data-theme="light"] .ai-messages .assistant-message .message-content { background: #ffffff; border-color: rgba(15, 23, 42, .08); }
+@media (max-width: 760px) {
+  .ai-messages { gap: 10px; padding: 14px 12px; }
+  .ai-messages .message-content { max-width: 88%; }
+  .ai-messages .user-message .message-content,
+  .ai-messages .assistant-message .message-content { padding: 9px 12px; }
+  .ai-messages .message-content > p, .ai-messages .message-content ul { font-size: 13.5px; line-height: 1.5; }
+}
+

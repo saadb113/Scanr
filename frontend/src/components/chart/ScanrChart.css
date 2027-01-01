@@ -90,7 +90,11 @@
   background: var(--sc-bg);
   border-bottom: 1px solid var(--sc-border);
   position: relative;
-  z-index: var(--sc-z-menu);
+  /* Own stacking level above the bottom bar (also --sc-z-menu, later in the
+     DOM), matched to its highest child menu (chart-type 98). Otherwise the
+     timeframe / chart-type dropdowns opened here paint underneath the
+     1D/5D/1M… range bar when they reach the bottom of a short chart. */
+  z-index: calc(var(--sc-z-menu) + 8);
   user-select: none;
 }
 .sc-topbar-left { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; height: 32px; }
@@ -977,19 +981,54 @@
 .sc-chart .sc-ind-modal {
   position: relative; flex: 0 1 auto; box-sizing: border-box;
   width: min(800px, calc(100% - 16px)); height: min(560px, calc(100% - 16px));
+  border-radius: 16px;
 }
+/* Indicator sheet is portalled to <body> inside this viewport wrapper so the
+   chart's overflow/containment can't clip it. z 250 sits above the floating
+   app nav (200) and trade bar, below toasts (500) and confirms (1200). */
+.sc-chart.sc-ind-portal {
+  position: fixed; inset: 0; z-index: 250;
+  width: 100vw; max-width: 100vw; height: 100dvh; overflow: hidden;
+  background: var(--sc-bg);
+}
+.sc-chart.sc-ind-portal .sc-ind-backdrop { position: absolute; inset: 0; }
+.sc-chart .sc-ind-grip { display: none; }
 .sc-chart .sc-settings-modal {
   position: relative; flex: 0 1 auto; box-sizing: border-box;
   width: min(800px, calc(100% - 16px)); height: min(760px, calc(100% - 16px));
 }
-.sc-ind-head { padding-bottom: 10px; flex-wrap: nowrap; gap: 12px; white-space: nowrap; }
-.sc-ind-head > span:first-child { flex: 0 0 auto; }
-.sc-ind-head-actions { display: inline-flex; align-items: center; gap: 14px; margin-left: auto; flex: 0 0 auto; white-space: nowrap; }
+/* Chart settings modal is portalled to <body> in its own .sc-chart wrapper so
+   the chart's overflow/containment can't clip it. Same z level as the
+   indicator sheet: above the floating app nav (200), below toasts (500). */
+.sc-chart.sc-settings-portal {
+  position: fixed; inset: 0; z-index: 250;
+  width: 100vw; max-width: 100vw; height: 100dvh; overflow: hidden;
+}
+.sc-chart.sc-settings-portal .sc-dialog-backdrop { position: absolute; inset: 0; }
+/* Indicator sheet header: bold title + close (matches the mobile sheet look). */
+.sc-chart .sc-ind-head {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 12px;
+  padding: 14px 14px 4px 18px; border-bottom: 0; flex-wrap: nowrap; white-space: nowrap;
+}
+.sc-chart .sc-ind-title { flex: 0 0 auto; color: var(--sc-text); font: 700 19px/24px var(--sc-font); letter-spacing: -.01em; }
+.sc-ind-head-actions { display: inline-flex; align-items: center; gap: 10px; margin-left: auto; flex: 0 0 auto; white-space: nowrap; }
 .sc-ind-head-link {
   color: var(--sc-text2); font: 500 13px var(--sc-font); text-decoration: none; white-space: nowrap;
 }
 .sc-ind-head-link:hover { color: var(--sc-text); }
-.sc-ind-modal .sc-ind-search-wrap,
+.sc-chart .sc-ind-close {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  width: 34px; height: 34px; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; color: var(--sc-text); cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+.sc-chart .sc-ind-close:hover { background: var(--sc-hover); }
+.sc-ind-modal .sc-ind-search-wrap {
+  margin: 10px 16px 0; padding: 0 14px; height: 40px; min-height: 40px; max-height: 40px; flex: none; box-sizing: border-box;
+  display: flex; align-items: center; gap: 8px;
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 999px;
+  color: var(--sc-text2);
+}
 .sc-settings-search {
   margin: 12px 16px 0; padding: 0 12px; height: 40px; min-height: 40px; max-height: 40px; flex: none; box-sizing: border-box;
   display: flex; align-items: center; gap: 8px;
@@ -1001,72 +1040,145 @@
   flex: 1; min-width: 0; height: 38px; max-height: 38px; padding: 0; margin: 0; line-height: 38px; border: 0; outline: none; background: transparent;
   color: var(--sc-text); font: 400 14px var(--sc-font);
 }
-.sc-ind-modal-body, .sc-settings-body {
+.sc-ind-modal-body { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; margin-top: 0; border-top: 0; }
+.sc-settings-body {
   flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; margin-top: 12px;
   border-top: 1px solid var(--sc-border2);
 }
-.sc-ind-nav, .sc-settings-nav {
+.sc-settings-nav {
   flex: 0 0 190px; width: 190px; box-sizing: border-box; min-height: 0; overflow-y: auto; padding: 8px;
   border-right: 1px solid var(--sc-border2);
   display: flex; flex-direction: column; gap: 1px;
   scrollbar-width: thin; scrollbar-color: var(--sc-border) transparent;
 }
-.sc-ind-nav button, .sc-settings-nav button {
+.sc-settings-nav button {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   width: 100%; min-height: 32px; padding: 5px 10px; box-sizing: border-box;
   border: 0; border-radius: 6px; background: transparent;
   color: var(--sc-text2); font: 400 13px var(--sc-font); text-align: left; cursor: pointer;
 }
-.sc-ind-nav button:hover, .sc-settings-nav button:hover { background: var(--sc-hover); color: var(--sc-text); }
-.sc-ind-nav button.active, .sc-settings-nav button.active { background: var(--sc-active); color: var(--sc-text); }
-.sc-ind-nav-count { color: var(--sc-disabled); font-size: 11px; font-variant-numeric: tabular-nums; }
-.sc-ind-nav-sep { height: 1px; margin: 7px 4px; background: var(--sc-border); }
-.sc-ind-rows { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 6px 8px; }
+.sc-settings-nav button:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-settings-nav button.active { background: var(--sc-active); color: var(--sc-text); }
+/* Category chips: horizontally scrollable pill row (All is first/default). */
+.sc-chart .sc-ind-chips {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  padding: 10px 16px 8px; overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: none; -ms-overflow-style: none; -webkit-overflow-scrolling: touch;
+}
+.sc-chart .sc-ind-chips::-webkit-scrollbar { display: none; }
+.sc-chart .sc-ind-chip {
+  flex: 0 0 auto; height: 34px; padding: 0 14px; border-radius: 999px;
+  border: 1px solid var(--sc-border); background: transparent; color: var(--sc-text2);
+  font: 500 13px/1 var(--sc-font); white-space: nowrap; cursor: pointer;
+  transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+.sc-chart .sc-ind-chip:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-chart .sc-ind-chip.active {
+  background: rgba(41, 98, 255, .16); border-color: rgba(41, 98, 255, .65); color: #7aa7ff;
+}
+.sc-ind-rows {
+  flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 0 8px 12px; scrollbar-width: thin; scrollbar-color: var(--sc-border) transparent;
+}
+.sc-ind-sec { display: flex; flex-direction: column; }
+.sc-ind-sec + .sc-ind-sec { margin-top: 4px; }
+.sc-ind-sec-title {
+  padding: 14px 10px 6px; color: var(--sc-text2); font: 500 12.5px/16px var(--sc-font); text-align: left;
+}
 .sc-ind-row {
-  display: flex; align-items: center; gap: 10px; min-height: 52px;
-  padding: 6px 8px; border-radius: 6px; box-sizing: border-box;
+  display: flex; align-items: center; gap: 2px; min-height: 54px;
+  padding: 5px 4px 5px 10px; border-radius: 10px; box-sizing: border-box;
 }
+.sc-ind-more { padding: 12px 10px; color: var(--sc-disabled); font: 500 12px var(--sc-font); text-align: center; }
 .sc-ind-row:hover { background: var(--sc-hover); }
-.sc-ind-row .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
-.sc-ind-star {
-  flex: 0 0 auto; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px;
-  background: transparent; color: var(--sc-disabled); cursor: pointer;
-  display: inline-flex; align-items: center; justify-content: center;
-  opacity: 0; transition: opacity .12s ease, color .12s ease;
-}
-.sc-ind-row:hover .sc-ind-star, .sc-ind-star:focus-visible, .sc-ind-star.on { opacity: 1; }
-.sc-ind-star.on { color: #fdc700; }
-.sc-ind-row-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sc-ind-row-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding-right: 6px; }
 .sc-ind-row .sc-ind-label {
-  color: var(--sc-text); font: 500 13.5px var(--sc-font);
+  color: var(--sc-text); font: 700 14.5px/19px var(--sc-font);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .sc-ind-desc {
-  color: var(--sc-text3); font: 400 12px var(--sc-font);
+  color: var(--sc-text3); font: 400 12.5px/17px var(--sc-font);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.sc-ind-info {
-  flex: 0 0 auto; width: 18px; height: 18px; border: 1px solid var(--sc-border);
-  border-radius: 50%; color: var(--sc-text3); font: italic 600 11px var(--sc-font);
-  display: inline-flex; align-items: center; justify-content: center; cursor: help;
-  opacity: 0; transition: opacity .12s ease;
+.sc-chart .sc-ind-star {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px;
+  background: transparent; color: var(--sc-disabled); cursor: pointer;
+  opacity: .55; transition: opacity .12s ease, color .12s ease, background-color .12s ease;
 }
-.sc-ind-row:hover .sc-ind-info { opacity: 1; }
-.sc-ind-add {
-  flex: 0 0 auto; min-width: 74px; height: 28px; padding: 0 12px;
-  border: 1px solid var(--sc-border); border-radius: 6px; background: transparent;
-  color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer;
-  opacity: 0; transition: opacity .12s ease, background .12s ease;
+.sc-ind-row:hover .sc-ind-star, .sc-ind-star:focus-visible, .sc-ind-star.on { opacity: 1; }
+.sc-ind-star:hover { background: rgba(255, 255, 255, .08); color: var(--sc-text); }
+.sc-ind-star.on { color: #fdc700; }
+.sc-chart .sc-ind-info {
+  flex: 0 0 auto; display: inline-grid; place-items: center;
+  width: 30px; height: 30px; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--sc-text2); cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
 }
-.sc-ind-row:hover .sc-ind-add, .sc-ind-add:focus-visible, .sc-ind-add.added { opacity: 1; }
-.sc-ind-add:hover { background: var(--sc-active); }
-.sc-ind-add.added { color: var(--sc-brand); border-color: var(--sc-brand); }
+.sc-chart .sc-ind-info:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-chart .sc-ind-add {
+  flex: 0 0 auto; display: inline-grid; place-items: center;
+  width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%;
+  background: rgba(41, 98, 255, .16); color: #4d8dff; cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+.sc-chart .sc-ind-add:hover { background: rgba(41, 98, 255, .3); color: #8ab4ff; }
+.sc-chart .sc-ind-add.added { background: rgba(8, 153, 129, .22); color: #2dd4a7; }
+.sc-chart .sc-ind-add.added:hover { background: rgba(8, 153, 129, .32); color: #5ee9c2; }
+.sc-chart .sc-ind-remove {
+  flex: 0 0 auto; display: inline-grid; place-items: center;
+  width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--sc-hover); color: var(--sc-text); cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+.sc-chart .sc-ind-remove:hover { background: rgba(242, 54, 69, .22); color: #ff8b99; }
+/* Templates: saved indicator sets + "Save as template" row */
+.sc-chart .sc-ind-tpl-row { display: flex; align-items: center; gap: 2px; padding-right: 4px; border-radius: 10px; }
+.sc-chart .sc-ind-tpl-row:hover { background: var(--sc-hover); }
+.sc-chart .sc-ind-tpl-item {
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px;
+  min-height: 48px; padding: 4px 6px 4px 10px; border: 0; border-radius: 10px;
+  background: transparent; color: var(--sc-text); font: 500 13.5px var(--sc-font);
+  text-align: left; cursor: pointer;
+}
+.sc-ind-tpl-item-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sc-ind-tpl-item-main b { color: var(--sc-text); font: 600 13.5px/18px var(--sc-font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-ind-tpl-item-main span { color: var(--sc-text3); font: 400 12px/16px var(--sc-font); }
+.sc-chart .sc-ind-tpl-del {
+  flex: 0 0 auto; display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0;
+  border: 0; border-radius: 50%; background: transparent; color: var(--sc-text3); cursor: pointer;
+}
+.sc-chart .sc-ind-tpl-del:hover { background: rgba(242, 54, 69, .22); color: #ff8b99; }
+.sc-chart .sc-ind-tpl-save {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px;
+  padding: 0 10px; border: 0; border-radius: 10px; background: transparent;
+  color: var(--sc-text); font: 600 13.5px var(--sc-font); text-align: left; cursor: pointer;
+}
+.sc-chart .sc-ind-tpl-save:hover { background: var(--sc-hover); }
+.sc-chart .sc-ind-tpl-form { display: flex; align-items: center; gap: 6px; padding: 4px 10px 8px; }
+.sc-chart .sc-ind-tpl-form input {
+  flex: 1 1 auto; min-width: 0; height: 38px; padding: 0 12px; box-sizing: border-box;
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 10px;
+  color: var(--sc-text); font: 400 13px var(--sc-font); outline: none;
+}
+.sc-chart .sc-ind-tpl-form input:focus { border-color: var(--sc-brand); }
+.sc-chart .sc-ind-tpl-form button {
+  flex: 0 0 auto; height: 38px; padding: 0 12px; border: 1px solid var(--sc-border); border-radius: 10px;
+  background: transparent; color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer; white-space: nowrap;
+}
+.sc-chart .sc-ind-tpl-form button.sc-ind-tpl-form-save { background: var(--sc-brand); border-color: var(--sc-brand); color: #fff; }
+.sc-chart .sc-ind-tpl-form button:disabled { opacity: .45; cursor: default; }
 .sc-ind-modal .sc-ind-foot {
   flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 16px; border-top: 1px solid var(--sc-border2);
 }
 .sc-ind-foot-count { color: var(--sc-disabled); font-size: 12px; min-width: 0; }
-.sc-ind-modal .sc-ind-foot button { flex: 0 0 auto; white-space: nowrap; }
+.sc-ind-modal .sc-ind-foot button {
+  flex: 0 0 auto; white-space: nowrap; height: 32px; padding: 0 12px;
+  border: 1px solid var(--sc-border); border-radius: 8px; background: transparent;
+  color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer;
+}
+.sc-ind-modal .sc-ind-foot button:hover { background: var(--sc-hover); }
 .sc-settings-nav-sec {
   padding: 10px 10px 4px; font-size: 10px; font-weight: 700;
   letter-spacing: .07em; text-transform: uppercase; color: var(--sc-disabled);
@@ -1114,15 +1226,14 @@
 .sc-template-save button { background: var(--sc-brand); color: #fff; }
 .sc-template-item:hover { background: var(--sc-hover); color: var(--sc-text); }
 
-/* Small chart windows: nav becomes a top strip, rows stay readable. */
+/* Small chart windows: settings nav narrows; indicator rows stay readable. */
 @container sc-chart (max-width: 640px) {
-  .sc-ind-nav, .sc-settings-nav { flex-basis: 132px; width: 132px; }
-  .sc-ind-desc { white-space: normal; }
+  .sc-settings-nav { flex-basis: 132px; width: 132px; }
 }
 @media (max-width: 640px) {
-  .sc-ind-nav, .sc-settings-nav { flex-basis: 132px; width: 132px; }
-  .sc-ind-modal-body, .sc-settings-body { margin-top: 8px; }
-  .sc-ind-add { min-width: 62px; padding: 0 8px; opacity: 1; }
+  .sc-settings-nav { flex-basis: 132px; width: 132px; }
+  .sc-settings-body { margin-top: 8px; }
+  .sc-ind-modal-body { margin-top: 0; }
   .sc-ind-star { opacity: 1; }
 }
 .sc-ind-none { padding: 20px 12px; font-size: 12.5px; color: var(--sc-disabled); text-align: center; }
@@ -1152,18 +1263,62 @@
   .sc-legend-row:focus-within .sc-legend-actions { display: inline-flex; }
   .sc-legend-row:hover:not(.is-active):not(:focus-within) .sc-legend-actions { display: none; }
   .sc-legend-actions button { min-width: 36px; min-height: 36px; }
-  .sc-ind-star, .sc-ind-add { opacity: 1; min-height: 40px; }
+  .sc-ind-star { opacity: 1; }
   .sc-ind-search { font-size: 16px; }
 }
-@media (max-width: 640px) {
-  .sc-chart .sc-ind-modal, .sc-chart .sc-settings-modal { width: calc(100% - 12px); height: calc(100% - 12px); }
+@media (max-width: 760px) {
   .sc-ind-modal-body { flex-direction: column; }
-  .sc-ind-nav {
-    flex: 0 0 auto; width: auto; flex-direction: row; overflow-x: auto; overflow-y: hidden;
-    padding: 4px; scrollbar-width: none;
+  /* Chart settings on phones: true full-screen popup like the indicator
+     sheet and the 3-dots market-details popup — covers navbar + trade bar. */
+  .sc-chart.sc-settings-portal .sc-dialog-backdrop {
+    align-items: stretch; justify-content: stretch; padding: 0; background: var(--sc-bg);
   }
-  .sc-ind-nav button { flex: 0 0 auto; min-height: 38px; }
-  .sc-ind-nav-sep { display: none; }
+  .sc-chart .sc-settings-modal {
+    width: 100%; height: 100%; max-height: 100%; margin: 0; border: 0; border-radius: 0;
+    background: var(--sc-bg); box-shadow: none; padding-top: env(safe-area-inset-top, 0px);
+  }
+  .sc-chart .sc-settings-modal .sc-dialog-head {
+    padding: 14px 12px 8px 16px; border-bottom: 1px solid var(--sc-border2); font-size: 19px; line-height: 24px;
+  }
+  .sc-chart .sc-settings-modal .sc-dialog-head button {
+    width: 38px; height: 38px; border: 1px solid var(--sc-border); border-radius: 11px;
+    background: rgba(255, 255, 255, .05); color: var(--sc-text);
+  }
+  .sc-chart .sc-settings-modal .sc-settings-foot {
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px)); background: var(--sc-bg);
+  }
+  /* Indicator sheet on phones: true full-screen popup like the market-details
+     popup from the 3-dots button — covers the navbar and trade bar, own
+     header with a bordered close button, content scrolls inside. */
+  .sc-chart.sc-ind-portal { background: var(--sc-bg); }
+  .sc-chart .sc-ind-backdrop { align-items: stretch; justify-content: stretch; padding: 0; background: var(--sc-bg); }
+  .sc-chart .sc-ind-modal {
+    width: 100%; height: 100%; max-height: 100%; margin: 0; border: 0; border-radius: 0;
+    background: var(--sc-bg); box-shadow: none; padding-top: env(safe-area-inset-top, 0px);
+  }
+  .sc-chart .sc-ind-grip { display: none; }
+  .sc-chart .sc-ind-head {
+    padding: 14px 12px 8px 16px; border-bottom: 1px solid var(--sc-border2);
+  }
+  .sc-chart .sc-ind-title { font-size: 21px; line-height: 26px; }
+  .sc-chart .sc-ind-close {
+    width: 38px; height: 38px; border: 1px solid var(--sc-border); border-radius: 11px;
+    background: rgba(255, 255, 255, .05);
+  }
+  .sc-ind-modal .sc-ind-search-wrap { height: 46px; min-height: 46px; max-height: 46px; margin: 12px 14px 0; padding: 0 16px; }
+  .sc-ind-modal .sc-ind-search { height: 44px; max-height: 44px; line-height: 44px; font-size: 16px; }
+  .sc-chart .sc-ind-chips { padding: 12px 14px 8px; gap: 8px; }
+  .sc-chart .sc-ind-chip { height: 36px; padding: 0 16px; font-size: 13.5px; }
+  .sc-ind-rows { padding: 0 6px 14px; }
+  .sc-ind-sec-title { padding: 16px 12px 6px; font-size: 13px; }
+  .sc-ind-row { min-height: 60px; padding: 6px 4px 6px 12px; }
+  .sc-ind-row .sc-ind-label { font-size: 15px; line-height: 20px; }
+  .sc-ind-desc { font-size: 13px; line-height: 18px; }
+  .sc-chart .sc-ind-add, .sc-chart .sc-ind-remove { width: 40px; height: 40px; }
+  .sc-chart .sc-ind-foot {
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: var(--sc-bg);
+  }
   .sc-legend { max-width: calc(100% - 56px); }
   .sc-legend-more { max-width: calc(100vw - 24px); }
 }
@@ -1462,4 +1617,403 @@
   .sc-legend-row, .sc-pane-label { min-height: 0; height: auto; gap: 4px; padding: 1px 0; }
   .sc-legend-name { font-size: 11px; line-height: 14px; max-width: 44vw; }
   .sc-legend-collapse { min-width: 28px; min-height: 22px; }
+}
+
+/* ── Drawing tools sheet (replaces the left drawing rail) ─────────────── */
+.sc-chart.sc-draw-portal {
+  position: fixed; inset: 0; z-index: 250;
+  width: 100vw; max-width: 100vw; height: 100dvh; overflow: hidden;
+}
+.sc-chart.sc-draw-portal .sc-draw-backdrop { position: absolute; inset: 0; }
+.sc-chart .sc-draw-modal {
+  position: relative; flex: 0 1 auto; box-sizing: border-box;
+  display: flex; flex-direction: column; overflow: hidden;
+  width: min(760px, calc(100% - 16px)); height: min(700px, calc(100% - 16px));
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 18px;
+  box-shadow: 0 22px 44px -10px rgba(0, 0, 0, .65);
+  color: var(--sc-text); font-family: var(--sc-font);
+}
+.sc-chart .sc-draw-grip { display: none; }
+.sc-chart .sc-draw-head {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 16px 14px 6px 18px; border-bottom: 0; white-space: nowrap;
+}
+.sc-chart .sc-draw-title { color: var(--sc-text); font: 700 19px/24px var(--sc-font); letter-spacing: -.01em; }
+.sc-chart .sc-draw-close {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  width: 34px; height: 34px; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; color: var(--sc-text); cursor: pointer;
+  transition: background-color .12s ease;
+}
+.sc-chart .sc-draw-close:hover { background: var(--sc-hover); }
+.sc-chart .sc-draw-search-wrap {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px; box-sizing: border-box;
+  margin: 10px 16px 0; padding: 0 14px; height: 40px;
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 999px;
+  color: var(--sc-text2);
+}
+.sc-chart .sc-draw-search {
+  flex: 1 1 auto; min-width: 0; height: 38px; border: 0; outline: none; background: transparent;
+  color: var(--sc-text); font: 400 14px var(--sc-font);
+}
+.sc-chart .sc-draw-tabs {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 22px;
+  padding: 10px 18px 0; overflow-x: auto; overflow-y: hidden;
+  border-bottom: 1px solid var(--sc-border2); scrollbar-width: none;
+}
+.sc-chart .sc-draw-tabs::-webkit-scrollbar { display: none; }
+.sc-chart .sc-draw-tab {
+  flex: 0 0 auto; height: 38px; margin-bottom: -1px; padding: 0;
+  border: 0; border-bottom: 2px solid transparent; background: transparent;
+  color: var(--sc-text2); font: 500 14px/1 var(--sc-font); white-space: nowrap; cursor: pointer;
+  transition: color .12s ease;
+}
+.sc-chart .sc-draw-tab:hover { color: var(--sc-text); }
+.sc-chart .sc-draw-tab.active { color: var(--sc-text); font-weight: 600; border-bottom-color: var(--sc-text); }
+.sc-chart .sc-draw-body {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 2px 12px 14px; scrollbar-width: thin; scrollbar-color: var(--sc-border) transparent;
+}
+.sc-draw-sec-title { padding: 14px 4px 10px; color: var(--sc-text2); font: 500 12.5px/16px var(--sc-font); text-align: left; }
+.sc-draw-results-title { padding-bottom: 8px; }
+.sc-chart .sc-dgrid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px;
+}
+.sc-chart .sc-dcard {
+  position: relative; display: flex; min-height: 96px; border-radius: 12px;
+  background: #1b1f2a; border: 1px solid transparent; box-sizing: border-box;
+  transition: background-color .12s ease, border-color .12s ease;
+}
+.sc-chart .sc-dcard:hover { background: #232838; }
+.sc-chart .sc-dcard.active { background: rgba(41, 98, 255, .14); border-color: rgba(41, 98, 255, .72); }
+.sc-chart .sc-dcard-pick {
+  flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; min-height: 94px; padding: 14px 6px 10px; box-sizing: border-box;
+  border: 0; border-radius: 12px; background: transparent; color: var(--sc-text);
+  font: 500 12.5px/15.5px var(--sc-font); text-align: center; cursor: pointer;
+}
+.sc-chart .sc-dcard-ico { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; color: #e6e8ee; }
+.sc-chart .sc-dcard-ico .sc-adc-ico svg, .sc-chart .sc-dcard-ico svg { width: 30px !important; height: 30px !important; }
+.sc-chart .sc-dcard-label {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  max-width: 100%; overflow: hidden; overflow-wrap: anywhere;
+}
+.sc-chart .sc-dcard-star {
+  position: absolute; top: 5px; right: 5px; display: inline-grid; place-items: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--sc-text3); cursor: pointer; opacity: .8;
+  transition: opacity .12s ease, color .12s ease, background-color .12s ease;
+}
+.sc-chart .sc-dcard-star:hover { opacity: 1; background: rgba(255, 255, 255, .08); color: var(--sc-text); }
+.sc-chart .sc-dcard-star.on { opacity: 1; color: #fdc700; }
+.sc-chart .sc-draw-emoji .sc-draw-sec { padding-bottom: 4px; }
+.sc-chart .sc-draw-emoji .sc-emoji-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; padding: 0 2px 6px; }
+.sc-chart .sc-draw-emoji .sc-emoji-cell {
+  height: 36px; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 8px; background: transparent; font-size: 20px; cursor: pointer;
+}
+.sc-chart .sc-draw-emoji .sc-emoji-cell:hover { background: var(--sc-hover); }
+.sc-chart .sc-draw-emoji .sc-emoji-cell.active { background: rgba(41, 98, 255, .25); }
+.sc-draw-empty { padding: 28px 12px; color: var(--sc-text3); font: 500 13px/18px var(--sc-font); text-align: center; }
+.sc-chart .sc-draw-foot {
+  flex: 0 0 auto; display: flex; flex-direction: column; gap: 0;
+  padding: 8px 16px 12px; border-top: 1px solid var(--sc-border2); background: var(--sc-bg);
+}
+.sc-chart .sc-draw-chips {
+  display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
+  padding: 0 0 8px; margin-bottom: 4px; border-bottom: 1px solid var(--sc-border2);
+}
+.sc-chart .sc-draw-chips::-webkit-scrollbar { display: none; }
+.sc-chart .sc-dchip {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px;
+  border: 1px solid var(--sc-border); border-radius: 999px; background: transparent;
+  color: var(--sc-text2); font: 500 12px/1 var(--sc-font); white-space: nowrap; cursor: pointer;
+  transition: background-color .12s ease, color .12s ease, border-color .12s ease;
+}
+.sc-chart .sc-dchip .sc-adc-ico svg { width: 16px !important; height: 16px !important; }
+.sc-chart .sc-dchip:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-chart .sc-dchip.active { color: #7aa7ff; border-color: rgba(41, 98, 255, .65); background: rgba(41, 98, 255, .14); }
+.sc-chart .sc-dchip-danger { color: #ff8b99; border-color: rgba(242, 54, 69, .4); }
+.sc-chart .sc-dchip:disabled { opacity: .4; cursor: default; }
+.sc-chart .sc-draw-row {
+  display: flex; align-items: center; gap: 12px; min-height: 44px;
+  color: var(--sc-text); font: 500 14px/20px var(--sc-font); text-align: left;
+}
+.sc-draw-row-end { margin-left: auto; display: inline-flex; color: var(--sc-text2); }
+.sc-draw-row-end .sc-adc-ico svg { width: 18px !important; height: 18px !important; }
+.sc-chart .sc-dswitch {
+  position: relative; flex: 0 0 auto; width: 38px; height: 22px; padding: 0; border: 0; border-radius: 999px;
+  background: #3a3f4b; cursor: pointer; transition: background-color .15s ease;
+}
+.sc-chart .sc-dswitch-knob {
+  position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; transition: transform .15s ease;
+}
+.sc-chart .sc-dswitch.on { background: #2f6bff; }
+.sc-chart .sc-dswitch.on .sc-dswitch-knob { transform: translateX(16px); }
+.sc-chart .sc-draw-confirm {
+  display: flex; flex-direction: column; gap: 8px; padding: 4px 0 12px; margin-bottom: 6px;
+  border-bottom: 1px solid var(--sc-border2); color: var(--sc-text); font: 500 13px/18px var(--sc-font);
+}
+.sc-draw-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.sc-draw-confirm-actions button {
+  height: 32px; padding: 0 12px; border: 1px solid var(--sc-border); border-radius: 8px;
+  background: transparent; color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer; white-space: nowrap;
+}
+.sc-chart .sc-draw-confirm-actions .sc-draw-confirm-del { background: var(--sc-down); border-color: var(--sc-down); color: #fff; }
+
+/* Floating favourites bar shown on the chart when enabled in the sheet. */
+.sc-chart .sc-fav-bar {
+  position: absolute; left: 10px; bottom: 10px; z-index: 7;
+  display: flex; align-items: center; gap: 2px; padding: 3px;
+  max-width: calc(100% - 90px); overflow-x: auto; scrollbar-width: none;
+  background: rgba(24, 24, 27, .92); border: 1px solid var(--sc-border); border-radius: 10px;
+  box-shadow: 0 8px 20px -6px rgba(0, 0, 0, .5);
+}
+.sc-chart .sc-fav-bar::-webkit-scrollbar { display: none; }
+.sc-chart .sc-fav-btn {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0; border: 0; border-radius: 7px;
+  background: transparent; color: var(--sc-text2); cursor: pointer;
+}
+.sc-chart .sc-fav-btn:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-chart .sc-fav-btn.active { background: var(--sc-active); color: var(--sc-text); }
+.sc-chart .sc-fav-btn .sc-adc-ico svg { width: 20px !important; height: 20px !important; }
+
+@media (max-width: 760px) {
+  .sc-chart .sc-draw-backdrop { align-items: stretch; justify-content: stretch; padding: 0; background: var(--sc-bg); }
+  .sc-chart .sc-draw-modal {
+    width: 100%; height: 100%; max-height: 100%; border: 0; border-radius: 0; box-shadow: none;
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+  .sc-chart .sc-draw-grip {
+    display: block; flex: 0 0 auto; width: 46px; height: 5px; margin: 10px auto 0;
+    border-radius: 999px; background: rgba(255, 255, 255, .38);
+  }
+  .sc-chart .sc-draw-head { padding: 10px 12px 6px 16px; }
+  .sc-chart .sc-draw-title { font-size: 21px; line-height: 26px; }
+  .sc-chart .sc-draw-close { width: 38px; height: 38px; }
+  .sc-chart .sc-draw-search-wrap { height: 46px; margin: 10px 14px 0; padding: 0 16px; }
+  .sc-chart .sc-draw-search { height: 44px; font-size: 16px; }
+  .sc-chart .sc-draw-tabs { padding: 10px 16px 0; gap: 22px; }
+  .sc-chart .sc-draw-body { padding: 4px 12px 14px; }
+  .sc-chart .sc-draw-foot { padding: 8px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+}
+
+/* Drawing tools by device: desktop (>=761px) keeps the left drawing sidebar
+   rail exactly as before; phones hide the rail and use the header Draw button
+   which opens the full-screen Drawing tools sheet (and the floating favourites
+   bar). Mirrors the Terminal isMobile breakpoint (max-width: 760px). */
+@media (min-width: 761px) {
+  .sc-chart .sc-topbar .sc-draw-tools-btn { display: none; }
+  .sc-chart .sc-fav-bar { display: none; }
+}
+@media (max-width: 760px) {
+  .sc-chart .sc-side { display: none !important; }
+  .sc-chart .sc-topbar .sc-rail-toggle-btn { display: none; }
+  .sc-chart .sc-topbar .sc-draw-tools-btn { display: inline-flex; }
+}
+
+/* ── Sheet chrome consistency pass (Indicators / Chart settings / Drawing tools) ──
+   One shared look for the three dialogs: same title, close button, pill search,
+   section titles, body gutters and footer, on desktop and full-screen phones. */
+.sc-chart .sc-ind-head,
+.sc-chart .sc-draw-head,
+.sc-chart .sc-settings-modal .sc-dialog-head {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 16px 14px 6px 18px; border-bottom: 0; flex-wrap: nowrap; white-space: nowrap;
+  background: transparent;
+}
+.sc-chart .sc-ind-title,
+.sc-chart .sc-draw-title,
+.sc-chart .sc-settings-modal .sc-dialog-head > span {
+  flex: 0 0 auto; color: var(--sc-text); font: 700 19px/24px var(--sc-font); letter-spacing: -.01em;
+}
+.sc-chart .sc-ind-close,
+.sc-chart .sc-draw-close,
+.sc-chart .sc-settings-modal .sc-dialog-head button {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  width: 34px; height: 34px; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; color: var(--sc-text); font: 400 16px/1 var(--sc-font); cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+.sc-chart .sc-ind-close:hover,
+.sc-chart .sc-draw-close:hover,
+.sc-chart .sc-settings-modal .sc-dialog-head button:hover { background: var(--sc-hover); color: var(--sc-text); }
+.sc-chart .sc-ind-grip,
+.sc-chart .sc-draw-grip { display: none; }
+
+/* Search: same pill field in all three sheets. */
+.sc-chart .sc-ind-modal .sc-ind-search-wrap,
+.sc-chart .sc-draw-search-wrap,
+.sc-chart .sc-settings-search {
+  margin: 10px 16px 0; padding: 0 14px; height: 40px; min-height: 40px; max-height: 40px; flex: none; box-sizing: border-box;
+  display: flex; align-items: center; gap: 8px;
+  background: var(--sc-bg); border: 1px solid var(--sc-border); border-radius: 999px;
+  color: var(--sc-text2);
+}
+.sc-chart .sc-ind-modal .sc-ind-search,
+.sc-chart .sc-draw-search,
+.sc-chart .sc-settings-search .sc-ind-search {
+  flex: 1 1 auto; min-width: 0; height: 38px; max-height: 38px; padding: 0; margin: 0; line-height: 38px;
+  border: 0; outline: none; background: transparent; color: var(--sc-text); font: 400 14px var(--sc-font);
+}
+
+/* Modals: one width + radius; heights vary by content. */
+.sc-chart .sc-ind-modal,
+.sc-chart .sc-settings-modal,
+.sc-chart .sc-draw-modal { width: min(800px, calc(100% - 16px)); border-radius: 16px; }
+
+/* Body gutters + section titles. */
+.sc-chart .sc-ind-rows,
+.sc-chart .sc-draw-body { padding: 0 8px 14px; }
+.sc-chart .sc-settings-page { padding: 4px 12px 16px; }
+.sc-chart .sc-ind-sec-title,
+.sc-chart .sc-draw-sec-title { padding: 14px 8px 8px; color: var(--sc-text2); font: 500 12.5px/16px var(--sc-font); text-align: left; }
+.sc-chart .sc-draw-results-title { padding-bottom: 8px; }
+
+/* Footer: same padding, rule and button style. */
+.sc-chart .sc-ind-modal .sc-ind-foot,
+.sc-chart .sc-settings-modal .sc-settings-foot,
+.sc-chart .sc-draw-foot {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  padding: 10px 16px 12px; border-top: 1px solid var(--sc-border2); background: var(--sc-bg);
+}
+.sc-chart .sc-ind-modal .sc-ind-foot { justify-content: space-between; }
+.sc-chart .sc-settings-modal .sc-settings-foot { flex-wrap: wrap; gap: 8px; }
+.sc-chart .sc-draw-foot { flex-direction: column; align-items: stretch; gap: 0; }
+.sc-chart .sc-ind-foot-count { color: var(--sc-disabled); font: 400 12px/16px var(--sc-font); min-width: 0; }
+.sc-chart .sc-ind-modal .sc-ind-foot button,
+.sc-chart .sc-settings-modal .sc-settings-foot > button,
+.sc-chart .sc-settings-modal .sc-settings-foot > .sc-template-wrap > button {
+  flex: 0 0 auto; height: 32px; padding: 0 12px; white-space: nowrap;
+  border: 1px solid var(--sc-border); border-radius: 8px; background: transparent;
+  color: var(--sc-text); font: 500 12.5px var(--sc-font); cursor: pointer;
+  transition: background-color .12s ease;
+}
+.sc-chart .sc-ind-modal .sc-ind-foot button:hover,
+.sc-chart .sc-settings-modal .sc-settings-foot > button:hover,
+.sc-chart .sc-settings-modal .sc-settings-foot > .sc-template-wrap > button:hover { background: var(--sc-hover); }
+.sc-chart .sc-settings-modal .sc-settings-foot button.sc-dialog-save { background: var(--sc-brand); border-color: var(--sc-brand); color: #fff; font-weight: 600; }
+.sc-chart .sc-settings-modal .sc-settings-foot button.sc-dialog-save:hover { background: #2b7fff; }
+
+@media (max-width: 760px) {
+  .sc-chart .sc-ind-grip,
+  .sc-chart .sc-draw-grip {
+    display: block; flex: 0 0 auto; width: 46px; height: 5px; margin: 10px auto 0;
+    border-radius: 999px; background: rgba(255, 255, 255, .38);
+  }
+  .sc-chart .sc-ind-head,
+  .sc-chart .sc-draw-head,
+  .sc-chart .sc-settings-modal .sc-dialog-head {
+    padding: 10px 12px 8px 16px; border-bottom: 1px solid var(--sc-border2);
+  }
+  .sc-chart .sc-ind-title,
+  .sc-chart .sc-draw-title,
+  .sc-chart .sc-settings-modal .sc-dialog-head > span { font-size: 21px; line-height: 26px; }
+  .sc-chart .sc-ind-close,
+  .sc-chart .sc-draw-close,
+  .sc-chart .sc-settings-modal .sc-dialog-head button {
+    width: 38px; height: 38px; border: 1px solid var(--sc-border); border-radius: 11px;
+    background: rgba(255, 255, 255, .05); color: var(--sc-text);
+  }
+  .sc-chart .sc-ind-modal .sc-ind-search-wrap,
+  .sc-chart .sc-draw-search-wrap,
+  .sc-chart .sc-settings-search { margin: 10px 14px 0; padding: 0 16px; height: 46px; min-height: 46px; max-height: 46px; }
+  .sc-chart .sc-ind-modal .sc-ind-search,
+  .sc-chart .sc-draw-search,
+  .sc-chart .sc-settings-search .sc-ind-search { height: 44px; max-height: 44px; line-height: 44px; font-size: 16px; }
+  .sc-chart .sc-ind-modal,
+  .sc-chart .sc-settings-modal,
+  .sc-chart .sc-draw-modal { width: 100%; height: 100%; max-height: 100%; border-radius: 0; }
+  .sc-chart .sc-ind-rows, .sc-chart .sc-draw-body { padding: 0 6px 14px; }
+  .sc-chart .sc-settings-page { padding: 8px 12px 16px; }
+  .sc-chart .sc-ind-sec-title, .sc-chart .sc-draw-sec-title { padding: 16px 10px 6px; font-size: 13px; }
+  .sc-chart .sc-ind-modal .sc-ind-foot,
+  .sc-chart .sc-settings-modal .sc-settings-foot,
+  .sc-chart .sc-draw-foot { padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .sc-chart .sc-settings-modal .sc-settings-nav { scrollbar-width: none; -ms-overflow-style: none; }
+  .sc-chart .sc-settings-modal .sc-settings-nav::-webkit-scrollbar { display: none; }
+  .sc-chart .sc-settings-modal .sc-dialog-row { min-height: 44px; font-size: 13.5px; }
+  .sc-chart .sc-settings-modal .sc-dialog-row input[type="text"],
+  .sc-chart .sc-settings-modal .sc-dialog-row input[type="number"],
+  .sc-chart .sc-settings-modal .sc-dialog-row select { font-size: 14px; min-height: 36px; }
+  .sc-chart .sc-settings-modal .sc-settings-nav button { min-height: 40px; font-size: 13px; }
+}
+
+/* Mobile footer buttons: one 38px touch height (Indicators + Chart settings). */
+@media (max-width: 760px) {
+  .sc-chart .sc-ind-modal .sc-ind-foot button,
+  .sc-chart .sc-settings-modal .sc-settings-foot > button,
+  .sc-chart .sc-settings-modal .sc-settings-foot > .sc-template-wrap > button { height: 38px; min-height: 38px; }
+}
+
+@media (max-width: 760px) {
+  .sc-chart .sc-settings-modal .sc-settings-foot > button,
+  .sc-chart .sc-settings-modal .sc-settings-foot > .sc-template-wrap > button,
+  .sc-chart .sc-ind-modal .sc-ind-foot button { padding: 0 10px; }
+  .sc-chart .sc-settings-modal .sc-settings-foot { gap: 6px; padding-left: 12px; padding-right: 12px; }
+}
+
+@media (max-width: 380px) {
+  .sc-chart .sc-settings-modal .sc-settings-foot { gap: 4px; padding-left: 10px; padding-right: 10px; }
+  .sc-chart .sc-settings-modal .sc-settings-foot > button,
+  .sc-chart .sc-settings-modal .sc-settings-foot > .sc-template-wrap > button { padding: 0 8px; }
+}
+
+/* Chart settings nav on phones: single-line pill tabs like the indicator
+   chips (Status Line no longer wraps onto two lines; section captions hidden
+   in the horizontal strip). */
+@media (max-width: 640px) {
+  .sc-chart .sc-settings-modal .sc-settings-nav { align-items: center; padding: 6px 8px; }
+  .sc-chart .sc-settings-modal .sc-settings-nav button {
+    flex: 0 0 auto; width: auto; white-space: nowrap; min-height: 38px; padding: 0 14px; font-size: 13px;
+  }
+  .sc-chart .sc-settings-modal .sc-settings-nav-sec { display: none; }
+}
+
+/* ── Unified mobile tab strips (Indicators / Chart settings / Drawing tools) ──
+   One tab style on phones: plain text tabs with a soft filled active pill,
+   36px tall, 13.5px / 500, active 600, same radius and padding. */
+@media (max-width: 760px) {
+  .sc-chart .sc-ind-chips,
+  .sc-chart .sc-draw-tabs {
+    display: flex; align-items: center; gap: 6px;
+    padding: 10px 14px 8px; margin: 0;
+    border-bottom: 0;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  }
+  .sc-chart .sc-ind-chip,
+  .sc-chart .sc-draw-tab {
+    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    height: 36px; min-height: 36px; margin: 0; padding: 0 14px;
+    border: 0; border-bottom: 0; border-radius: 9px;
+    background: transparent; color: var(--sc-text2);
+    font: 500 13.5px/1 var(--sc-font); white-space: nowrap;
+  }
+  .sc-chart .sc-ind-chip:hover,
+  .sc-chart .sc-draw-tab:hover { background: var(--sc-hover); color: var(--sc-text); }
+  .sc-chart .sc-ind-chip.active,
+  .sc-chart .sc-draw-tab.active {
+    background: var(--sc-active); color: var(--sc-text); font-weight: 600;
+    border: 0; border-bottom: 0;
+  }
+}
+@media (max-width: 640px) {
+  .sc-chart .sc-settings-modal .sc-settings-body { border-top: 0; margin-top: 0; }
+  .sc-chart .sc-settings-modal .sc-settings-nav {
+    align-items: center; gap: 6px; padding: 10px 14px 8px;
+  }
+  .sc-chart .sc-settings-modal .sc-settings-nav button {
+    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    width: auto; height: 36px; min-height: 36px; padding: 0 14px;
+    white-space: nowrap; border-radius: 9px;
+    background: transparent; color: var(--sc-text2);
+    font: 500 13.5px/1 var(--sc-font);
+  }
+  .sc-chart .sc-settings-modal .sc-settings-nav button:hover { background: var(--sc-hover); color: var(--sc-text); }
+  .sc-chart .sc-settings-modal .sc-settings-nav button.active {
+    background: var(--sc-active); color: var(--sc-text); font-weight: 600;
+  }
+  .sc-chart .sc-settings-modal .sc-settings-nav-sec { display: none; }
 }

@@ -1601,7 +1601,6 @@ function StrategyContent() {
   // BOT-28: optional timeframe for a single filter / exit condition block ('' = strategy timeframe).
   const [editTimeframe, setEditTimeframe] = useState('');
   const [editValues, setEditValues] = useState({});
-  const [previewExpanded, setPreviewExpanded] = useState(false);
 
   // ── Overwrite modal ──
   const [overwrite, setOverwrite] = useState(null); // { name, existing, body }
@@ -2046,7 +2045,6 @@ function StrategyContent() {
     if (!def || (def.params.length === 0 && !ownTimeframeZone)) return;
     setEditValues({ ...found.block.params });
     setEditTimeframe(ownTimeframeZone ? (found.block.timeframe || '') : '');
-    setPreviewExpanded(false);
     setEditingBlock({ zoneKey, blockId, type: found.block.type });
   }, [canvas]);
 
@@ -3018,40 +3016,15 @@ function StrategyContent() {
                 )}
               </div>
 
-              <div className={`strat-modal-preview${previewExpanded ? ' is-expanded' : ''}`}>
+              <div className="strat-modal-preview">
                 <div className="strat-preview-head">
                   <div className="strat-preview-label">
                     <i className="fa-solid fa-wand-magic-sparkles" /> Live preview
                   </div>
-                  <button
-                    type="button"
-                    className="strat-preview-toggle"
-                    aria-expanded={previewExpanded}
-                    aria-controls="stratPreviewStats"
-                    onClick={() => setPreviewExpanded((v) => !v)}
-                  >
-                    {previewExpanded ? 'Hide details' : 'Details'}
-                    <i className={`fa-solid fa-chevron-${previewExpanded ? 'up' : 'down'}`} aria-hidden="true" />
-                  </button>
                 </div>
                 <div className="strat-preview-rule">
                   <span className="strat-preview-chip">{def.label}</span>
                   <strong>{previewSummary}</strong>
-                </div>
-                <div className="strat-preview-stats" id="stratPreviewStats">
-                  {isEntry ? (
-                    <>
-                      <div><span>Margin</span><strong>{isPct ? `${sizeVal}% of equity` : `${sizeVal} ${isForex ? 'acct ccy' : 'USDT'}`}</strong></div>
-                      <div><span>Notional</span><strong>{isPct ? `${sizeVal}% × equity × ${leverage}x` : `${(sizeVal * leverage).toFixed(2)} ${isForex ? 'acct ccy' : 'USDT'}`}</strong></div>
-                      <div><span>Stop loss</span><strong>{atrStop ? `${atrMult}×ATR` : (slVal > 0 ? `-${slVal} ${isForex ? 'acct ccy' : 'USDT'}` : 'None')}</strong></div>
-                      <div><span>Take profit</span><strong>{tpVal > 0 ? `+${tpVal} ${isForex ? 'acct ccy' : 'USDT'}` : 'None'}</strong></div>
-                    </>
-                  ) : previewStats.map((stat) => (
-                    <div key={stat.label}>
-                      <span>{stat.label}</span>
-                      <strong>{String(stat.value)}</strong>
-                    </div>
-                  ))}
                 </div>
               </div>
 

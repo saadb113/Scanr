@@ -101,6 +101,17 @@ export function indicatorNav(rows, favorites = []) {
   return nav;
 }
 
+// Chip strip for the indicator sheet: All first (the default view that
+// lists every indicator), then the category chips, Favorites and Scripts.
+export function indicatorChips(rows, favorites = []) {
+  const nav = indicatorNav(rows, favorites);
+  return [
+    { id: 'all', label: 'All', count: rows.length },
+    ...nav.filter((n) => n.category),
+    ...nav.filter((n) => n.id === 'favorites' || n.id === 'scripts'),
+  ];
+}
+
 export function matchesIndicatorQuery(row, query) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return true;
@@ -108,10 +119,11 @@ export function matchesIndicatorQuery(row, query) {
     .some((v) => String(v || '').toLowerCase().includes(q));
 }
 
-// Search filters across ALL rows (nav hides while searching, per catalog);
-// otherwise the selected nav entry scopes the list.
-export function filterIndicatorRows(rows, { query = '', navId = 'Moving Average', favorites = [] } = {}) {
+// `navId` is 'all' (default: every indicator), 'favorites', 'scripts' or a
+// category name. A search query always filters across ALL rows.
+export function filterIndicatorRows(rows, { query = '', navId = 'all', favorites = [] } = {}) {
   if (String(query || '').trim()) return rows.filter((r) => matchesIndicatorQuery(r, query));
+  if (!navId || navId === 'all') return rows;
   if (navId === 'favorites') {
     const favSet = new Set(favorites);
     return rows.filter((r) => favSet.has(r.id));
@@ -143,5 +155,50 @@ export function loadIndicatorFavorites(storage) {
 export function saveIndicatorFavorites(storage, favorites) {
   const list = normalizeIndicatorFavorites(favorites);
   try { storage?.setItem(INDICATOR_FAVORITES_KEY, JSON.stringify(list)); } catch { /* storage unavailable */ }
+  return list;
+}
+
+// Indicator-set templates ("Save as template" in the indicator sheet):
+// a named snapshot of the indicators on the chart that can be re-applied.
+export const INDICATOR_TEMPLATES_KEY = 'scanr-indicator-templates';
+const MAX_INDICATOR_TEMPLATES = 20;
+const MAX_TEMPLATE_NAME = 48;
+
+export function normalizeIndicatorTemplates(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name || '').trim().slice(0, MAX_TEMPLATE_NAME);
+    const indicators = normalizeIndicatorFavorites(item.indicators).slice(0, 40);
+    if (!name || !indicators.length) continue;
+    if (out.some((t) => t.name.toLowerCase() === name.toLowerCase())) continue;
+    out.push({ name, indicators });
+    if (out.length >= MAX_INDICATOR_TEMPLATES) break;
+  }
+  return out;
+}
+
+export function addIndicatorTemplate(list, name, indicators) {
+  const clean = normalizeIndicatorTemplates([{ name, indicators }]);
+  const rest = normalizeIndicatorTemplates(list)
+    .filter((t) => !clean.length || t.name.toLowerCase() !== clean[0].name.toLowerCase());
+  return normalizeIndicatorTemplates([...rest, ...clean]);
+}
+
+export function removeIndicatorTemplate(list, name) {
+  return normalizeIndicatorTemplates(list).filter((t) => t.name !== name);
+}
+
+export function loadIndicatorTemplates(storage) {
+  try {
+    const raw = storage?.getItem(INDICATOR_TEMPLATES_KEY);
+    return normalizeIndicatorTemplates(raw ? JSON.parse(raw) : []);
+  } catch { return []; }
+}
+
+export function saveIndicatorTemplates(storage, templates) {
+  const list = normalizeIndicatorTemplates(templates);
+  try { storage?.setItem(INDICATOR_TEMPLATES_KEY, JSON.stringify(list)); } catch { /* storage unavailable */ }
   return list;
 }

@@ -83,6 +83,10 @@ export default function ChartIcon({ name, size = 16, strokeWidth = 1.7, classNam
       return <svg {...common}><path d="M12 5v14M5 12h14" /></svg>;
     case 'reset':
       return <svg {...common}><path d="M4 12a8 8 0 1 0 2.6-5.9M4 4v4.5h4.5" /></svg>;
+    case 'save':
+      return <svg {...common}><path d="M5 4h11l3 3v13H5z" /><path d="M8 4v5h7V4M8 20v-6h8v6" /></svg>;
+    case 'brush':
+      return <svg {...common}><path d="M18.37 2.63 14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3Z" /><path d="M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7" /><path d="m14.5 17.5-10-2" /></svg>;
     default:
       return <svg {...common}><circle cx="12" cy="12" r="7" /></svg>;
   }

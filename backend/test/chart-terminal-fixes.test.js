@@ -66,7 +66,7 @@ test('mobile tradebar reserve, TP/SL x remove, alert lines with x', () => {
   // 1. mobile: chart height reserves strip+tradebar, safe-area padding
   assert.match(termCss, /padding-bottom: calc\(92px \+ env\(safe-area-inset-bottom/);
   assert.match(termCss, /bottom: calc\(10px \+ env\(safe-area-inset-bottom/);
-  assert.match(termCss, /height: clamp\(440px, calc\(100dvh - 270px\), 680px\)/);
+  assert.match(termCss, /height: calc\(100dvh - 212px - env\(safe-area-inset-bottom, 0px\)\)/);
   // 2. TP/SL x: confirm, clear via null, restore on failure; Bybit clears with '0'
   assert.match(chart, /aria-label="Remove stop loss"/);
   assert.match(chart, /aria-label="Remove take profit"/);
@@ -148,8 +148,11 @@ test('styled confirm popups, mobile name-only collapsed labels, tradebar stackin
   assert.match(chart, /useState\(\(\) => \(\n    typeof window !== 'undefined'.*matchMedia\('\(max-width: 760px\)'\)\.matches/s);
   assert.match(chart, /!legendCollapsed && paneLabelRows\.map/);
   assert.match(chart, /paneLabelRows\.length > 0\) && \(\n                  <button/);
-  // 3+4. Taller mobile chart + reserve + tradebar above range row (z 90)
-  assert.match(termCss, /height: clamp\(440px, calc\(100dvh - 270px\), 680px\)/);
-  assert.match(termCss, /margin-bottom: calc\(84px \+ env\(safe-area-inset-bottom/);
+  // 3+4. Full-height mobile chart reaching the Trade/AI bar, demo note hidden
+  // on phones, no gap above the dock, tradebar above range row (z 90)
+  assert.match(termCss, /height: calc\(100dvh - 212px - env\(safe-area-inset-bottom, 0px\)\)/);
+  assert.match(termCss, /\.term-demo-note \{ display: none; \}/);
+  assert.ok(!/margin-bottom: calc\(84px/.test(termCss), 'chart must not reserve a bottom margin above the dock');
+  assert.match(termCss, /\.terminal-page \{ padding-bottom: calc\(92px \+ env\(safe-area-inset-bottom, 0px\)\); \}/);
   assert.match(termCss, /z-index: 200;/);
 });

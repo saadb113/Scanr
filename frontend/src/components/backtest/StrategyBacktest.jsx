@@ -1104,7 +1104,7 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
                                             <span className="field-label">Fee (% per side)</span>
                                             <input className="input input-mono" type="number" min="0" max="2" step="any" value={form.feePct} onChange={(event) => update('feePct', event.target.value)} />
                                         </label>
-                                        <label className="field">
+                                        <label className="field sbt-field-full">
                                             <span className="field-label">Slippage (% per side)</span>
                                             <input className="input input-mono" type="number" min="0" max="2" step="any" value={form.slippagePct} onChange={(event) => update('slippagePct', event.target.value)} />
                                         </label>
@@ -1119,7 +1119,7 @@ export default function StrategyBacktest({ initialStrategyId = '', onManualRepla
                                     <span className="field-label">Max trades / day</span>
                                     <input className="input input-mono" type="number" min="1" max="100" step="any" value={form.maxTradesPerDay} onChange={(event) => update('maxTradesPerDay', event.target.value)} />
                                 </label>
-                                <label className="field">
+                                <label className="field sbt-field-full">
                                     <span className="field-label">Daily drawdown limit ($)</span>
                                     <input className="input input-mono" type="number" min="0" step="any" value={form.dailyDrawdownLimit} onChange={(event) => update('dailyDrawdownLimit', event.target.value)} />
                                 </label>

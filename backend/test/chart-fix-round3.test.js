@@ -40,8 +40,11 @@ test('indicator modal layout at chart widths 1400/1000/700/480/320', () => {
 
 test('indicators modal has no legacy terminal class; CSS wins specificity', () => {
   const jsx = readChart('ScanrChart.jsx');
+  const sheet = readChart('IndicatorSheet.jsx');
   assert.ok(!jsx.includes('term-chart-ind-menu'), 'legacy 212px absolute class removed');
-  assert.ok(jsx.includes('className="sc-dialog sc-ind-modal"'));
+  assert.ok(!sheet.includes('term-chart-ind-menu'), 'legacy 212px absolute class removed (sheet)');
+  assert.ok(sheet.includes('className="sc-dialog sc-ind-modal"'));
+  assert.ok(jsx.includes('<IndicatorSheet'), 'chart renders the memoised sheet');
   const css = readChart('ScanrChart.css');
   assert.ok(css.includes('.sc-chart .sc-ind-modal'), 'specificity beats page CSS');
   assert.ok(css.includes('width: min(800px, calc(100% - 16px))'));

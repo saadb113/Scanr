@@ -70,12 +70,12 @@
 .rf-steps li { display: flex; align-items: flex-start; gap: 12px; }
 .rf-step-n {
   flex: 0 0 28px; width: 28px; height: 28px; border-radius: 9px;
-  display: grid; place-items: center;
+  display: grid; place-items: center; text-align: center; line-height: 1;
   background: rgba(43, 127, 255, 0.12); color: #5598ff;
-  font: 700 12px var(--font-mono);
+  font: 700 12px/1 var(--font-mono);
 }
 .rf-steps strong { display: block; font-size: 12.5px; font-weight: 650; color: var(--text-primary); }
-.rf-steps span { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-tertiary); line-height: 1.5; }
+.rf-steps li > div > span { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-tertiary); line-height: 1.5; }
 .rf-fine { margin: 14px 0 0; font-size: 11px; color: var(--text-tertiary); line-height: 1.5; }
 .rf-how .rf-fine { margin-top: auto; padding-top: 14px; }
 

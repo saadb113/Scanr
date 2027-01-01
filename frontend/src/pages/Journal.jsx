@@ -162,6 +162,8 @@ function JournalContent() {
   const [toDate, setToDate] = useState(() => initialParams.get('to') || '');
   const [dateBasis, setDateBasis] = useState(() => (initialParams.get('basis') === 'closed' ? 'closed' : 'opened'));
   const [viewMode, setViewMode] = useState(() => (initialParams.get('view') === 'table' ? 'table' : 'cards'));
+  // Filter options start collapsed behind the Filters toggle everywhere.
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -520,6 +522,10 @@ function JournalContent() {
   }
 
   const rows = useMemo(() => trades, [trades]);
+  const activeFilterCount = (debouncedQ.trim() ? 1 : 0)
+    + (statusFilter !== 'all' ? 1 : 0)
+    + (sourceFilter !== 'all' ? 1 : 0)
+    + (fromDate || toDate || dateBasis === 'closed' ? 1 : 0);
   const pageCount = Math.max(1, Math.ceil(rows.length / JOURNAL_PAGE_SIZE));
   const pageSafe = Math.min(page, pageCount);
   const pageRows = useMemo(
@@ -579,6 +585,23 @@ function JournalContent() {
       )}
 
       <div className="j-filters">
+        <button
+          type="button"
+          className={`j-filters-toggle${filtersOpen ? ' open' : ''}`}
+          aria-expanded={filtersOpen}
+          aria-controls="journalFilterOptions"
+          onClick={() => setFiltersOpen((v) => !v)}
+        >
+          <i className="fa-solid fa-sliders" aria-hidden="true" />
+          <span>Filters</span>
+          {activeFilterCount > 0 && <span className="j-filter-badge">{activeFilterCount}</span>}
+          {!filtersOpen && (
+            <span className="j-count j-filters-count">{rows.length} {rows.length === 1 ? 'entry' : 'entries'}</span>
+          )}
+          <i className={`fa-solid fa-chevron-${filtersOpen ? 'up' : 'down'} j-filters-chev`} aria-hidden="true" />
+        </button>
+        {filtersOpen && (
+        <div className="j-filter-options" id="journalFilterOptions">
         <div className="j-toolbar">
           <div className="j-search">
             <i className="fa-solid fa-magnifying-glass" />
@@ -671,6 +694,8 @@ function JournalContent() {
           </div>
           <span className="j-count">{rows.length} {rows.length === 1 ? 'entry' : 'entries'}</span>
         </div>
+        </div>
+        )}
       </div>
 
       {selectMode && (
@@ -998,10 +1023,10 @@ function JournalContent() {
               <label>Take profit
                 <input type="number" step="any" value={form.takeProfit} onChange={(e) => setField('takeProfit', e.target.value)} />
               </label>
-              <label>Opened
+              <label className="j-wide">Opened
                 <input type="datetime-local" value={form.openedAt} onChange={(e) => setField('openedAt', e.target.value)} />
               </label>
-              <label>Closed
+              <label className="j-wide">Closed
                 <input type="datetime-local" value={form.closedAt} onChange={(e) => setField('closedAt', e.target.value)} />
               </label>
 
@@ -1015,7 +1040,7 @@ function JournalContent() {
                 <input type="number" step="any" value={form.fees} onChange={(e) => setField('fees', e.target.value)} />
               </label>
 
-              <label>Setup / strategy
+              <label className="j-wide">Setup / strategy
                 <input value={form.setup} onChange={(e) => setField('setup', e.target.value)} placeholder="e.g. RSI reversal, breakout" />
               </label>
               <label>Emotion
@@ -1028,7 +1053,7 @@ function JournalContent() {
                   {[0, 1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n ? '★'.repeat(n) : '—'}</option>)}
                 </select>
               </label>
-              <label>Tags (comma separated)
+              <label className="j-wide">Tags (comma separated)
                 <input value={form.tags} onChange={(e) => setField('tags', e.target.value)} placeholder="breakout, news, plan-followed" />
               </label>
 

@@ -597,7 +597,10 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display); color: var(--text-pri
 .terminal-page .term-market-strip {
   position: sticky;
   top: 0;
-  z-index: 40;
+  /* Above the chart's own overlay scale (ScanrChart --sc-z-dialog: 120) so
+     the coin-search dropdown paints over the chart topbar on PC and mobile.
+     Keep in sync with Terminal.css .term-market-strip. */
+  z-index: 130;
   background: rgba(15, 23, 42, .97);
   backdrop-filter: blur(18px);
 }
@@ -2309,3 +2312,59 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display); color: var(--text-pri
   .v5-dashboard .preview-rows > div > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 [class*="skel"] { max-width: 100%; }
+
+/* Positions card header (dashboard): one button size across the segmented
+   Open/History control, Close all and Manage on phones. */
+@media (max-width: 760px) {
+  .v5-dashboard .positions-head .btn-sm {
+    height: 36px; min-height: 36px; padding: 0 12px; font-size: 11.5px; border-radius: 11px;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .v5-dashboard .positions-head .positions-view {
+    height: 36px; padding: 2px; gap: 2px; border-radius: 11px; box-sizing: border-box;
+  }
+  .v5-dashboard .positions-head .positions-view button {
+    height: 30px; padding: 0 12px; font-size: 11.5px; font-weight: 600; border-radius: 9px;
+  }
+}
+
+/* ── Global mobile consistency layer (≤760px) ────────────────────────────
+   One type + control scale across every page on phones: page titles, action
+   buttons, form controls and panel headings. */
+@media (max-width: 760px) {
+  .v5-main h1:not(.visually-hidden) {
+    font-size: 26px !important; line-height: 1.12 !important; letter-spacing: -.03em !important;
+  }
+  .v5-main .btn:not(.btn-icon),
+  .v5-main .btn-sm:not(.btn-icon),
+  .v5-main .btn-lg:not(.btn-icon) {
+    height: 38px !important; min-height: 38px !important; padding: 0 13px !important;
+    font-size: 12.5px !important; font-weight: 600 !important; line-height: 1 !important;
+    border-radius: 11px !important; gap: 7px !important;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .v5-main .btn-primary, .v5-main .btn.j-new-btn { font-weight: 650 !important; }
+  .v5-main .btn:not(.btn-icon) i { font-size: 11px !important; }
+  .v5-main .bots-btn,
+  .v5-main .bd-link-btn,
+  .v5-main .bd-danger-btn,
+  .v5-main .sgd-btn-blue,
+  .v5-main .sgd-btn-danger {
+    height: 38px !important; min-height: 38px !important; padding: 0 13px !important;
+    font: 600 12.5px var(--font-ui) !important; border-radius: 11px !important; gap: 7px !important;
+  }
+  .v5-main .bots-btn i, .v5-main .bd-link-btn i, .v5-main .bd-danger-btn i { font-size: 11px !important; }
+  .v5-main .input, .v5-main .select, .v5-main .textarea, .v5-main .trd-input {
+    height: 44px !important; min-height: 44px !important; font-size: 13.5px !important; border-radius: 11px !important;
+    padding-left: 12px !important; padding-right: 12px !important;
+  }
+  .v5-main select.select { padding-right: 32px !important; }
+  .v5-main .bots-panel-head h3, .v5-main .bd-card-head h3, .v5-main .card-title {
+    font-size: 15px !important; font-weight: 600 !important; line-height: 1.25 !important;
+  }
+  .v5-main .bots-panel-head p, .v5-main .bd-card-head p, .v5-main .card-sub {
+    font-size: 12px !important; line-height: 1.45 !important;
+  }
+  .v5-main .field-label { font-size: 10.5px !important; font-weight: 600 !important; letter-spacing: .05em !important; }
+}
+

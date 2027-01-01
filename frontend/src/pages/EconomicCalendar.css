@@ -768,6 +768,7 @@
   justify-content: center;
   border-radius: 11px;
   flex: 0 0 auto;
+  box-sizing: border-box;
 }
 .ec-refresh-btn i { font-size: 13px; }
 .ec-tabs.seg {
@@ -778,12 +779,13 @@
   border: 1px solid var(--border-default);
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.045);
+  box-sizing: border-box;
 }
 .ec-tabs.seg button {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
+  height: 30px;
   padding: 0 16px;
   border: 0;
   border-radius: 9px;

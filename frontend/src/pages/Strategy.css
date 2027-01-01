@@ -1999,3 +1999,19 @@
 @media (pointer: coarse) {
   .strat-block-card .bc-remove, .strat-block-card .bc-op, .strat-block-card .bc-tf { min-height: 30px; min-width: 30px; }
 }
+
+/* Mobile strategy canvas: fit the screen — no horizontal scrollbar. Zones and
+   IF blocks wrap their headers and shrink to the viewport width. */
+@media (max-width: 768px) {
+  .strat-page, .strat-builder, .strat-canvas-panel, .strat-canvas {
+    max-width: 100%; min-width: 0; box-sizing: border-box;
+  }
+  .strat-canvas { overflow: visible; overflow-x: clip; padding: 14px 12px 18px; }
+  .strat-canvas > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .strat-zone, .strat-if-block, .strat-block-card { max-width: 100%; min-width: 0; box-sizing: border-box; }
+  .strat-zone-header, .strat-if-header { flex-wrap: wrap; row-gap: 4px; }
+  .strat-zone-hint { flex: 1 1 100%; margin-left: 0; text-align: left; white-space: normal; }
+  .strat-block-card .bc-params { flex: 1 1 30px; min-width: 0; }
+  .strat-block-card .bc-label { flex: 1 1 40px; }
+}
+

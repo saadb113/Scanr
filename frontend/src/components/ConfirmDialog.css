@@ -118,6 +118,7 @@
   box-shadow: 0 30px 80px -24px rgba(15, 23, 42, .35), 0 0 0 1px rgba(15, 23, 42, .04);
 }
 
-/* Responsive audit round 2 */
-.cfd-card { max-height: calc(100dvh - 40px); overflow-y: auto; max-width: calc(100vw - 32px); }
+/* Responsive audit round 2 — keep the 418px card cap: the overlay's own
+   20px padding already fits the card on narrow screens. */
+.cfd-card { max-height: calc(100dvh - 40px); overflow-y: auto; }
 @media (pointer: coarse) { .cfd-card button { min-height: 44px; } }

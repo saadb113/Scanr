@@ -49,6 +49,48 @@ test('no 100vw modals; off-canvas drawer hidden when closed', () => {
   assert.match(coin, /\.cdet-ai-drawer\.open \{[^}]*visibility: visible;/);
 });
 
+test('confirm dialog keeps its 418px card cap (not a full-width bar)', () => {
+  const css = read('frontend/src/components/ConfirmDialog.css');
+  assert.match(css, /\.cfd-card \{[^}]*width: 100%;[^}]*max-width: 418px;/s);
+  // No later plain .cfd-card rule may widen the cap to the viewport.
+  assert.ok(!/\.cfd-card \{[^}]*max-width: calc\(100vw/.test(css));
+});
+
+test('terminal coin-search dropdown paints above the chart and is not clipped', () => {
+  const term = read('frontend/src/pages/Terminal.css');
+  const chart = read('frontend/src/components/chart/ScanrChart.css');
+  // The rule that actually wins the cascade is the higher-specificity
+  // `.terminal-page .term-market-strip` in v5.css — check both it and Terminal.css.
+  const v5 = read('frontend/src/v5.css');
+  const stripZ = Number((/\.term-market-strip \{[^}]*z-index:\s*(\d+)/s.exec(term) || [])[1] || 0);
+  const v5StripZ = Number((/\.terminal-page \.term-market-strip \{[^}]*z-index:\s*(\d+)/s.exec(v5) || [])[1] || 0);
+  const chartTop = Number((/--sc-z-dialog:\s*(\d+)/.exec(chart) || [])[1] || 0);
+  assert.ok(chartTop > 0 && stripZ > chartTop, `market strip z ${stripZ} must exceed chart overlay z ${chartTop}`);
+  assert.ok(v5StripZ > chartTop, `v5 market strip z ${v5StripZ} must exceed chart overlay z ${chartTop}`);
+  assert.ok(!/\.term-market-strip \{ overflow: hidden; \}/.test(term), 'mobile strip must not clip the dropdown');
+});
+
+test('mobile market-details popup sits above the floating nav', () => {
+  const term = read('frontend/src/pages/Terminal.css');
+  const shell = read('frontend/src/components/AppShell.css');
+  const navZ = Number((/\.v5-nav-wrap \{[^}]*z-index:\s*(\d+)/s.exec(shell) || [])[1] || 0);
+  const popZ = Number((/\.term-mobile-details \{[^}]*z-index:\s*(\d+)/s.exec(term) || [])[1] || 0);
+  assert.ok(navZ > 0 && popZ > navZ, `popup z ${popZ} must sit above nav z ${navZ}`);
+  assert.ok(popZ < 500, 'popup stays below toasts and confirm dialogs');
+});
+
+test('chart timeframe and chart-type dropdowns paint above the bottom range bar', () => {
+  const chart = read('frontend/src/components/chart/ScanrChart.css');
+  const baseZ = Number((/--sc-z-menu:\s*(\d+)/.exec(chart) || [])[1] || 0);
+  const topbar = /\.sc-chart \.sc-topbar \{[^}]*\}/s.exec(chart)?.[0] || '';
+  const topbarOffset = Number((/z-index:\s*calc\(var\(--sc-z-menu\) \+ (\d+)\)/.exec(topbar) || [])[1] || 0);
+  const botbar = /\.sc-chart \.sc-bottombar \{[^}]*\}/s.exec(chart)?.[0] || '';
+  const botbarOffset = Number((/z-index:\s*calc\(var\(--sc-z-menu\) \+ (\d+)\)/.exec(botbar) || [])[1] || 0);
+  assert.ok(baseZ > 0 && topbarOffset > 0, 'topbar must carry its own level above the bottom bar');
+  assert.ok(topbarOffset > botbarOffset, `topbar ${topbarOffset} must stack above bottombar ${botbarOffset}`);
+  assert.ok(baseZ + topbarOffset < 100, 'topbar stays below chart context menus and dialogs');
+});
+
 test('page spills: dashboard, bots, builder, backtest, journal, admin', () => {
   assert.match(read('frontend/src/v5.css'), /perf-foot \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); \}/);
   assert.match(read('frontend/src/pages/DashboardDetails.jsx'), /Math\.min\(70, Math\.max\(30,/);
@@ -58,4 +100,12 @@ test('page spills: dashboard, bots, builder, backtest, journal, admin', () => {
   assert.match(read('frontend/src/pages/Journal.css'), /\.j-tag \{[^}]*max-width: 100%;[^}]*ellipsis/s);
   assert.match(read('frontend/src/pages/admin/Admin.css'), /\.adm-modal-bg \{ padding: 12px; \}/);
   assert.ok(!read('frontend/src/pages/admin/Admin.css').includes('adm-modal-backdrop'));
+});
+
+test('mobile nav dropdown scrolls instead of running under the bottom Trade/AI bar', () => {
+  const css = read('frontend/src/components/AppShell.css');
+  const nav = /\.v5-mobile-nav \{[\s\S]*?\}/.exec(css)?.[0] || '';
+  assert.match(nav, /max-height: calc\(100dvh - 70px - 76px - env\(safe-area-inset-bottom, 0px\)\)/);
+  assert.match(nav, /overflow-y: auto/);
+  assert.match(nav, /overscroll-behavior: contain/);
 });

@@ -305,17 +305,24 @@ test('renderer: position pills squeeze on a narrow pane instead of spilling', ()
 test('ScanrChart: every overlay carries the shared clamp ref', () => {
   const src = readChart('ScanrChart.jsx');
   const count = (src.match(/overlayRef/g) || []).length;
-  assert.ok(count >= 18, `overlayRef mentions: ${count}`);
+  assert.ok(count >= 17, `overlayRef mentions: ${count}`);
   for (const marker of [
-    'sc-tf-menu sc-tf-sheet', 'sc-dialog sc-ind-modal', 'sc-rail-menu', 'sc-sel-pop',
+    'sc-tf-menu sc-tf-sheet', 'sc-rail-menu', 'sc-sel-pop',
     'sc-context-sub"', 'sc-object-tree', 'sc-dialog-template-pop', 'sc-bb-pop', 'sc-confirm" role',
   ]) {
     const idx = src.indexOf(marker);
     assert.ok(idx >= 0, marker);
     assert.ok(src.slice(Math.max(0, idx - 200), idx + 300).includes('overlayRef'), `${marker} clamped`);
   }
+  // The indicator sheet is its own memoised component, portalled to <body> so
+  // it isn't trapped in the chart box; it clamps itself by CSS to the viewport.
+  const sheet = readChart('IndicatorSheet.jsx');
+  assert.ok(sheet.includes('createPortal('), 'indicator sheet portalled to body');
+  assert.ok(sheet.includes('className="sc-chart sc-ind-portal"'), 'portal wrapper present');
+  const css = readChart('ScanrChart.css');
+  assert.match(css, /\.sc-chart\.sc-ind-portal \{[\s\S]{0,120}position: fixed; inset: 0; z-index: 250/);
   assert.ok(src.includes("placement: 'point'"), 'context menu flips via placeOverlay');
-  assert.ok(src.includes("placement: 'right-start'"), 'rail flyout flips via placeOverlay');
+  assert.ok(src.includes("placement = 'right-start'"), 'delete-all confirm flips via placeOverlay');
 });
 
 test('ScanrChart: Reset chart view is first context-menu item, wired to reset', () => {

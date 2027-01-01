@@ -315,6 +315,15 @@
   background: var(--bg-overlay);
   backdrop-filter: blur(22px);
   box-shadow: var(--shadow-lg);
+  /* Never run past the bottom of the screen: leave room for the floating
+     Trade/AI bar (58px tall + 10px bottom + gap) and the safe area, and
+     scroll the remaining links inside the dropdown instead. */
+  max-height: calc(100dvh - 70px - 76px - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-hi) transparent;
 }
 .v5-mobile-link {
   display: flex; align-items: center; gap: 10px;

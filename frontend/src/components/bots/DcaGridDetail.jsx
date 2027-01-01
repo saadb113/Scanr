@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import BotPerformance from './BotPerformance';
+import CoinIcon from '../CoinIcon';
 import { DcaDeployModal, GridDeployModal } from './DcaGridBots';
 
 // ---------------------------------------------------------------------------
@@ -674,7 +675,7 @@ export default function DcaGridDetail({ kind, id, isNew = false }) {
         <>
           <header className="bd-head">
             <div className="bd-head-id">
-              <span className={`bd-avatar kind-${kind}`}><i className={`fa-solid ${avatarIcon}`} /></span>
+              <span className={`bd-avatar kind-${kind} sgd-avatar-coin`}><CoinIcon symbol={bot.symbol} size={42} /></span>
               <div className="bd-head-copy">
                 <span className="bd-kicker">
                   {typeLabel}

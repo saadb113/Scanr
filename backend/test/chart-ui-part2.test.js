@@ -383,12 +383,22 @@ test('long/short position bounds regression: extreme levels stay in pane', () =>
 test('ScanrChart: indicator modal + settings modal wiring', () => {
   const src = readChart('ScanrChart.jsx');
   const css = readChart('ScanrChart.css');
-  // Indicator modal: title, search, nav, star, Add/Added, Esc, clamp ref.
+  // Indicator sheet (memoised child component): title, search, category chips,
+  // star, round add/remove actions, On the chart + Templates sections.
+  const sheet = readChart('IndicatorSheet.jsx');
   for (const marker of [
-    'sc-ind-modal', 'aria-label="Indicator"', 'placeholder="Search"',
-    'data-ind-category', 'sc-ind-star', "'+ Add'", "'✓ Added'",
-    'openIndicators', "openIndicators('scripts')", 'Script editor',
-    'toggleIndicator(row.id)', 'toggleIndicatorFavorite(row.id)',
+    'sc-ind-modal', 'aria-label="Indicators"', 'placeholder="Search indicators"',
+    'data-ind-category', 'sc-ind-chip', 'sc-ind-star', 'sc-ind-add', 'sc-ind-remove',
+    'On the chart (', 'Save as template', 'sc-ind-info',
+    'Script editor', 'createPortal(',
+    'onToggle(row.id)', 'onToggleFavorite(row.id)',
+  ]) assert.ok(sheet.includes(marker), marker);
+  assert.ok(sheet.includes('export default memo(IndicatorSheet)'), 'sheet is memoised (chart ticks do not re-render rows)');
+  // Wiring stays in ScanrChart: open/close, stable callbacks.
+  for (const marker of [
+    'openIndicators', "openIndicators('scripts')", '<IndicatorSheet',
+    'onToggle={toggleIndicator}', 'onToggleFavorite={toggleIndicatorFavorite}',
+    'const toggleIndicator = useCallback',
   ]) assert.ok(src.includes(marker), marker);
   assert.ok(src.includes("if (indicatorsOpen) { setIndicatorsOpen(false); return; }"), 'Esc closes indicators');
   assert.ok(css.includes('width: min(800px, calc(100% - 16px)); height: min(560px, calc(100% - 16px))'), 'indicator modal 800x560 capped');
