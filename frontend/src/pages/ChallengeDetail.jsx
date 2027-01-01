@@ -5,6 +5,7 @@ import PnlChart from '../components/challenge/PnlChart';
 import Pagination from '../components/Pagination';
 import { useConfirm } from '../components/ConfirmDialog';
 import ScanrChart from '../components/chart/ScanrChart';
+import { createLiveFeed } from '../components/chart/liveChartFeed';
 import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import {
@@ -112,7 +113,8 @@ function PairPicker({ symbol, onChange }) {
 }
 
 // Same exact Terminal chart (ScanrChart): all indicators, drawings and
-// options, live Binance data, position Entry/TP/SL pills with drag.
+// options, live Binance candle feed, position Entry/TP/SL pills with drag.
+const CHALLENGE_CHART_FEED = createLiveFeed({ exchange: 'binance', category: 'linear', testnet: false });
 function ChallengeChart({ symbol, onSymbolChange, position, onUpdateProtection, onClosePosition, onProtectionNotice }) {
   return (
     <div className="cd-chart-wrap">
@@ -122,9 +124,7 @@ function ChallengeChart({ symbol, onSymbolChange, position, onUpdateProtection, 
       <div className="cd-scanr-chart sc-host">
         <ScanrChart
           symbol={symbol}
-          exchange="binance"
-          category="linear"
-          testnet={false}
+          feed={CHALLENGE_CHART_FEED}
           position={position}
           onUpdateProtection={onUpdateProtection}
           onClosePosition={onClosePosition}

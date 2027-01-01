@@ -9,6 +9,7 @@ import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
 import StrategyBacktest from '../components/backtest/StrategyBacktest';
 import ScanrChart from '../components/chart/ScanrChart';
+import { createReplayFeed } from '../components/chart/chartFeed';
 import { fetchBinanceKlinesRange } from '../utils/bybit';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import useFocusTrap from '../utils/useFocusTrap';
@@ -2087,6 +2088,12 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
 
   // ── Strategy chart (Terminal ScanrChart) overlays ──
   const revealedCandles = useMemo(() => candleData.slice(0, revealIndex), [candleData, revealIndex]);
+  // Same reusable Terminal chart; replay feed = backtest-period candles only
+  // (no live fetch/poll/alerts, drawings scoped away from Terminal).
+  const strategyChartFeed = useMemo(
+    () => createReplayFeed(revealedCandles, { exchange: isFxSession ? 'oanda' : 'binance', drawingsScope: 'BT' }),
+    [revealedCandles, isFxSession],
+  );
   const snapToBar = useCallback((time) => {
     let snapped = null;
     for (const c of revealedCandles) { if (c.time <= time) snapped = c.time; else break; }
@@ -3448,16 +3455,11 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
             <div className="btv-scanr-chart sc-host">
               <ScanrChart
                 symbol={session.symbol}
-                exchange={isFxSession ? 'oanda' : 'binance'}
-                category="linear"
-                testnet={false}
+                feed={strategyChartFeed}
                 forcedTimeframe={timeframe}
-                staticCandles={revealedCandles}
                 chartMarkers={strategyMarkers}
                 chartPriceLines={strategyPriceLines}
                 chartVisibleRange={chartRangeOverride}
-                disablePriceAlerts
-                drawingsScope="BT"
               />
             </div>
           ) : (

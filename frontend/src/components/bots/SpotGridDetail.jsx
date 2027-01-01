@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../../api/client';
 import CoinIcon from '../CoinIcon';
 import ScanrChart from '../chart/ScanrChart';
+import { createLiveFeed } from '../chart/liveChartFeed';
 import {
   n, fmtNum, fmtUsdt, fmtPrice, fmtSignedPct, defaultTpSl, previewSpot, roundTick, FEE_RATE,
 } from '../../utils/spotGridMath';
@@ -40,6 +41,8 @@ function initForm(b) {
     fundingMode: b.fundingMode === 'both' ? 'both' : 'quote', investmentAmount: b.investmentAmount ?? 0,
   };
 }
+
+const SPOT_LIVE_FEED = createLiveFeed({ exchange: 'binance', category: 'spot', testnet: false });
 
 export default function SpotGridDetail({ id }) {
   const navigate = useNavigate();
@@ -321,7 +324,7 @@ export default function SpotGridDetail({ id }) {
         <div className="sgd-chart-card">
           <div className="sgd-chart-card-head"><h3>Chart</h3><div className="sgd-toggles"><button type="button" className="sgd-text-toggle" onClick={() => setHideGrids((v) => !v)}>{hideGrids ? 'Show grids' : 'Hide grids'}</button><button type="button" className="sgd-text-toggle" onClick={() => setHideTrades((v) => !v)}>{hideTrades ? 'Show trades' : 'Hide trades'}</button></div></div>
           <div className="sgd-term-chart">
-            <ScanrChart symbol={bot.symbol} exchange="binance" category="spot" testnet={false} forcedTimeframe="1h"
+            <ScanrChart symbol={bot.symbol} feed={SPOT_LIVE_FEED} forcedTimeframe="1h"
               gridOverlay={gridOverlayFor(form.takeProfitEnabled ? form.takeProfitPrice : 0, form.stopLossEnabled ? form.stopLossPrice : 0, form.upperPrice, form.lowerPrice)} />
           </div>
         </div>
@@ -468,7 +471,7 @@ export default function SpotGridDetail({ id }) {
         <div className="sgd-chart-card sgd-ov-chart">
           <div className="sgd-chart-card-head"><h3>Chart</h3><div className="sgd-toggles"><button type="button" className="sgd-text-toggle" onClick={() => setHideGrids((v) => !v)}>{hideGrids ? 'Show grids' : 'Hide grids'}</button><button type="button" className="sgd-text-toggle" onClick={() => setHideTrades((v) => !v)}>{hideTrades ? 'Show trades' : 'Hide trades'}</button></div></div>
           <div className="sgd-term-chart">
-            <ScanrChart symbol={bot.symbol} exchange="binance" category="spot" testnet={false} forcedTimeframe="1h"
+            <ScanrChart symbol={bot.symbol} feed={SPOT_LIVE_FEED} forcedTimeframe="1h"
               gridOverlay={gridOverlayFor(bot.takeProfitEnabled ? bot.takeProfitPrice : 0, bot.stopLossEnabled ? bot.stopLossPrice : 0, bot.upperPrice, bot.lowerPrice)} />
           </div>
         </div>

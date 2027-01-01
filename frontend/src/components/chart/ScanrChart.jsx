@@ -28,9 +28,11 @@ import {
 } from 'lightweight-charts';
 import { api } from '../../api/client';
 import {
-  CHART_TIMEFRAMES, timeframeSpec, fetchInitialCandles, pollLatestCandles, mergeCandleSets,
+  CHART_TIMEFRAMES, timeframeSpec, mergeCandleSets,
   INITIAL_HISTORY, OLDER_PAGE, MAX_HISTORY,
 } from './chartData';
+import { resolveChartFeed } from './chartFeed';
+import { liveLoaders } from './liveChartFeed';
 import { chartIdentityKey, createGenerationGuard } from './chartIdentity';
 import { clampDragLevel, pnlAtPrice } from '../../utils/chartProtection';
 import {
@@ -324,9 +326,13 @@ const migrateDrawColor = (prefs) => {
 
 export default function ScanrChart({
   symbol,
-  exchange = 'bybit',
-  category = 'linear',
-  testnet = false,
+  // Reusable-chart data feed (chartFeed.js): live/static/replay/custom.
+  // Legacy exchange/category/testnet/staticCandles props still work and are
+  // normalised into an equivalent feed when `feed` is not passed.
+  feed = null,
+  exchange: legacyExchange = 'bybit',
+  category: legacyCategory = 'linear',
+  testnet: legacyTestnet = false,
   position = null,
   onUpdateProtection = null,
   onClosePosition = null,
@@ -336,18 +342,29 @@ export default function ScanrChart({
   pickPrice = false,
   onPickPrice = null,
   forcedTimeframe = null,
-  // Static (backtest) mode: caller supplies the exact candle window; the
-  // chart never fetches/polls live data or loads older history, so the
-  // candles shown are only the backtest period. All indicators, drawings
-  // and chart options work exactly as on the Terminal.
-  staticCandles = null,
+  // Legacy static mode (prefer createStaticFeed/createReplayFeed): caller
+  // supplies the exact candle window; the chart never fetches/polls.
+  staticCandles: legacyStaticCandles = null,
   chartMarkers = null,
   chartPriceLines = null,
   chartVisibleRange = null,
-  disablePriceAlerts = false,
-  drawingsScope = '',
+  // null = derive from feed capabilities (alerts only on live feeds).
+  disablePriceAlerts: disablePriceAlertsProp = null,
+  drawingsScope: legacyDrawingsScope = '',
 }) {
+  const feedDesc = resolveChartFeed({
+    feed, staticCandles: legacyStaticCandles,
+    exchange: legacyExchange, category: legacyCategory, testnet: legacyTestnet,
+    drawingsScope: legacyDrawingsScope,
+  }, liveLoaders);
+  const { exchange, category, testnet, drawingsScope } = feedDesc;
+  const staticCandles = feedDesc.candles;
   const isStatic = Array.isArray(staticCandles);
+  const disablePriceAlerts = disablePriceAlertsProp ?? !feedDesc.capabilities.alerts;
+  // Loaders via ref: callers may rebuild the feed object each render; load
+  // effects key on feedDesc.key (type+venue), never object identity.
+  const feedRef = useRef(feedDesc);
+  feedRef.current = feedDesc;
   const rootRef = useRef(null);
   const containerRef = useRef(null);
   const stageRef = useRef(null);
@@ -1550,7 +1567,7 @@ export default function ScanrChart({
   const compareKey = compareSymbols.join(',');
   useEffect(() => {
     if (!compareKey) { compareCandlesRef.current = new Map(); setCompareError(''); return undefined; }
-    if (isStatic) { compareCandlesRef.current = new Map(); setCompareError('Comparison data is unavailable on the backtest chart'); return undefined; }
+    if (!feedRef.current.capabilities.comparison || !feedRef.current.loadCandles) { compareCandlesRef.current = new Map(); setCompareError('Comparison data is unavailable on this chart'); return undefined; }
     let alive = true;
     (async () => {
       const next = new Map();
@@ -1558,8 +1575,8 @@ export default function ScanrChart({
       for (const sym of compareKey.split(',')) {
         try {
           // eslint-disable-next-line no-await-in-loop
-          const { candles } = await fetchInitialCandles({
-            exchange, category, testnet, symbol: sym, timeframe, count: INITIAL_HISTORY,
+          const { candles } = await feedRef.current.loadCandles({
+            symbol: sym, timeframe, count: INITIAL_HISTORY,
           });
           next.set(sym, candles || []);
           if (!candles?.length) errors.push(sym);
@@ -1571,7 +1588,7 @@ export default function ScanrChart({
       setCompareRev((v) => v + 1);
     })();
     return () => { alive = false; };
-  }, [compareKey, exchange, category, testnet, timeframe, isStatic]);
+  }, [compareKey, timeframe, feedDesc.key]);
 
   // ── built-in indicators (all Strategy Builder indicator types) ─────────────
   const applyBuiltinIndicators = useCallback(() => {
@@ -1939,7 +1956,7 @@ export default function ScanrChart({
 
   // Initial history load (deep) + live poll that keeps older bars intact.
   useEffect(() => {
-    if (!symbol || isStatic) return undefined;
+    if (!symbol || isStatic || !feedRef.current.loadCandles) return undefined;
     let cancelled = false;
     // CHART-01/02: bump identity generation; stale async completions for
     // the previous symbol/timeframe are discarded, and old candles are
@@ -1984,8 +2001,8 @@ export default function ScanrChart({
 
     (async () => {
       try {
-        const { candles, hasMore: more } = await fetchInitialCandles({
-          exchange, category, testnet, symbol, timeframe, count: INITIAL_HISTORY,
+        const { candles, hasMore: more } = await feedRef.current.loadCandles({
+          symbol, timeframe, count: INITIAL_HISTORY,
         });
         if (cancelled || !guard.isCurrent(gen) || !candlesSeriesRef.current) return;
         initialLoadedGenRef.current = gen;
@@ -2003,14 +2020,14 @@ export default function ScanrChart({
       }
     })();
 
-    const timer = setInterval(async () => {
+    const timer = feedRef.current.pollLatest ? setInterval(async () => {
       // CHART-01/02: poll only after this generation's initial load, and
       // never overlap polls (out-of-order responses cannot regress data).
       if (cancelled || loadingOlderRef.current || rangeLoadingRef.current) return;
       if (initialLoadedGenRef.current !== gen || pollInFlightRef.current) return;
       pollInFlightRef.current = true;
       try {
-        const latest = await pollLatestCandles({ exchange, category, testnet, symbol, timeframe, limit: 300 });
+        const latest = await feedRef.current.pollLatest({ symbol, timeframe, limit: 300 });
         if (cancelled || !guard.isCurrent(gen) || !latest.length || !candlesSeriesRef.current) return;
         const existing = candlesDataRef.current;
         const lastExisting = existing[existing.length - 1];
@@ -2027,10 +2044,27 @@ export default function ScanrChart({
       } catch { /* keep showing the last good candles */ } finally {
         pollInFlightRef.current = false;
       }
-    }, 6000);
+    }, feedRef.current.pollMs || 6000) : null;
 
-    return () => { cancelled = true; clearInterval(timer); };
-  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision, applyCandles, isStatic]);
+    // Custom feeds may push updates instead of (or as well as) polling.
+    let unsubscribe = null;
+    if (feedRef.current.subscribe) {
+      try {
+        unsubscribe = feedRef.current.subscribe({ symbol, timeframe }, (incoming) => {
+          if (cancelled || !guard.isCurrent(gen) || initialLoadedGenRef.current !== gen) return;
+          const rows = Array.isArray(incoming) ? incoming : incoming?.candles;
+          if (!rows?.length) return;
+          applyCandles(mergeCandleSets(candlesDataRef.current, rows));
+        });
+      } catch { unsubscribe = null; }
+    }
+
+    return () => {
+      cancelled = true;
+      if (timer) clearInterval(timer);
+      if (typeof unsubscribe === 'function') { try { unsubscribe(); } catch { /* ignore */ } }
+    };
+  }, [symbol, exchange, category, testnet, timeframe, isForex, fxPrecision, applyCandles, isStatic, feedDesc.key]);
 
   // Static (backtest) candles: apply exactly the caller's window, reveal
   // growth follows the live edge like replay; never fetch or poll.
@@ -2042,7 +2076,7 @@ export default function ScanrChart({
     staticAppliedRef.current = identity;
     applyCandles(staticCandles, { resetView: firstApply });
     setLoading(false);
-    setChartError(staticCandles.length ? '' : 'No candles in this backtest period');
+    setChartError(staticCandles.length ? '' : feedRef.current.emptyMessage);
   }, [isStatic, staticCandles, symbol, timeframe, seriesVersion, applyCandles]);
 
   // Caller trade markers (backtest entry/TP/SL/rule arrows).
@@ -2097,14 +2131,14 @@ export default function ScanrChart({
     const current = candlesDataRef.current;
     const guard = generationGuardRef.current;
     const gen = guard.current();
-    if (isStatic || loadingOlderRef.current || !hasMoreRef.current || current.length >= MAX_HISTORY || !chart) return 0;
+    if (isStatic || !feedRef.current.capabilities.olderHistory || !feedRef.current.loadCandles || loadingOlderRef.current || !hasMoreRef.current || current.length >= MAX_HISTORY || !chart) return 0;
     const wantCount = Math.min(OLDER_PAGE, MAX_HISTORY - current.length);
     loadingOlderRef.current = true;
     setOlderBusy(true);
     try {
       const oldest = current[0];
-      const { candles: olderRaw, hasMore: morePage } = await fetchInitialCandles({
-        exchange, category, testnet, symbol, timeframe, count: wantCount, before: oldest.time,
+      const { candles: olderRaw, hasMore: morePage } = await feedRef.current.loadCandles({
+        symbol, timeframe, count: wantCount, before: oldest.time,
       });
       // CHART-01/02: identity changed mid-flight — discard, touch nothing.
       if (!guard.isCurrent(gen)) return 0;
@@ -2128,7 +2162,7 @@ export default function ScanrChart({
         setOlderBusy(false);
       }
     }
-  }, [symbol, timeframe, exchange, category, testnet, applyCandles, isStatic]);
+  }, [symbol, timeframe, applyCandles, isStatic]);
   loadOlderRef.current = loadOlderHistory;
 
   // Altrady-style bottom range shortcuts. Loads older history when needed

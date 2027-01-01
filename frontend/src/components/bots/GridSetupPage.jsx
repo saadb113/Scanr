@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import CoinIcon from '../CoinIcon';
 import ScanrChart from '../chart/ScanrChart';
+import { createLiveFeed } from '../chart/liveChartFeed';
 import {
   n, fmtNum, fmtUsdt, fmtSignedPct, fmtPrice, roundTick, defaultTpSl, previewSpot, FEE_RATE,
 } from '../../utils/spotGridMath';
@@ -34,6 +35,8 @@ const INFO = {
 };
 
 function InfoDot({ text }) { return <span className="gs-info" title={text} aria-label={text}><i className="fa-solid fa-info" /></span>; }
+
+const SPOT_LIVE_FEED = createLiveFeed({ exchange: 'binance', category: 'spot', testnet: false });
 
 export default function GridSetupPage({ onClose, onDeployed }) {
   const [step, setStep] = useState('market'); // market | configure | live
@@ -687,9 +690,7 @@ export default function GridSetupPage({ onClose, onDeployed }) {
             <div className="gs-term-chart">
               <ScanrChart
                 symbol={viewSymbol}
-                exchange="binance"
-                category="spot"
-                testnet={false}
+                feed={SPOT_LIVE_FEED}
                 forcedTimeframe="1h"
                 gridOverlay={gridOverlay}
                 onGridLevelChange={showGrids ? handleGridLevelChange : null}

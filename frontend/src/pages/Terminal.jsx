@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import OrderForm from '../components/trading/OrderForm';
 import ScanrChart from '../components/chart/ScanrChart';
+import { createLiveFeed } from '../components/chart/liveChartFeed';
 import PositionsList from '../components/trading/PositionsList';
 import OrdersList from '../components/trading/OrdersList';
 import AssetsList from '../components/trading/AssetsList';
@@ -125,8 +126,6 @@ function TerminalContent({ isForex = false }) {
   const [liveRefresh, setLiveRefresh] = useState(0);
   const [sideTab, setSideTab] = useState('trade');
   const [mobileTradeOpen, setMobileTradeOpen] = useState(false);
-  const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
-  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches);
   const [bottomOpen, setBottomOpen] = useState(false);
   const [coinPickerOpen, setCoinPickerOpen] = useState(false);
   const [coinQuery, setCoinQuery] = useState('');
@@ -173,25 +172,6 @@ function TerminalContent({ isForex = false }) {
       document.removeEventListener('keydown', onKey);
     };
   }, [coinPickerOpen]);
-
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 760px)');
-    const onChange = (e) => setIsMobile(e.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-
-  useEffect(() => {
-    if (!mobileDetailsOpen) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape') setMobileDetailsOpen(false); };
-    document.addEventListener('keydown', onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [mobileDetailsOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -293,6 +273,12 @@ function TerminalContent({ isForex = false }) {
     return () => window.removeEventListener('focus', refresh);
   }, []);
 
+  // Reusable chart, live candle feed (venue follows account/mode).
+  const chartFeed = useMemo(
+    () => createLiveFeed({ exchange, category, testnet: false }),
+    [exchange, category],
+  );
+
   const chartPosition = useMemo(() => {
     const current = String(symbol || '').toUpperCase();
     const legs = livePositions.filter((p) => String(p.symbol).toUpperCase() === current);
@@ -379,12 +365,6 @@ function TerminalContent({ isForex = false }) {
   function openTab(tab) {
     setActiveTab(tab);
     setBottomOpen(true);
-    if (isMobile) {
-      // Phones: positions/orders/history live in the full-screen details
-      // popup (opened from the 3-dots button), not below the chart.
-      setMobileDetailsOpen(true);
-      return;
-    }
     // The whole terminal is one scroller now, so bring the dock (and its new
     // tab's rows) into view instead of leaving it below the tall chart.
     setTimeout(() => {
@@ -730,8 +710,117 @@ function TerminalContent({ isForex = false }) {
     ? symBase
     : `${symBase}/USDT`;
 
-  const bottomSection = (
-        <div className={`term-bottom-section${isMobile ? ' in-mobile-popup' : ''}`}>
+  return (
+    <div className={`terminal-page${mobileTradeOpen ? ' mobile-trade-open' : ''}`}>
+      <h1 className="visually-hidden">Trading terminal - {displayPairHdr} on {demo ? 'Scanr Demo' : isForex ? 'OANDA Live' : 'Binance'}</h1>
+      {toast && <div className="term-toast">{toast}</div>}
+
+      <div className="term-market-strip">
+        <div className="tms-ident" ref={coinPickerRef}>
+          <button
+            type="button"
+            className="tms-coin-btn"
+            onClick={(e) => { e.stopPropagation(); setCoinPickerOpen((v) => !v); setCoinQuery(''); }}
+            aria-haspopup="listbox"
+            aria-expanded={coinPickerOpen}
+            title={isForex ? 'Switch chart and trading pair' : 'Switch chart and trading coin'}
+          >
+            {isForex ? <span className="fx-flag" aria-hidden="true">FX</span> : <CoinIcon symbol={symbol} size={26} />}
+            <span className="tms-coin-text">
+              <span className="tms-sym">{displayPairHdr}</span>
+              <span className="tms-exch">{symbolSub}</span>
+            </span>
+            <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+          </button>
+          {coinPickerOpen && (
+            <div className="tms-coin-menu" onClick={(e) => e.stopPropagation()}>
+              <input
+                className="tms-coin-search"
+                placeholder={isForex ? 'Search pair…' : 'Search coin…'}
+                aria-label={isForex ? 'Search currency pair' : 'Search coin'}
+                autoFocus
+                value={coinQuery}
+                onChange={(e) => setCoinQuery(e.target.value)}
+              />
+              <div className="tms-coin-list" role="listbox" aria-label={isForex ? 'Currency pairs' : 'Coins'}>
+                {coinMatches.map((item) => (
+                  <button
+                    type="button"
+                    key={item}
+                    role="option"
+                    aria-selected={item === symbol}
+                    className={item === symbol ? 'active' : ''}
+                    onClick={() => { setSymbol(item); setCoinPickerOpen(false); setCoinQuery(''); }}
+                  >
+                    {isForex ? (
+                      <>
+                        <span className="fx-flag" style={{ width: 18, height: 18, fontSize: 8, borderRadius: 5 }}>FX</span>
+                        <span>{fxInstruments.find((i) => i.symbol === item)?.displaySymbol || item.replace('_', '/')}<small>{item}</small></span>
+                      </>
+                    ) : (
+                      <>
+                        <CoinIcon symbol={item} size={18} />
+                        <span>{item.replace('USDT', '')}<small>/USDT</small></span>
+                      </>
+                    )}
+                  </button>
+                ))}
+                {!coinMatches.length && <div className="tms-coin-empty">No match</div>}
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="tms-stat">
+          <span>Last price</span>
+          {!tickerLoaded ? <b className="tms-skel" aria-label="Loading last price" /> : <b>{fmtPrice(lastPrice)}</b>}
+        </div>
+        <div className="tms-stat">
+          <span>{isForex ? 'Session change' : '24h change'}</span>
+          {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label={isForex ? 'Loading session change' : 'Loading 24h change'} /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
+        </div>
+        <div className="tms-stat">
+          <span>{isForex ? 'Spread (est.)' : '24h volume'}</span>
+          {!tickerLoaded ? (
+            <b className="tms-skel" aria-label={isForex ? 'Loading spread' : 'Loading 24h volume'} />
+          ) : isForex ? (
+            <b>{Number.isFinite(Number(ticker?.spreadPips)) ? `${Number(ticker.spreadPips).toFixed(2)} pips` : '—'}</b>
+          ) : <b>{fmtVol(quoteVol)}</b>}
+        </div>
+        <div className="tms-right">
+          {accounts.length ? (
+            <select className="tms-account" value={selectedAccountId || ''} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
+              {accountNeedsSelection && <option value="" disabled>Choose account…</option>}
+              {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
+            </select>
+          ) : <a className="tms-connect" href="/settings">Connect account</a>}
+          <a className="tms-manage" href="/settings">Manage</a>
+        </div>
+      </div>
+
+      <div className="term-top-layout">
+        <div className="term-chart-col sc-host">
+          <ScanrChart
+            symbol={symbol}
+            feed={chartFeed}
+            position={chartPosition}
+            onUpdateProtection={updateChartProtection}
+            onClosePosition={closeChartPosition}
+            onProtectionNotice={(message, isError) => showToast((isError ? '✗ ' : '⚠ ') + message)}
+          />
+          {demo ? (
+            <div className="term-demo-note">
+              <i className="fa-solid fa-circle-info" />
+              Live market data on a Scanr Demo account - orders are simulated with virtual funds.
+            </div>
+          ) : isForex && (
+            <div className="term-demo-note">
+              <i className="fa-solid fa-circle-info" />
+              Charts and prices use free forex data (Yahoo Finance). Orders execute on your OANDA live account.
+            </div>
+          )}
+        </div>
+
+        <div className="term-bottom-section">
           <div className="trd-tabs">
             <button type="button" className={`trd-tab ${activeTab === 'positions' ? 'active' : ''}`} onClick={() => openTab('positions')}>Positions <span className="trd-tab-badge">{posCount}</span></button>
             <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => openTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount}</span></button>
@@ -743,7 +832,7 @@ function TerminalContent({ isForex = false }) {
             </button>
           </div>
 
-          {(bottomOpen || isMobile) && (
+          {bottomOpen && (
           <div className="term-bottom-body">
 
           {isForex ? (
@@ -867,130 +956,6 @@ function TerminalContent({ isForex = false }) {
           </div>
           )}
         </div>
-  );
-
-  return (
-    <div className={`terminal-page${mobileTradeOpen ? ' mobile-trade-open' : ''}`}>
-      <h1 className="visually-hidden">Trading terminal - {displayPairHdr} on {demo ? 'Scanr Demo' : isForex ? 'OANDA Live' : 'Binance'}</h1>
-      {toast && <div className="term-toast">{toast}</div>}
-
-      <div className="term-market-strip">
-        <div className="tms-ident" ref={coinPickerRef}>
-          <button
-            type="button"
-            className="tms-coin-btn"
-            onClick={(e) => { e.stopPropagation(); setCoinPickerOpen((v) => !v); setCoinQuery(''); }}
-            aria-haspopup="listbox"
-            aria-expanded={coinPickerOpen}
-            title={isForex ? 'Switch chart and trading pair' : 'Switch chart and trading coin'}
-          >
-            {isForex ? <span className="fx-flag" aria-hidden="true">FX</span> : <CoinIcon symbol={symbol} size={26} />}
-            <span className="tms-coin-text">
-              <span className="tms-sym">{displayPairHdr}</span>
-              <span className="tms-exch">{symbolSub}</span>
-            </span>
-            <i className="fa-solid fa-chevron-down" aria-hidden="true" />
-          </button>
-          {coinPickerOpen && (
-            <div className="tms-coin-menu" onClick={(e) => e.stopPropagation()}>
-              <input
-                className="tms-coin-search"
-                placeholder={isForex ? 'Search pair…' : 'Search coin…'}
-                aria-label={isForex ? 'Search currency pair' : 'Search coin'}
-                autoFocus
-                value={coinQuery}
-                onChange={(e) => setCoinQuery(e.target.value)}
-              />
-              <div className="tms-coin-list" role="listbox" aria-label={isForex ? 'Currency pairs' : 'Coins'}>
-                {coinMatches.map((item) => (
-                  <button
-                    type="button"
-                    key={item}
-                    role="option"
-                    aria-selected={item === symbol}
-                    className={item === symbol ? 'active' : ''}
-                    onClick={() => { setSymbol(item); setCoinPickerOpen(false); setCoinQuery(''); }}
-                  >
-                    {isForex ? (
-                      <>
-                        <span className="fx-flag" style={{ width: 18, height: 18, fontSize: 8, borderRadius: 5 }}>FX</span>
-                        <span>{fxInstruments.find((i) => i.symbol === item)?.displaySymbol || item.replace('_', '/')}<small>{item}</small></span>
-                      </>
-                    ) : (
-                      <>
-                        <CoinIcon symbol={item} size={18} />
-                        <span>{item.replace('USDT', '')}<small>/USDT</small></span>
-                      </>
-                    )}
-                  </button>
-                ))}
-                {!coinMatches.length && <div className="tms-coin-empty">No match</div>}
-              </div>
-            </div>
-          )}
-        </div>
-        <div className="tms-stat">
-          <span>Last price</span>
-          {!tickerLoaded ? <b className="tms-skel" aria-label="Loading last price" /> : <b>{fmtPrice(lastPrice)}</b>}
-        </div>
-        <div className="tms-stat">
-          <span>{isForex ? 'Session change' : '24h change'}</span>
-          {!tickerLoaded ? <b className="tms-skel tms-skel-sm" aria-label={isForex ? 'Loading session change' : 'Loading 24h change'} /> : <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>}
-        </div>
-        <div className="tms-stat">
-          <span>{isForex ? 'Spread (est.)' : '24h volume'}</span>
-          {!tickerLoaded ? (
-            <b className="tms-skel" aria-label={isForex ? 'Loading spread' : 'Loading 24h volume'} />
-          ) : isForex ? (
-            <b>{Number.isFinite(Number(ticker?.spreadPips)) ? `${Number(ticker.spreadPips).toFixed(2)} pips` : '—'}</b>
-          ) : <b>{fmtVol(quoteVol)}</b>}
-        </div>
-        <div className="tms-right">
-          {accounts.length ? (
-            <select className="tms-account" value={selectedAccountId || ''} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
-              {accountNeedsSelection && <option value="" disabled>Choose account…</option>}
-              {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
-            </select>
-          ) : <a className="tms-connect" href="/settings">Connect account</a>}
-          <a className="tms-manage" href="/settings">Manage</a>
-        </div>
-        <button
-          type="button"
-          className="tms-more-btn"
-          onClick={() => setMobileDetailsOpen(true)}
-          aria-label="Market details, positions and orders"
-          aria-haspopup="dialog"
-        >
-          <i className="fa-solid fa-ellipsis-vertical" aria-hidden="true" />
-        </button>
-      </div>
-
-      <div className="term-top-layout">
-        <div className="term-chart-col sc-host">
-          <ScanrChart
-            symbol={symbol}
-            exchange={exchange}
-            category={category}
-            testnet={false}
-            position={chartPosition}
-            onUpdateProtection={updateChartProtection}
-            onClosePosition={closeChartPosition}
-            onProtectionNotice={(message, isError) => showToast((isError ? '✗ ' : '⚠ ') + message)}
-          />
-          {demo ? (
-            <div className="term-demo-note">
-              <i className="fa-solid fa-circle-info" />
-              Live market data on a Scanr Demo account - orders are simulated with virtual funds.
-            </div>
-          ) : isForex && (
-            <div className="term-demo-note">
-              <i className="fa-solid fa-circle-info" />
-              Charts and prices use free forex data (Yahoo Finance). Orders execute on your OANDA live account.
-            </div>
-          )}
-        </div>
-
-        {!isMobile && bottomSection}
       </div>
 
       <div className="term-order-sidebar">
@@ -1081,106 +1046,6 @@ function TerminalContent({ isForex = false }) {
         </div>
         )}
       </div>
-
-
-      {/* Phones: full-screen details popup (Altrady-style) opened from the
-          3-dots button in the market strip. Market info cards on top, then
-          widget buttons; tapping one shows its table in this same popup. */}
-      {isMobile && mobileDetailsOpen && (
-        <div className="term-mobile-details" role="dialog" aria-modal="true" aria-label={`${displayPairHdr} market details`}>
-          <div className="tmd-head">
-            <span className="tmd-head-pair">
-              {isForex ? <span className="fx-flag" aria-hidden="true">FX</span> : <CoinIcon symbol={symbol} size={24} />}
-              <span className="tms-coin-text">
-                <span className="tms-sym">{displayPairHdr}</span>
-                <span className="tms-exch">{symbolSub}</span>
-              </span>
-            </span>
-            <button type="button" className="tmd-close" onClick={() => setMobileDetailsOpen(false)} aria-label="Close market details">
-              <i className="fa-solid fa-xmark" aria-hidden="true" />
-            </button>
-          </div>
-
-          <h2 className="tmd-title">Market info</h2>
-          <div className="tmd-cards">
-            <div className="tmd-card">
-              <span>Last price</span>
-              <b>{tickerLoaded ? fmtPrice(lastPrice) : '—'}</b>
-            </div>
-            <div className="tmd-card">
-              <span>24h change</span>
-              <b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b>
-            </div>
-            <div className="tmd-card">
-              <span>{isForex ? 'Spread (est.)' : '24h volume'}</span>
-              <b>{isForex
-                ? (Number.isFinite(Number(ticker?.spreadPips)) ? `${Number(ticker.spreadPips).toFixed(2)} pips` : '—')
-                : fmtVol(quoteVol)}</b>
-            </div>
-            {isForex ? (
-              <div className="tmd-card">
-                <span>Bid / Ask</span>
-                <b>{ticker?.bid && ticker?.ask ? `${fmtPrice(Number(ticker.bid))} / ${fmtPrice(Number(ticker.ask))}` : '—'}</b>
-              </div>
-            ) : (
-              <div className="tmd-card">
-                <span>Account</span>
-                <b>{activeAccount?.label || 'Not connected'}</b>
-              </div>
-            )}
-            <div className="tmd-card">
-              <span>PnL amount</span>
-              <b className={chartPosition ? (Number(chartPosition.unrealisedPnl) >= 0 ? 'up' : 'down') : ''}>
-                {chartPosition && Number.isFinite(Number(chartPosition.unrealisedPnl))
-                  ? `${Number(chartPosition.unrealisedPnl) >= 0 ? '+' : '-'}$${Math.abs(Number(chartPosition.unrealisedPnl)).toFixed(2)}`
-                  : '—'}
-              </b>
-            </div>
-            <div className="tmd-card">
-              <span>PnL %</span>
-              <b className={chartPosition ? (Number(chartPosition.unrealisedPnl) >= 0 ? 'up' : 'down') : ''}>
-                {chartPosition && Number(chartPosition.positionIM) > 0 && Number.isFinite(Number(chartPosition.unrealisedPnl))
-                  ? `${Number(chartPosition.unrealisedPnl) >= 0 ? '+' : ''}${((Number(chartPosition.unrealisedPnl) / Number(chartPosition.positionIM)) * 100).toFixed(2)}%`
-                  : '—'}
-              </b>
-            </div>
-          </div>
-
-          <div className="tmd-account-row">
-            {accounts.length ? (
-              <select className="tms-account" value={selectedAccountId || ''} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
-                {accountNeedsSelection && <option value="" disabled>Choose account…</option>}
-                {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
-              </select>
-            ) : <a className="tms-connect" href="/settings">Connect account</a>}
-            <a className="tms-manage" href="/settings">Manage</a>
-          </div>
-
-          <h2 className="tmd-title">Widgets</h2>
-          <div className="tmd-widgets">
-            <button type="button" className={activeTab === 'positions' ? 'active' : ''} onClick={() => openTab('positions')}>
-              <i className="fa-solid fa-layer-group" aria-hidden="true" /> Positions
-              {(posCount || livePositions.length) > 0 && <span className="tmd-badge">{posCount || livePositions.length}</span>}
-            </button>
-            <button type="button" className={activeTab === 'orders' ? 'active' : ''} onClick={() => openTab('orders')}>
-              <i className="fa-solid fa-list-check" aria-hidden="true" /> Open orders
-              {ordCount > 0 && <span className="tmd-badge">{ordCount}</span>}
-            </button>
-            <button type="button" className={activeTab === 'assets' ? 'active' : ''} onClick={() => openTab('assets')}>
-              <i className="fa-solid fa-wallet" aria-hidden="true" /> Assets
-            </button>
-            <button type="button" className={activeTab === 'history' ? 'active' : ''} onClick={() => openTab('history')}>
-              <i className="fa-solid fa-clock-rotate-left" aria-hidden="true" /> History
-            </button>
-            <button type="button" className={activeTab === 'pricealerts' ? 'active' : ''} onClick={() => openTab('pricealerts')}>
-              <i className="fa-solid fa-bell" aria-hidden="true" /> Price alerts
-              {alertCount > 0 && <span className="tmd-badge">{alertCount}</span>}
-            </button>
-          </div>
-
-          {bottomSection}
-        </div>
-      )}
 
       {/* Phones: chart and order ticket are separate pages, like a mobile
           exchange app. Hidden on desktop via CSS. */}
