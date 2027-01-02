@@ -752,6 +752,12 @@ export default function IndicatorBuilder() {
     Promise.all([api.get('/api/indicators/meta'), api.get('/api/indicators')])
       .then(([m, list]) => {
         if (cancelled) return;
+        // A malformed/partial meta payload must show the load-error UI, not
+        // crash the page to blank when render dereferences blocks[step.type].
+        if (!m?.blocks?.INPUT || !m?.blocks?.OUTPUT) {
+          setLoadError('Indicator Builder metadata was incomplete. Please retry.');
+          return;
+        }
         setMeta(m);
         const items = list?.indicators || [];
         setIndicators(items);
