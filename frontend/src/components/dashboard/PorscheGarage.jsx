@@ -4,6 +4,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { api } from '../../api/client';
 import './PorscheGarage.css';
 
@@ -207,6 +208,13 @@ export default function PorscheGarage() {
 
       const loader = new GLTFLoader();
       loader.setMeshoptDecoder(MeshoptDecoder);
+      // The Carrera GLB's textures are KTX2/Basis (KHR_texture_basisu);
+      // without this the model cannot load at all. Transcoder ships in
+      // frontend/public/basis/.
+      const ktx2Loader = new KTX2Loader();
+      ktx2Loader.setTranscoderPath('/basis/');
+      ktx2Loader.detectSupport(renderer);
+      loader.setKTX2Loader(ktx2Loader);
       if (loaderBarRef.current) loaderBarRef.current.classList.add('indeterminate');
       loader.load(CAR_MODEL, (gltf) => {
         if (disposed) return;

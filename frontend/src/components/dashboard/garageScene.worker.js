@@ -7,6 +7,7 @@
 // custom studio environment, tuned physical materials and five paint finishes.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 
 // GLTFLoader probes WebP/AVIF texture support with `new Image()`; workers have
 // no HTMLImageElement, so provide a tiny stub (the probe only checks height).
@@ -18,7 +19,7 @@ if (typeof self.Image === 'undefined') {
   };
 }
 
-const CAR_MODEL = '/models/porsche-911-gt3-type2.glb?v=1';
+const CAR_MODEL = '/models/porsche-911-gt3-type2.glb?v=2';
 const CAR_LENGTH = 5.15;
 const HOME_POS = new THREE.Vector3(7.75, 3.45, 9.6);
 const HOME_TARGET = new THREE.Vector3(0, 0.62, 0);
@@ -348,8 +349,12 @@ function setupScene(msg) {
 
     applyCamera();
 
-    // The Type 2 GLB is uncompressed and texture-free (56 materials, 227 meshes).
+    // The Type 2 GLB is texture-free (56 materials, 227 meshes) and
+    // meshopt-compressed with 16-bit position / 12-bit normal quantization
+    // (max world error ~0.00006 units on a 4.55-unit car — visually lossless;
+    // 8.59 MB -> 2.54 MB). MeshoptDecoder is required to load it.
     const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
     loader.load(CAR_MODEL, (gltf) => {
       if (disposed) return;
       const car = gltf.scene;

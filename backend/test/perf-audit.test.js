@@ -81,3 +81,23 @@ test('frontend poll gating: scanner tab, journal light poll, chart clock, termin
   const terminal = read('frontend/src/pages/Terminal.jsx');
   assert.ok((terminal.match(/visibilitychange/g) || []).length >= 3);
 });
+
+test('Porsche GLB stays optimized and decoders are wired', () => {
+  const glb = fs.readFileSync(path.join(root, 'frontend/public/models/porsche-911-gt3-type2.glb'));
+  // Was 8,594,444 bytes uncompressed; meshopt + 16-bit position quantization
+  // (verified max world error ~0.00006 units) brings it to ~2.54 MB.
+  assert.ok(glb.length < 3_000_000, `GT3 GLB is ${glb.length} bytes`);
+  const jsonLen = glb.readUInt32LE(12);
+  const json = JSON.parse(glb.subarray(20, 20 + jsonLen).toString('utf8'));
+  assert.ok(json.extensionsUsed.includes('EXT_meshopt_compression'));
+  assert.equal(json.meshes.length, 227);
+  assert.equal(json.materials.length, 56);
+  const worker = read('frontend/src/components/dashboard/garageScene.worker.js');
+  assert.match(worker, /setMeshoptDecoder\(MeshoptDecoder\)/);
+  assert.match(worker, /porsche-911-gt3-type2\.glb\?v=2/);
+  const garage = read('frontend/src/components/dashboard/PorscheGarage.jsx');
+  assert.match(garage, /setKTX2Loader\(ktx2Loader\)/);
+  assert.match(garage, /setTranscoderPath\('\/basis\/'\)/);
+  const scene = read('frontend/src/components/dashboard/GarageScene.jsx');
+  assert.match(scene, /requestIdleCallback\(startScene, \{ timeout: 1000 \}\)/);
+});

@@ -60,7 +60,11 @@ export default function GarageScene({ paint = '#b0172a', resetNonce = 0 }) {
     let resizeObserver = null;
     let intersectionObserver = null;
     let doneTimer = null;
+    let cleanupScene = null;
+    let idleId = null;
+    let idleTimer = null;
 
+    const startScene = () => {
     try {
       if (typeof Worker === 'undefined') throw new Error('Web workers are not supported in this browser.');
       canvas = document.createElement('canvas');
@@ -157,7 +161,7 @@ export default function GarageScene({ paint = '#b0172a', resetNonce = 0 }) {
         intersectionObserver.observe(stage);
       }
 
-      return () => {
+      cleanupScene = () => {
         disposed = true;
         if (doneTimer) window.clearTimeout(doneTimer);
         if (resizeObserver) resizeObserver.disconnect();
@@ -179,8 +183,23 @@ export default function GarageScene({ paint = '#b0172a', resetNonce = 0 }) {
       if (canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
       try { worker?.terminate(); } catch (_) { /* ignore */ }
       fail('WebGL is not available in this browser.');
-      return undefined;
     }
+    };
+
+    // Start on idle (1s cap) so dashboard data/first interaction win the
+    // network and CPU first; the loader overlay covers the wait.
+    if (typeof window.requestIdleCallback === 'function') {
+      idleId = window.requestIdleCallback(startScene, { timeout: 1000 });
+    } else {
+      idleTimer = window.setTimeout(startScene, 0);
+    }
+
+    return () => {
+      disposed = true;
+      if (idleId != null && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(idleId);
+      if (idleTimer != null) window.clearTimeout(idleTimer);
+      if (cleanupScene) cleanupScene();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
