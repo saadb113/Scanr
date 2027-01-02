@@ -481,7 +481,8 @@ function getMetricsPayload(params, tfInput, extraTfsInput) {
     tf,
     coreByTf,
     coreReadyByTf,
-    core: core.data,
+    // Perf: no duplicate `core` copy of coreByTf[tf] (was serialized twice,
+    // ~half the metrics payload). Clients read coreByTf[tf].
     coreReady: !!core.ready,
     coreUpdatedAt: core.at || null,
     dots: dots.data,

@@ -104,7 +104,7 @@ test('timezone/12h wired everywhere: axis ticks, crosshair, clock, settings', ()
   const jsx = readChart('ScanrChart.jsx');
   assert.ok(jsx.includes('tickMarkFormatter'), 'axis ticks formatted');
   assert.ok(jsx.includes('formatChartDateTime'), 'crosshair formatted');
-  assert.ok(jsx.includes('formatChartTime(clockTick'), 'bottom clock formatted');
+  assert.ok(jsx.includes('formatChartTime(tick') && jsx.includes('function ChartClock'), 'bottom clock formatted (isolated ChartClock)');
   assert.ok(jsx.includes('timezoneOptions(tzQuery)'), 'searchable timezone picker');
   assert.ok(jsx.includes("'hh:mm:ss A'"), '12h with seconds option');
   assert.ok(jsx.includes("openChartSettings('localization')"), 'clock opens timezone settings');

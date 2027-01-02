@@ -112,7 +112,7 @@ export function candleMetrics(candles) {
     atrPct: atrPctLast(candles),
     volSurge: avgVol > 0 ? vols[vols.length - 1] / avgVol : null,
     breakout: last > priorHigh ? 'up' : last < priorLow ? 'down' : null,
-    spark: closes.slice(-30),
+    spark: closes.slice(-30).map((v) => Number(Number(v).toPrecision(6))), // perf: trim float payload
   };
 }
 

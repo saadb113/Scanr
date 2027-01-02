@@ -262,7 +262,9 @@ function ScannerBoard({ isForex }) {
   // Upcoming high/medium/low-impact calendar events for the next 24h, used
   // for the small calendar badge on matching coin cards.
   useEffect(() => {
-    if (!liveSymbolsKey) return undefined;
+    // Perf: board pollers pause while the Screener tab is showing (cards
+    // are unmounted there); they resume immediately on switching back.
+    if (!liveSymbolsKey || tab !== 'charts') return undefined;
     let cancelled = false;
     const load = () => {
       api.get(`/api/calendar/upcoming?hours=24&symbols=${encodeURIComponent(liveSymbolsKey)}${isForex ? '&assetClass=forex' : ''}`)
@@ -272,10 +274,10 @@ function ScannerBoard({ isForex }) {
     load();
     const timer = setInterval(load, 60000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [liveSymbolsKey, isForex]);
+  }, [liveSymbolsKey, isForex, tab]);
 
   useEffect(() => {
-    if (!liveSymbolsKey) return undefined;
+    if (!liveSymbolsKey || tab !== 'charts') return undefined;
     const symbols = liveSymbolsKey.split(',').filter(Boolean);
     if (!symbols.length) return undefined;
     const wanted = new Set(symbols);
@@ -376,7 +378,7 @@ function ScannerBoard({ isForex }) {
       controller?.abort();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [liveSymbolsKey, isForex]);
+  }, [liveSymbolsKey, isForex, tab]);
 
   // Search the full venue universe: Binance USD-M perpetuals in crypto mode,
   // the OANDA instrument registry (already loaded at boot) in forex mode.
@@ -487,7 +489,7 @@ function ScannerBoard({ isForex }) {
   }, [isForex]);
 
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || tab !== 'charts') return undefined;
     const run = async () => {
       if (document.hidden || refreshRunningRef.current) return;
       refreshRunningRef.current = true;
@@ -521,7 +523,7 @@ function ScannerBoard({ isForex }) {
       clearInterval(id);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loaded, fetchAndDraw]);
+  }, [loaded, fetchAndDraw, tab]);
 
   // Redraw cells on container resize (cell canvases read their own
   // offsetWidth/Height, which CSS — not this component — governs).

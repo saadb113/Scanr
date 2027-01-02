@@ -832,6 +832,11 @@ async function lastClosedCandle(state, now) {
   }
 }
 
+function materialStateKey(state) {
+  const { lastPrice, updatedAt, ...rest } = state || {};
+  return JSON.stringify(rest);
+}
+
 async function tickLoadedDoc(doc, price, now = Date.now()) {
   return withOrderLock(String(doc._id), async () => {
     const fresh = await SmartOrder.findOne({ _id: doc._id, userId: doc.userId }).lean();
@@ -847,7 +852,15 @@ async function tickLoadedDoc(doc, price, now = Date.now()) {
       market.candleClose = candle.close;
       state.stopLoss.lastCandleTime = candle.time;
     }
+    // Perf: snapshot before advancing so a tick that changes nothing
+    // material (only lastPrice/updatedAt) skips the full-state rewrite.
+    // lastCandleTime IS material (confirmation counting), so candle-close
+    // ticks still persist exactly as before.
+    const before = materialStateKey(state);
     engine.advanceOrder(state, market);
+    if (materialStateKey(state) === before && !engine.TERMINAL.has(state.status)) {
+      return publicOrder({ ...fresh, state });
+    }
     await commitState(fresh, state, { prevEventsLen, prevWalletSettled, prevJournalId, notify: true });
     return publicOrder({ ...fresh, state });
   });
@@ -866,32 +879,45 @@ async function tickOrder(userId, id, { price = null, now = Date.now() } = {}) {
 }
 
 let tickRunning = false;
+let lastValidatingRecoveryAt = 0;
 async function tickAll({ now = Date.now() } = {}) {
   if (tickRunning) return { ok: true, skipped: true };
   tickRunning = true;
   try {
     // Recover orders stuck in validating (crash during activation) to draft.
-    await SmartOrder.updateMany(
-      { status: 'validating', updatedAt: { $lt: new Date(now - 120000) } },
-      { $set: { status: 'draft', 'state.status': 'draft' } },
-    ).catch(() => {});
+    // Perf: this sweep only needs minute cadence, not every 5s tick.
+    if (now - lastValidatingRecoveryAt >= 60000) {
+      lastValidatingRecoveryAt = now;
+      await SmartOrder.updateMany(
+        { status: 'validating', updatedAt: { $lt: new Date(now - 120000) } },
+        { $set: { status: 'draft', 'state.status': 'draft' } },
+      ).catch(() => {});
+    }
     const docs = await SmartOrder.find({ status: { $in: ACTIVE_STATUSES } }).lean();
     if (!docs.length) return { ok: true, ticked: 0 };
     const rows = docs.map((d) => ({ assetClass: d.assetClass, symbol: d.symbol, market: d.market }));
     const prices = await demoBroker.getPriceMap(rows).catch(() => new Map());
     const priceKey = demoBroker._internal && demoBroker._internal.priceKey;
     let ticked = 0;
-    for (const doc of docs) {
-      const key = priceKey ? priceKey(doc.assetClass, doc.symbol, doc.market) : `${doc.assetClass}:${doc.symbol}`;
-      const px = Number(prices.get(key)) || 0;
-      if (!(px > 0)) continue;
-      try {
-        const res = await tickLoadedDoc(doc, px, now);
-        if (res) ticked += 1;
-      } catch (e) {
-        if (e.code !== 'CONFLICT' && e.status !== 409) console.warn(`[smart-orders] tick ${doc._id} failed:`, e.message);
+    // Perf: bounded concurrency (orders are independent; per-order lock in
+    // tickLoadedDoc still serializes same-order work).
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < docs.length) {
+        const doc = docs[cursor];
+        cursor += 1;
+        const key = priceKey ? priceKey(doc.assetClass, doc.symbol, doc.market) : `${doc.assetClass}:${doc.symbol}`;
+        const px = Number(prices.get(key)) || 0;
+        if (!(px > 0)) continue;
+        try {
+          const res = await tickLoadedDoc(doc, px, now);
+          if (res) ticked += 1;
+        } catch (e) {
+          if (e.code !== 'CONFLICT' && e.status !== 409) console.warn(`[smart-orders] tick ${doc._id} failed:`, e.message);
+        }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, docs.length) }, () => worker()));
     return { ok: true, ticked };
   } catch (e) {
     console.warn('[smart-orders] tick failed:', e.message);

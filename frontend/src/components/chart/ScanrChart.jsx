@@ -21,7 +21,7 @@
 //     custom indicators), drawings per user/symbol/timeframe, prefs, SL/TP
 //     drag rows, live polling and automatic history up to 20,000 candles.
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   createChart, CandlestickSeries, HistogramSeries, LineSeries,
@@ -326,7 +326,25 @@ const migrateDrawColor = (prefs) => {
   return c;
 };
 
-export default function ScanrChart({
+// Perf: the 1s clock/countdown lives in its own tiny component so ticking
+// it no longer re-renders the whole chart tree every second.
+function ChartClock({ tzMode, timeFormat, timeframeMinutes }) {
+  const [tick, setTick] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const id = setInterval(() => setTick(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const clock = formatChartTime(tick, { timezone: tzMode, timeFormat: timeFormat === 'HH:mm' ? 'HH:mm:ss' : timeFormat === 'hh:mm A' ? 'hh:mm:ss A' : timeFormat });
+  return (
+    <span className="sc-tz-inner">
+      <span className="sc-tz-clock">{clock}</span>
+      <span className="sc-bar-countdown" title="Time to bar close">-{barCloseCountdown(tick, timeframeMinutes)}</span>
+      <span className="sc-tz-city">{timezoneShortLabel(tzMode)}</span>
+    </span>
+  );
+}
+
+function ScanrChart({
   symbol,
   // Reusable-chart data feed (chartFeed.js): live/static/replay/custom.
   // Legacy exchange/category/testnet/staticCandles props still work and are
@@ -704,7 +722,6 @@ export default function ScanrChart({
   const [fullscreen, setFullscreen] = useState(false);
   const [activeRange, setActiveRange] = useState(null);
   const [olderBusy, setOlderBusy] = useState(false);
-  const [clockTick, setClockTick] = useState(() => Math.floor(Date.now() / 1000));
   const [tzMode, setTzMode] = useState(() => normalizeTimezone(localPrefs.chartSettings?.timezone));
   const [tzQuery, setTzQuery] = useState('');
   const [axisW, setAxisW] = useState(56);
@@ -725,7 +742,6 @@ export default function ScanrChart({
   const marketBadge = isForex ? 'FX' : (category === 'spot' ? 'S' : 'F');
   const venueLine = `${venue}${!isForex ? (category === 'spot' ? ' Spot' : ' Futures') : ''}`;
   const timeframeMinutes = timeframeSpec(timeframe).minutes;
-  const clock = formatChartTime(clockTick, { timezone: tzMode, timeFormat: chartSettings.timeFormat === 'HH:mm' ? 'HH:mm:ss' : chartSettings.timeFormat === 'hh:mm A' ? 'hh:mm:ss A' : chartSettings.timeFormat });
   // Header quick timeframes = starred favourites ∪ the active timeframe, in the
   // standard Altrady order (1m 5m 15m 30m 1h 4h 1d).
   // CHART-10: a forced timeframe is authoritative — prefs and clicks
@@ -1450,13 +1466,6 @@ export default function ScanrChart({
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
 
-  useEffect(() => {
-    const id = setInterval(() => {
-      setClockTick(Math.floor(Date.now() / 1000));
-    }, 1000);
-    return () => clearInterval(id);
-  }, []);
-
   // Close popovers on outside click / Escape.
   useEffect(() => {
     const onDown = (event) => {
@@ -2029,7 +2038,7 @@ export default function ScanrChart({
     const timer = feedRef.current.pollLatest ? setInterval(async () => {
       // CHART-01/02: poll only after this generation's initial load, and
       // never overlap polls (out-of-order responses cannot regress data).
-      if (cancelled || loadingOlderRef.current || rangeLoadingRef.current) return;
+      if (cancelled || document.hidden || loadingOlderRef.current || rangeLoadingRef.current) return;
       if (initialLoadedGenRef.current !== gen || pollInFlightRef.current) return;
       pollInFlightRef.current = true;
       try {
@@ -5067,11 +5076,7 @@ export default function ScanrChart({
                 title={`Timezone: ${timezoneLabel(tzMode)} — click to change`}
                 onClick={() => openChartSettings('localization')}
               >
-                <span className="sc-tz-inner">
-                  <span className="sc-tz-clock">{clock}</span>
-                  <span className="sc-bar-countdown" title="Time to bar close">-{barCloseCountdown(clockTick, timeframeMinutes)}</span>
-                  <span className="sc-tz-city">{timezoneShortLabel(tzMode)}</span>
-                </span>
+                <ChartClock tzMode={tzMode} timeFormat={chartSettings.timeFormat} timeframeMinutes={timeframeMinutes} />
               </button>
             </div>
           </div>
@@ -5596,3 +5601,7 @@ export default function ScanrChart({
     </div>
   );
 }
+
+// Perf: parents re-render on their own polls; skip chart re-render when
+// props are unchanged (position/feed identity still drive real updates).
+export default memo(ScanrChart);

@@ -390,8 +390,12 @@ async function requireActiveAuth(req, res, next) {
         if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: 'Not authenticated' });
         return res.redirect('/login');
     }
+    // Perf: several routes re-apply this middleware after the global mount;
+    // the checks below already ran for this exact request/session.
+    if (req.appUser && String(req.appUserId) === String(req.session.userId)) return next();
     try {
-        const user = await User.findById(req.session.userId).lean();
+        const user = await User.findById(req.session.userId)
+            .select('role licenseStatus licenseExpiresAt licenseKey mustChangePassword activeSessionToken sessionVersion').lean();
         if (!user) {
             req.session.destroy(() => {});
             if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: 'Not authenticated' });

@@ -232,8 +232,12 @@ function TerminalContent({ isForex = false }) {
         finally { if (!cancelled) setTickerLoaded(true); }
       };
       loadFxTicker();
-      const fxId = setInterval(loadFxTicker, 5000);
-      return () => { cancelled = true; clearInterval(fxId); };
+      // Perf: pause polling in a hidden tab, refresh immediately on return.
+      const fxTick = () => { if (!document.hidden) loadFxTicker(); };
+      const fxId = setInterval(fxTick, 5000);
+      const fxVis = () => { if (!document.hidden) loadFxTicker(); };
+      document.addEventListener('visibilitychange', fxVis);
+      return () => { cancelled = true; clearInterval(fxId); document.removeEventListener('visibilitychange', fxVis); };
     }
     async function loadTicker() {
       try {
@@ -254,8 +258,11 @@ function TerminalContent({ isForex = false }) {
       finally { if (!cancelled) setTickerLoaded(true); }
     }
     loadTicker();
-    const id = setInterval(loadTicker, 5000);
-    return () => { cancelled = true; clearInterval(id); };
+    const tickGuarded = () => { if (!document.hidden) loadTicker(); };
+    const id = setInterval(tickGuarded, 5000);
+    const onVis = () => { if (!document.hidden) loadTicker(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { cancelled = true; clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
   }, [symbol, exchange, binanceTestnet, creds?.env, isForex]);
 
   // The chart's position overlay needs the live position list even when the
@@ -297,8 +304,11 @@ function TerminalContent({ isForex = false }) {
       }
     };
     load();
-    const id = setInterval(load, isForex ? 8000 : 5000);
-    return () => { cancelled = true; clearInterval(id); };
+    const loadGuarded = () => { if (!document.hidden) load(); };
+    const id = setInterval(loadGuarded, isForex ? 8000 : 5000);
+    const onVis = () => { if (!document.hidden) load(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { cancelled = true; clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
   }, [exchange, category, binanceConnected, creds?.apiKey, creds?.apiSecret, creds?.env, clockOffset, liveRefresh, isForex, oandaConnected, demo, activeAccountId]);
 
   useEffect(() => {

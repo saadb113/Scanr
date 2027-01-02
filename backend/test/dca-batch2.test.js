@@ -405,6 +405,7 @@ test('DCA-24: journal sync has no window cliff, uses deal snapshot after bot del
     const journalBot = require('../journal_bot');
     const orig = {
         jtFindOne: models.JournalTrade.findOne, jtUpdate: models.JournalTrade.findOneAndUpdate, jtUpdateOne: models.JournalTrade.updateOne,
+        jtFind: models.JournalTrade.find, jdFind: models.JournalDismissal.find,
         jdExists: models.JournalDismissal.exists, dealFind: models.DcaDeal.find, botFind: models.DcaBot.find, gridFind: models.GridFill.find,
     };
     const journalDocs = new Map();
@@ -425,6 +426,8 @@ test('DCA-24: journal sync has no window cliff, uses deal snapshot after bot del
     };
     models.JournalTrade.updateOne = async (q, u) => { Object.assign(journalDocs.get(q.botTradeId), u.$set); return { modifiedCount: 1 }; };
     models.JournalDismissal.exists = async () => null;
+    models.JournalDismissal.find = () => chain([]);
+    models.JournalTrade.find = () => chain([...journalDocs.values()]);
     models.DcaDeal.find = () => chain([deal]);
     models.DcaBot.find = () => chain([]); // bot deleted
     models.GridFill.find = () => chain([]);
@@ -444,6 +447,7 @@ test('DCA-24: journal sync has no window cliff, uses deal snapshot after bot del
         assert.equal(journalDocs.get('dca:dealOld').pnl, 4.5);
     } finally {
         models.JournalTrade.findOne = orig.jtFindOne; models.JournalTrade.findOneAndUpdate = orig.jtUpdate; models.JournalTrade.updateOne = orig.jtUpdateOne;
+        models.JournalTrade.find = orig.jtFind; models.JournalDismissal.find = orig.jdFind;
         models.JournalDismissal.exists = orig.jdExists; models.DcaDeal.find = orig.dealFind; models.DcaBot.find = orig.botFind; models.GridFill.find = orig.gridFind;
     }
 });

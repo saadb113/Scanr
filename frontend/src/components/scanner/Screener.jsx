@@ -186,7 +186,7 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     if (seq !== metricsSeq.current) return { coreReady: false, allReady: false, stale: true };
     if (!res?.ok) throw new Error(res?.error || 'Indicators are unavailable right now.');
     setMetricMaps({
-      core: res.core || {}, dots: res.dots || {}, deriv: res.deriv || {},
+      core: res.coreByTf?.[candleSize] || res.core || {}, dots: res.dots || {}, deriv: res.deriv || {},
       coreByTf: res.coreByTf || {}, coreReadyByTf: res.coreReadyByTf || {},
     });
     const ruleTfsReady = ruleTfs.every((t) => res.coreReadyByTf?.[t]);
@@ -201,8 +201,12 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     let timer = null;
     setMetricsLoading(true);
     setMetricMaps({ core: {}, dots: {}, deriv: {}, coreByTf: {}, coreReadyByTf: {} });
+    let fastPolls = 0;
     const tick = async () => {
       if (cancelled) return;
+      // Perf: don't fast-poll a hidden tab; resume on the next timer tick
+      // after it becomes visible again.
+      if (document.hidden) { timer = setTimeout(tick, 5000); return; }
       let status = { coreReady: false, allReady: false };
       try { status = await fetchMetricsOnce(); } catch { status = { coreReady: false, allReady: false }; }
       if (cancelled) return;
@@ -211,7 +215,10 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
       setMetricsLoading(!status.coreReady);
       // Fast poll while the shared build fills in; once complete, refresh
       // every minute to pick up the cache's stale-while-revalidate updates.
-      timer = setTimeout(tick, status.allReady ? 60000 : 1800);
+      // Cap the fast phase (~3 min) so an upstream outage cannot pin the
+      // client at 33 req/min forever; the 60s cadence still recovers.
+      fastPolls = status.allReady ? 0 : fastPolls + 1;
+      timer = setTimeout(tick, status.allReady || fastPolls > 100 ? 60000 : 1800);
     };
     tick();
     return () => { cancelled = true; if (timer) clearTimeout(timer); };

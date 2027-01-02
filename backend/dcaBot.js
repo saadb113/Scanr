@@ -1904,7 +1904,10 @@ async function pollAll(opts = {}) {
         // slot (activeBots) is held until the real poll settles — even after a timeout
         // — so a slow poll is never doubled; it just stops blocking the others.
         const timeoutMs = dcaPollTimeoutMs();
-        await Promise.allSettled(bots.map(async (bot) => {
+        // Perf: bounded concurrency (16) instead of launching every bot at
+        // once; per-bot timeout/in-flight semantics below are unchanged.
+        let botCursor = 0;
+        const runBot = async (bot) => {
             const id = String(bot._id);
             if (activeBots.has(id)) return;
             activeBots.add(id);
@@ -1923,7 +1926,15 @@ async function pollAll(opts = {}) {
                     try { await addLog(bot, 'warn', `Poll for ${bot.symbol} is taking longer than ${Math.round(timeoutMs / 1000)}s — other bots keep running; this bot is skipped until its poll finishes.`); } catch (_) {}
                 }
             }
-        }));
+        };
+        const botWorker = async () => {
+            while (botCursor < bots.length) {
+                const bot = bots[botCursor];
+                botCursor += 1;
+                await runBot(bot);
+            }
+        };
+        await Promise.allSettled(Array.from({ length: Math.min(16, bots.length) }, () => botWorker()));
     } catch (_) { /* DB hiccup; retry next tick */ } finally { polling = false; }
 }
 

@@ -239,7 +239,10 @@ function JournalContent() {
 
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
-  const load = useCallback(async () => {
+  // Perf: light polls refresh the visible page + stats only; the full
+  // analytics paging (up to 5,000 entries) runs on mount/filter change and
+  // every 5th poll (60s) instead of every 12s.
+  const load = useCallback(async ({ fullAnalytics = true } = {}) => {
     try {
       const params = new URLSearchParams();
       if (statusFilter !== 'all') params.set('status', statusFilter);
@@ -260,15 +263,25 @@ function JournalContent() {
       // the full journal (bounded) and flag it if even that is not everything.
       let fullList = full?.trades || list;
       const totalAll = full?.total ?? fullList.length;
-      for (let offset = fullList.length; offset < Math.min(totalAll, 5000); offset += 500) {
-        const pageParams = new URLSearchParams({ assetClass: isForex ? 'forex' : 'crypto', limit: '500', offset: String(offset) });
-        const page = await api.get(`/api/journal?${pageParams}`).catch(() => null);
-        if (!page?.trades?.length) break;
-        fullList = [...fullList, ...page.trades];
+      if (fullAnalytics && fullList.length < Math.min(totalAll, 5000)) {
+        // Page offsets are known up front: fetch them in parallel (same
+        // data, same order) instead of sequentially.
+        const offsets = [];
+        for (let offset = fullList.length; offset < Math.min(totalAll, 5000); offset += 500) offsets.push(offset);
+        const pages = await Promise.all(offsets.map((offset) => {
+          const pageParams = new URLSearchParams({ assetClass: isForex ? 'forex' : 'crypto', limit: '500', offset: String(offset) });
+          return api.get(`/api/journal?${pageParams}`).catch(() => null);
+        }));
+        for (const page of pages) {
+          if (!page?.trades?.length) break;
+          fullList = [...fullList, ...page.trades];
+        }
       }
-      setAnalyticsTruncated(totalAll > fullList.length);
       setTrades(list);
-      setAllTrades(fullList);
+      if (fullAnalytics) {
+        setAnalyticsTruncated(totalAll > fullList.length);
+        setAllTrades(fullList);
+      }
       setStats(data.stats || null);
       // If the active market mode has no entries, check the other mode so we
       // can tell the user where their saved trades are instead of an empty page.
@@ -353,7 +366,12 @@ function JournalContent() {
   // Live: the backend closes auto-journaled trades as the exchange reports
   // them; poll so the page shows the update without a manual refresh.
   useEffect(() => {
-    const id = window.setInterval(() => { if (!document.hidden) load(); }, 12000);
+    let polls = 0;
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      polls += 1;
+      load({ fullAnalytics: polls % 5 === 0 });
+    }, 12000);
     return () => window.clearInterval(id);
   }, [load]);
 

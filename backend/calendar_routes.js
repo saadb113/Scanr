@@ -677,6 +677,18 @@ async function checkCalendarAlerts() {
     ].sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
     if (!combinedDocs.length) return { sent: 0 };
 
+    // Perf: prefetch already-sent (user,event) pairs in one query instead of
+    // attempting a duplicate-key insert per subscriber x event every minute.
+    // The create() below stays as the atomic claim for races.
+    const alreadySent = new Set();
+    try {
+        const sentRows = await CalendarAlertSent.find({
+            userId: { $in: settingsList.map((x) => x.userId) },
+            eventId: { $in: combinedDocs.map((x) => String(x._id)) },
+        }).select('userId eventId').lean();
+        for (const row of sentRows) alreadySent.add(`${row.userId}|${row.eventId}`);
+    } catch (_) { /* fall back to insert-claim dedupe */ }
+
     let sent = 0;
     for (const settings of settingsList) {
         const ca = settings.calendarAlerts || {};
@@ -696,6 +708,7 @@ async function checkCalendarAlerts() {
             if (settings.activeMode === 'forex' && event.type !== 'macro') continue;
             const coins = Array.isArray(event.coins) ? event.coins : [];
             const eventId = String(event._id);
+            if (alreadySent.has(`${settings.userId}|${eventId}`)) continue;
             try {
                 await CalendarAlertSent.create({ userId: settings.userId, eventId });
             } catch (_) {

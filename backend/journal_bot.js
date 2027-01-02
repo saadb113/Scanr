@@ -23,10 +23,39 @@ async function syncDerivedBotJournal(userId) {
     // DCA-24: upsert WITH correction propagation — a re-sync updates PnL,
     // fees, exit, venue/leverage/timeframe and notes when the source deal
     // was corrected, instead of insert-only freezing the first version.
+    // Perf: preload dismissals + existing derived entries once per pass
+    // (2 queries) instead of 2 queries per deal/fill. Heavy chart/screenshot
+    // fields are excluded; created docs still come from the atomic upsert.
+    let dismissedSet = null;
+    let existingByRef = null;
+    let preloadFailed = false;
+    const preloadDerived = async () => {
+        if (dismissedSet || preloadFailed) return;
+        try {
+            const [dismissals, existing] = await Promise.all([
+                JournalDismissal.find({ userId, kind: 'bot' }).select('refId').lean(),
+                JournalTrade.find({ userId, botTradeId: { $regex: '^(dca|grid):' } })
+                    .select('-entryChart -exitChart -screenshots').lean(),
+            ]);
+            dismissedSet = new Set(dismissals.map((d) => String(d.refId)));
+            existingByRef = new Map(existing.map((d) => [String(d.botTradeId), d]));
+        } catch (_) {
+            // Never guess from a failed preload (a dismissed entry must not
+            // be recreated): fall back to the original per-entry queries.
+            preloadFailed = true;
+            dismissedSet = new Set();
+            existingByRef = new Map();
+        }
+    };
     const upsertEntry = async (botTradeId, fields) => {
-        const dismissed = await JournalDismissal.exists({ userId, kind: 'bot', refId: botTradeId }).catch(() => null);
-        if (dismissed) return false;
-        let doc = await JournalTrade.findOne({ userId, botTradeId });
+        await preloadDerived();
+        if (preloadFailed) {
+            const dismissed = await JournalDismissal.exists({ userId, kind: 'bot', refId: botTradeId }).catch(() => null);
+            if (dismissed) return false;
+        } else if (dismissedSet.has(String(botTradeId))) return false;
+        let doc = preloadFailed
+            ? await JournalTrade.findOne({ userId, botTradeId })
+            : (existingByRef.get(String(botTradeId)) || null);
         if (doc) {
             const patch = {};
             for (const [k, v] of Object.entries(fields)) {
@@ -40,6 +69,7 @@ async function syncDerivedBotJournal(userId) {
             Object.assign(doc, patch);
             if (typeof doc.save === 'function') await doc.save();
             else await JournalTrade.updateOne({ userId, botTradeId }, { $set: patch });
+            existingByRef.set(String(botTradeId), doc);
             return 'updated';
         }
         try {
@@ -53,6 +83,7 @@ async function syncDerivedBotJournal(userId) {
             doc = await JournalTrade.findOne({ userId, botTradeId });
         }
         if (!doc) return false;
+        existingByRef.set(String(botTradeId), doc.toObject ? doc.toObject() : doc);
         try { await charts.ensureChart(doc, 'entry'); } catch (_) {}
         if (fields.exitPrice) { try { await charts.ensureChart(doc, 'exit'); } catch (_) {} }
         return 'created';

@@ -156,7 +156,7 @@ test('metrics endpoint: progressive shared build, dedupe, per-timeframe cache', 
   assert.equal(payload.coreReady, true);
   assert.equal(payload.dotsReady, true);
   assert.equal(payload.derivReady, true);
-  const btc = payload.core.BTCUSDT;
+  const btc = payload.coreByTf['4h'].BTCUSDT;
   assert.ok(btc && typeof btc.rsi === 'number');
   assert.ok(typeof btc.emaTrend === 'string' || btc.emaTrend === null);
   assert.ok(typeof btc.adx === 'number' || btc.adx === null);

@@ -117,6 +117,7 @@ const SettingsSchema = new mongoose.Schema({
     },
 }, { timestamps: true });
 SettingsSchema.index({ userId: 1 }, { unique: true });
+SettingsSchema.index({ 'calendarAlerts.enabled': 1 }, { partialFilterExpression: { 'calendarAlerts.enabled': true } });
 
 // ── Price Alerts ──
 const PriceAlertSchema = new mongoose.Schema({
@@ -310,6 +311,7 @@ StrategySchema.index({ userId: 1, isActive: 1 });
 StrategySchema.index({ isActive: 1 });
 BotTradeSchema.index({ userId: 1, openedAt: -1 });
 BotTradeSchema.index({ userId: 1, strategyId: 1, status: 1, openedAt: -1 });
+BotTradeSchema.index({ status: 1, userId: 1 }); // distinct-user engine scans
 
 // ── DCA Bot (dedicated engine, not a Strategy Builder strategy) ──────────────
 // A DCA deal opens with a base order, adds scaled safety orders at widening
@@ -442,6 +444,7 @@ const DcaDealSchema = new mongoose.Schema({
 }, { timestamps: true });
 DcaDealSchema.index({ userId: 1, openedAt: -1 });
 DcaDealSchema.index({ dcaBotId: 1, status: 1 });
+DcaDealSchema.index({ userId: 1, status: 1, closedAt: 1, _id: 1 }); // journal-bot cursor sync
 // BOT-58: at most one opening/active deal per DCA bot, enforced by the DB.
 // (If a legacy DB already holds duplicates, index creation will surface them
 // for cleanup instead of silently allowing more.)
@@ -981,6 +984,7 @@ const ChallengeTradeSchema = new mongoose.Schema({
 }, { timestamps: true });
 ChallengeTradeSchema.index({ challengeId: 1, userId: 1, status: 1, openedAt: -1 });
 ChallengeTradeSchema.index({ userId: 1, challengeId: 1 });
+ChallengeTradeSchema.index({ challengeId: 1, status: 1, closedAt: 1 }); // recalc sort
 
 // ── TradingView webhook signals ───────────────────────────────
 // External TradingView alerts can call a per-user webhook URL. This lets a
@@ -1115,6 +1119,7 @@ const DemoOrderSchema = new mongoose.Schema({
 }, { timestamps: true });
 DemoOrderSchema.index({ userId: 1, orderId: 1 }, { unique: true });
 DemoOrderSchema.index({ userId: 1, status: 1, createdAt: -1 });
+DemoOrderSchema.index({ status: 1, userId: 1 }); // engine distinct-user scan
 
 const DemoTradeSchema = new mongoose.Schema({
     userId:             { type: String, required: true, index: true },
@@ -1288,6 +1293,7 @@ const SmartOrderSchema = new mongoose.Schema({
 SmartOrderSchema.index({ userId: 1, clientOrderId: 1 }, { unique: true, name: 'smart_order_client_id_unique' });
 SmartOrderSchema.index({ userId: 1, createdAt: -1 });
 SmartOrderSchema.index({ status: 1, venue: 1 });
+SmartOrderSchema.index({ userId: 1, status: 1, createdAt: -1 }); // terminal list poll
 
 module.exports = {
     EngineLock:     mongoose.model('EngineLock',     EngineLockSchema),
