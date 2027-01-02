@@ -15,23 +15,37 @@ const math = require('./screenerMath');
 const BINANCE_FAPI = 'https://fapi.binance.com';
 const BINANCE_SPOT = 'https://api.binance.com';
 const BYBIT = 'https://api.bybit.com';
+// Free public spot feeds (no API key): tickers + klines only, so funding /
+// derivatives stay null on these venues and render as "—".
+const SPOT_VENUES = {
+  OKX: 'https://www.okx.com',
+  KuCoin: 'https://api.kucoin.com',
+  Gate: 'https://api.gateio.ws',
+  MEXC: 'https://api.mexc.com',
+  Bitget: 'https://api.bitget.com',
+};
 
-const ALLOWED_EXCHANGES = new Set(['Binance', 'Bybit']);
+const ALLOWED_EXCHANGES = new Set(['Binance', 'Bybit', ...Object.keys(SPOT_VENUES)]);
 const ALLOWED_QUOTES = new Set(['USDT', 'USDC', 'BTC', 'ETH', 'Any']);
 const ALLOWED_TFS = new Set(['15m', '1h', '4h', '12h', '1d', '1w']);
 const DOT_TFS = ['15m', '1h', '4h', '12h', '1d', '1w'];
 const BYBIT_INTERVAL = { '15m': '15', '1h': '60', '4h': '240', '12h': '720', '1d': 'D', '1w': 'W' };
 
-const METRIC_UNIVERSE = 100;
-const DOT_UNIVERSE = 50;
-const DERIV_UNIVERSE = 50;
+// Free-tier request budget: core 200 klines / 3min and dots 100x6 / 10min
+// through the paced queue stays ~2 upstream req/s worst case, shared by all
+// users. Rows outside the universe are computed on demand (see
+// requestOnDemand) when a client actually displays/filters them.
+const METRIC_UNIVERSE = 200;
+const DOT_UNIVERSE = 100;
+const DERIV_UNIVERSE = 75;
 
 const TTL = {
   base: 15 * 1000,              // market rows (tickers) — matches the 15s UI refresh
   coingecko: 5 * 60 * 1000,     // market cap / performance enrichment
-  core: 3 * 60 * 1000,          // timeframe indicators for top 100
-  dots: 10 * 60 * 1000,         // RSI dots across 6 timeframes for top 50
-  deriv: 3 * 60 * 1000,         // open interest / long-short for top 50
+  core: 3 * 60 * 1000,          // timeframe indicators for top 200
+  sectors: 6 * 60 * 60 * 1000,  // CoinGecko category -> sector map
+  dots: 10 * 60 * 1000,         // RSI dots across 6 timeframes for top 100
+  deriv: 3 * 60 * 1000,         // open interest / long-short for top 75
 };
 const FAIL_COOLDOWN_MS = 20 * 1000;
 const numOrNull = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
@@ -109,6 +123,8 @@ const coreCache = new Map();     // key -> part entry
 const dotsCache = new Map();     // key -> part entry
 const derivCache = new Map();    // key -> part entry
 const cgCache = { value: null, at: 0, failedAt: 0, inflight: null };
+const sectorCache = { value: null, at: 0, failedAt: 0, inflight: null };
+const onDemandInflight = new Set();
 
 function resetCaches() {
   baseCache.clear();
@@ -116,10 +132,159 @@ function resetCaches() {
   dotsCache.clear();
   derivCache.clear();
   cgCache.value = null; cgCache.at = 0; cgCache.failedAt = 0; cgCache.inflight = null;
+  sectorCache.value = null; sectorCache.at = 0; sectorCache.failedAt = 0; sectorCache.inflight = null;
+  onDemandInflight.clear();
+  stopMiniTickerWs();
   limiter.queue.length = 0;
   limiter.priorityQueue.length = 0;
   if (limiter.timer) { clearTimeout(limiter.timer); limiter.timer = null; }
   limiter.active = 0; limiter.lastStart = 0;
+}
+
+
+// ── Free spot venues (OKX / KuCoin / Gate / MEXC / Bitget) ───────────────
+// Pure parsers (unit-tested) normalise each venue to the shared row shape:
+// symbol is BASE+QUOTE with no separator, matching Binance/Bybit rows.
+function spotRow(base, quote, price, change24h, quoteVolume, high, low) {
+  return {
+    symbol: `${base}${quote}`,
+    base,
+    price,
+    change24h,
+    quoteVolume,
+    funding: null,
+    high24h: high,
+    low24h: low,
+    rangePos: price != null && high != null && low != null && high > low
+      ? ((price - low) / (high - low)) * 100 : null,
+  };
+}
+const validRows = (rows) => rows.filter((r) => r.base && Number.isFinite(r.price) && r.price > 0);
+
+function parseOkxTickers(data, quote) {
+  return validRows((data?.data || []).map((t) => {
+    const [base, q] = String(t.instId || '').split('-');
+    if (q !== quote) return spotRow('', quote, null);
+    const last = numOrNull(t.last); const open = numOrNull(t.open24h);
+    return spotRow(base, quote, last,
+      last != null && open > 0 ? ((last - open) / open) * 100 : null,
+      numOrNull(t.volCcy24h), numOrNull(t.high24h), numOrNull(t.low24h));
+  }));
+}
+function parseKucoinTickers(data, quote) {
+  return validRows((data?.data?.ticker || []).map((t) => {
+    const [base, q] = String(t.symbol || '').split('-');
+    if (q !== quote) return spotRow('', quote, null);
+    return spotRow(base, quote, numOrNull(t.last),
+      numOrNull(t.changeRate) == null ? null : Number(t.changeRate) * 100,
+      numOrNull(t.volValue), numOrNull(t.high), numOrNull(t.low));
+  }));
+}
+function parseGateTickers(data, quote) {
+  return validRows((Array.isArray(data) ? data : []).map((t) => {
+    const [base, q] = String(t.currency_pair || '').split('_');
+    if (q !== quote) return spotRow('', quote, null);
+    return spotRow(base, quote, numOrNull(t.last), numOrNull(t.change_percentage),
+      numOrNull(t.quote_volume), numOrNull(t.high_24h), numOrNull(t.low_24h));
+  }));
+}
+function parseMexcTickers(data, quote) {
+  return validRows((Array.isArray(data) ? data : []).map((t) => {
+    const sym = String(t.symbol || '');
+    if (!sym.endsWith(quote) || sym.length <= quote.length) return spotRow('', quote, null);
+    return spotRow(sym.slice(0, -quote.length), quote, numOrNull(t.lastPrice),
+      numOrNull(t.priceChangePercent) == null ? null : Number(t.priceChangePercent) * 100, numOrNull(t.quoteVolume),
+      numOrNull(t.highPrice), numOrNull(t.lowPrice));
+  }));
+}
+function parseBitgetTickers(data, quote) {
+  return validRows((data?.data || []).map((t) => {
+    const sym = String(t.symbol || '');
+    if (!sym.endsWith(quote) || sym.length <= quote.length) return spotRow('', quote, null);
+    return spotRow(sym.slice(0, -quote.length), quote, numOrNull(t.lastPr),
+      numOrNull(t.change24h) == null ? null : Number(t.change24h) * 100,
+      numOrNull(t.quoteVolume), numOrNull(t.high24h), numOrNull(t.low24h));
+  }));
+}
+const SPOT_TICKER_PARSERS = {
+  OKX: parseOkxTickers, KuCoin: parseKucoinTickers, Gate: parseGateTickers,
+  MEXC: parseMexcTickers, Bitget: parseBitgetTickers,
+};
+function spotTickerUrl(exchange) {
+  switch (exchange) {
+    case 'OKX': return `${SPOT_VENUES.OKX}/api/v5/market/tickers?instType=SPOT`;
+    case 'KuCoin': return `${SPOT_VENUES.KuCoin}/api/v1/market/allTickers`;
+    case 'Gate': return `${SPOT_VENUES.Gate}/api/v4/spot/tickers`;
+    case 'MEXC': return `${SPOT_VENUES.MEXC}/api/v3/ticker/24hr`;
+    case 'Bitget': return `${SPOT_VENUES.Bitget}/api/v2/spot/market/tickers`;
+    default: return null;
+  }
+}
+// Venue symbol for a normalised BASE+QUOTE symbol.
+function spotVenueSymbol(exchange, symbol, quote) {
+  const q = quote === 'Any' ? 'USDT' : quote;
+  const base = symbol.endsWith(q) ? symbol.slice(0, -q.length) : symbol;
+  if (exchange === 'OKX' || exchange === 'KuCoin') return `${base}-${q}`;
+  if (exchange === 'Gate') return `${base}_${q}`;
+  return symbol; // MEXC / Bitget: BASEQUOTE
+}
+const SPOT_INTERVALS = {
+  OKX: { '15m': '15m', '1h': '1H', '4h': '4H', '12h': '12H', '1d': '1Dutc', '1w': '1Wutc' },
+  KuCoin: { '15m': '15min', '1h': '1hour', '4h': '4hour', '12h': '12hour', '1d': '1day', '1w': '1week' },
+  Gate: { '15m': '15m', '1h': '1h', '4h': '4h', '12h': null, '1d': '1d', '1w': '7d' },
+  MEXC: { '15m': '15m', '1h': '60m', '4h': '4h', '12h': null, '1d': '1d', '1w': '1W' },
+  Bitget: { '15m': '15min', '1h': '1h', '4h': '4h', '12h': '12h', '1d': '1day', '1w': '1week' },
+};
+function spotCandleUrl(exchange, venueSymbol, tf, limit) {
+  const iv = SPOT_INTERVALS[exchange]?.[tf];
+  if (!iv) return null;
+  const sym = encodeURIComponent(venueSymbol);
+  switch (exchange) {
+    case 'OKX': return `${SPOT_VENUES.OKX}/api/v5/market/candles?instId=${sym}&bar=${iv}&limit=${limit}`;
+    case 'KuCoin': {
+      const tfSec = { '15m': 900, '1h': 3600, '4h': 14400, '12h': 43200, '1d': 86400, '1w': 604800 }[tf] || 14400;
+      const startAt = Math.floor(Date.now() / 1000) - tfSec * (limit + 2);
+      return `${SPOT_VENUES.KuCoin}/api/v1/market/candles?type=${iv}&symbol=${sym}&startAt=${startAt}`;
+    }
+    case 'Gate': return `${SPOT_VENUES.Gate}/api/v4/spot/candlesticks?currency_pair=${sym}&interval=${iv}&limit=${limit}`;
+    case 'MEXC': return `${SPOT_VENUES.MEXC}/api/v3/klines?symbol=${sym}&interval=${iv}&limit=${limit}`;
+    case 'Bitget': return `${SPOT_VENUES.Bitget}/api/v2/spot/market/candles?symbol=${sym}&granularity=${iv}&limit=${limit}`;
+    default: return null;
+  }
+}
+// Normalise venue candle arrays to oldest-first OHLCV. Field order differs:
+// KuCoin [ts,open,close,high,low,vol], Gate [ts,quoteVol,close,high,low,open],
+// the rest [ts,open,high,low,close,vol]. Timestamps sort ascending.
+function parseSpotCandles(exchange, data, limit) {
+  const raw = exchange === 'OKX' || exchange === 'Bitget' ? (data?.data || [])
+    : exchange === 'KuCoin' ? (data?.data || []) : (Array.isArray(data) ? data : []);
+  const rows = raw.map((k) => {
+    if (!Array.isArray(k)) return null;
+    const ts = Number(k[0]);
+    let o; let h; let l; let c; let v;
+    if (exchange === 'KuCoin') { [, o, c, h, l, v] = k; }
+    else if (exchange === 'Gate') { [, , c, h, l, o] = k; v = k[6]; }
+    else { [, o, h, l, c, v] = k; }
+    return { ts, open: Number(o), high: Number(h), low: Number(l), close: Number(c), volume: Number(v) || 0 };
+  }).filter((c) => c && Number.isFinite(c.close) && c.close > 0);
+  rows.sort((a, b) => a.ts - b.ts);
+  return rows.slice(-limit).map(({ ts, ...c }) => c);
+}
+// Aggregate smaller candles into a larger timeframe (MEXC has no 12h).
+function aggregateCandles(candles, group) {
+  const out = [];
+  for (let i = 0; i < candles.length; i += group) {
+    const chunk = candles.slice(i, i + group);
+    if (!chunk.length) break;
+    out.push({
+      open: chunk[0].open,
+      high: Math.max(...chunk.map((c) => c.high)),
+      low: Math.min(...chunk.map((c) => c.low)),
+      close: chunk[chunk.length - 1].close,
+      volume: chunk.reduce((a, c) => a + (c.volume || 0), 0),
+    });
+  }
+  return out;
 }
 
 // ── Base market rows ─────────────────────────────────────────────────────
@@ -171,6 +336,14 @@ async function fetchBaseRows(exchange, quote, assetClass) {
           ? ((Number(t.lastPrice) - Number(t.lowPrice24h)) / (Number(t.highPrice24h) - Number(t.lowPrice24h))) * 100 : null,
       }))
       .filter((r) => Number.isFinite(r.price) && r.price > 0);
+  }
+
+  if (SPOT_VENUES[exchange]) {
+    const q = quote === 'Any' ? 'USDT' : quote;
+    const data = await upstreamJson(spotTickerUrl(exchange));
+    const rows = SPOT_TICKER_PARSERS[exchange](data, q);
+    if (!rows.length) throw new Error(`No ${q} markets returned by ${exchange} right now.`);
+    return rows;
   }
 
   if (exchange !== 'Binance') throw new Error(`Unsupported exchange: ${exchange}`);
@@ -278,6 +451,77 @@ function getCoinGecko() {
   return cgCache.value ? Promise.resolve(cgCache.value) : p;
 }
 
+
+// ── Sector map from CoinGecko categories (free, cached 6h) ───────────────
+// CoinGecko returns no per-coin category, so invert: fetch each chosen
+// category's top-250 coins once (16 paced calls per 6h) and build
+// BASE -> sector. Earlier categories win for multi-category coins; the
+// curated map in screenerMath still takes precedence for majors.
+const CG_SECTOR_CATEGORIES = [
+  ['layer-1', 'Layer 1'],
+  ['smart-contract-platform', 'Smart Contracts'],
+  ['layer-2', 'Layer 2'],
+  ['decentralized-finance-defi', 'DeFi'],
+  ['decentralized-exchange', 'DEX'],
+  ['centralized-exchange-token-cex', 'CEX'],
+  ['meme-token', 'Memes'],
+  ['artificial-intelligence', 'AI'],
+  ['oracle', 'Oracles'],
+  ['depin', 'DePIN'],
+  ['real-world-assets-rwa', 'RWA'],
+  ['liquid-staking-derivatives', 'LSD'],
+  ['privacy-coins', 'Privacy'],
+  ['gaming', 'Gaming'],
+  ['payment-solutions', 'Payments'],
+  ['layer-0', 'Layer 0'],
+];
+function mergeSectorCategories(lists) {
+  // lists: [{ sector, coins: [{symbol, market_cap}] }] in priority order.
+  const byBase = {};
+  const capOf = {};
+  for (const { sector, coins } of lists || []) {
+    for (const coin of coins || []) {
+      const base = String(coin?.symbol || '').toUpperCase();
+      if (!base) continue;
+      const cap = Number(coin.market_cap) || 0;
+      // Ticker collisions: keep the largest-cap coin's sector, but never
+      // let a later (lower-priority) category steal an equal/bigger coin.
+      if (byBase[base] && capOf[base] >= cap) continue;
+      if (byBase[base] && capOf[base] > 0 && cap <= capOf[base] * 2) continue;
+      byBase[base] = sector;
+      capOf[base] = cap;
+    }
+  }
+  return byBase;
+}
+async function fetchSectorMap() {
+  const lists = [];
+  for (const [category, sector] of CG_SECTOR_CATEGORIES) {
+    try {
+      const coins = await upstreamJson(
+        `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&category=${category}&order=market_cap_desc&per_page=250&page=1`,
+      );
+      if (Array.isArray(coins)) lists.push({ sector, coins });
+    } catch { /* one bad category slug must not lose the rest */ }
+  }
+  if (!lists.length) throw new Error('CoinGecko categories unavailable');
+  return mergeSectorCategories(lists);
+}
+// Non-blocking: returns the cached map (or {}) immediately and refreshes in
+// the background, so a cold sector cache never delays market rows.
+function getSectorMap() {
+  const now = Date.now();
+  const fresh = sectorCache.value && now - sectorCache.at < TTL.sectors;
+  if (!fresh && !sectorCache.inflight
+    && !(sectorCache.failedAt && now - sectorCache.failedAt < FAIL_COOLDOWN_MS)) {
+    sectorCache.inflight = fetchSectorMap()
+      .then((v) => { sectorCache.value = v; sectorCache.at = Date.now(); sectorCache.failedAt = 0; })
+      .catch(() => { sectorCache.failedAt = Date.now(); })
+      .finally(() => { sectorCache.inflight = null; });
+  }
+  return sectorCache.value || {};
+}
+
 // ── Candles (all upstream calls paced through the queue) ─────────────────
 async function getCandles(symbol, tf, limit, exchange, quote, assetClass, priority = false) {
   if (assetClass === 'forex') {
@@ -292,6 +536,17 @@ async function getCandles(symbol, tf, limit, exchange, quote, assetClass, priori
     return (data?.result?.list || []).slice().reverse().map((k) => ({
       open: Number(k[1]), high: Number(k[2]), low: Number(k[3]), close: Number(k[4]), volume: Number(k[5]) || 0,
     }));
+  }
+  if (SPOT_VENUES[exchange]) {
+    const venueSymbol = spotVenueSymbol(exchange, symbol, quote);
+    if ((exchange === 'MEXC' || exchange === 'Gate') && tf === '12h') { // no native 12h: aggregate 4h x3
+      const data = await upstreamJson(spotCandleUrl(exchange, venueSymbol, '4h', Math.min(1000, limit * 3)), undefined, priority);
+      return aggregateCandles(parseSpotCandles(exchange, data, limit * 3), 3).slice(-limit);
+    }
+    const url = spotCandleUrl(exchange, venueSymbol, tf, limit);
+    if (!url) throw new Error(`Unsupported timeframe ${tf} on ${exchange}.`);
+    const data = await upstreamJson(url, undefined, priority);
+    return parseSpotCandles(exchange, data, limit);
   }
   const spot = quote !== 'USDT' && quote !== 'Any';
   const url = spot
@@ -412,6 +667,73 @@ function derivApplicable(exchange, quote, assetClass) {
   return assetClass !== 'forex' && exchange === 'Binance' && (quote === 'USDT' || quote === 'Any');
 }
 
+
+// ── Fresher Binance prices: !miniTicker@arr websocket overlay ────────────
+// One shared socket for the whole server; ticks (~1s) overlay the 15s REST
+// base rows so displayed prices/change/volume are seconds old, not up to
+// 15s. REST stays the source of truth for the symbol universe and funding;
+// if the socket drops, rows simply age back to REST freshness.
+const miniTicker = { map: new Map(), at: 0, ws: null, reconnectTimer: null, stopped: true };
+function applyMiniTickers(rows, map, at, now = Date.now()) {
+  if (!map || !map.size || !at || now - at > 10000) return rows;
+  return rows.map((r) => {
+    const t = map.get(r.symbol);
+    if (!t) return r;
+    return {
+      ...r,
+      price: t.price,
+      change24h: t.open > 0 ? ((t.price - t.open) / t.open) * 100 : r.change24h,
+      quoteVolume: t.quoteVolume ?? r.quoteVolume,
+      high24h: t.high ?? r.high24h,
+      low24h: t.low ?? r.low24h,
+      rangePos: t.high > t.low ? ((t.price - t.low) / (t.high - t.low)) * 100 : r.rangePos,
+    };
+  });
+}
+function startMiniTickerWs() {
+  if (miniTicker.ws || process.env.DISABLE_SCREENER_WS === '1') return;
+  let WebSocket;
+  try { WebSocket = require('ws'); } catch { return; }
+  miniTicker.stopped = false;
+  try {
+    const ws = new WebSocket('wss://fstream.binance.com/ws/!miniTicker@arr');
+    miniTicker.ws = ws;
+    ws.on('message', (buf) => {
+      try {
+        const arr = JSON.parse(buf.toString());
+        if (!Array.isArray(arr)) return;
+        for (const t of arr) {
+          if (!t?.s || !String(t.s).endsWith('USDT')) continue;
+          miniTicker.map.set(t.s, {
+            price: Number(t.c), open: Number(t.o),
+            high: Number(t.h), low: Number(t.l), quoteVolume: Number(t.q),
+          });
+        }
+        miniTicker.at = Date.now();
+      } catch { /* ignore malformed frame */ }
+    });
+    const retry = () => {
+      if (miniTicker.ws === ws) miniTicker.ws = null;
+      if (miniTicker.stopped || miniTicker.reconnectTimer) return;
+      miniTicker.reconnectTimer = setTimeout(() => {
+        miniTicker.reconnectTimer = null;
+        startMiniTickerWs();
+      }, 5000);
+      if (miniTicker.reconnectTimer.unref) miniTicker.reconnectTimer.unref();
+    };
+    ws.on('close', retry);
+    ws.on('error', () => { try { ws.close(); } catch { /* already closed */ } });
+    if (ws._socket?.unref) ws._socket.unref();
+  } catch { miniTicker.ws = null; }
+}
+function stopMiniTickerWs() {
+  miniTicker.stopped = true;
+  if (miniTicker.reconnectTimer) { clearTimeout(miniTicker.reconnectTimer); miniTicker.reconnectTimer = null; }
+  if (miniTicker.ws) { try { miniTicker.ws.close(); } catch { /* ignore */ } miniTicker.ws = null; }
+  miniTicker.map.clear();
+  miniTicker.at = 0;
+}
+
 // ── Public payload builders ──────────────────────────────────────────────
 function normalizeParams({ exchange, quote, assetClass }) {
   const isForex = assetClass === 'forex';
@@ -429,8 +751,13 @@ function normalizeTf(tf) {
 
 async function getMarketPayload(params) {
   const p = normalizeParams(params || {});
-  const rows = await getBaseRows(p.exchange, p.quote, p.assetClass);
+  let rows = await getBaseRows(p.exchange, p.quote, p.assetClass);
+  if (p.assetClass !== 'forex' && p.exchange === 'Binance' && (p.quote === 'USDT' || p.quote === 'Any')) {
+    startMiniTickerWs();
+    rows = applyMiniTickers(rows, miniTicker.map, miniTicker.at);
+  }
   const cg = p.assetClass === 'forex' ? { byBase: {}, btcDom: null } : await getCoinGecko();
+  const sectorMap = p.assetClass === 'forex' ? {} : getSectorMap();
   const enriched = rows.map((r) => {
     const e = cg.byBase?.[String(r.base || '').toUpperCase()] || {};
     return {
@@ -440,7 +767,7 @@ async function getMarketPayload(params) {
       change1h: e.change1h ?? null,
       change7d: e.change7d ?? null,
       change30d: e.change30d ?? null,
-      sector: r.sector || (p.assetClass === 'forex' ? 'Forex' : math.sectorOf(r.base)),
+      sector: r.sector || (p.assetClass === 'forex' ? 'Forex' : (math.sectorOf(r.base) || sectorMap[String(r.base || '').toUpperCase()] || null)),
       btcDom: cg.btcDom ?? null,
     };
   });
@@ -452,6 +779,7 @@ async function getMarketPayload(params) {
     updatedAt: baseMeta(p.exchange, p.quote, p.assetClass).at || Date.now(),
     stale: baseMeta(p.exchange, p.quote, p.assetClass).stale,
     indicatorUniverse: METRIC_UNIVERSE,
+    dotsUniverse: DOT_UNIVERSE,
     rows: enriched,
   };
 }
@@ -495,9 +823,60 @@ function getMetricsPayload(params, tfInput, extraTfsInput) {
   };
 }
 
+
+// ── On-demand metrics for rows outside the top-200 universe ──────────────
+// When a client displays/filters specific symbols (search, deep scroll,
+// rules), compute just those (priority queue, deduped, capped) and merge
+// into the shared core cache so every later client benefits.
+function requestOnDemand(params, tf, symbols) {
+  const p = normalizeParams(params || {});
+  const t = normalizeTf(tf);
+  const key = baseKey(p.exchange, p.quote, p.assetClass);
+  const core = ensurePart(coreCache, `core:${key}:${t}`, TTL.core, (sink) => buildCore({ ...p, tf: t }, sink));
+  const wanted = [...new Set((Array.isArray(symbols) ? symbols : [])
+    .map((x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, ''))
+    .filter(Boolean))].slice(0, 100)
+    .filter((sym) => !core.data[sym] && !onDemandInflight.has(`${key}:${t}:${sym}`));
+  for (const sym of wanted) {
+    const id = `${key}:${t}:${sym}`;
+    onDemandInflight.add(id);
+    getCandles(sym, t, 220, p.exchange, p.quote, p.assetClass, true)
+      .then((candles) => {
+        if (candles.length >= 20) {
+          core.data[sym] = { ...math.candleMetrics(candles), ...math.technicalMetrics(candles) };
+        }
+      })
+      .catch(() => { /* unknown symbol on this venue: stays "—" */ })
+      .finally(() => onDemandInflight.delete(id));
+  }
+  return wanted.length;
+}
+
+// ── Cache warm-up (server start, non-blocking) ───────────────────────────
+// First user after a restart should not stare at empty indicators while
+// the shared builds run. Fire-and-forget; failures are swallowed because
+// the normal request path retries with stale-while-revalidate anyway.
+function warmScreenerCache() {
+  try {
+    const params = { exchange: 'Binance', quote: 'USDT' };
+    startMiniTickerWs();
+    getSectorMap();
+    const market = getMarketPayload(params).catch(() => null);
+    getMetricsPayload(params, '4h');
+    return market;
+  } catch {
+    return Promise.resolve(null);
+  }
+}
+
 module.exports = {
   getMarketPayload,
   getMetricsPayload,
+  requestOnDemand,
+  warmScreenerCache,
+  ALLOWED_EXCHANGES,
+  METRIC_UNIVERSE,
+  DOT_UNIVERSE,
   normalizeParams,
   normalizeTf,
   TTL,
@@ -507,5 +886,10 @@ module.exports = {
     if (Number.isFinite(cfg.maxActive) && cfg.maxActive > 0) limiter.maxActive = cfg.maxActive;
     if (Number.isFinite(cfg.minGapMs) && cfg.minGapMs >= 0) limiter.minGapMs = cfg.minGapMs;
   },
-  _caches: { baseCache, coreCache, dotsCache, derivCache, cgCache },
+  _caches: { baseCache, coreCache, dotsCache, derivCache, cgCache, sectorCache },
+  _parsers: {
+    parseOkxTickers, parseKucoinTickers, parseGateTickers, parseMexcTickers,
+    parseBitgetTickers, parseSpotCandles, aggregateCandles, spotVenueSymbol,
+    mergeSectorCategories, applyMiniTickers,
+  },
 };

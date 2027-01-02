@@ -117,7 +117,7 @@ test('market endpoint: shared base rows + enrichment, in-flight dedupe', async (
   assert.equal(btc.funding, 0.01);
   assert.equal(calls.filter((u) => u.includes('/fapi/v1/ticker/24hr')).length, 1, 'ticker fetched once');
   assert.equal(calls.filter((u) => u.includes('/fapi/v1/premiumIndex')).length, 1, 'premium fetched once');
-  assert.equal(calls.filter((u) => u.includes('api.coingecko.com')).length, 2, 'CoinGecko cached once');
+  assert.equal(calls.filter((u) => u.includes('api.coingecko.com') && !u.includes('category=')).length, 2, 'CoinGecko enrichment cached once (sector categories fetch in background)');
 
   // Cached: another call adds zero upstream calls.
   const before = calls.length;
@@ -130,7 +130,7 @@ test('market endpoint: shared base rows + enrichment, in-flight dedupe', async (
   assert.equal(spot.rows.length, 1);
   assert.equal(spot.rows[0].funding, null);
 
-  await assert.rejects(() => service.getMarketPayload({ exchange: 'OKX', quote: 'USDT' }), /Unsupported exchange/);
+  await assert.rejects(() => service.getMarketPayload({ exchange: 'HTX', quote: 'USDT' }), /Unsupported exchange/);
 });
 
 test('metrics endpoint: progressive shared build, dedupe, per-timeframe cache', async () => {

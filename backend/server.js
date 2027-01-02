@@ -4193,6 +4193,11 @@ connectDB()
             }
             // Warm the shared calendar payload so the first page load is instant.
             calendarRoutes.warmEventsCache().catch(() => {});
+            // Warm the shared screener caches so the first Scanner visit
+            // after a restart already has rows + indicators.
+            if (process.env.DISABLE_SCREENER_WARMUP !== '1') {
+                require('./utils/screenerService').warmScreenerCache();
+            }
         });
         // Trading jobs are heavy and can resume old bots on boot. Small hosts
         // can disable them with DISABLE_TRADING_JOBS=1 while keeping the rest

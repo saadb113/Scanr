@@ -140,6 +140,14 @@ const WatchlistSchema = new mongoose.Schema({
 }, { timestamps: true });
 WatchlistSchema.index({ userId: 1 }, { unique: true });
 
+// ── Saved screener scanners (server-synced; was localStorage-only) ──
+const SavedScannerSchema = new mongoose.Schema({
+    userId: { type: String, required: true },
+    name:   { type: String, required: true, maxlength: 80 },
+    config: { type: mongoose.Schema.Types.Mixed, default: {} },
+}, { timestamps: true });
+SavedScannerSchema.index({ userId: 1, name: 1 }, { unique: true });
+
 // ── Filter visibility toggles ──
 const FilterVisSchema = new mongoose.Schema({
     userId: { type: String, required: true },
@@ -1299,6 +1307,7 @@ module.exports = {
     EngineLock:     mongoose.model('EngineLock',     EngineLockSchema),
     Settings:       mongoose.model('Settings',       SettingsSchema),
     Watchlist:      mongoose.model('Watchlist',      WatchlistSchema),
+    SavedScanner:   mongoose.model('SavedScanner',   SavedScannerSchema),
     FilterVis:      mongoose.model('FilterVis',      FilterVisSchema),
     PosSettings:    mongoose.model('PosSettings',    PosSettingsSchema),
     Drawings:       mongoose.model('Drawings',       DrawingsSchema),

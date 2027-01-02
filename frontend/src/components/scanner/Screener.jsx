@@ -25,7 +25,7 @@ const ScanrChart = lazy(() => import('../chart/ScanrChart'));
 
 const EXCHANGES = ['Binance', 'Bybit', 'OKX', 'Bitget', 'KuCoin', 'Gate', 'MEXC', 'HTX',
   'BingX', 'CoinEx', 'Kraken', 'Coinbase', 'Bitstamp', 'Deribit', 'Phemex'];
-const LIVE_EXCHANGES = new Set(['Binance', 'Bybit']);
+const LIVE_EXCHANGES = new Set(['Binance', 'Bybit', 'OKX', 'Bitget', 'KuCoin', 'Gate', 'MEXC']);
 const QUOTES = ['USDT', 'USDC', 'BTC', 'ETH', 'Any'];
 const SECTOR_LIST = ['Any', 'Layer 1', 'Layer 0', 'Layer 2', 'Smart Contracts', 'DeFi', 'DEX',
   'CEX', 'Memes', 'AI', 'Oracles', 'DePIN', 'RWA', 'LSD', 'Privacy', 'Gaming', 'Payments'];
@@ -173,7 +173,7 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     setMarketRows([]);
     setMetricMaps({ core: {}, dots: {}, deriv: {}, coreByTf: {}, coreReadyByTf: {} });
     fetchMarket();
-    const id = setInterval(() => { if (!document.hidden) fetchMarket(); }, 15000);
+    const id = setInterval(() => { if (!document.hidden) fetchMarket(); }, 5000); // backend cache + Binance WS overlay: cheap, fresher prices
     return () => clearInterval(id);
   }, [fetchMarket]);
 
@@ -249,6 +249,44 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     return sortScreenerRows(out, sort.id, sort.dir);
   }, [rows, search, sector, mcapRange, volRange, activePreset, rules, sort, isForex, candleSize, metricMaps.coreByTf]);
 
+  // On-demand indicators: rows on screen outside the top-200 universe get
+  // computed by the backend (capped/deduped) and merged on the next poll.
+  const onDemandAsked = useRef(new Set());
+  useEffect(() => {
+    const missing = visible.slice(0, showCount)
+      .filter((r) => r.rsi == null && !onDemandAsked.current.has(`${exchange}:${candleSize}:${r.symbol}`))
+      .map((r) => r.symbol)
+      .slice(0, 50);
+    if (!missing.length) return undefined;
+    missing.forEach((sym) => onDemandAsked.current.add(`${exchange}:${candleSize}:${sym}`));
+    const timer = setTimeout(() => {
+      const query = `exchange=${encodeURIComponent(exchange)}&quote=${encodeURIComponent(quote)}&tf=${encodeURIComponent(candleSize)}&symbols=${encodeURIComponent(missing.join(','))}${isForex ? '&assetClass=forex' : ''}`;
+      api.get(`/api/screener/metrics?${query}`)
+        .then((res) => {
+          if (!res?.ok) return;
+          setMetricMaps((prev) => ({
+            ...prev,
+            core: { ...prev.core, ...(res.coreByTf?.[candleSize] || {}) },
+            coreByTf: { ...prev.coreByTf, [candleSize]: { ...(prev.coreByTf?.[candleSize] || {}), ...(res.coreByTf?.[candleSize] || {}) } },
+          }));
+          // One follow-up fetch picks up symbols that finished after this
+          // response was built.
+          setTimeout(() => {
+            api.get(`/api/screener/metrics?${query}`).then((res2) => {
+              if (!res2?.ok) return;
+              setMetricMaps((prev) => ({
+                ...prev,
+                core: { ...prev.core, ...(res2.coreByTf?.[candleSize] || {}) },
+                coreByTf: { ...prev.coreByTf, [candleSize]: { ...(prev.coreByTf?.[candleSize] || {}), ...(res2.coreByTf?.[candleSize] || {}) } },
+              }));
+            }).catch(() => {});
+          }, 2500);
+        })
+        .catch(() => {});
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [visible, showCount, exchange, quote, candleSize, isForex]);
+
   const columns = COLUMN_SETS.find((c) => c.id === columnSet)?.cols || COLUMN_SETS[0].cols;
   const activeRuleCount = rules.length + (activePreset ? 1 : 0);
   const filterSummary = useMemo(() => {
@@ -282,6 +320,34 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     else setColumnSet('overview');
   }
 
+  // Saved scanners live on the server (sync across devices); localStorage
+  // is only an offline fallback + one-time migration source.
+  const scannersSynced = useRef(false);
+  useEffect(() => {
+    if (scannersSynced.current) return;
+    scannersSynced.current = true;
+    (async () => {
+      try {
+        const res = await api.get('/api/screener/scanners');
+        let serverList = Array.isArray(res?.scanners) ? res.scanners : [];
+        const local = (() => {
+          try { return JSON.parse(localStorage.getItem('scanr.screener.my') || '[]'); } catch { return []; }
+        })();
+        const serverNames = new Set(serverList.map((x) => x.name));
+        for (const entry of Array.isArray(local) ? local : []) {
+          if (entry?.name && !serverNames.has(entry.name)) {
+            const savedRes = await api.post('/api/screener/scanners', entry).catch(() => null);
+            if (Array.isArray(savedRes?.scanners)) serverList = savedRes.scanners;
+          }
+        }
+        if (serverList.length) {
+          setMyScanners(serverList);
+          try { localStorage.setItem('scanr.screener.my', JSON.stringify(serverList)); } catch { /* ignore */ }
+        }
+      } catch { /* offline: keep local list */ }
+    })();
+  }, []);
+
   function saveScanner() {
     const name = activePreset
       ? ALTRADY_PRESETS.find((p) => p.id === activePreset)?.label
@@ -292,6 +358,9 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     const next = [...myScanners.filter((s) => s.name !== name), entry].slice(-20);
     setMyScanners(next);
     try { localStorage.setItem('scanr.screener.my', JSON.stringify(next)); } catch { /* ignore */ }
+    api.post('/api/screener/scanners', entry)
+      .then((res) => { if (Array.isArray(res?.scanners)) setMyScanners(res.scanners); })
+      .catch(() => { /* local copy kept; next load migrates it */ });
   }
 
   function applyScanner(s) {
@@ -304,6 +373,9 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     const next = myScanners.filter((s) => s.name !== name);
     setMyScanners(next);
     try { localStorage.setItem('scanr.screener.my', JSON.stringify(next)); } catch { /* ignore */ }
+    api.del('/api/screener/scanners', { name })
+      .then((res) => { if (Array.isArray(res?.scanners)) setMyScanners(res.scanners); })
+      .catch(() => { /* local copy already removed */ });
   }
 
   const cell = (row, col) => {
@@ -376,7 +448,7 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
           <span><strong>{visible.length}</strong> of {rows.length} markets</span>
           {updatedAt && <span className="scr-status-sep" aria-hidden="true">·</span>}
           {updatedAt && <span>Updated {updatedAt.toLocaleTimeString()}{stale ? ' (stale — upstream unavailable)' : ''}</span>}
-          {!isForex && <span className="scr-dim">· indicators: top 100 by volume</span>}
+          {!isForex && <span className="scr-dim">· indicators: top 200 by volume + on demand</span>}
           {metricsLoading && (
             <span className="scr-loading-pill">
               <i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Loading {candleSize} indicators
@@ -760,7 +832,7 @@ function DetailDialog({ row, isForex, exchange, quote, candleSize, starred, onCl
             <Suspense fallback={<div className="scr-empty">Loading chart…</div>}>
               <ScanrChart
                 symbol={row.symbol}
-                feed={isForex ? SCREENER_FX_FEED : exchange === 'Bybit' ? SCREENER_BYBIT_FEED : (quote !== 'USDT' && quote !== 'Any' ? SCREENER_SPOT_FEED : SCREENER_FEED)}
+                feed={isForex ? SCREENER_FX_FEED : exchange === 'Bybit' ? SCREENER_BYBIT_FEED : (exchange !== 'Binance' || (quote !== 'USDT' && quote !== 'Any') ? SCREENER_SPOT_FEED : SCREENER_FEED)}
                 forcedTimeframe={candleSize === '12h' ? '4h' : candleSize}
               />
             </Suspense>
