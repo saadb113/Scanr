@@ -4,12 +4,25 @@ import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmDialog';
 import useFocusTrap from '../utils/useFocusTrap';
 import { REASON_LABEL, renderChartSnapshotPng, venueLabel } from '../utils/journalChart';
+import {
+  computeJournalAnalytics, filterTradesByRange, fmtDuration, holdMs,
+} from '../utils/journalAnalytics';
+import {
+  OverviewTab, ReportsTab, StrategiesTab,
+} from '../components/journal/JournalInsights';
 import './Journal.css';
 
 const EMOTIONS = ['', 'calm', 'confident', 'fomo', 'fear', 'revenge', 'bored', 'greedy'];
 const SOURCE_LABEL = { manual: 'Manual', terminal: 'Auto · terminal', bot: 'Auto · bot' };
+SOURCE_LABEL.smart_order = 'Auto - Smart Order';
 const JOURNAL_PAGE_SIZE = 12;
 const SHOT_LABEL = { entry: 'Entry chart', exit: 'Exit chart', manual: 'Screenshot' };
+const JOURNAL_TABS = [
+  { id: 'overview', label: 'Overview', icon: 'fa-gauge-high' },
+  { id: 'positions', label: 'Positions', icon: 'fa-list-ul' },
+  { id: 'reports', label: 'Reports', icon: 'fa-chart-pie' },
+  { id: 'strategies', label: 'Strategies', icon: 'fa-chess-knight' },
+];
 
 // Screenshots live on the backend (/uploads/journal/…). When the frontend is
 // served from its own origin (VITE_API_URL), point the <img> at that origin.
@@ -37,6 +50,25 @@ function fmtDate(value) {
   return new Date(value).toLocaleString('en-GB', {
     day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
   });
+}
+
+function riskAmount(trade) {
+  const e = Number(trade?.entryPrice) || 0;
+  const sl = Number(trade?.stopLoss) || 0;
+  const q = Number(trade?.quantity) || 0;
+  if (!(e > 0 && sl > 0 && q > 0)) return '—';
+  const risk = Math.abs(e - sl) * q;
+  return `$${risk.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function plannedRR(trade) {
+  const e = Number(trade?.entryPrice) || 0;
+  const sl = Number(trade?.stopLoss) || 0;
+  const tp = Number(trade?.takeProfit) || 0;
+  if (!(e > 0 && sl > 0 && tp > 0)) return '—';
+  if ((trade.side === 'LONG' && (sl >= e || tp <= e)) || (trade.side === 'SHORT' && (sl <= e || tp >= e))) return '—';
+  const risk = Math.abs(e - sl);
+  return risk > 0 ? `1 : ${(Math.abs(tp - e) / risk).toFixed(2)}` : '—';
 }
 
 function toLocalInput(value) {
@@ -145,14 +177,27 @@ function entryToForm(trade) {
 }
 
 function JournalContent() {
-  const { activeMode } = useAuth();
+  const { activeMode, setActiveMode } = useAuth();
   const { confirm } = useConfirm();
   const isForex = activeMode === 'forex';
   const [trades, setTrades] = useState([]);
+  const [allTrades, setAllTrades] = useState([]);
+  const [otherModeInfo, setOtherModeInfo] = useState(null);
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
+  const [activeTab, setActiveTab] = useState(() => {
+    try {
+      const saved = localStorage.getItem('scanr.journal.tab');
+      if (JOURNAL_TABS.some((t) => t.id === saved)) return saved;
+    } catch { /* ignore */ }
+    return initialParams.get('q') || initialParams.get('view') ? 'positions' : 'overview';
+  });
+  const [range, setRange] = useState('all');
+  useEffect(() => {
+    try { localStorage.setItem('scanr.journal.tab', activeTab); } catch { /* ignore */ }
+  }, [activeTab]);
   const [q, setQ] = useState(() => initialParams.get('q') || '');
   // The list request follows the debounced query; the input itself stays instant.
   const [debouncedQ, setDebouncedQ] = useState(() => initialParams.get('q') || '');
@@ -202,10 +247,30 @@ function JournalContent() {
       if (toDate) params.set('to', new Date(toDate).toISOString());
       if (dateBasis === 'closed') params.set('basis', 'closed');
       params.set('assetClass', isForex ? 'forex' : 'crypto');
-      const data = await api.get(`/api/journal${params.toString() ? `?${params}` : ''}`);
+      params.set('limit', '500');
+      const allParams = new URLSearchParams({ assetClass: isForex ? 'forex' : 'crypto', limit: '500' });
+      const [data, full] = await Promise.all([
+        api.get(`/api/journal${params.toString() ? `?${params}` : ''}`),
+        api.get(`/api/journal?${allParams}`).catch(() => null),
+      ]);
       const list = data.trades || [];
+      const fullList = full?.trades || list;
       setTrades(list);
+      setAllTrades(fullList);
       setStats(data.stats || null);
+      // If the active market mode has no entries, check the other mode so we
+      // can tell the user where their saved trades are instead of an empty page.
+      if (!fullList.length) {
+        const otherMode = isForex ? 'crypto' : 'forex';
+        api.get(`/api/journal?assetClass=${otherMode}&limit=1`)
+          .then((other) => {
+            const count = other?.stats?.total ?? (other?.trades?.length || 0);
+            setOtherModeInfo(count > 0 ? { mode: otherMode, count } : null);
+          })
+          .catch(() => setOtherModeInfo(null));
+      } else {
+        setOtherModeInfo(null);
+      }
       // Drop ticks for entries that are no longer in the list (filtered out,
       // deleted, or closed) so a bulk delete can never hit something unseen.
       const visible = new Set(list.map((t) => t._id));
@@ -225,6 +290,29 @@ function JournalContent() {
   }, [debouncedQ, statusFilter, sourceFilter, fromDate, toDate, dateBasis, isForex]);
 
   useEffect(() => { load(); }, [load]);
+
+  const scopedTrades = useMemo(() => filterTradesByRange(allTrades, range), [allTrades, range]);
+  const analytics = useMemo(() => computeJournalAnalytics(scopedTrades), [scopedTrades]);
+  const totalEntries = useMemo(() => allTrades.filter((t) => t.status !== 'cancelled').length, [allTrades]);
+
+  function viewPositionsTab() {
+    setActiveTab('positions');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  function viewByQuery(term) {
+    setQ(term);
+    setDebouncedQ(term);
+    setStatusFilter('all');
+    setSourceFilter('all');
+    setFromDate('');
+    setToDate('');
+    setDateBasis('opened');
+    setPage(1);
+    setActiveTab('positions');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  function viewStrategy(name) { viewByQuery(name && name !== 'Unlabelled' ? name : ''); }
+  function viewSymbol(sym) { viewByQuery(sym || ''); }
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQ(q), 250);
@@ -260,6 +348,7 @@ function JournalContent() {
   const refreshTrade = useCallback((updated) => {
     if (!updated?._id) return;
     setTrades((prev) => prev.map((t) => (t._id === updated._id ? { ...updated } : t)));
+    setAllTrades((prev) => prev.map((t) => (t._id === updated._id ? { ...updated } : t)));
     setSelected((prev) => (prev && prev._id === updated._id ? { ...updated } : prev));
   }, []);
 
@@ -551,6 +640,54 @@ function JournalContent() {
         </button>
       </header>
 
+      {otherModeInfo?.count > 0 && (
+        <div className="jv-mode-note" role="status">
+          <span>
+            <i className="fa-solid fa-circle-info" aria-hidden="true" />
+            You are viewing <b>{isForex ? 'Forex' : 'Crypto'}</b> trades. Your journal has <b>{otherModeInfo.count}</b> saved {otherModeInfo.mode === 'forex' ? 'Forex' : 'Crypto'} trade{otherModeInfo.count === 1 ? '' : 's'}.
+          </span>
+          <button type="button" className="j-btn primary j-btn-sm" onClick={() => setActiveMode(otherModeInfo.mode)}>
+            Switch to {otherModeInfo.mode === 'forex' ? 'Forex' : 'Crypto'}
+          </button>
+        </div>
+      )}
+
+      <nav className="jv-tabs" role="tablist" aria-label="Journal sections">
+        {JOURNAL_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            className={`jv-tab${activeTab === tab.id ? ' active' : ''}`}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            <i className={`fa-solid ${tab.icon}`} aria-hidden="true" /> {tab.label}
+            {tab.id === 'positions' && totalEntries > 0 && <span className="jv-tab-count">{totalEntries}</span>}
+            {tab.id === 'strategies' && analytics.bySetup.length > 0 && <span className="jv-tab-count">{analytics.bySetup.length}</span>}
+          </button>
+        ))}
+      </nav>
+
+      {activeTab === 'overview' && (
+        <OverviewTab
+          analytics={analytics}
+          range={range}
+          onRangeChange={setRange}
+          onOpenTrade={setSelected}
+          onViewPositions={viewPositionsTab}
+          onNewEntry={openNew}
+        />
+      )}
+      {activeTab === 'reports' && (
+        <ReportsTab analytics={analytics} range={range} onRangeChange={setRange} onViewSymbol={viewSymbol} />
+      )}
+      {activeTab === 'strategies' && (
+        <StrategiesTab analytics={analytics} range={range} onRangeChange={setRange} onViewStrategy={viewStrategy} />
+      )}
+
+      {activeTab === 'positions' && (
+      <>
       {(stats || loading) && (
         <section className="j-stats" aria-label="Journal summary" aria-busy={!stats}>
           {/* The strip renders before the first response too (same cards, "—"
@@ -622,6 +759,7 @@ function JournalContent() {
           <div className="j-selectwrap">
             <select value={sourceFilter} onChange={(e) => setSourceFilter(e.target.value)} aria-label="Source">
               <option value="all">Any source</option>
+              <option value="smart_order">Auto - Smart Order</option>
               <option value="manual">Manual</option>
               <option value="terminal">Auto · terminal</option>
               <option value="bot">Auto · bot</option>
@@ -783,7 +921,10 @@ function JournalContent() {
                       {trade.status === 'closed' ? fmtSigned(trade.pnl) : trade.status === 'pending' ? 'Waiting' : trade.status === 'cancelled' ? '—' : 'Running'}
                     </td>
                     <td data-label="R" className="j-td-num">{trade.rMultiple != null ? `${trade.rMultiple > 0 ? '+' : ''}${trade.rMultiple}R` : '—'}</td>
-                    <td data-label="Time" className="j-td-time">{fmtDate(trade.status === 'closed' ? trade.closedAt : trade.openedAt)}</td>
+                    <td data-label="Time" className="j-td-time">
+                      {fmtDate(trade.status === 'closed' ? trade.closedAt : trade.openedAt)}
+                      {trade.status === 'closed' && <span className="j-td-sub">{fmtDuration(holdMs(trade))} held</span>}
+                    </td>
                     <td data-label="Setup / tags">
                       <div className="j-td-tags">
                         {trade.setup && <span className="j-setup">{trade.setup}</span>}
@@ -845,6 +986,7 @@ function JournalContent() {
                     <span>{trade.status === 'pending' ? 'Limit' : 'Entry'} <b>{trade.entryPrice || '—'}</b></span>
                     {trade.status === 'closed' && <span>Exit <b>{trade.exitPrice || '—'}</b></span>}
                     <span>{fmtDate(trade.status === 'closed' ? trade.closedAt : trade.openedAt)}</span>
+                    {trade.status === 'closed' && <span>Held <b>{fmtDuration(holdMs(trade))}</b></span>}
                   </div>
                   <div className="j-card-foot">
                     <span className="j-pnl">{trade.status === 'closed' ? fmtSigned(trade.pnl) : trade.status === 'cancelled' ? 'Canceled' : trade.status === 'pending' ? 'Waiting for fill' : 'Running'}</span>
@@ -890,6 +1032,8 @@ function JournalContent() {
           </div>
         </nav>
       )}
+      </>
+      )}
 
       {selected && (
         <div className="j-modal-bg" role="dialog" aria-modal="true" aria-labelledby="jDetailTitle" onClick={(e) => { if (e.target === e.currentTarget) setSelected(null); }}>
@@ -909,9 +1053,13 @@ function JournalContent() {
               <div><span>SL / TP</span><b>{selected.stopLoss || '—'} / {selected.takeProfit || '—'}</b></div>
               <div><span>P&amp;L (net)</span><b className={Number(selected.pnl) > 0 ? 'pos' : Number(selected.pnl) < 0 ? 'neg' : ''}>{selected.status === 'closed' ? fmtSigned(selected.pnl) : 'Running'}</b></div>
               <div><span>R</span><b>{selected.rMultiple == null ? '—' : `${selected.rMultiple}R`}</b></div>
+              <div><span>Duration</span><b>{fmtDuration(holdMs(selected))}</b></div>
+              <div><span>Risk (SL)</span><b>{riskAmount(selected)}</b></div>
+              <div><span>Planned R:R</span><b>{plannedRR(selected)}</b></div>
               <div><span>Opened</span><b>{fmtDate(selected.openedAt)}</b></div>
               <div><span>Closed</span><b>{fmtDate(selected.closedAt)}</b></div>
               <div><span>Fees</span><b>${(Number(selected.fees) || 0).toFixed(2)}</b></div>
+              {selected.smartOrderDetail && <div><span>Smart Order closure</span><b>{selected.smartOrderDetail}</b></div>}
               <div><span>{selected.exchange ? 'Venue' : 'Setup'}</span><b>{selected.exchange ? `${venueLabel(selected.exchange, selected.venue)}${selected.timeframe ? ` · ${selected.timeframe}` : ''}` : (selected.setup || '—')}</b></div>
               <div><span>{selected.exchange ? 'Setup' : 'Emotion'}</span><b>{selected.exchange ? (selected.setup || '—') : (selected.emotion || '—')}</b></div>
               {selected.exchange ? (

@@ -17,6 +17,7 @@ import { api, API_BASE } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import ForexOrderForm from '../components/trading/ForexOrderForm';
 import ForexDockPanel from '../components/trading/ForexDockPanel';
+import TerminalSmartOrdersPanel from '../components/trading/TerminalSmartOrdersPanel';
 import CoinIcon from '../components/CoinIcon';
 import { FUTURES_UNIVERSE } from '../utils/futuresUniverse';
 import { TF_LABELS, fetchBinanceTicker24hr, fetchBybitTicker, bybitRequest } from '../utils/bybit';
@@ -110,7 +111,10 @@ function TerminalContent({ isForex = false }) {
 
   const [symbol, setSymbol] = useState(bootRef.current.startSym);
   const [category, setCategory] = useState('linear');
-  const [activeTab, setActiveTab] = useState('positions');
+  const smartOrderLink = (searchParams.get('smartOrder') || '').trim();
+  const [activeTab, setActiveTab] = useState(() => (smartOrderLink ? 'orders' : 'positions'));
+  const [smartOrderFocus, setSmartOrderFocus] = useState(smartOrderLink);
+  const [smartCount, setSmartCount] = useState(0);
   const [posCount, setPosCount] = useState(0);
   const [ordCount, setOrdCount] = useState(0);
   const [alertCount, setAlertCount] = useState(0);
@@ -126,9 +130,23 @@ function TerminalContent({ isForex = false }) {
   const [liveRefresh, setLiveRefresh] = useState(0);
   const [sideTab, setSideTab] = useState('trade');
   const [mobileTradeOpen, setMobileTradeOpen] = useState(false);
-  const [bottomOpen, setBottomOpen] = useState(false);
+  const [bottomOpen, setBottomOpen] = useState(() => !!smartOrderLink);
   const [coinPickerOpen, setCoinPickerOpen] = useState(false);
   const [coinQuery, setCoinQuery] = useState('');
+
+  // Altrady-style Open Orders badge: working Smart Order plans + resting limit orders.
+  useEffect(() => {
+    let cancelled = false;
+    const asset = isForex ? 'forex' : 'crypto';
+    api.get(`/api/smart-orders?view=all&assetClass=${asset}&limit=150`)
+      .then((res) => {
+        if (cancelled) return;
+        const rows = Array.isArray(res.orders) ? res.orders : [];
+        setSmartCount(rows.filter((o) => !['closed', 'cancelled', 'expired', 'failed'].includes(o.status)).length);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isForex, liveRefresh, activeTab]);
 
   // Price alerts
   const [alerts, setAlerts] = useState([]);
@@ -376,7 +394,12 @@ function TerminalContent({ isForex = false }) {
     }, 220);
   }
 
-  const lastPrice = Number(ticker?.lastPrice);
+  function focusSmartOrder(order) {
+if (order?.id) setSmartOrderFocus(order.id);
+openTab('orders');
+}
+
+const lastPrice = Number(ticker?.lastPrice);
   const changePct = Number(ticker?.priceChangePercent);
   const quoteVol = Number(ticker?.quoteVolume);
   const fmtPrice = (n) => Number.isFinite(n) && n > 0
@@ -823,7 +846,7 @@ function TerminalContent({ isForex = false }) {
         <div className="term-bottom-section">
           <div className="trd-tabs">
             <button type="button" className={`trd-tab ${activeTab === 'positions' ? 'active' : ''}`} onClick={() => openTab('positions')}>Positions <span className="trd-tab-badge">{posCount}</span></button>
-            <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => openTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount}</span></button>
+            <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => openTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount + smartCount}</span></button>
             <button type="button" className={`trd-tab ${activeTab === 'assets' ? 'active' : ''}`} onClick={() => openTab('assets')}>Assets</button>
             <button type="button" className={`trd-tab ${activeTab === 'history' ? 'active' : ''}`} onClick={() => openTab('history')}>History</button>
             <button type="button" className={`trd-tab ${activeTab === 'pricealerts' ? 'active' : ''}`} onClick={() => openTab('pricealerts')}>Price Alerts <span className="trd-tab-badge">{alertCount}</span></button>
@@ -836,6 +859,19 @@ function TerminalContent({ isForex = false }) {
           <div className="term-bottom-body">
 
           {isForex ? (
+            <>
+              {activeTab === 'orders' && (
+                <TerminalSmartOrdersPanel
+                  mode="working"
+                  assetClass="forex"
+                  symbol={symbol}
+                  focusOrderId={smartOrderFocus}
+                  onCountChange={({ active }) => setSmartCount(Number(active) || 0)}
+                />
+              )}
+              {activeTab === 'history' && (
+                <TerminalSmartOrdersPanel mode="history" assetClass="forex" symbol={symbol} />
+              )}
             <ForexDockPanel
               key={`${activeAccountId}-forex-dock`}
               tab={activeTab}
@@ -854,6 +890,7 @@ function TerminalContent({ isForex = false }) {
               }}
               onShareTrade={setShareTrade}
             />
+            </>
           ) : (
           <>
           {activeTab === 'positions' && (
@@ -879,6 +916,14 @@ function TerminalContent({ isForex = false }) {
             </div>
           )}
           {activeTab === 'orders' && (
+            <>
+            <TerminalSmartOrdersPanel
+              mode="working"
+              assetClass="crypto"
+              symbol={symbol}
+              focusOrderId={smartOrderFocus}
+              onCountChange={({ active }) => setSmartCount(Number(active) || 0)}
+            />
             <div className="trd-page">
               <div className="term-page-head"><span>Pending limit orders</span></div>
               <OrdersList
@@ -893,6 +938,7 @@ function TerminalContent({ isForex = false }) {
                 onCancelled={(text, isErr) => showToast((isErr ? '✗ ' : '✓ ') + text)}
               />
             </div>
+            </>
           )}
           {activeTab === 'assets' && (
             <div className="trd-page">
@@ -901,6 +947,8 @@ function TerminalContent({ isForex = false }) {
             </div>
           )}
           {activeTab === 'history' && (
+            <>
+            <TerminalSmartOrdersPanel mode="history" assetClass="crypto" symbol={symbol} />
             <div className="trd-page trd-page-history">
               <div className="term-page-head"><span>Closed trades · last 90 days</span></div>
               <TradeHistory
@@ -914,6 +962,7 @@ function TerminalContent({ isForex = false }) {
                 onShareTrade={setShareTrade}
               />
             </div>
+            </>
           )}
           {activeTab === 'pricealerts' && (
             <div className="trd-page">
@@ -987,6 +1036,7 @@ function TerminalContent({ isForex = false }) {
             setLiveRefresh((v) => v + 1);
             openTab(result?.orderType === 'Limit' ? 'orders' : 'positions');
           }}
+          onSmartOrderCreated={focusSmartOrder}
           onToast={(text, ok) => showToast((ok === false ? '✗ ' : '✓ ') + text)}
         />
         ) : (
@@ -1011,6 +1061,8 @@ function TerminalContent({ isForex = false }) {
           }}
           applySignal={applySignal}
           advancedCollapsible
+          enableSmartOrders
+          onSmartOrderCreated={focusSmartOrder}
         />
         )
         ) : (

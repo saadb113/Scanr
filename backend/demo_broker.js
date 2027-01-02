@@ -1395,6 +1395,7 @@ module.exports = {
     STARTING_BALANCE,
     CURRENCY,
     getPrice,
+    getPriceMap,
     createOrReset,
     deleteAccount,
     status,

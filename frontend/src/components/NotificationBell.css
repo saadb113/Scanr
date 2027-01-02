@@ -73,7 +73,15 @@
 .v5-bell-markall:disabled { opacity: .6; cursor: default; }
 [data-theme="light"] .v5-bell-markall { color: #1d6fee; }
 
-.v5-bell-list { flex: 1; overflow-y: auto; padding: 6px; overscroll-behavior: contain; }
+.v5-bell-list {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  padding: 8px;
+  overscroll-behavior: contain;
+}
 
 .v5-bell-state {
   display: flex;
@@ -99,13 +107,14 @@
 }
 
 .v5-bell-item {
+  flex: 0 0 auto;
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
-  padding: 10px 9px;
+  padding: 12px 11px;
   border: 0;
-  border-radius: 11px;
+  border-radius: 12px;
   background: transparent;
   text-align: left;
   cursor: pointer;
@@ -120,15 +129,15 @@
 .v5-bell-item.unread:hover { background: rgba(43, 127, 255, 0.13); }
 
 .v5-bell-ic {
-  flex: 0 0 30px;
-  width: 30px;
-  height: 30px;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
   border-radius: 9px;
   display: grid;
   place-items: center;
   font-size: 12px;
 }
-.v5-bell-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.v5-bell-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .v5-bell-txt strong {
   font-size: 12.3px;
   font-weight: 600;
@@ -138,7 +147,7 @@
 }
 .v5-bell-txt small {
   font-size: 11.2px;
-  line-height: 1.4;
+  line-height: 1.5;
   color: var(--text-tertiary);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -146,7 +155,7 @@
   overflow: hidden;
 }
 .v5-bell-txt em {
-  margin-top: 1px;
+  margin-top: 3px;
   font: 500 9.5px var(--font-mono);
   font-style: normal;
   letter-spacing: 0.03em;

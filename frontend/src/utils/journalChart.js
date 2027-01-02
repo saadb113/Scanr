@@ -17,6 +17,8 @@ export const REASON_LABEL = {
     manual: 'Manual close',
     liquidation: 'Liquidated',
     canceled: 'Canceled',
+    expired: 'Expired entry',
+    failed: 'Failed / rejected',
     other: 'Other',
 };
 

@@ -60,24 +60,42 @@ test('filters, presets, sort nulls-last', () => {
   assert.equal(S.formatPrice(null), '—');
 });
 
-test('wiring: tabs, real endpoints, no invented forex funding', () => {
+test('wiring: screener uses the shared backend cache, real endpoints, no invented forex funding', () => {
   const scanner = fs.readFileSync(path.join(root, 'frontend/src/pages/Scanner.jsx'), 'utf8');
   const screener = fs.readFileSync(path.join(root, 'frontend/src/components/scanner/Screener.jsx'), 'utf8');
+  const service = fs.readFileSync(path.join(root, 'backend/utils/screenerService.js'), 'utf8');
+  const routes = fs.readFileSync(path.join(root, 'backend/screener_routes.js'), 'utf8');
+  const server = fs.readFileSync(path.join(root, 'backend/server.js'), 'utf8');
   assert.match(scanner, /scn-tabs/);
   assert.match(scanner, /> Charts/);
   assert.match(scanner, /> Screener/);
-  assert.match(screener, /fapi\.binance\.com\/fapi\/v1\/ticker\/24hr/);
-  assert.match(screener, /premiumIndex/);
-  assert.match(screener, /fapi\/v1\/klines/);
-  assert.match(screener, /\/api\/market\/tickers/);
-  assert.match(screener, /funding: null/);
+  // Browser only talks to our own cached endpoints (no ~500 direct API calls).
+  assert.match(screener, /\/api\/screener\/market\?/);
+  assert.match(screener, /\/api\/screener\/metrics\?/);
+  assert.ok(!screener.includes('fapi.binance.com'), 'screener no longer calls Binance directly');
+  assert.ok(!screener.includes('api.bybit.com'), 'screener no longer calls Bybit directly');
+  assert.ok(!screener.includes('api.coingecko.com'), 'screener no longer calls CoinGecko directly');
+  assert.match(server, /app\.use\('\/api\/screener', screenerRoutes\)/);
+  assert.match(routes, /router\.get\('\/market'/);
+  assert.match(routes, /router\.get\('\/metrics'/);
+  // Upstream APIs live in the shared service (cached + paced).
+  assert.match(service, /fapi\.binance\.com/);
+  assert.match(service, /\/fapi\/v1\/ticker\/24hr/);
+  assert.match(service, /premiumIndex/);
+  assert.match(service, /\/fapi\/v1\/klines/);
+  assert.match(service, /api\.binance\.com/);
+  assert.match(service, /\/api\/v3\/klines/);
+  assert.match(service, /api\.bybit\.com/);
+  assert.match(service, /\/v5\/market\/kline/);
+  assert.match(service, /forexData\.getTickers/);
+  assert.match(service, /funding: null/, 'spot/forex rows carry null funding, never invented');
   assert.match(screener, /My scanners/);
   assert.match(screener, /Add rule/);
   assert.match(screener, /Save as scanner/);
   assert.match(screener, /Show \{Math\.min\(PAGE/);
-  assert.match(screener, /globalLongShortAccountRatio/);
-  assert.match(screener, /openInterestHist/);
-  assert.match(screener, /coingecko/);
+  assert.match(service, /globalLongShortAccountRatio/);
+  assert.match(service, /openInterestHist/);
+  assert.match(service, /coingecko/);
   assert.match(screener, /Price alert/);
   assert.match(screener, /Grid bot/);
   assert.match(screener, /\/terminal\?symbol=/);

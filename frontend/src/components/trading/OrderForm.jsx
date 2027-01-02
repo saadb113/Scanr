@@ -8,6 +8,7 @@ import {
 import { FUTURES_UNIVERSE } from '../../utils/futuresUniverse';
 import { chipCostAmount, CHIP_LABEL, riskQtyForPct, pnlToPrice, summarizeTicket } from '../../utils/orderSizing';
 import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome, UNKNOWN_OUTCOME_MESSAGE } from '../../utils/orderIntent';
+import AltradyOrderTicket from './AltradyOrderTicket';
 
 const GREEN = 'var(--accent-bull)';
 const RED = 'var(--accent-red)';
@@ -53,6 +54,8 @@ export default function OrderForm({
   advancedCollapsible = false, // Terminal: fold TP/SL, margin mode and Auto Mode behind one toggle
   accountId = '', // TERM-18: explicit account the order must execute on
   switching = false, // TERM-18: account switch/loading gates placement
+  enableSmartOrders = false, // Terminal ticket exposes Smart Order as a third order type
+  onSmartOrderCreated = null, // (order, kind) => open the Terminal Smart Orders panel
 }) {
   const [dir, setDir] = useState(prefill?.dir === 'SHORT' ? 'Sell' : 'Buy');
   const [orderType, setOrderType] = useState('Limit');
@@ -625,11 +628,23 @@ export default function OrderForm({
         <span>{balance.available != null ? `$${fmtAmount(balance.available)}` : '—'} USDT</span>
       </div>
 
+      {enableSmartOrders && demo ? (
+        <AltradyOrderTicket
+          key={`${symbol}-${isSpot ? 'spot' : 'futures'}-${dir}`}
+          assetClass="crypto"
+          market={isSpot ? 'spot' : 'futures'}
+          symbol={symbol}
+          side={dir === 'Sell' ? 'short' : 'long'}
+          leverage={lev}
+          livePrice={livePrice || 0}
+          onCreated={(order, kind) => onSmartOrderCreated?.(order, kind)}
+        />
+      ) : (
+        <>
       <div className="trd-ot-row">
         <button type="button" className={`trd-ot-tab ${orderType === 'Limit' ? 'active' : ''}`} onClick={() => setOrderType('Limit')}>Limit</button>
         <button type="button" className={`trd-ot-tab ${orderType === 'Market' ? 'active' : ''}`} onClick={() => setOrderType('Market')}>Market</button>
       </div>
-
       {orderType === 'Limit' && (
         <div className="trd-field">
           <label>Price (USDT)</label>
@@ -771,6 +786,8 @@ export default function OrderForm({
         {placing ? 'Placing…' : switching ? 'Switching account…' : placeLabel}
       </button>
       {msg && <div className="trd-order-msg" style={{ color: msg.color }}>{msg.text}</div>}
+        </>
+      )}
     </div>
   );
 }

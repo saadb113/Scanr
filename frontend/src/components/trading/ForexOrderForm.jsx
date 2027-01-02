@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../api/client';
 import { getOrCreateIntentKey, clearIntentKey, intentFingerprint, isUnknownOutcome, UNKNOWN_OUTCOME_MESSAGE } from '../../utils/orderIntent';
 import './ForexTerminal.css';
+import AltradyOrderTicket from './AltradyOrderTicket';
 import { forexPreview, quoteToAccountRate, pipProtectionPrice } from '../../utils/forexPreview';
 
 const fmtMoney = (v, cur = 'USD') => {
@@ -32,6 +33,7 @@ export default function ForexOrderForm({
   onToast,
   accountId = '',
   switching = false,
+  onSmartOrderCreated = null,
 }) {
   const inst = useMemo(() => instruments.find((i) => i.symbol === symbol) || null, [instruments, symbol]);
   const cur = account?.currency || store?.currency || 'USD';
@@ -238,6 +240,19 @@ export default function ForexOrderForm({
         <button type="button" className={`fx-side buy${side === 'Buy' ? ' active' : ''}`} onClick={() => setSide('Buy')}>BUY / LONG</button>
         <button type="button" className={`fx-side sell${side === 'Sell' ? ' active' : ''}`} onClick={() => setSide('Sell')}>SELL / SHORT</button>
       </div>
+      {demo && onSmartOrderCreated ? (
+        <AltradyOrderTicket
+          key={`${symbol}-${side}`}
+          assetClass="forex"
+          market="forex"
+          symbol={symbol}
+          side={isBuy(side) ? 'long' : 'short'}
+          leverage={10}
+          livePrice={Number(ticker?.price) || 0}
+          onCreated={(order, kind) => onSmartOrderCreated?.(order, kind)}
+        />
+      ) : (
+        <>
       <div className="fx-type-row">
         <button type="button" className={orderType === 'Market' ? 'active' : ''} onClick={() => setOrderType('Market')}>Market</button>
         <button type="button" className={orderType === 'Limit' ? 'active' : ''} onClick={() => setOrderType('Limit')}>Limit</button>
@@ -316,6 +331,8 @@ export default function ForexOrderForm({
           ? 'Scanr Demo simulates OANDA-style forex orders in USD with live market prices. No real money is used.'
           : 'OANDA executes in units. Attached SL/TP are sent with the order; spread and financing may apply.'}
       </p>
+        </>
+      )}
     </div>
   );
 }

@@ -84,6 +84,9 @@ const gridRoutes     = require('./grid_routes');
 const tradingViewWebhook = require('./tradingViewWebhook');
 const binanceApi     = require('./binance');
 const oandaRoutes    = require('./oanda_routes');
+const screenerRoutes = require('./screener_routes');
+const smartOrderRoutes = require('./smartOrder_routes');
+const smartOrders = require('./smartOrders');
 const oanda          = require('./oanda');
 const forexData      = require('./forexData');
 const instruments    = require('./instruments');
@@ -1415,6 +1418,7 @@ app.use('/s', shareRoutes.publicRouter);
 app.use('/api/public', affiliateRoutes.publicRouter);
 app.use('/api/', requireActiveAuth);
 app.use('/api/share', shareRoutes.router);
+app.use('/api/screener', screenerRoutes);
 app.use('/api/chart', chartRoutes);
 app.use('/api/affiliates', affiliateRoutes.router);
 app.use('/api/referrals', referralRoutes.router);
@@ -1427,6 +1431,7 @@ app.use('/api/calendar', calendarRoutes);
 app.use('/api/strategy', strategyRoutes);
 app.use('/api/dca', dcaRoutes);
 app.use('/api/grid', gridRoutes);
+app.use('/api/smart-orders', smartOrderRoutes);
 app.use('/api/journal', journalRoutes);
 app.use('/api/challenge', challengeRoutes.router);
 app.use('/api/copilot', copilotRoutes);
@@ -4206,6 +4211,8 @@ connectDB()
             // Dedicated DCA & Grid bot engines (fill-event driven, own 5s polling loop).
             await dcaBot.resumeActiveBots();
             await gridBot.resumeActiveBots();
+            // Smart Orders: one-shot trade plans tick against live demo prices.
+            smartOrders.startEngine(5000);
             // Scanr demo accounts: check open positions / pending limit orders
             // against live prices even when no Terminal tab is open.
             demoBroker.startEngine(12000);

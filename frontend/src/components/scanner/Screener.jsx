@@ -1,10 +1,10 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../api/client';
 import {
-  ALTRADY_PRESETS, RULE_FIELDS, RULE_OPS, applyScreenerFilters, candleMetrics,
-  evalPreset, evalRule, formatCompact, formatPct, formatPrice, mergeBinanceRows,
-  ratingScore, sectorOf, sortScreenerRows, technicalMetrics,
+  ALTRADY_PRESETS, RULE_FIELDS, RULE_OPS, applyScreenerFilters,
+  evalPreset, evalRule, formatCompact, formatPct, formatPrice,
+  ratingScore, sortScreenerRows,
 } from './screenerCore';
 import { createLiveFeed } from '../chart/liveChartFeed';
 import './Screener.css';
@@ -45,7 +45,6 @@ const VOL_RANGES = [
 ];
 const CANDLE_SIZES = ['15m', '1h', '4h', '12h', '1d', '1w'];
 const RSI_DOT_TFS = ['15m', '1h', '4h', '12h', '1d', '1w'];
-const METRIC_UNIVERSE = 100;
 const PAGE = 100;
 const STORE_KEY = 'scanr.screener.v2';
 
@@ -72,20 +71,34 @@ function loadStore() {
   try { const v = JSON.parse(localStorage.getItem(STORE_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; }
   catch { return {}; }
 }
-async function mapLimit(items, limit, fn) {
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (i < items.length) { const it = items[i]; i += 1; await fn(it); }
-  }));
-}
 const dash = <span className="scr-dim">—</span>;
+const coinHue = (s) => {
+  let h = 0;
+  for (const ch of String(s || '').toUpperCase()) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return h;
+};
+function ruleLabel(rule) {
+  const def = RULE_FIELDS.find((f) => f.id === rule.field);
+  return `${def?.label || rule.field}${def?.tf ? ` (${rule.tf})` : ''} ${rule.op} ${rule.value}`;
+}
 const pctCell = (v, digits = 2) => (v == null ? dash
-  : <span className={`mono ${v > 0 ? 'scr-up' : v < 0 ? 'scr-down' : ''}`}>{formatPct(v, digits)}</span>);
+  : <span className={`mono scr-chg ${v > 0 ? 'scr-up' : v < 0 ? 'scr-down' : ''}`}>{formatPct(v, digits)}</span>);
 
 export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddCard }) {
   const navigate = useNavigate();
   const saved = useMemo(loadStore, []);
-  const [rows, setRows] = useState([]);
+  const [openSections, setOpenSections] = useState(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem('scanr.screener.sections') || '{}');
+      return { scanners: v.scanners !== false, presets: v.presets !== false, filters: v.filters !== false };
+    } catch { return { scanners: true, presets: true, filters: true }; }
+  });
+  const toggleSection = useCallback((key) => setOpenSections((o) => ({ ...o, [key]: !o[key] })), []);
+  useEffect(() => {
+    try { localStorage.setItem('scanr.screener.sections', JSON.stringify(openSections)); } catch { /* ignore */ }
+  }, [openSections]);
+  const [marketRows, setMarketRows] = useState([]);
+  const [metricMaps, setMetricMaps] = useState({ core: {}, dots: {}, deriv: {} });
   const [loading, setLoading] = useState(true);
   const [metricsLoading, setMetricsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -107,9 +120,21 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
   const [myScanners, setMyScanners] = useState(() => {
     try { return JSON.parse(localStorage.getItem('scanr.screener.my') || '[]'); } catch { return []; }
   });
-  const metricsCache = useRef({}); // tf -> {symbol: metrics}
-  const enrichRef = useRef({}); // symbol -> coingecko/derivatives fields
-  const btcDomRef = useRef(null);
+  // Raw rows + cached metric maps come from our backend screener service; the
+  // browser makes 2 requests to Scanr instead of ~500 calls to public APIs.
+  const rows = useMemo(() => marketRows.map((r) => {
+    const m = metricMaps.core?.[r.symbol] || {};
+    const d = metricMaps.deriv?.[r.symbol] || {};
+    const merged = {
+      ...r,
+      ...d,
+      ...m,
+      openInterestUsd: d.openInterestUsd ?? r.openInterestUsd ?? null,
+      rsiDots: metricMaps.dots?.[r.symbol] || null,
+    };
+    const { score, rating } = ratingScore(merged);
+    return { ...merged, score, rating };
+  }), [marketRows, metricMaps]);
 
   useEffect(() => {
     try {
@@ -119,208 +144,61 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     } catch { /* ignore */ }
   }, [exchange, quote, sector, mcapRange, volRange, candleSize, columnSet, rules, sort]);
 
-  // ── Base rows per exchange/quote/forex ──────────────────────────────
-  const fetchBase = useCallback(async () => {
-    if (isForex) {
-      const inst = await api.get('/api/instruments?assetClass=forex').catch(() => ({ instruments: [] }));
-      const list = Array.isArray(inst?.instruments) ? inst.instruments : [];
-      const symbols = list.map((i) => i.symbol).filter(Boolean);
-      if (!symbols.length) throw new Error('No forex instruments available right now.');
-      const res = await api.get(`/api/market/tickers?symbols=${encodeURIComponent(symbols.join(','))}`);
-      const bySym = new Map((res?.tickers || []).map((t) => [t.symbol, t]));
-      return list.map((i) => {
-        const t = bySym.get(i.symbol) || {};
-        const price = Number(t.price);
-        const ch = Number(t.sessionChangePct ?? t.changePct);
-        return {
-          symbol: i.symbol, base: i.displaySymbol || i.symbol.replace('_', '/'),
-          price: Number.isFinite(price) ? price : null,
-          change24h: Number.isFinite(ch) ? ch : null,
-          quoteVolume: null, funding: null, marketCap: null, sector: 'Forex',
-        };
-      }).filter((r) => r.price != null);
-    }
-    if (exchange === 'Bybit') {
-      const r = await fetch('https://api.bybit.com/v5/market/tickers?category=linear');
-      if (!r.ok) throw new Error(`Bybit market data unavailable (${r.status})`);
-      const data = await r.json();
-      return (data?.result?.list || [])
-        .filter((t) => t.symbol.endsWith(quote === 'Any' ? 'USDT' : quote))
-        .map((t) => ({
-          symbol: t.symbol, base: t.symbol.replace(/(USDT|USDC)$/, ''),
-          price: Number(t.lastPrice), change24h: Number(t.price24hPcnt) * 100,
-          quoteVolume: Number(t.turnover24h), funding: Number(t.fundingRate) * 100,
-          openInterestUsd: Number(t.openInterestValue) || null,
-          high24h: Number(t.highPrice24h), low24h: Number(t.lowPrice24h),
-          rangePos: Number(t.highPrice24h) > Number(t.lowPrice24h)
-            ? ((Number(t.lastPrice) - Number(t.lowPrice24h)) / (Number(t.highPrice24h) - Number(t.lowPrice24h))) * 100 : null,
-        }))
-        .filter((r2) => Number.isFinite(r2.price) && r2.price > 0);
-    }
-    // Binance
-    if (quote === 'USDT' || quote === 'Any') {
-      const [tickRes, premRes] = await Promise.all([
-        fetch('https://fapi.binance.com/fapi/v1/ticker/24hr'),
-        fetch('https://fapi.binance.com/fapi/v1/premiumIndex').catch(() => null),
-      ]);
-      if (!tickRes.ok) throw new Error(`Binance market data unavailable (${tickRes.status})`);
-      const premium = premRes?.ok ? await premRes.json().catch(() => []) : [];
-      return mergeBinanceRows(await tickRes.json(), premium);
-    }
-    const r = await fetch('https://api.binance.com/api/v3/ticker/24hr');
-    if (!r.ok) throw new Error(`Binance spot data unavailable (${r.status})`);
-    const all = await r.json();
-    return all.filter((t) => t.symbol.endsWith(quote)).map((t) => ({
-      symbol: t.symbol, base: t.symbol.slice(0, -quote.length),
-      price: Number(t.lastPrice), change24h: Number(t.priceChangePercent),
-      quoteVolume: Number(t.quoteVolume), funding: null,
-      high24h: Number(t.highPrice), low24h: Number(t.lowPrice),
-      rangePos: Number(t.highPrice) > Number(t.lowPrice)
-        ? ((Number(t.lastPrice) - Number(t.lowPrice)) / (Number(t.highPrice) - Number(t.lowPrice))) * 100 : null,
-    })).filter((r2) => Number.isFinite(r2.price) && r2.price > 0);
-  }, [isForex, exchange, quote]);
-
-  // CoinGecko enrichment: market cap, ATH distance, 1h/7d/30d performance, BTC dominance
-  const fetchEnrichment = useCallback(async () => {
-    if (isForex) return;
+  const fetchMarket = useCallback(async () => {
+    const query = `exchange=${encodeURIComponent(exchange)}&quote=${encodeURIComponent(quote)}${isForex ? '&assetClass=forex' : ''}`;
     try {
-      const [markets, global] = await Promise.all([
-        fetch('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1&price_change_percentage=1h,24h,7d,30d')
-          .then((r) => (r.ok ? r.json() : [])).catch(() => []),
-        fetch('https://api.coingecko.com/api/v3/global')
-          .then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      ]);
-      btcDomRef.current = global?.data?.market_cap_percentage?.btc ?? btcDomRef.current;
-      const out = { ...enrichRef.current };
-      (Array.isArray(markets) ? markets : []).forEach((m) => {
-        const base = String(m.symbol || '').toUpperCase();
-        if (!base || out[base]?.marketCap) return;
-        out[base] = {
-          ...(out[base] || {}),
-          marketCap: m.market_cap ?? null,
-          fromAthPct: m.ath_change_percentage ?? null,
-          change1h: m.price_change_percentage_1h_in_currency ?? null,
-          change7d: m.price_change_percentage_7d_in_currency ?? null,
-          change30d: m.price_change_percentage_30d_in_currency ?? null,
-        };
-      });
-      enrichRef.current = out;
-    } catch { /* enrichment optional; columns show — */ }
-  }, [isForex]);
-
-  const fetchCandles = useCallback(async (symbol, tf, limit = 220) => {
-    if (isForex) {
-      const res = await api.get(`/api/market/candles?assetClass=forex&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(tf)}&limit=${limit}`);
-      return (res?.candles || []).map((c) => ({
-        open: +c.open, high: +c.high, low: +c.low, close: +c.close, volume: +c.volume || 0,
-      }));
-    }
-    if (exchange === 'Bybit') {
-      const iv = { '15m': '15', '1h': '60', '4h': '240', '12h': '720', '1d': 'D', '1w': 'W' }[tf] || '240';
-      const r = await fetch(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${symbol}&interval=${iv}&limit=${limit}`);
-      if (!r.ok) return [];
-      const d = await r.json();
-      return (d?.result?.list || []).slice().reverse().map((k) => ({
-        open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5],
-      }));
-    }
-    const spot = quote !== 'USDT' && quote !== 'Any';
-    const url = spot
-      ? `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${tf}&limit=${limit}`
-      : `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=${tf}&limit=${limit}`;
-    const r = await fetch(url);
-    if (!r.ok) return [];
-    const kl = await r.json();
-    return kl.map((k) => ({ open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5] }));
-  }, [isForex, exchange, quote]);
-
-  const applyEnrichment = useCallback((baseRows, tf) => baseRows.map((r) => {
-    const m = metricsCache.current[tf]?.[r.symbol] || {};
-    const e = enrichRef.current[r.base] || enrichRef.current[r.symbol] || {};
-    const merged = {
-      ...r, ...e, ...m,
-      sector: r.sector || sectorOf(r.base),
-      btcDom: btcDomRef.current,
-      rsiDots: metricsCache.current.dots?.[r.symbol] || null,
-    };
-    const { score, rating } = ratingScore(merged);
-    return { ...merged, score, rating };
-  }), []);
-
-  const fetchMetrics = useCallback(async (baseRows, tf) => {
-    const targets = [...baseRows].sort((a, b) => (b.quoteVolume || 0) - (a.quoteVolume || 0))
-      .slice(0, isForex ? baseRows.length : METRIC_UNIVERSE);
-    setMetricsLoading(true);
-    const cache = { ...(metricsCache.current[tf] || {}) };
-    await mapLimit(targets, 8, async (row) => {
-      try {
-        const candles = await fetchCandles(row.symbol, tf);
-        if (candles.length >= 20) cache[row.symbol] = { ...candleMetrics(candles), ...technicalMetrics(candles) };
-      } catch { /* keep previous */ }
-    });
-    metricsCache.current[tf] = cache;
-    // RSI dots across timeframes for top 50
-    const dotTargets = targets.slice(0, 50);
-    const dots = { ...(metricsCache.current.dots || {}) };
-    await mapLimit(dotTargets, 10, async (row) => {
-      const per = {};
-      await Promise.all(RSI_DOT_TFS.map(async (dtf) => {
-        try {
-          const candles = dtf === tf ? null : await fetchCandles(row.symbol, dtf, 60);
-          per[dtf] = dtf === tf ? (cache[row.symbol]?.rsi ?? null)
-            : (candles?.length >= 20 ? candleMetrics(candles).rsi : null);
-        } catch { per[dtf] = null; }
-      }));
-      dots[row.symbol] = per;
-    });
-    metricsCache.current.dots = dots;
-    // Derivatives: OI + long/short for top 50 (Binance futures only)
-    if (!isForex && exchange === 'Binance' && (quote === 'USDT' || quote === 'Any')) {
-      await mapLimit(dotTargets, 8, async (row) => {
-        try {
-          const [oi, ls, oiHist] = await Promise.all([
-            fetch(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${row.symbol}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-            fetch(`https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${row.symbol}&period=1h&limit=1`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-            fetch(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${row.symbol}&period=1h&limit=25`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-          ]);
-          const e = { ...(enrichRef.current[row.base] || {}) };
-          if (oi?.openInterest && row.price) e.openInterestUsd = Number(oi.openInterest) * row.price;
-          if (Array.isArray(ls) && ls[0]) e.longShort = Number(ls[0].longShortRatio);
-          if (Array.isArray(oiHist) && oiHist.length > 1) {
-            const last = Number(oiHist[oiHist.length - 1].sumOpenInterestValue);
-            const h1 = Number(oiHist[oiHist.length - 2].sumOpenInterestValue);
-            const h24 = Number(oiHist[0].sumOpenInterestValue);
-            if (h1) e.oiChange1h = ((last - h1) / h1) * 100;
-            if (h24) e.oiChange24h = ((last - h24) / h24) * 100;
-            if (last) e.openInterestUsd = last;
-          }
-          enrichRef.current[row.base] = e;
-        } catch { /* optional */ }
-      });
-    }
-    setMetricsLoading(false);
-    setRows((prev) => applyEnrichment(prev, tf));
-  }, [isForex, exchange, quote, fetchCandles, applyEnrichment]);
-
-  const load = useCallback(async (withMetrics) => {
-    try {
-      const base = await fetchBase();
+      const res = await api.get(`/api/screener/market?${query}`);
+      if (!res?.ok) throw new Error(res?.error || 'Market data is unavailable right now.');
+      setMarketRows(res.rows || []);
+      setUpdatedAt(res.updatedAt ? new Date(res.updatedAt) : new Date());
       setError('');
-      setUpdatedAt(new Date());
-      setRows(applyEnrichment(base, candleSize));
       setLoading(false);
-      if (withMetrics) { await fetchEnrichment(); setRows(applyEnrichment(base, candleSize)); fetchMetrics(base, candleSize); }
     } catch (e) {
       setLoading(false);
-      setError(e.message || 'Market data is unavailable right now.');
+      setError(e?.message || 'Market data is unavailable right now.');
     }
-  }, [fetchBase, fetchEnrichment, fetchMetrics, applyEnrichment, candleSize]);
+  }, [isForex, exchange, quote]);
 
-  useEffect(() => { load(true); }, [load]);
   useEffect(() => {
-    const id = setInterval(() => { if (!document.hidden) load(false); }, 15000);
+    setLoading(true);
+    setMarketRows([]);
+    setMetricMaps({ core: {}, dots: {}, deriv: {} });
+    fetchMarket();
+    const id = setInterval(() => { if (!document.hidden) fetchMarket(); }, 15000);
     return () => clearInterval(id);
-  }, [load]);
+  }, [fetchMarket]);
+
+  const fetchMetricsOnce = useCallback(async () => {
+    const query = `exchange=${encodeURIComponent(exchange)}&quote=${encodeURIComponent(quote)}&tf=${encodeURIComponent(candleSize)}${isForex ? '&assetClass=forex' : ''}`;
+    const res = await api.get(`/api/screener/metrics?${query}`);
+    if (!res?.ok) throw new Error(res?.error || 'Indicators are unavailable right now.');
+    setMetricMaps({ core: res.core || {}, dots: res.dots || {}, deriv: res.deriv || {} });
+    return {
+      coreReady: Boolean(res.coreReady),
+      allReady: Boolean(res.coreReady && res.dotsReady && res.derivReady),
+    };
+  }, [isForex, exchange, quote, candleSize]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer = null;
+    setMetricsLoading(true);
+    setMetricMaps({ core: {}, dots: {}, deriv: {} });
+    const tick = async () => {
+      if (cancelled) return;
+      let status = { coreReady: false, allReady: false };
+      try { status = await fetchMetricsOnce(); } catch { status = { coreReady: false, allReady: false }; }
+      if (cancelled) return;
+      // The pill tracks the main timeframe indicators; RSI dots and options
+      // data keep filling in via the fast poll without holding the table back.
+      setMetricsLoading(!status.coreReady);
+      // Fast poll while the shared build fills in; once complete, refresh
+      // every minute to pick up the cache's stale-while-revalidate updates.
+      timer = setTimeout(tick, status.allReady ? 60000 : 1800);
+    };
+    tick();
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [fetchMetricsOnce]);
 
   // ── Filtering ───────────────────────────────────────────────────────
   const visible = useMemo(() => {
@@ -339,12 +217,32 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
   }, [rows, search, sector, mcapRange, volRange, activePreset, rules, sort]);
 
   const columns = COLUMN_SETS.find((c) => c.id === columnSet)?.cols || COLUMN_SETS[0].cols;
+  const activeRuleCount = rules.length + (activePreset ? 1 : 0);
+  const filterSummary = useMemo(() => {
+    const parts = [];
+    if (!isForex) {
+      parts.push(exchange, quote);
+      if (sector !== 'Any') parts.push(sector);
+      const mc = MCAP_RANGES.find((x) => x.id === mcapRange);
+      if (mc && mcapRange !== 'any') parts.push(mc.label);
+      const vr = VOL_RANGES.find((x) => x.id === volRange);
+      if (vr && volRange !== 'any') parts.push(vr.label);
+    }
+    parts.push(`${candleSize} candles`);
+    parts.push(activeRuleCount ? `${activeRuleCount} rule${activeRuleCount === 1 ? '' : 's'}` : 'no rules');
+    return parts.join(' · ');
+  }, [isForex, exchange, quote, sector, mcapRange, volRange, candleSize, activeRuleCount]);
 
   function pickPreset(p) {
+    setShowCount(PAGE);
+    if (activePreset === p.id) {
+      setActivePreset(null);
+      setRules([]);
+      return;
+    }
     setActivePreset(p.id);
     setCandleSize(p.tf);
     setRules(p.rules || []);
-    setShowCount(PAGE);
     if (p.id === 'shorts-paying' || p.id === 'volume-waking') setColumnSet('derivatives');
     else if (p.id === 'near-high') setColumnSet('performance');
     else if (p.id === 'bullish-all') setColumnSet('mtf');
@@ -381,7 +279,7 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
       case 'market':
         return (
           <span className="scr-sym">
-            <span className="scr-coin-ico">{String(row.base).slice(0, 1)}</span>
+            <span className="scr-coin-ico" style={{ '--coin-h': coinHue(row.base) }} aria-hidden="true">{String(row.base).slice(0, 1)}</span>
             <span className="scr-sym-text">
               <strong>{row.base}{!isForex && <small>/{quote === 'Any' ? 'USDT' : quote}</small>}</strong>
               <small className="scr-dim">{isForex ? 'Forex' : exchange}{row.sector ? ` · ${row.sector}` : ''}</small>
@@ -435,16 +333,21 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     }
   };
 
+  const ruleText = (rule) => ruleLabel(rule);
+
   return (
     <div className="scr">
       <div className="scr-head">
-        <div>
-          <h2 className="scr-title">Screener</h2>
-          <div className="scr-meta">
-            <span><strong>{visible.length}</strong> of {rows.length} markets</span>
-            {metricsLoading && <span>· loading {candleSize} indicators…</span>}
-            {updatedAt && <span>· updated {updatedAt.toLocaleTimeString()}</span>}
-          </div>
+        <div className="scr-status">
+          <span className="scr-status-dot" aria-hidden="true" />
+          <span><strong>{visible.length}</strong> of {rows.length} markets</span>
+          {updatedAt && <span className="scr-status-sep" aria-hidden="true">·</span>}
+          {updatedAt && <span>Updated {updatedAt.toLocaleTimeString()}</span>}
+          {metricsLoading && (
+            <span className="scr-loading-pill">
+              <i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Loading {candleSize} indicators
+            </span>
+          )}
         </div>
         <div className="scr-search">
           <i className="fa-solid fa-magnifying-glass" aria-hidden="true" />
@@ -453,127 +356,184 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
         </div>
       </div>
 
-      {!isForex && (
-        <div className="scr-card">
-          <div className="scr-card-head">
-            <strong>My scanners</strong>
-            <button type="button" className="btn" onClick={saveScanner}>
-              <i className="fa-solid fa-plus" /> New
-            </button>
-          </div>
-          {myScanners.length === 0
-            ? <div className="scr-dim scr-my-empty">No saved scanners yet — set filters/rules, then Save as scanner.</div>
-            : (
-              <div className="scr-my-list">
-                {myScanners.map((s) => (
+      <section className="scr-panel" aria-label="Screener setup">
+        <div className="scr-panel-row scr-myscanners">
+          <button type="button" className="scr-row-toggle" aria-expanded={openSections.scanners}
+            onClick={() => toggleSection('scanners')}>
+            <i className={`fa-solid fa-chevron-${openSections.scanners ? 'down' : 'right'}`} aria-hidden="true" />
+            <span className="scr-row-label">My scanners</span>
+          </button>
+          {openSections.scanners ? (
+            <div className="scr-my-list">
+              {myScanners.length === 0
+                ? <span className="scr-hint">None yet — set filters or pick a preset, then save it as a scanner.</span>
+                : myScanners.map((s) => (
                   <span key={s.name} className="scr-my-item">
-                    <button type="button" onClick={() => applyScanner(s)}>{s.name}</button>
-                    <button type="button" aria-label={`Delete ${s.name}`} onClick={() => deleteScanner(s.name)}>
+                    <button type="button" className="scr-my-name" onClick={() => applyScanner(s)}>
+                      <i className="fa-regular fa-bookmark" aria-hidden="true" /> {s.name}
+                    </button>
+                    <button type="button" className="scr-my-del" aria-label={`Delete ${s.name}`} onClick={() => deleteScanner(s.name)}>
                       <i className="fa-solid fa-xmark" />
                     </button>
                   </span>
                 ))}
-              </div>
-            )}
-          <div className="scr-preset-grid">
-            {ALTRADY_PRESETS.map((p) => (
-              <button key={p.id} type="button"
-                className={`scr-preset${activePreset === p.id ? ' active' : ''}`}
-                onClick={() => pickPreset(p)}>
-                {p.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="scr-card scr-filters">
-        {!isForex && (
-          <>
-            <label className="scr-ctl">Exchange
-              <select className="select" value={exchange} onChange={(e) => setExchange(e.target.value)}>
-                {EXCHANGES.map((ex) => (
-                  <option key={ex} value={ex} disabled={!LIVE_EXCHANGES.has(ex)}>
-                    {ex}{LIVE_EXCHANGES.has(ex) ? '' : ' (soon)'}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="scr-ctl">Quote
-              <select className="select" value={quote} onChange={(e) => setQuote(e.target.value)}>
-                {QUOTES.map((q) => <option key={q} value={q}>{q}</option>)}
-              </select>
-            </label>
-            <label className="scr-ctl">Sector
-              <select className="select" value={sector} onChange={(e) => setSector(e.target.value)}>
-                {SECTOR_LIST.map((s) => <option key={s} value={s}>{s}</option>)}
-              </select>
-            </label>
-            <label className="scr-ctl">Market cap
-              <select className="select" value={mcapRange} onChange={(e) => setMcapRange(e.target.value)}>
-                {MCAP_RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-              </select>
-            </label>
-            <label className="scr-ctl">Volume 24h
-              <select className="select" value={volRange} onChange={(e) => setVolRange(e.target.value)}>
-                {VOL_RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-              </select>
-            </label>
-          </>
-        )}
-        <label className="scr-ctl">Candle size
-          <select className="select" value={candleSize} onChange={(e) => setCandleSize(e.target.value)}>
-            {CANDLE_SIZES.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
-          </select>
-        </label>
-        <button type="button" className="btn scr-add-rule" onClick={() => setRuleModal(true)}>
-          <i className="fa-solid fa-plus" /> Add rule
-        </button>
-        {(rules.length > 0 || activePreset) && (
-          <button type="button" className="btn" onClick={() => { setRules([]); setActivePreset(null); }}>
-            Clear rules
-          </button>
-        )}
-        <div className="scr-chips">
-          {activePreset && (
-            <span className="scr-chip">
-              {ALTRADY_PRESETS.find((p) => p.id === activePreset)?.label}
-              <button type="button" aria-label="Clear preset" onClick={() => setActivePreset(null)}>
-                <i className="fa-solid fa-xmark" />
-              </button>
-            </span>
+            </div>
+          ) : (
+            <span className="scr-hint scr-summary">{myScanners.length ? `${myScanners.length} saved scanner${myScanners.length === 1 ? '' : 's'}` : 'No saved scanners'}</span>
           )}
-          {rules.map((rule, i) => (
-            <span key={`${rule.field}-${i}`} className="scr-chip">
-              {RULE_FIELDS.find((f) => f.id === rule.field)?.label}@{rule.tf} {rule.op} {rule.value}
-              <button type="button" aria-label="Remove rule"
-                onClick={() => setRules((rs) => rs.filter((_, j) => j !== i))}>
-                <i className="fa-solid fa-xmark" />
-              </button>
-            </span>
-          ))}
+          <button type="button" className="scr-new-btn" onClick={saveScanner}>
+            <i className="fa-solid fa-plus" aria-hidden="true" /> New
+          </button>
         </div>
-      </div>
 
-      <div className="scr-coltabs">
-        <div className="scr-presets" role="tablist" aria-label="Column sets">
+        {!isForex && (
+          <div className="scr-panel-row scr-preset-row">
+            <button type="button" className="scr-row-toggle" aria-expanded={openSections.presets}
+              onClick={() => toggleSection('presets')}>
+              <i className={`fa-solid fa-chevron-${openSections.presets ? 'down' : 'right'}`} aria-hidden="true" />
+              <span className="scr-row-label">Presets</span>
+            </button>
+            {openSections.presets ? (
+              <div className="scr-presets" role="group" aria-label="Screener presets">
+                {ALTRADY_PRESETS.map((p) => (
+                  <button key={p.id} type="button"
+                    className={`scr-preset${activePreset === p.id ? ' active' : ''}`}
+                    aria-pressed={activePreset === p.id}
+                    onClick={() => pickPreset(p)}>
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="scr-hint scr-summary">{activePreset ? ALTRADY_PRESETS.find((p) => p.id === activePreset)?.label : `${ALTRADY_PRESETS.length} presets`}</span>
+            )}
+          </div>
+        )}
+
+        <div className="scr-panel-row scr-filter-row">
+          <button type="button" className="scr-row-toggle" aria-expanded={openSections.filters}
+            onClick={() => toggleSection('filters')}>
+            <i className={`fa-solid fa-chevron-${openSections.filters ? 'down' : 'right'}`} aria-hidden="true" />
+            <span className="scr-row-label">Filters &amp; rules</span>
+          </button>
+          {openSections.filters ? (
+            <div className="scr-filter-content">
+              {!isForex && (
+                <>
+                  <label className="scr-field">
+                    <span className="scr-field-k">Exchange</span>
+                    <select className="scr-field-v" value={exchange} onChange={(e) => setExchange(e.target.value)}>
+                      {EXCHANGES.map((ex) => (
+                        <option key={ex} value={ex} disabled={!LIVE_EXCHANGES.has(ex)}>
+                          {ex}{LIVE_EXCHANGES.has(ex) ? '' : ' (soon)'}
+                        </option>
+                      ))}
+                    </select>
+                    <i className="fa-solid fa-chevron-down scr-field-caret" aria-hidden="true" />
+                  </label>
+                  <label className="scr-field">
+                    <span className="scr-field-k">Quote</span>
+                    <select className="scr-field-v" value={quote} onChange={(e) => setQuote(e.target.value)}>
+                      {QUOTES.map((q) => <option key={q} value={q}>{q}</option>)}
+                    </select>
+                    <i className="fa-solid fa-chevron-down scr-field-caret" aria-hidden="true" />
+                  </label>
+                  <label className="scr-field">
+                    <span className="scr-field-k">Sector</span>
+                    <select className="scr-field-v" value={sector} onChange={(e) => setSector(e.target.value)}>
+                      {SECTOR_LIST.map((s) => <option key={s} value={s}>{s}</option>)}
+                    </select>
+                    <i className="fa-solid fa-chevron-down scr-field-caret" aria-hidden="true" />
+                  </label>
+                  <label className="scr-field">
+                    <span className="scr-field-k">Market cap</span>
+                    <select className="scr-field-v" value={mcapRange} onChange={(e) => setMcapRange(e.target.value)}>
+                      {MCAP_RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+                    </select>
+                    <i className="fa-solid fa-chevron-down scr-field-caret" aria-hidden="true" />
+                  </label>
+                  <label className="scr-field">
+                    <span className="scr-field-k">Volume 24h</span>
+                    <select className="scr-field-v" value={volRange} onChange={(e) => setVolRange(e.target.value)}>
+                      {VOL_RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+                    </select>
+                    <i className="fa-solid fa-chevron-down scr-field-caret" aria-hidden="true" />
+                  </label>
+                </>
+              )}
+              <label className="scr-field scr-field-sm">
+                <span className="scr-field-k">Candle size</span>
+                <select className="scr-field-v" value={candleSize} onChange={(e) => setCandleSize(e.target.value)}>
+                  {CANDLE_SIZES.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
+                </select>
+                <i className="fa-solid fa-chevron-down scr-field-caret" aria-hidden="true" />
+              </label>
+            </div>
+          ) : (
+            <span className="scr-hint scr-summary">{filterSummary}</span>
+          )}
+        </div>
+
+        {openSections.filters && (
+          <div className="scr-panel-row scr-rules-row">
+            <div className="scr-chips">
+              {activePreset && (
+                <span className="scr-chip">
+                  <i className="fa-solid fa-wand-magic-sparkles scr-chip-ic" aria-hidden="true" />
+                  {ALTRADY_PRESETS.find((p) => p.id === activePreset)?.label}
+                  <button type="button" aria-label="Clear preset" onClick={() => setActivePreset(null)}>
+                    <i className="fa-solid fa-xmark" />
+                  </button>
+                </span>
+              )}
+              {rules.map((rule, i) => (
+                <span key={`${rule.field}-${i}`} className="scr-chip">
+                  {ruleText(rule)}
+                  <button type="button" aria-label="Remove rule"
+                    onClick={() => setRules((rs) => rs.filter((_, j) => j !== i))}>
+                    <i className="fa-solid fa-xmark" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <button type="button" className="scr-add-rule" onClick={() => setRuleModal(true)}>
+              <i className="fa-solid fa-plus" aria-hidden="true" /> Add rule
+            </button>
+            {(rules.length > 0 || activePreset) && (
+              <button type="button" className="scr-clear-rules" onClick={() => { setRules([]); setActivePreset(null); }}>
+                Clear rules
+              </button>
+            )}
+            {!rules.length && !activePreset && (
+              <span className="scr-hint scr-rules-hint">No rules yet — pick a preset or add your own condition.</span>
+            )}
+          </div>
+        )}
+      </section>
+
+      <div className="scr-toolbar">
+        <div className="scr-viewtabs" role="tablist" aria-label="Column sets">
           {COLUMN_SETS.map((cs) => (
             <button key={cs.id} type="button" role="tab" aria-selected={columnSet === cs.id}
-              className={`pill${columnSet === cs.id ? ' active' : ''}`}
+              className={`scr-viewtab${columnSet === cs.id ? ' active' : ''}`}
               onClick={() => setColumnSet(cs.id)}>
               {cs.label}
             </button>
           ))}
         </div>
-        <span className="scr-dim">{visible.length} markets</span>
-        <button type="button" className="btn" disabled={!visible.length}
-          onClick={() => navigate(`/terminal?symbol=${encodeURIComponent(visible[0].symbol)}`)}>
-          Open in terminal
-        </button>
-        <button type="button" className="btn" onClick={saveScanner}>Save as scanner</button>
+        <div className="scr-toolbar-right">
+          <span className="scr-count"><strong>{visible.length}</strong> markets</span>
+          <button type="button" className="btn btn-sm scr-tool-btn" disabled={!visible.length}
+            onClick={() => navigate(`/terminal?symbol=${encodeURIComponent(visible[0].symbol)}`)}>
+            <i className="fa-solid fa-chart-line" aria-hidden="true" /> Open in terminal
+          </button>
+          <button type="button" className="btn btn-sm btn-primary scr-tool-btn" onClick={saveScanner}>
+            <i className="fa-regular fa-bookmark" aria-hidden="true" /> Save as scanner
+          </button>
+        </div>
       </div>
 
-      {error && <div className="scr-error"><i className="fa-solid fa-triangle-exclamation" /> {error}</div>}
+      {error && <div className="scr-error"><i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {error}</div>}
 
       <div className="scr-table-wrap">
         <table className="scr-table">
@@ -581,12 +541,13 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
             <tr>
               <th className="scr-th-num">#</th>
               {columns.map((col) => (
-                <th key={col} className={col === 'market' ? 'scr-th-sym' : ''}>
+                <th key={col} className={col === 'market' ? 'scr-th-sym' : ''}
+                  aria-sort={sort.id === col ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined}>
                   {UNSORTABLE.has(col) ? COL_LABELS[col] : (
-                    <button type="button" className="scr-th-btn"
+                    <button type="button" className={`scr-th-btn${sort.id === col ? ' on' : ''}`}
                       onClick={() => setSort((s) => (s.id === col ? { id: col, dir: s.dir === 1 ? -1 : 1 } : { id: col, dir: -1 }))}>
-                      {col === 'rsi' ? `RSI 14 ${candleSize}` : col === 'rating' ? `Rating ${candleSize}` : col === 'score' ? `Score ${candleSize}` : COL_LABELS[col]}
-                      {sort.id === col && <span>{sort.dir === 1 ? ' ↑' : ' ↓'}</span>}
+                      <span>{col === 'rsi' ? `RSI 14 ${candleSize}` : col === 'rating' ? `Rating ${candleSize}` : col === 'score' ? `Score ${candleSize}` : COL_LABELS[col]}</span>
+                      <i className={`fa-solid ${sort.id === col ? (sort.dir === 1 ? 'fa-arrow-up-short-wide' : 'fa-arrow-down-wide-short') : 'fa-sort'} scr-sort-ic`} aria-hidden="true" />
                     </button>
                   )}
                 </th>
@@ -594,19 +555,30 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
             </tr>
           </thead>
           <tbody>
-            {visible.slice(0, showCount).map((row, i) => (
-              <tr key={row.symbol} onClick={() => setDetail(row)} title={`${row.base} details`}>
-                <td className="scr-dim">{i + 1}</td>
+            {loading && !rows.length ? Array.from({ length: 10 }).map((_, r) => (
+              <tr key={`sk-${r}`} className="scr-skel-row" aria-hidden="true">
+                {Array.from({ length: columns.length + 1 }).map((__, c) => (
+                  <td key={c}><span className={`scr-skel${c === 1 ? ' scr-skel-sym' : ''}`} /></td>
+                ))}
+              </tr>
+            )) : visible.slice(0, showCount).map((row, i) => (
+              <tr key={row.symbol} onClick={() => setDetail(row)} title={`${row.base} details`}
+                tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setDetail(row); } }}>
+                <td className="scr-td-num">{i + 1}</td>
                 {columns.map((col) => (
-                  <td key={col} className={col === 'market' ? 'scr-td-sym' : ''}>{cell(row, col)}</td>
+                  <td key={col} className={col === 'market' ? 'scr-td-sym' : 'scr-td-val'}>{cell(row, col)}</td>
                 ))}
               </tr>
             ))}
           </tbody>
         </table>
-        {loading && <div className="scr-empty">Loading markets…</div>}
+        {loading && rows.length > 0 && <div className="scr-empty scr-empty-inline"><i className="fa-solid fa-circle-notch fa-spin" /> Refreshing markets…</div>}
         {!loading && !visible.length && (
-          <div className="scr-empty">No markets match. Clear rules/filters or try another preset.</div>
+          <div className="scr-empty">
+            <i className="fa-regular fa-face-frown" aria-hidden="true" />
+            <strong>No markets match</strong>
+            <span>Clear some rules or filters, or try another preset.</span>
+          </div>
         )}
       </div>
 
@@ -647,49 +619,58 @@ function RuleModal({ rows, defaultTf, onClose, onAdd }) {
   const def = RULE_FIELDS.find((f) => f.id === field);
   const rule = { field, op, value: Number(value), tf };
   const matches = Number.isFinite(rule.value) ? rows.filter((r) => evalRule(r, rule)).length : 0;
-  const tfMinutes = { '15m': 15, '1h': 60, '4h': 240, '12h': 720, '1d': 1440, '1w': 10080 }[tf];
+  const preview = `${def?.label || field}${def?.tf ? ` (${tf})` : ''} ${op} ${value || '…'}`;
   return (
     <div className="modal-scrim" onClick={onClose}>
-      <div className="scr-modal" role="dialog" aria-label="Add rule" onClick={(e) => e.stopPropagation()}>
+      <div className="scr-modal" role="dialog" aria-modal="true" aria-label="Add rule" onClick={(e) => e.stopPropagation()}>
         <div className="scr-modal-head">
-          <strong>Add rule</strong>
-          <button type="button" className="scr-act" onClick={onClose} aria-label="Close">
+          <div>
+            <strong className="scr-modal-title">Add rule</strong>
+            <span className="scr-modal-sub">Match markets with a live indicator condition.</span>
+          </div>
+          <button type="button" className="scr-icon-btn" onClick={onClose} aria-label="Close">
             <i className="fa-solid fa-xmark" />
           </button>
         </div>
-        <label className="scr-ctl">Field
-          <select className="select" value={field} onChange={(e) => setField(e.target.value)}>
-            {RULE_FIELDS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
-          </select>
-        </label>
-        <p className="scr-dim scr-help">{def?.help}</p>
-        {def?.tf && (
-          <label className="scr-ctl">Candle size
-            <select className="select" value={tf} onChange={(e) => setTf(e.target.value)}>
-              {CANDLE_SIZES.map((t) => <option key={t} value={t}>{t}</option>)}
-            </select>
-          </label>
-        )}
-        <div className="scr-rule-row">
-          <label className="scr-ctl">Operator
-            <select className="select" value={op} onChange={(e) => setOp(e.target.value)}>
-              {RULE_OPS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-            </select>
-          </label>
-          <label className="scr-ctl">Value
-            <input className="input" type="number" step="any" value={value}
-              onChange={(e) => setValue(e.target.value)} />
-          </label>
-        </div>
-        <div className="scr-expr mono">
-          {field}@{def?.tf ? tfMinutes : '24h'} {op} {value || '…'}
-          <span className="scr-dim"> · {matches} of {rows.length} markets match</span>
+        <div className="scr-modal-body">
+          <div className="scr-modal-grid">
+            <label className={`scr-form-field${def?.tf ? '' : ' scr-span-2'}`}>
+              <span>Indicator</span>
+              <select className="select" value={field} onChange={(e) => setField(e.target.value)}>
+                {RULE_FIELDS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
+              </select>
+            </label>
+            {def?.tf && (
+              <label className="scr-form-field">
+                <span>Candle size</span>
+                <select className="select" value={tf} onChange={(e) => setTf(e.target.value)}>
+                  {CANDLE_SIZES.map((t) => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </label>
+            )}
+            <label className="scr-form-field">
+              <span>Condition</span>
+              <select className="select" value={op} onChange={(e) => setOp(e.target.value)}>
+                {RULE_OPS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+              </select>
+            </label>
+            <label className="scr-form-field">
+              <span>Value</span>
+              <input className="input" type="number" step="any" value={value}
+                onChange={(e) => setValue(e.target.value)} />
+            </label>
+          </div>
+          {def?.help && <p className="scr-help">{def.help}</p>}
+          <div className="scr-expr">
+            <span className="mono">{preview}</span>
+            <span className="scr-expr-count"><strong>{matches}</strong> of {rows.length} markets match</span>
+          </div>
         </div>
         <div className="scr-modal-actions">
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
           <button type="button" className="btn btn-primary" disabled={!Number.isFinite(rule.value)}
             onClick={() => onAdd(rule)}>
-            Add rule
+            <i className="fa-solid fa-plus" aria-hidden="true" /> Add rule
           </button>
         </div>
       </div>
@@ -710,62 +691,69 @@ function DetailDialog({ row, isForex, exchange, candleSize, starred, onClose, on
   }
   return (
     <div className="modal-scrim" onClick={onClose}>
-      <div className="scr-modal scr-detail" role="dialog" aria-label={`${row.base} details`}
+      <div className="scr-modal scr-detail" role="dialog" aria-modal="true" aria-label={`${row.base} details`}
         onClick={(e) => e.stopPropagation()}>
-        <div className="scr-modal-head">
-          <div>
-            <strong>{row.base}{!isForex && '/USDT'}</strong>
-            <span className="scr-dim"> {isForex ? 'Forex' : exchange}{row.sector ? ` · ${row.sector}` : ''}</span>
+        <div className="scr-modal-head scr-detail-head">
+          <div className="scr-detail-id">
+            <span className="scr-coin-ico scr-coin-ico-lg" style={{ '--coin-h': coinHue(row.base) }} aria-hidden="true">{String(row.base).slice(0, 1)}</span>
             <div>
-              <span className="mono scr-detail-price">{formatPrice(row.price)}</span>{' '}
-              {pctCell(row.change24h)}
+              <div className="scr-detail-title">
+                <strong>{row.base}{!isForex && '/USDT'}</strong>
+                <span className="scr-dim">{isForex ? 'Forex' : exchange}{row.sector ? ` · ${row.sector}` : ''}</span>
+              </div>
+              <div className="scr-detail-quote">
+                <span className="mono scr-detail-price">{formatPrice(row.price)}</span>
+                {pctCell(row.change24h)}
+              </div>
             </div>
           </div>
-          <button type="button" className="scr-act" onClick={onClose} aria-label="Close">
+          <button type="button" className="scr-icon-btn" onClick={onClose} aria-label="Close">
             <i className="fa-solid fa-xmark" />
           </button>
         </div>
-        <div className="scr-detail-chart">
-          <Suspense fallback={<div className="scr-empty">Loading chart…</div>}>
-            <ScanrChart
-              symbol={row.symbol}
-              feed={isForex ? SCREENER_FX_FEED : SCREENER_FEED}
-              forcedTimeframe={candleSize === '12h' ? '4h' : candleSize}
-            />
-          </Suspense>
-        </div>
-        <div className="scr-tiles">
-          <div className="scr-tile"><span>RSI 14 {candleSize}</span><strong>{row.rsi?.toFixed(2) ?? '—'}</strong></div>
-          <div className="scr-tile"><span>Rating</span><strong>{row.rating || '—'}</strong></div>
-          <div className="scr-tile"><span>Score</span><strong>{row.score ?? '—'}</strong></div>
-          <div className="scr-tile"><span>Funding</span><strong>{row.funding == null ? '—' : `${row.funding.toFixed(4)}%`}</strong></div>
-          <div className="scr-tile"><span>Vol 24h</span><strong>{row.quoteVolume == null ? '—' : `$${formatCompact(row.quoteVolume)}`}</strong></div>
-          <div className="scr-tile"><span>Mcap</span><strong>{row.marketCap == null ? '—' : `$${formatCompact(row.marketCap)}`}</strong></div>
-        </div>
-        {alertMsg && <div className="scr-dim">{alertMsg}</div>}
-        <div className="scr-detail-actions">
-          <button type="button" className="btn" onClick={priceAlert}>
-            <i className="fa-regular fa-bell" /> Price alert
-          </button>
-          <button type="button" className="btn" onClick={() => onToggleWatchlist(row.symbol)}>
-            <i className={starred ? 'fa-solid fa-star' : 'fa-regular fa-star'} /> Watchlist
-          </button>
-          <button type="button" className="btn" onClick={() => navigate(`/bots?symbol=${encodeURIComponent(row.symbol)}`)}>
-            Grid bot
-          </button>
-          <button type="button" className="btn" onClick={() => navigate('/strategies')}>
-            Signal bot
-          </button>
-          <button type="button" className="btn" onClick={() => { onAddCard(row.symbol, '15m'); onClose(); }}>
-            Add chart card
-          </button>
-          <button type="button" className="btn" onClick={() => navigate(`/coin-detail?sym=${encodeURIComponent(row.symbol)}`)}>
-            Coin info
-          </button>
-          <button type="button" className="btn btn-primary"
-            onClick={() => navigate(`/terminal?symbol=${encodeURIComponent(row.symbol)}`)}>
-            Open chart
-          </button>
+        <div className="scr-detail-body">
+          <div className="scr-detail-chart">
+            <Suspense fallback={<div className="scr-empty">Loading chart…</div>}>
+              <ScanrChart
+                symbol={row.symbol}
+                feed={isForex ? SCREENER_FX_FEED : SCREENER_FEED}
+                forcedTimeframe={candleSize === '12h' ? '4h' : candleSize}
+              />
+            </Suspense>
+          </div>
+          <div className="scr-tiles">
+            <div className="scr-tile"><span>RSI 14 {candleSize}</span><strong>{row.rsi?.toFixed(2) ?? '—'}</strong></div>
+            <div className="scr-tile"><span>Rating</span><strong>{row.rating || '—'}</strong></div>
+            <div className="scr-tile"><span>Score</span><strong>{row.score ?? '—'}</strong></div>
+            <div className="scr-tile"><span>Funding</span><strong>{row.funding == null ? '—' : `${row.funding.toFixed(4)}%`}</strong></div>
+            <div className="scr-tile"><span>Vol 24h</span><strong>{row.quoteVolume == null ? '—' : `$${formatCompact(row.quoteVolume)}`}</strong></div>
+            <div className="scr-tile"><span>Mcap</span><strong>{row.marketCap == null ? '—' : `$${formatCompact(row.marketCap)}`}</strong></div>
+          </div>
+          {alertMsg && <div className="scr-alert-msg"><i className="fa-regular fa-bell" aria-hidden="true" /> {alertMsg}</div>}
+          <div className="scr-detail-actions">
+            <button type="button" className="btn btn-sm" onClick={priceAlert}>
+              <i className="fa-regular fa-bell" aria-hidden="true" /> Price alert
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => onToggleWatchlist(row.symbol)}>
+              <i className={starred ? 'fa-solid fa-star' : 'fa-regular fa-star'} aria-hidden="true" /> Watchlist
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => navigate(`/bots?symbol=${encodeURIComponent(row.symbol)}`)}>
+              <i className="fa-solid fa-robot" aria-hidden="true" /> Grid bot
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => navigate('/strategies')}>
+              <i className="fa-solid fa-bolt" aria-hidden="true" /> Signal bot
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => { onAddCard(row.symbol, '15m'); onClose(); }}>
+              <i className="fa-solid fa-plus" aria-hidden="true" /> Add chart card
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => navigate(`/coin-detail?sym=${encodeURIComponent(row.symbol)}`)}>
+              <i className="fa-regular fa-circle-question" aria-hidden="true" /> Coin info
+            </button>
+            <button type="button" className="btn btn-sm btn-primary"
+              onClick={() => navigate(`/terminal?symbol=${encodeURIComponent(row.symbol)}`)}>
+              <i className="fa-solid fa-chart-line" aria-hidden="true" /> Open chart
+            </button>
+          </div>
         </div>
       </div>
     </div>

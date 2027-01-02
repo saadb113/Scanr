@@ -659,3 +659,19 @@
 @media (pointer: coarse) {
   .scn-card-actions button, .filter-pill { min-height: 40px; min-width: 40px; }
 }
+
+/* Charts / Screener tabs — kept in the page stylesheet (not the lazy Screener
+   chunk) so they are styled on first paint after a hard reload. */
+.scn-tabs { display: flex; gap: 8px; margin-bottom: var(--space-4); }
+.scn-tab {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 9px 20px; border-radius: 999px; cursor: pointer;
+  font: 600 13.5px var(--font-ui);
+  border: 1px solid var(--border-default); background: var(--bg-surface); color: var(--text-secondary);
+  transition: border-color .15s ease, color .15s ease, background .15s ease;
+}
+.scn-tab:hover { color: var(--text-primary); border-color: var(--border-strong); }
+.scn-tab.active { background: var(--scn-blue, #2b7fff); border-color: transparent; color: #fff; }
+@media (max-width: 760px) {
+  .scn-tab { flex: 1; padding: 10px 12px; }
+}

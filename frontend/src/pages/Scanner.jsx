@@ -769,14 +769,6 @@ function ScannerBoard({ isForex }) {
             <span className="mono">refreshed continuously</span>
           </div>
         </div>
-        <div className="page-actions">
-          <button className="btn" type="button" onClick={() => setActiveFilter(activeFilter === 'watchlist' ? 'all' : 'watchlist')}>
-            <i className="fa-regular fa-star" /> {activeFilter === 'watchlist' ? 'Show all' : 'Watchlist'}
-          </button>
-          <button className="btn btn-primary" type="button" onClick={() => navigate('/terminal')}>
-            Open terminal <i className="fa-solid fa-arrow-up-right-from-square" />
-          </button>
-        </div>
       </div>
       {isForex && dataError && (
         <div className="card" style={{ padding: '14px 18px', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'space-between', flexWrap: 'wrap' }}>

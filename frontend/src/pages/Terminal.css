@@ -474,7 +474,9 @@
 .terminal-page .term-ai-panel { border-top: none; margin-top: 0; padding-top: 10px; }
 
 /* compact order form */
-.terminal-page .trd-order-form { display: flex; flex-direction: column; }
+.terminal-page .trd-order-form { display: flex; flex-direction: column; width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.terminal-page .term-order-sidebar > .trd-order-form { overflow-x: clip; }
+.terminal-page .trd-order-form > * { max-width: 100%; min-width: 0; box-sizing: border-box; }
 .terminal-page .trd-field { margin-bottom: 8px; order: 3; }
 .terminal-page .trd-field label { font-size: 10px; letter-spacing: 0.06em; margin-bottom: 4px; }
 .terminal-page .trd-input {
@@ -977,4 +979,70 @@
   [data-theme="light"] .tmd-account-row,
   [data-theme="light"] .tmd-widgets button,
   [data-theme="light"] .term-bottom-section.in-mobile-popup { background: var(--bg-surface); }
+}
+
+/* Altrady ticket containment: the ticket must always stay inside the rounded
+   order sidebar, on desktop and in the mobile trade sheet. Use stretch sizing
+   (not width:100%) so parent padding is never added to the ticket width. */
+.terminal-page .term-order-sidebar {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: clip;
+}
+.terminal-page .term-order-sidebar > .trd-order-form {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  align-self: stretch;
+  margin-left: 0;
+  margin-right: 0;
+  box-sizing: border-box;
+}
+.terminal-page .trd-order-form > .alt-ticket {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  align-self: stretch;
+  margin: 0;
+}
+.alt-ticket > .alt-section,
+.alt-ticket > .alt-subcard,
+.alt-ticket > .alt-amount-block,
+.alt-ticket > .alt-type-row,
+.alt-ticket > .alt-metrics-row,
+.alt-ticket > .alt-submit-row {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  align-self: stretch;
+}
+@media (max-width: 760px) {
+  .terminal-page.mobile-trade-open .term-order-sidebar {
+    padding: 10px 10px 0;
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .terminal-page.mobile-trade-open .term-order-sidebar > .trd-order-form {
+    padding: 0;
+    width: 100%;
+    max-width: 100%;
+  }
+  .terminal-page .trd-order-form > .alt-ticket {
+    width: 100%;
+    max-width: 100%;
+  }
+}
+
+/* Tall Altrady tickets must grow the sidebar and its rounded border instead of
+   being flex-shrunk to the chart's height and spilling over the bottom edge. */
+.terminal-page .term-order-sidebar {
+  align-self: start;
+  height: max-content;
+  max-height: none;
+}
+.terminal-page .term-order-sidebar > .trd-order-form,
+.terminal-page .term-order-sidebar > .term-ai-panel {
+  flex: 0 0 auto;
 }

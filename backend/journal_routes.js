@@ -16,7 +16,7 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const SYMBOL_RE = /^[A-Z0-9_]{2,24}$/;
 const SIDES = new Set(['LONG', 'SHORT']);
-const SOURCES = new Set(['manual', 'terminal', 'bot']);
+const SOURCES = new Set(['manual', 'terminal', 'bot', 'smart_order']);
 const EMOTIONS = new Set(['', 'calm', 'confident', 'fomo', 'fear', 'revenge', 'bored', 'greedy']);
 const MAX_TAGS = 12;
 

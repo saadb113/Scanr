@@ -1260,6 +1260,34 @@ const EngineLockSchema = new mongoose.Schema({
     expiresAt: { type: Date, default: null },
 }, { timestamps: true });
 
+// Smart Orders: one complete trade plan for one position. The engine state
+// (entries, protection, fills, audit events) lives in `state`; indexed summary
+// fields at the top make list/history queries fast.
+const SmartOrderSchema = new mongoose.Schema({
+    userId:        { type: String, required: true, index: true },
+    clientOrderId: { type: String, required: true },
+    status:        { type: String, default: 'draft', index: true },
+    assetClass:    { type: String, enum: ['crypto', 'forex'], default: 'crypto' },
+    market:        { type: String, default: 'futures' },
+    symbol:        { type: String, default: '', index: true },
+    side:          { type: String, enum: ['long', 'short'], default: 'long' },
+    venue:         { type: String, default: 'demo' },
+    name:          { type: String, default: '' },
+    realizedPnl:   { type: Number, default: 0 },
+    plannedQty:    { type: Number, default: 0 },
+    filledQty:     { type: Number, default: 0 },
+    remainingQty:  { type: Number, default: 0 },
+    marginUsed:    { type: Number, default: 0 },
+    openedAt:      { type: Date, default: null },
+    closedAt:      { type: Date, default: null },
+    state:         { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+    actionReceipts:{ type: [mongoose.Schema.Types.Mixed], default: [] },
+    version:       { type: Number, default: 0 },
+}, { timestamps: true, minimize: false });
+SmartOrderSchema.index({ userId: 1, clientOrderId: 1 }, { unique: true, name: 'smart_order_client_id_unique' });
+SmartOrderSchema.index({ userId: 1, createdAt: -1 });
+SmartOrderSchema.index({ status: 1, venue: 1 });
+
 module.exports = {
     EngineLock:     mongoose.model('EngineLock',     EngineLockSchema),
     Settings:       mongoose.model('Settings',       SettingsSchema),
@@ -1272,6 +1300,7 @@ module.exports = {
     BybitStore:     mongoose.model('BybitStore',     BybitStoreSchema),
     BinanceStore:   mongoose.model('BinanceStore',   BinanceStoreSchema),
     DemoAccount:    mongoose.model('DemoAccount',    DemoAccountSchema),
+  SmartOrder:     mongoose.model('SmartOrder',     SmartOrderSchema),
     DemoPosition:   mongoose.model('DemoPosition',   DemoPositionSchema),
     DemoOrder:      mongoose.model('DemoOrder',      DemoOrderSchema),
     DemoTrade:      mongoose.model('DemoTrade',      DemoTradeSchema),
@@ -1350,7 +1379,9 @@ module.exports = {
     // terminal journals automatically when an order is placed.
     JournalTrade: mongoose.model('JournalTrade', new mongoose.Schema({
         userId:      { type: String, required: true, index: true },
-        source:      { type: String, enum: ['manual', 'terminal', 'bot'], default: 'manual' },
+        source:      { type: String, enum: ['manual', 'terminal', 'bot', 'smart_order'], default: 'manual' },
+        smartOrderId: { type: String, default: '' },
+        smartOrderDetail: { type: String, default: '' },
         symbol:      { type: String, required: true, uppercase: true, trim: true },
         side:        { type: String, enum: ['LONG', 'SHORT'], required: true },
         market:      { type: String, default: 'futures' },   // futures | spot
@@ -1414,9 +1445,15 @@ module.exports = {
             unique: true,
             partialFilterExpression: { orderId: { $gt: '' } },
             name: 'userId_1_orderId_1_unique',
+        })
+        // One journal entry per closed Smart Order that actually opened a position.
+        .index({ userId: 1, smartOrderId: 1 }, {
+            unique: true,
+            partialFilterExpression: { smartOrderId: { $gt: '' } },
+            name: 'userId_1_smartOrderId_1_unique',
         })),
 
-    // Auto-journal entries the user deleted on purpose (a strategy-bot trade
+// Auto-journal entries the user deleted on purpose (a strategy-bot trade
     // would otherwise be mirrored again by the next sync pass).
     JournalDismissal: mongoose.model('JournalDismissal', new mongoose.Schema({
         userId: { type: String, required: true, index: true },
