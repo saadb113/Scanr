@@ -17,6 +17,9 @@ const KILL_SWITCH_PATTERNS = [
     // Manual position closes / order cancels (all venues)
     { method: 'POST', re: /^\/api\/(binance|oanda|demo)\/terminal\/(close|cancel)$/ },
     { method: 'POST', re: /^\/api\/dashboard\/(close-position|close-all)$/ },
+    // Smart Order controls (paper engine keeps ticking regardless of licence)
+    { method: 'POST', re: /^\/api\/smart-orders\/[^/]+\/(pause|cancel|close)$/ },
+    { method: 'DELETE', re: /^\/api\/smart-orders\/[^/]+$/ },
 ];
 
 function isKillSwitchRequest(method, originalUrl) {

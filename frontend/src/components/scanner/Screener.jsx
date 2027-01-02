@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../api/client';
 import {
@@ -11,6 +11,8 @@ import './Screener.css';
 
 const SCREENER_FEED = createLiveFeed({ exchange: 'binance', category: 'linear', testnet: false, drawingsScope: 'SCR' });
 const SCREENER_FX_FEED = createLiveFeed({ exchange: 'oanda', category: 'linear', testnet: false, drawingsScope: 'SCR' });
+const SCREENER_BYBIT_FEED = createLiveFeed({ exchange: 'bybit', category: 'linear', testnet: false, drawingsScope: 'SCR' });
+const SCREENER_SPOT_FEED = createLiveFeed({ exchange: 'binance', category: 'spot', testnet: false, drawingsScope: 'SCR' });
 
 const ScanrChart = lazy(() => import('../chart/ScanrChart'));
 
@@ -98,19 +100,22 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
     try { localStorage.setItem('scanr.screener.sections', JSON.stringify(openSections)); } catch { /* ignore */ }
   }, [openSections]);
   const [marketRows, setMarketRows] = useState([]);
-  const [metricMaps, setMetricMaps] = useState({ core: {}, dots: {}, deriv: {} });
+  const [metricMaps, setMetricMaps] = useState({ core: {}, dots: {}, deriv: {}, coreByTf: {}, coreReadyByTf: {} });
   const [loading, setLoading] = useState(true);
   const [metricsLoading, setMetricsLoading] = useState(false);
   const [error, setError] = useState('');
   const [updatedAt, setUpdatedAt] = useState(null);
+  const [stale, setStale] = useState(false);
+  const marketSeq = useRef(0);
+  const metricsSeq = useRef(0);
   const [search, setSearch] = useState('');
-  const [exchange, setExchange] = useState(saved.exchange || 'Binance');
-  const [quote, setQuote] = useState(saved.quote || 'USDT');
+  const [exchange, setExchange] = useState(LIVE_EXCHANGES.has(saved.exchange) ? saved.exchange : 'Binance');
+  const [quote, setQuote] = useState(QUOTES.includes(saved.quote) ? saved.quote : 'USDT');
   const [sector, setSector] = useState(saved.sector || 'Any');
   const [mcapRange, setMcapRange] = useState(saved.mcapRange || 'any');
   const [volRange, setVolRange] = useState(saved.volRange || 'any');
-  const [candleSize, setCandleSize] = useState(saved.candleSize || '4h');
-  const [columnSet, setColumnSet] = useState(saved.columnSet || 'overview');
+  const [candleSize, setCandleSize] = useState(CANDLE_SIZES.includes(saved.candleSize) ? saved.candleSize : '4h');
+  const [columnSet, setColumnSet] = useState(COLUMN_SETS.some((c) => c.id === saved.columnSet) ? saved.columnSet : 'overview');
   const [rules, setRules] = useState(saved.rules || []);
   const [activePreset, setActivePreset] = useState(null);
   const [sort, setSort] = useState(saved.sort || { id: 'quoteVolume', dir: -1 });
@@ -145,15 +150,19 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
   }, [exchange, quote, sector, mcapRange, volRange, candleSize, columnSet, rules, sort]);
 
   const fetchMarket = useCallback(async () => {
+    const seq = ++marketSeq.current;
     const query = `exchange=${encodeURIComponent(exchange)}&quote=${encodeURIComponent(quote)}${isForex ? '&assetClass=forex' : ''}`;
     try {
       const res = await api.get(`/api/screener/market?${query}`);
+      if (seq !== marketSeq.current) return;
       if (!res?.ok) throw new Error(res?.error || 'Market data is unavailable right now.');
       setMarketRows(res.rows || []);
       setUpdatedAt(res.updatedAt ? new Date(res.updatedAt) : new Date());
+      setStale(Boolean(res.stale));
       setError('');
       setLoading(false);
     } catch (e) {
+      if (seq !== marketSeq.current) return;
       setLoading(false);
       setError(e?.message || 'Market data is unavailable right now.');
     }
@@ -162,28 +171,36 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
   useEffect(() => {
     setLoading(true);
     setMarketRows([]);
-    setMetricMaps({ core: {}, dots: {}, deriv: {} });
+    setMetricMaps({ core: {}, dots: {}, deriv: {}, coreByTf: {}, coreReadyByTf: {} });
     fetchMarket();
     const id = setInterval(() => { if (!document.hidden) fetchMarket(); }, 15000);
     return () => clearInterval(id);
   }, [fetchMarket]);
 
+  const ruleTfs = useMemo(() => [...new Set(rules.map((r) => r.tf).filter((t) => t && t !== candleSize))].sort(), [rules, candleSize]);
   const fetchMetricsOnce = useCallback(async () => {
-    const query = `exchange=${encodeURIComponent(exchange)}&quote=${encodeURIComponent(quote)}&tf=${encodeURIComponent(candleSize)}${isForex ? '&assetClass=forex' : ''}`;
+    const seq = ++metricsSeq.current;
+    const tfs = ruleTfs.length ? `&tfs=${encodeURIComponent(ruleTfs.join(','))}` : '';
+    const query = `exchange=${encodeURIComponent(exchange)}&quote=${encodeURIComponent(quote)}&tf=${encodeURIComponent(candleSize)}${tfs}${isForex ? '&assetClass=forex' : ''}`;
     const res = await api.get(`/api/screener/metrics?${query}`);
+    if (seq !== metricsSeq.current) return { coreReady: false, allReady: false, stale: true };
     if (!res?.ok) throw new Error(res?.error || 'Indicators are unavailable right now.');
-    setMetricMaps({ core: res.core || {}, dots: res.dots || {}, deriv: res.deriv || {} });
+    setMetricMaps({
+      core: res.core || {}, dots: res.dots || {}, deriv: res.deriv || {},
+      coreByTf: res.coreByTf || {}, coreReadyByTf: res.coreReadyByTf || {},
+    });
+    const ruleTfsReady = ruleTfs.every((t) => res.coreReadyByTf?.[t]);
     return {
       coreReady: Boolean(res.coreReady),
-      allReady: Boolean(res.coreReady && res.dotsReady && res.derivReady),
+      allReady: Boolean(res.coreReady && res.dotsReady && res.derivReady && ruleTfsReady),
     };
-  }, [isForex, exchange, quote, candleSize]);
+  }, [isForex, exchange, quote, candleSize, ruleTfs]);
 
   useEffect(() => {
     let cancelled = false;
     let timer = null;
     setMetricsLoading(true);
-    setMetricMaps({ core: {}, dots: {}, deriv: {} });
+    setMetricMaps({ core: {}, dots: {}, deriv: {}, coreByTf: {}, coreReadyByTf: {} });
     const tick = async () => {
       if (cancelled) return;
       let status = { coreReady: false, allReady: false };
@@ -203,18 +220,27 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
   // ── Filtering ───────────────────────────────────────────────────────
   const visible = useMemo(() => {
     let out = applyScreenerFilters(rows, { search });
-    if (sector !== 'Any') out = out.filter((r) => r.sector === sector);
+    if (!isForex && sector !== 'Any') out = out.filter((r) => r.sector === sector);
     const mc = MCAP_RANGES.find((x) => x.id === mcapRange);
-    if (mc && mcapRange !== 'any') out = out.filter((r) => r.marketCap != null && mc.test(r.marketCap));
+    if (!isForex && mc && mcapRange !== 'any') out = out.filter((r) => r.marketCap != null && mc.test(r.marketCap));
     const vr = VOL_RANGES.find((x) => x.id === volRange);
-    if (vr && volRange !== 'any') out = out.filter((r) => r.quoteVolume != null && vr.test(r.quoteVolume));
+    if (!isForex && vr && volRange !== 'any') out = out.filter((r) => r.quoteVolume != null && vr.test(r.quoteVolume));
     if (activePreset) {
       const p = ALTRADY_PRESETS.find((x) => x.id === activePreset);
       out = out.filter((r) => evalPreset(r, p));
     }
-    rules.forEach((rule) => { out = out.filter((r) => evalRule(r, rule)); });
+    rules.forEach((rule) => {
+      out = out.filter((r) => {
+        // A rule evaluates on ITS timeframe's metrics, not the table's.
+        if (rule.tf && rule.tf !== candleSize) {
+          const m = metricMaps.coreByTf?.[rule.tf]?.[r.symbol];
+          return m ? evalRule({ ...r, ...m }, rule) : false;
+        }
+        return evalRule(r, rule);
+      });
+    });
     return sortScreenerRows(out, sort.id, sort.dir);
-  }, [rows, search, sector, mcapRange, volRange, activePreset, rules, sort]);
+  }, [rows, search, sector, mcapRange, volRange, activePreset, rules, sort, isForex, candleSize, metricMaps.coreByTf]);
 
   const columns = COLUMN_SETS.find((c) => c.id === columnSet)?.cols || COLUMN_SETS[0].cols;
   const activeRuleCount = rules.length + (activePreset ? 1 : 0);
@@ -342,7 +368,8 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
           <span className="scr-status-dot" aria-hidden="true" />
           <span><strong>{visible.length}</strong> of {rows.length} markets</span>
           {updatedAt && <span className="scr-status-sep" aria-hidden="true">·</span>}
-          {updatedAt && <span>Updated {updatedAt.toLocaleTimeString()}</span>}
+          {updatedAt && <span>Updated {updatedAt.toLocaleTimeString()}{stale ? ' (stale — upstream unavailable)' : ''}</span>}
+          {!isForex && <span className="scr-dim">· indicators: top 100 by volume</span>}
           {metricsLoading && (
             <span className="scr-loading-pill">
               <i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Loading {candleSize} indicators
@@ -591,6 +618,8 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
       {ruleModal && (
         <RuleModal
           rows={rows}
+          coreByTf={metricMaps.coreByTf}
+          candleSize={candleSize}
           defaultTf={candleSize}
           onClose={() => setRuleModal(false)}
           onAdd={(rule) => { setRules((rs) => [...rs, rule]); setRuleModal(false); setShowCount(PAGE); }}
@@ -599,7 +628,7 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
 
       {detail && (
         <DetailDialog
-          row={detail} isForex={isForex} exchange={exchange} candleSize={candleSize}
+          row={detail} isForex={isForex} exchange={exchange} quote={quote} candleSize={candleSize}
           starred={watchlist.includes(detail.symbol)}
           onClose={() => setDetail(null)}
           onToggleWatchlist={onToggleWatchlist}
@@ -611,14 +640,22 @@ export default function Screener({ isForex, watchlist, onToggleWatchlist, onAddC
   );
 }
 
-function RuleModal({ rows, defaultTf, onClose, onAdd }) {
+function RuleModal({ rows, coreByTf, candleSize, defaultTf, onClose, onAdd }) {
   const [field, setField] = useState('rsi');
   const [tf, setTf] = useState(defaultTf);
   const [op, setOp] = useState('<');
   const [value, setValue] = useState('30');
   const def = RULE_FIELDS.find((f) => f.id === field);
   const rule = { field, op, value: Number(value), tf };
-  const matches = Number.isFinite(rule.value) ? rows.filter((r) => evalRule(r, rule)).length : 0;
+  const valueValid = value.trim() !== '' && Number.isFinite(rule.value);
+  const tfReady = !def?.tf || tf === candleSize || Boolean(coreByTf?.[tf] && Object.keys(coreByTf[tf]).length);
+  const matches = valueValid ? rows.filter((r) => {
+    if (def?.tf && tf !== candleSize) {
+      const m = coreByTf?.[tf]?.[r.symbol];
+      return m ? evalRule({ ...r, ...m }, rule) : false;
+    }
+    return evalRule(r, rule);
+  }).length : 0;
   const preview = `${def?.label || field}${def?.tf ? ` (${tf})` : ''} ${op} ${value || '…'}`;
   return (
     <div className="modal-scrim" onClick={onClose}>
@@ -663,12 +700,12 @@ function RuleModal({ rows, defaultTf, onClose, onAdd }) {
           {def?.help && <p className="scr-help">{def.help}</p>}
           <div className="scr-expr">
             <span className="mono">{preview}</span>
-            <span className="scr-expr-count"><strong>{matches}</strong> of {rows.length} markets match</span>
+            <span className="scr-expr-count">{tfReady ? <><strong>{matches}</strong> of {rows.length} markets match</> : `Loading ${tf} indicators…`}</span>
           </div>
         </div>
         <div className="scr-modal-actions">
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button type="button" className="btn btn-primary" disabled={!Number.isFinite(rule.value)}
+          <button type="button" className="btn btn-primary" disabled={!valueValid}
             onClick={() => onAdd(rule)}>
             <i className="fa-solid fa-plus" aria-hidden="true" /> Add rule
           </button>
@@ -678,7 +715,7 @@ function RuleModal({ rows, defaultTf, onClose, onAdd }) {
   );
 }
 
-function DetailDialog({ row, isForex, exchange, candleSize, starred, onClose, onToggleWatchlist, onAddCard, navigate }) {
+function DetailDialog({ row, isForex, exchange, quote, candleSize, starred, onClose, onToggleWatchlist, onAddCard, navigate }) {
   const [alertMsg, setAlertMsg] = useState('');
   async function priceAlert() {
     try {
@@ -698,7 +735,7 @@ function DetailDialog({ row, isForex, exchange, candleSize, starred, onClose, on
             <span className="scr-coin-ico scr-coin-ico-lg" style={{ '--coin-h': coinHue(row.base) }} aria-hidden="true">{String(row.base).slice(0, 1)}</span>
             <div>
               <div className="scr-detail-title">
-                <strong>{row.base}{!isForex && '/USDT'}</strong>
+                <strong>{row.base}{!isForex && `/${quote === 'Any' ? 'USDT' : quote}`}</strong>
                 <span className="scr-dim">{isForex ? 'Forex' : exchange}{row.sector ? ` · ${row.sector}` : ''}</span>
               </div>
               <div className="scr-detail-quote">
@@ -716,7 +753,7 @@ function DetailDialog({ row, isForex, exchange, candleSize, starred, onClose, on
             <Suspense fallback={<div className="scr-empty">Loading chart…</div>}>
               <ScanrChart
                 symbol={row.symbol}
-                feed={isForex ? SCREENER_FX_FEED : SCREENER_FEED}
+                feed={isForex ? SCREENER_FX_FEED : exchange === 'Bybit' ? SCREENER_BYBIT_FEED : (quote !== 'USDT' && quote !== 'Any' ? SCREENER_SPOT_FEED : SCREENER_FEED)}
                 forcedTimeframe={candleSize === '12h' ? '4h' : candleSize}
               />
             </Suspense>

@@ -130,6 +130,22 @@ function TerminalContent({ isForex = false }) {
   const [liveRefresh, setLiveRefresh] = useState(0);
   const [sideTab, setSideTab] = useState('trade');
   const [mobileTradeOpen, setMobileTradeOpen] = useState(false);
+  const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 760px)');
+    const onChange = (e) => setIsMobile(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  useEffect(() => {
+    if (!mobileDetailsOpen) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setMobileDetailsOpen(false); };
+    document.addEventListener('keydown', onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prevOverflow; };
+  }, [mobileDetailsOpen]);
   const [bottomOpen, setBottomOpen] = useState(() => !!smartOrderLink);
   const [coinPickerOpen, setCoinPickerOpen] = useState(false);
   const [coinQuery, setCoinQuery] = useState('');
@@ -818,7 +834,48 @@ const lastPrice = Number(ticker?.lastPrice);
           ) : <a className="tms-connect" href="/settings">Connect account</a>}
           <a className="tms-manage" href="/settings">Manage</a>
         </div>
+        <button type="button" className="tms-more-btn" onClick={() => setMobileDetailsOpen(true)} aria-label="Market details, positions and orders" aria-haspopup="dialog">
+          <i className="fa-solid fa-ellipsis-vertical" aria-hidden="true" />
+        </button>
       </div>
+
+      {isMobile && mobileDetailsOpen && (
+        <div className="term-mobile-details" role="dialog" aria-modal="true" aria-label={`${displayPairHdr} market details`}>
+          <div className="tmd-head">
+            <span className="tmd-head-pair">
+              {isForex ? <span className="fx-flag" aria-hidden="true">FX</span> : <CoinIcon symbol={symbol} size={24} />}
+              <span className="tms-coin-text"><span className="tms-sym">{displayPairHdr}</span><span className="tms-exch">{symbolSub}</span></span>
+            </span>
+            <button type="button" className="tmd-close" onClick={() => setMobileDetailsOpen(false)} aria-label="Close market details">
+              <i className="fa-solid fa-xmark" aria-hidden="true" />
+            </button>
+          </div>
+          <h2 className="tmd-title">Market info</h2>
+          <div className="tmd-cards">
+            <div className="tmd-card"><span>Last price</span><b>{tickerLoaded ? fmtPrice(lastPrice) : '—'}</b></div>
+            <div className="tmd-card"><span>{isForex ? 'Session change' : '24h change'}</span><b className={changePct >= 0 ? 'up' : 'down'}>{Number.isFinite(changePct) ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : '—'}</b></div>
+            <div className="tmd-card"><span>{isForex ? 'Spread (est.)' : '24h volume'}</span><b>{isForex ? (Number.isFinite(Number(ticker?.spreadPips)) ? `${Number(ticker.spreadPips).toFixed(2)} pips` : '—') : fmtVol(quoteVol)}</b></div>
+            <div className="tmd-card"><span>Account</span><b>{activeAccount?.label || 'Not connected'}</b></div>
+          </div>
+          <div className="tmd-account-row">
+            {accounts.length ? (
+              <select className="tms-account" value={selectedAccountId || ''} onChange={(e) => changeAccount(e.target.value)} aria-label="Trading account">
+                {accountNeedsSelection && <option value="" disabled>Choose account…</option>}
+                {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
+              </select>
+            ) : <a className="tms-connect" href="/settings">Connect account</a>}
+            <a className="tms-manage" href="/settings">Manage</a>
+          </div>
+          <h2 className="tmd-title">Widgets</h2>
+          <div className="tmd-widgets">
+            {[['positions', 'Positions', posCount], ['orders', 'Open orders', ordCount + (demo ? smartCount : 0)], ['assets', 'Assets', 0], ['history', 'History', 0], ['pricealerts', 'Price alerts', alertCount]].map(([tab, label, count]) => (
+              <button key={tab} type="button" className={activeTab === tab ? 'active' : ''} onClick={() => { setMobileDetailsOpen(false); openTab(tab); }}>
+                {label}{count > 0 && <span className="tmd-badge">{count}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="term-top-layout">
         <div className="term-chart-col sc-host">
@@ -846,7 +903,7 @@ const lastPrice = Number(ticker?.lastPrice);
         <div className="term-bottom-section">
           <div className="trd-tabs">
             <button type="button" className={`trd-tab ${activeTab === 'positions' ? 'active' : ''}`} onClick={() => openTab('positions')}>Positions <span className="trd-tab-badge">{posCount}</span></button>
-            <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => openTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount + smartCount}</span></button>
+            <button type="button" className={`trd-tab ${activeTab === 'orders' ? 'active' : ''}`} onClick={() => openTab('orders')}>Open Orders <span className="trd-tab-badge">{ordCount + (demo ? smartCount : 0)}</span></button>
             <button type="button" className={`trd-tab ${activeTab === 'assets' ? 'active' : ''}`} onClick={() => openTab('assets')}>Assets</button>
             <button type="button" className={`trd-tab ${activeTab === 'history' ? 'active' : ''}`} onClick={() => openTab('history')}>History</button>
             <button type="button" className={`trd-tab ${activeTab === 'pricealerts' ? 'active' : ''}`} onClick={() => openTab('pricealerts')}>Price Alerts <span className="trd-tab-badge">{alertCount}</span></button>

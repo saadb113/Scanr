@@ -1053,6 +1053,7 @@ const DemoAccountSchema = new mongoose.Schema({
     currency:        { type: String, default: 'USD' },
     orderSeq:        { type: Number, default: 0, min: 0 },
     resetAt:         { type: Date, default: null },
+    settledSmartOrders: { type: [String], default: [] },
     // Paper-trading wallet for the spot grid engine (kept apart from the futures demo balance).
     spotWallet:      { type: mongoose.Schema.Types.Mixed, default: null, validate: cappedWallet },
     // Paper-trading wallet for DCA bots on Scanr Demo (virtual margin, positions, simulated orders).

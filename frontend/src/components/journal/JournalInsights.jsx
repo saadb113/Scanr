@@ -348,8 +348,8 @@ export function OverviewTab({ analytics, range, onRangeChange, onOpenTrade, onVi
         <StatTile label="Win rate" icon="bullseye" value={pct(analytics.winRate)} sub={`${analytics.wins} of ${analytics.closed} closed`} />
         <StatTile label="Profit factor" icon="scale-balanced" value={factor(analytics.profitFactor)} sub={`${absMoney(analytics.grossProfit)} won / ${absMoney(analytics.grossLoss)} lost`} />
         <StatTile label="Expectancy / trade" icon="calculator" tone={analytics.expectancy > 0 ? 'pos' : analytics.expectancy < 0 ? 'neg' : ''} value={money(analytics.expectancy)} sub={`avg win ${absMoney(analytics.avgWin)}${DOT}avg loss ${absMoney(analytics.avgLoss)}`} />
-        <StatTile label="Avg R" icon="crosshairs" tone={analytics.avgR > 0 ? 'pos' : analytics.avgR < 0 ? 'neg' : ''} value={analytics.avgR == null ? DASH : `${analytics.avgR > 0 ? '+' : ''}${analytics.avgR}R`} sub={`total ${analytics.totalR > 0 ? '+' : ''}${analytics.totalR ?? 0}R`} />
-        <StatTile label="Max drawdown" icon="arrow-trend-down" tone={analytics.maxDrawdown > 0 ? 'neg' : ''} value={analytics.maxDrawdown ? `\u2212${absMoney(analytics.maxDrawdown)}` : '$0.00'} sub={analytics.maxDrawdown ? `${pct(analytics.maxDrawdownPct)} from peak` : 'No drawdown'} />
+        <StatTile label="Avg R" icon="crosshairs" tone={analytics.avgR > 0 ? 'pos' : analytics.avgR < 0 ? 'neg' : ''} value={analytics.avgR == null ? DASH : `${analytics.avgR > 0 ? '+' : ''}${analytics.avgR}R`} sub={analytics.totalR == null ? 'no R data (add stop losses)' : `total ${analytics.totalR > 0 ? '+' : ''}${analytics.totalR}R · n=${analytics.rCount}`} />
+        <StatTile label="Max drawdown" icon="arrow-trend-down" tone={analytics.maxDrawdown > 0 ? 'neg' : ''} value={analytics.maxDrawdown ? `\u2212${absMoney(analytics.maxDrawdown)}` : '$0.00'} sub={analytics.maxDrawdown ? (analytics.maxDrawdownPct == null ? 'from start (no profit peak)' : `${pct(analytics.maxDrawdownPct)} of peak profit`) : 'No drawdown'} />
       </div>
 
       <div className="jv-grid jv-grid-main">
@@ -501,14 +501,14 @@ export function ReportsTab({ analytics, range, onRangeChange, onViewSymbol }) {
           <BarChart data={monthly} ariaLabel="Monthly net profit and loss" height={200} />
         </section>
         <section className="jv-card">
-          <CardHead title="P&L by day of week" sub="When your trades make money (by open time)" />
+          <CardHead title="P&L by day of week" sub="When your trades make money (by close time, local)" />
           <BarChart data={dow} ariaLabel="Profit and loss by day of week" height={200} />
         </section>
       </div>
 
       <div className="jv-grid jv-grid-2">
         <section className="jv-card">
-          <CardHead title="P&L by hour of day" sub="Local time the trade was opened" />
+          <CardHead title="P&L by hour of day" sub="Local time the trade was closed" />
           <BarChart data={hours} ariaLabel="Profit and loss by hour of day" height={196} labelEvery={3} />
         </section>
         <section className="jv-card">

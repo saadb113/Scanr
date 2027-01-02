@@ -97,7 +97,8 @@ function cfgDefaults(ctx = {}) {
   const feeRate = ctx.feeRate != null && Number.isFinite(Number(ctx.feeRate)) ? Number(ctx.feeRate) : DEFAULT_FEE_RATE;
   const balance = ctx.balance != null && Number.isFinite(Number(ctx.balance)) ? Number(ctx.balance) : DEFAULT_BALANCE;
   const mark = Number(ctx.mark) > 0 ? Number(ctx.mark) : null;
-  return { feeRate, balance, mark, constraints: ctx.constraints || {}, now: nowMsOf(ctx.now) };
+  const quoteToAccountRate = Number(ctx.quoteToAccountRate) > 0 ? Number(ctx.quoteToAccountRate) : 1;
+  return { feeRate, balance, mark, constraints: ctx.constraints || {}, now: nowMsOf(ctx.now), quoteToAccountRate };
 }
 
 function roundToStep(value, step) {
@@ -138,7 +139,9 @@ function planOrder(input = {}, ctx = {}) {
   const errors = [];
   const warnings = [];
   const assetClass = input.assetClass === 'forex' ? 'forex' : 'crypto';
+  if (input.assetClass != null && !['crypto', 'forex'].includes(input.assetClass)) errors.push(`Unknown asset class "${input.assetClass}".`);
   const market = assetClass === 'forex' ? 'forex' : (input.market === 'spot' ? 'spot' : 'futures');
+  if (assetClass === 'crypto' && input.market != null && !['futures', 'spot'].includes(input.market)) errors.push(`Unknown market "${input.market}".`);
   const cap = capabilitiesFor(assetClass, market);
   const constraints = {
     qtyStep: num(cfg.constraints.qtyStep) || 0,
@@ -170,14 +173,17 @@ function planOrder(input = {}, ctx = {}) {
     if (!Number.isFinite(t)) errors.push('Start time is not a valid date/time.');
     else startAt = new Date(t).toISOString();
   }
-  let side = String(input.side || 'long').toLowerCase();
+  let side = String(input.side || '').toLowerCase();
+  if (!input.side) errors.push('Side is required (long or short).');
   if (side !== 'long' && side !== 'short') errors.push('Side must be long or short.');
   if (side === 'short' && !cap.short) errors.push('Short selling is not supported for crypto spot. Use Futures or choose Long.');
   if (assetClass === 'forex' && input.market && input.market !== 'forex') {
     errors.push('Forex Smart Orders use the forex market.');
   }
   let leverage = num(input.leverage);
+  if (input.leverage != null && !(leverage > 0)) errors.push('Leverage must be greater than 0.');
   if (!(leverage > 0)) leverage = 1;
+  if (cfg.constraints.maxLeverage > 0 && leverage > cfg.constraints.maxLeverage) errors.push(`Leverage cannot exceed ${cfg.constraints.maxLeverage}x for this instrument.`);
   if (!cap.leverage) leverage = 1;
   else if (leverage > cap.maxLeverage) {
     errors.push(`Leverage cannot exceed ${cap.maxLeverage}x on this market.`);
@@ -187,6 +193,8 @@ function planOrder(input = {}, ctx = {}) {
   // ── Entry ──
   const rawEntry = input.entry || {};
   const entryType = ['market', 'limit', 'ladder'].includes(rawEntry.type) ? rawEntry.type : 'market';
+  if (rawEntry.type != null && !['market', 'limit', 'ladder'].includes(rawEntry.type)) errors.push(`Unknown entry type "${rawEntry.type}".`);
+  if (rawEntry.timeInForce != null && !['GTC', 'DAY', 'IOC', 'FOK'].includes(rawEntry.timeInForce)) errors.push(`Unknown time in force "${rawEntry.timeInForce}".`);
   const entry = {
     type: entryType,
     price: null,
@@ -243,6 +251,11 @@ function planOrder(input = {}, ctx = {}) {
   }
   const refEntry = entryReferencePrice(entry, cfg.mark) || null;
   if (!(refEntry > 0)) errors.push(entryType === 'market' ? 'Current market price is unavailable - cannot plan a market entry right now.' : 'Enter a valid entry price.');
+  if (constraints.tickSize > 0) {
+    for (const lv of entry.levels) {
+      if (lv.price > 0 && !isTickAligned(lv.price, constraints.tickSize)) errors.push(`Entry price ${lv.price} is not aligned with the venue tick size ${constraints.tickSize}.`);
+    }
+  }
   if (cfg.mark && (entryType === 'limit' || entryType === 'ladder')) {
     // Warn when a limit (non post-only) looks immediately marketable.
     if (entryType === 'limit' && entry.price > 0 && !entry.postOnly) {
@@ -258,6 +271,7 @@ function planOrder(input = {}, ctx = {}) {
   const slPrice = num(rawSl.price);
   const slLimit = rawSl.limitPrice != null && rawSl.limitPrice !== '' ? num(rawSl.limitPrice) : null;
   const confirmMode = ['none', 'time', 'candle'].includes(rawSl.confirmation?.mode) ? rawSl.confirmation.mode : 'none';
+  if (rawSl.confirmation?.mode != null && !['none', 'time', 'candle'].includes(rawSl.confirmation.mode)) errors.push(`Unknown stop-loss confirmation mode "${rawSl.confirmation.mode}".`);
   const confirmSeconds = num(rawSl.confirmation?.seconds) || 0;
   const confirmCooldown = Math.max(0, num(rawSl.confirmation?.cooldownSeconds) || 0);
   const confirmTf = rawSl.confirmation?.timeframe || '5m';
@@ -290,10 +304,10 @@ function planOrder(input = {}, ctx = {}) {
     if (confirmMode === 'time' && !(confirmSeconds > 0)) errors.push('Stop-loss confirmation time must be greater than 0 seconds.');
     if (confirmMode !== 'none') warnings.push('Stop-loss confirmation is emulated by Scanr on the server; the stop only fires after the condition is met.');
     if (constraints.tickSize > 0 && slPrice > 0 && !isTickAligned(slPrice, constraints.tickSize)) {
-      warnings.push(`Stop loss ${slPrice} is not aligned with the venue tick size ${constraints.tickSize} - the venue may reject it.`);
+      errors.push(`Stop loss ${slPrice} is not aligned with the venue tick size ${constraints.tickSize} - the venue may reject it.`);
     }
     if (slLimit > 0 && constraints.tickSize > 0 && !isTickAligned(slLimit, constraints.tickSize)) {
-      warnings.push(`Stop-limit ${slLimit} is not aligned with the venue tick size ${constraints.tickSize} - the venue may reject it.`);
+      errors.push(`Stop-limit ${slLimit} is not aligned with the venue tick size ${constraints.tickSize} - the venue may reject it.`);
     }
   }
   const unprotectedAcknowledged = !!input.unprotectedAcknowledged;
@@ -302,6 +316,7 @@ function planOrder(input = {}, ctx = {}) {
   // ── Position size / risk ──
   const rawSize = input.size || {};
   const sizeMode = rawSize.mode === 'risk' ? 'risk' : 'qty';
+  if (rawSize.mode != null && !['qty', 'risk'].includes(rawSize.mode)) errors.push(`Unknown size mode "${rawSize.mode}".`);
   let plannedQty = 0;
   let riskAmount = null;
   let riskPct = null;
@@ -317,7 +332,7 @@ function planOrder(input = {}, ctx = {}) {
     else if (refEntry > 0) {
       const dist = Math.abs(refEntry - slPrice);
       if (!(dist > 0)) errors.push('Stop loss must be different from the entry price.');
-      else plannedQty = riskDollar / dist;
+      else plannedQty = riskDollar / ((dist + refEntry * cfg.feeRate * 2) * cfg.quoteToAccountRate);
     }
     if (riskAmount == null && riskPct > 0) riskAmount = riskDollar;
   } else {
@@ -331,8 +346,21 @@ function planOrder(input = {}, ctx = {}) {
     if (constraints.maxQty > 0 && plannedQty > constraints.maxQty + EPS) errors.push(`Quantity exceeds the venue maximum of ${constraints.maxQty}.`);
     if (!(plannedQty > 0)) errors.push('Position size rounds to zero at the venue quantity step.');
     if (refEntry > 0 && constraints.minNotional > 0) {
-      const notional = plannedQty * refEntry;
+      const notional = plannedQty * refEntry * cfg.quoteToAccountRate;
       if (notional + EPS < constraints.minNotional) errors.push(`Order notional ($${R2(notional)}) is below the venue minimum of $${constraints.minNotional}.`);
+    }
+  }
+  if (entryType === 'ladder') {
+    const qtyLevels = entry.levels.filter((lv) => lv.qty != null);
+    if (qtyLevels.length === entry.levels.length && plannedQty > 0) {
+      const sum = qtyLevels.reduce((a, lv) => a + lv.qty, 0);
+      if (Math.abs(sum - plannedQty) > Math.max(1e-8, plannedQty * 1e-6)) {
+        errors.push(`Ladder level quantities add up to ${R8(sum)} but the planned position size is ${R8(plannedQty)} - they must match.`);
+      }
+      for (const lv of qtyLevels) {
+        if (constraints.minQty > 0 && lv.qty + EPS < constraints.minQty) errors.push(`Ladder level quantity ${lv.qty} is below the venue minimum of ${constraints.minQty}.`);
+        if (constraints.minNotional > 0 && lv.qty * lv.price * cfg.quoteToAccountRate + EPS < constraints.minNotional) errors.push('A ladder level is below the venue minimum notional.');
+      }
     }
   }
   // Ladder quantities from planned qty
@@ -351,6 +379,9 @@ function planOrder(input = {}, ctx = {}) {
       });
     }
   }
+  if (entryType === 'ladder' && plannedQty > 0 && entry.levels.some((lv) => !(lv.qty > 0))) {
+    errors.push('Position size is too small to split across all ladder levels at the venue quantity step - reduce the number of levels or increase size.');
+  }
   // Single-level entries use the whole planned size. Previously limit/market
   // levels left qty=null and the fill engine treated them as zero.
   if (entryType !== 'ladder' && entry.levels.length && plannedQty > 0) {
@@ -358,7 +389,7 @@ function planOrder(input = {}, ctx = {}) {
   }
   // Margin / buying power check
   const marginUsed = plannedQty > 0 && refEntry > 0
-    ? (market === 'spot' ? plannedQty * refEntry : (plannedQty * refEntry) / (leverage || 1))
+    ? (market === 'spot' ? plannedQty * refEntry * cfg.quoteToAccountRate : (plannedQty * refEntry * cfg.quoteToAccountRate) / (leverage || 1))
     : 0;
   if (marginUsed > cfg.balance + 0.01) errors.push(`Required ${market === 'spot' ? 'cost' : 'margin'} ($${R2(marginUsed)}) exceeds available paper balance ($${R2(cfg.balance)}).`);
 
@@ -386,7 +417,7 @@ function planOrder(input = {}, ctx = {}) {
   if (constraints.tickSize > 0) {
     takeProfits.forEach((tp) => {
       if (tp.price > 0 && !isTickAligned(tp.price, constraints.tickSize)) {
-        warnings.push(`Take profit ${tp.index + 1} at ${tp.price} is not aligned with the venue tick size ${constraints.tickSize} - the venue may reject it.`);
+        errors.push(`Take profit ${tp.index + 1} at ${tp.price} is not aligned with the venue tick size ${constraints.tickSize} - the venue may reject it.`);
       }
     });
   }
@@ -414,7 +445,7 @@ function planOrder(input = {}, ctx = {}) {
   };
   if (ttpEnabled) {
     if (!(trailingTakeProfit.pct > 0) || trailingTakeProfit.pct > 100) errors.push('Trailing take-profit percentage must be between 0 and 100.');
-    if (!(trailingTakeProfit.trailPct > 0)) errors.push('Trailing take-profit trail distance must be greater than 0%.');
+    if (!(trailingTakeProfit.trailPct > 0) || trailingTakeProfit.trailPct >= 100) errors.push('Trailing take-profit trail distance must be between 0 and 100%.');
     const hasActPrice = trailingTakeProfit.activationPrice > 0;
     const hasActPct = trailingTakeProfit.activationProfitPct > 0;
     if (!hasActPrice && !hasActPct) errors.push('Trailing take profit needs an activation price or activation profit %.');
@@ -433,6 +464,8 @@ function planOrder(input = {}, ctx = {}) {
   const rawBe = input.breakEven || {};
   const beEnabled = !!rawBe.enabled;
   const beTriggerType = rawBe.triggerType === 'profitPct' ? 'profitPct' : 'tp';
+  if (rawBe.triggerType != null && !['tp', 'profitPct'].includes(rawBe.triggerType)) errors.push(`Unknown break-even trigger "${rawBe.triggerType}".`);
+  if (num(rawBe.offsetPct) > 100) errors.push('Break-even offset % cannot exceed 100%.');
   const breakEven = {
     enabled: beEnabled,
     triggerType: beTriggerType,
@@ -452,6 +485,9 @@ function planOrder(input = {}, ctx = {}) {
   const rawTs = input.trailingStop || {};
   const tsEnabled = !!rawTs.enabled;
   const tsDistanceType = rawTs.distanceType === 'price' ? 'price' : 'percent';
+  if (rawTs.distanceType != null && !['percent', 'price'].includes(rawTs.distanceType)) errors.push(`Unknown trailing distance type "${rawTs.distanceType}".`);
+  if (rawTs.activationType != null && !['immediate', 'price', 'profitPct'].includes(rawTs.activationType)) errors.push(`Unknown trailing activation type "${rawTs.activationType}".`);
+  if (num(rawTs.stepPct) > 100) errors.push('Trailing step % cannot exceed 100%.');
   const tsActivationType = ['immediate', 'price', 'profitPct'].includes(rawTs.activationType) ? rawTs.activationType : 'immediate';
   const trailingStop = {
     enabled: tsEnabled,
@@ -485,6 +521,8 @@ function planOrder(input = {}, ctx = {}) {
   const rawExp = input.expiration || {};
   const expEnabled = !!rawExp.enabled;
   const expType = rawExp.type === 'price' ? 'price' : 'time';
+  if (rawExp.type != null && !['time', 'price'].includes(rawExp.type)) errors.push(`Unknown expiration type "${rawExp.type}".`);
+  if (rawExp.priceCondition?.op != null && !['above', 'below'].includes(rawExp.priceCondition.op)) errors.push(`Unknown expiration price condition "${rawExp.priceCondition.op}".`);
   const expiration = {
     enabled: expEnabled, type: expType,
     durationMinutes: num(rawExp.durationMinutes) || 0,
@@ -552,6 +590,7 @@ function planOrder(input = {}, ctx = {}) {
     stopLoss, takeProfits, trailingTakeProfit, breakEven, trailingStop, expiration,
     unprotectedAcknowledged: unprotectedAcknowledged && !slEnabled,
     marginUsed: R2(marginUsed),
+    quoteToAccountRate: cfg.quoteToAccountRate,
     grossPnl: 0,
     fees: 0,
     realizedPnl: 0,
@@ -581,26 +620,27 @@ function previewOrder(input, ctx = {}) {
   const entryType = order.entry.type;
   const avgEntry = refEntry || 0;
   const dir = order.side === 'long' ? 1 : -1;
-  const notional = avgEntry * plannedQty;
+  const rate = Number(order.quoteToAccountRate) > 0 ? Number(order.quoteToAccountRate) : 1;
+  const notional = avgEntry * plannedQty * rate;
   const entryFee = notional * feeRate;
   const slPrice = order.stopLoss.enabled ? order.stopLoss.price : null;
-  const maxRiskAmount = slPrice && avgEntry > 0 ? Math.abs(avgEntry - slPrice) * plannedQty : null;
+  const maxRiskAmount = slPrice && avgEntry > 0 ? (Math.abs(avgEntry - slPrice) + avgEntry * feeRate * 2) * plannedQty * rate : null;
   const maxRiskPct = maxRiskAmount != null && res.balance > 0 ? (maxRiskAmount / res.balance) * 100 : null;
   const tpLines = order.takeProfits.map((tp) => {
     const qty = tp.qty != null ? tp.qty : (plannedQty * (tp.pct || 0)) / 100;
-    const reward = avgEntry > 0 ? (tp.price - avgEntry) * qty * dir : 0;
+    const reward = avgEntry > 0 ? (tp.price - avgEntry) * qty * dir * rate : 0;
     const rr = slPrice && avgEntry > 0 && Math.abs(avgEntry - slPrice) > 0 ? Math.abs(tp.price - avgEntry) / Math.abs(avgEntry - slPrice) : null;
     return { index: tp.index, price: tp.price, pct: tp.pct, qty: R8(qty), reward: R2(reward), rr: rr == null ? null : R2(rr) };
   });
   let exitFeeEstimate = 0;
   for (const tp of order.takeProfits) {
     const qty = tp.qty != null ? tp.qty : (plannedQty * (tp.pct || 0)) / 100;
-    exitFeeEstimate += tp.price * qty * feeRate;
+    exitFeeEstimate += tp.price * qty * feeRate * rate;
   }
   const trailingQty = order.trailingTakeProfit.enabled ? plannedQty * order.trailingTakeProfit.pct / 100 : 0;
   const totalTpQty = order.takeProfits.reduce((s, tp) => s + (tp.qty != null ? tp.qty : plannedQty * (tp.pct || 0) / 100), 0) + trailingQty;
   const remainingQty = Math.max(0, plannedQty - totalTpQty);
-  if (remainingQty > 0) exitFeeEstimate += avgEntry * remainingQty * feeRate;
+  if (remainingQty > 0) exitFeeEstimate += avgEntry * remainingQty * feeRate * rate;
   let blendedRR = null;
   if (maxRiskAmount > 0 && order.takeProfits.length) {
     const reward = tpLines.reduce((s, t) => s + (Number(t.reward) || 0), 0);
@@ -734,11 +774,13 @@ function reasonLabel(reason) {
     case 'cancelled': return 'cancelled by user';
     case 'expired': return 'expired';
     case 'venue_rejected': return 'venue rejected';
+    case 'liquidation': return 'liquidated';
     case 'failed': return 'failed';
     default: return reason || 'closed';
   }
 }
 
+const acctRate = (order) => (Number(order.quoteToAccountRate) > 0 ? Number(order.quoteToAccountRate) : 1);
 function closeRemainingAtMarket(order, price, reason, detail, now, feeRate) {
   const qty = order.remainingQty;
   if (!(qty > EPS)) {
@@ -749,8 +791,8 @@ function closeRemainingAtMarket(order, price, reason, detail, now, feeRate) {
   cancelPendingEntries(order, now, reason);
   cancelPendingTps(order, now, reason);
   const dir = order.side === 'long' ? 1 : -1;
-  const gross = (price - order.avgEntryPrice) * qty * dir;
-  const fee = price * qty * (feeRate || 0);
+  const gross = (price - order.avgEntryPrice) * qty * dir * acctRate(order);
+  const fee = price * qty * (feeRate || 0) * acctRate(order);
   order.grossPnl = (order.grossPnl || 0) + gross;
   order.fees = (order.fees || 0) + fee;
   order.exitFees = (order.exitFees || 0) + fee;
@@ -813,6 +855,13 @@ function tickTrailingStop(order, price, now, feeRate) {
     ts.extremePrice = price;
     const cand = candidateTrailingStop(ts, price, dir);
     const old = order.stopLoss.enabled ? order.stopLoss.price : null;
+    // Never loosen an existing stop, and never set a non-positive stop.
+    const favourable = cand > 0 && (old == null || (dir === 1 ? cand > old : cand < old));
+    if (!favourable) {
+      ts.currentStop = old;
+      logEvent(order, 'trailing_stop_activated', `Trailing stop activated; existing stop ${old} is already tighter than the trailing candidate ${R8(cand)}, so it was kept.`, { price, oldValue: old, newValue: old, extreme: price }, now);
+      return true;
+    }
     order.stopLoss.enabled = true;
     order.stopLoss.active = true;
     order.stopLoss.price = R8(cand);
@@ -899,7 +948,7 @@ function fillEntryLevel(order, level, price, now, feeRate) {
   const qty = Number(level.qty) || 0;
   if (!(qty > 0)) { level.status = 'cancelled'; return; }
   const fillPrice = price;
-  const fee = fillPrice * qty * (feeRate || 0);
+  const fee = fillPrice * qty * (feeRate || 0) * acctRate(order);
   const prevFilled = order.filledQty;
   avgFillUpdate(order, qty, fillPrice);
   order.fees = (order.fees || 0) + fee;
@@ -1000,8 +1049,8 @@ function fillTakeProfit(order, tp, price, now, feeRate) {
   if (!(qty > EPS)) return 0;
   const fillPrice = tp.price;
   const dir = order.side === 'long' ? 1 : -1;
-  const gross = (fillPrice - order.avgEntryPrice) * qty * dir;
-  const fee = fillPrice * qty * (feeRate || 0);
+  const gross = (fillPrice - order.avgEntryPrice) * qty * dir * acctRate(order);
+  const fee = fillPrice * qty * (feeRate || 0) * acctRate(order);
   order.grossPnl = (order.grossPnl || 0) + gross;
   order.fees = (order.fees || 0) + fee;
   order.exitFees = (order.exitFees || 0) + fee;
@@ -1054,8 +1103,8 @@ function fillTrailingTakeProfit(order, price, now, feeRate) {
   const targetQty = order.filledQty * (ttp.pct || 0) / 100;
   const qty = Math.min(Math.max(0, targetQty - (ttp.filledQty || 0)), order.remainingQty);
   if (!(qty > EPS)) { ttp.triggered = true; ttp.status = 'filled'; return false; }
-  const gross = (price - entry) * qty * dir;
-  const fee = price * qty * (feeRate || 0);
+  const gross = (price - entry) * qty * dir * acctRate(order);
+  const fee = price * qty * (feeRate || 0) * acctRate(order);
   order.grossPnl = (order.grossPnl || 0) + gross;
   order.fees = (order.fees || 0) + fee;
   order.exitFees = (order.exitFees || 0) + fee;
@@ -1100,7 +1149,7 @@ function advanceOrder(order, market = {}) {
   if (order.startAt) {
     const startMs = Date.parse(order.startAt);
     if (Number.isFinite(startMs) && now < startMs) {
-      order.unrealizedPnl = order.remainingQty > EPS ? R2((price - order.avgEntryPrice) * order.remainingQty * dir) : 0;
+      order.unrealizedPnl = order.remainingQty > EPS ? R2((price - order.avgEntryPrice) * order.remainingQty * dir * acctRate(order)) : 0;
       return order;
     }
     if (!order.startedAt) {
@@ -1118,7 +1167,7 @@ function advanceOrder(order, market = {}) {
       order.stopLoss.triggered = true;
       closeRemainingAtMarket(order, lpx, 'sl', 'stop_limit', now, feeRate);
     } else {
-      order.unrealizedPnl = R2((price - order.avgEntryPrice) * order.remainingQty * dir);
+      order.unrealizedPnl = R2((price - order.avgEntryPrice) * order.remainingQty * dir * acctRate(order));
     }
     return order;
   }
@@ -1126,11 +1175,29 @@ function advanceOrder(order, market = {}) {
   // Protection was rejected by the venue: nothing may pretend to be protected
   // until the user edits the plan and explicitly resumes the Smart Order.
   if (order.status === 'paused' && order.protectionStatus === 'rejected') {
-    order.unrealizedPnl = R2((price - order.avgEntryPrice) * order.remainingQty * dir);
+    order.unrealizedPnl = R2((price - order.avgEntryPrice) * order.remainingQty * dir * acctRate(order));
     order.updatedAt = iso(now);
     return order;
   }
 
+  // Liquidation enforcement (leveraged paper): checked before SL/TP so a
+  // gap through the stop cannot lose more than the margin.
+  if (order.remainingQty > EPS && order.avgEntryPrice > 0 && Number(order.leverage) > 1 && order.market !== 'spot') {
+    const mmr = order.assetClass === 'forex' ? 0.033 : 0.005;
+    const liq = dir === 1
+      ? order.avgEntryPrice * (1 - (1 / order.leverage) + mmr)
+      : order.avgEntryPrice * (1 + (1 / order.leverage) - mmr);
+    if (liq > 0 && (dir === 1 ? price <= liq : price >= liq)) {
+      logEvent(order, 'liquidated', `Position liquidated at ${R8(liq)} (${order.leverage}x, market ${price}).`, { price: R8(liq), marketPrice: price, qty: R8(order.remainingQty) }, now);
+      closeRemainingAtMarket(order, liq, 'liquidation', 'liquidation', now, feeRate);
+      return order;
+    }
+  }
+  if (isPaused) {
+    // Paused: no new entry fills, no expiry exit, no automation. Fixed SL/TP
+    // below still protect an open position.
+    if (order.filledQty <= EPS) { order.unrealizedPnl = 0; return order; }
+  }
   // 1) Expiration / time-in-force ─────────────────────────────────────────
   let expTriggered = false;
   const exp = order.expiration;
@@ -1152,7 +1219,7 @@ function advanceOrder(order, market = {}) {
       }, now);
     }
   }
-  if (!expTriggered && order.entry.timeInForce === 'DAY' && !entryFilled(order)) {
+  if (!expTriggered && order.entry.timeInForce === 'DAY' && hasPendingEntryLevels(order)) {
     const created = Date.parse(order.createdAt);
     if (Number.isFinite(created)) {
       const d = new Date(created);
@@ -1177,7 +1244,7 @@ function advanceOrder(order, market = {}) {
       cancelPendingEntries(order, now, 'expired');
       logEvent(order, 'expiration_partial_entry', 'Expiry cancelled the remaining unfilled entry orders; the filled position stays protected.', { filledQty: R8(order.filledQty), remainingQty: R8(order.remainingQty) }, now);
     }
-    if (order.remainingQty > EPS && order.expiration.exitPosition) {
+    if (!isPaused && order.remainingQty > EPS && order.expiration.exitPosition) {
       logEvent(order, 'expiry_exit', 'Exit-on-expiration selected - closing the open position at market.', { price, qty: R8(order.remainingQty) }, now);
       cancelPendingEntries(order, now, 'expired_exit');
       closeRemainingAtMarket(order, price, 'expired', 'exit_on_expiration', now, feeRate);
@@ -1190,7 +1257,20 @@ function advanceOrder(order, market = {}) {
   }
 
   // 2) Entry fills ────────────────────────────────────────────────────────
-  if (hasPendingEntryLevels(order)) {
+  if (!isPaused && hasPendingEntryLevels(order)) {
+    if (order.entry.timeInForce === 'FOK' && order.entry.type !== 'market' && order.filledQty <= EPS) {
+      const allFillable = order.entry.levels.filter((lv) => lv.status === 'pending')
+        .every((lv) => lv.price > 0 && (dir === 1 ? price <= lv.price + EPS : price >= lv.price - EPS));
+      if (!allFillable) {
+        cancelPendingEntries(order, now, 'fok');
+        cancelPendingTps(order, now, 'expired');
+        order.protectionStatus = 'cancelled';
+        order.stopLoss.active = false;
+        logEvent(order, 'tif_warning', 'Fill-or-kill could not fill in full at current price; nothing was filled.', { price }, now);
+        finalizeStatus(order, 'expired', 'expired', 'fok_unfilled', now);
+        return order;
+      }
+    }
     for (const lv of order.entry.levels) {
       if (lv.status !== 'pending') continue;
       if (order.entry.type === 'market') {
@@ -1330,7 +1410,7 @@ function advanceOrder(order, market = {}) {
       if (did && TERMINAL.has(order.status)) return order;
     }
     if (order.remainingQty > EPS) {
-      order.unrealizedPnl = R2((price - order.avgEntryPrice) * order.remainingQty * dir);
+      order.unrealizedPnl = R2((price - order.avgEntryPrice) * order.remainingQty * dir * acctRate(order));
     }
   } else if (order.remainingQty <= EPS && order.filledQty > EPS && !TERMINAL.has(order.status)) {
     finalizeStatus(order, 'closed', 'tp', 'position_closed', now);
@@ -1401,6 +1481,11 @@ function editOrder(order, patch = {}, ctx = {}) {
   const preEntry = !hasPosition;
   // Reconstruct a plan from the existing order + patch.
   const currentPlan = orderToPlan(order);
+  for (const k of ['assetClass', 'market', 'symbol', 'side', 'leverage', 'venue']) {
+    if (patch[k] !== undefined && String(patch[k]) !== String(order[k])) {
+      errors.push(`"${k}" cannot be changed by editing (currently ${order[k]}). Cancel this Smart Order and create a new one instead.`);
+    }
+  }
   if (!preEntry) {
     const forbidden = ['entry', 'size', 'assetClass', 'market', 'symbol', 'side', 'leverage', 'expiration', 'plannedQty', 'quantity', 'riskPct', 'riskAmount', 'startAt', 'oco'];
     const bad = forbidden.filter((k) => patch[k] !== undefined);
@@ -1435,7 +1520,12 @@ function editOrder(order, patch = {}, ctx = {}) {
   }
   const ctxForPlan = { ...ctx, mark: preEntry ? ctx.mark : (ctx.mark || order.lastPrice) };
   const plan = planOrder(merged, ctxForPlan);
-  errors.push(...plan.errors);
+  const planErrors = preEntry ? plan.errors : plan.errors.filter((e) =>
+    !/stop loss must be (below|above) the entry price/.test(e)
+    && !/must be (above|below) the entry price for a (long|short)/.test(e)
+    && !/activation price must be/.test(e)
+    && !/exceeds available paper balance/.test(e));
+  errors.push(...planErrors);
   warnings.push(...plan.warnings);
   if (!preEntry) {
     // Extra safety against current market for post-open protection edits.
@@ -1478,7 +1568,7 @@ function editOrder(order, patch = {}, ctx = {}) {
   }
   const existingTimeoutAt = order.stopLoss.timeoutAt || null;
   const existingTimeoutMinutes = Number(order.stopLoss.timeoutMinutes) || 0;
-  order.stopLoss = { ...built.stopLoss, breachStartedAt: null, active: preEntry ? built.stopLoss.active : false, timeoutAt: null };
+  order.stopLoss = { ...built.stopLoss, initialPrice: order.stopLoss.initialPrice ?? built.stopLoss.initialPrice, breachStartedAt: null, active: preEntry ? built.stopLoss.active : false, timeoutAt: null };
   if (!preEntry && order.stopLoss.enabled && order.stopLoss.timeoutMinutes > 0) {
     // Keep the original timeout deadline when the duration was not changed;
     // otherwise restart it from the edit time.
@@ -1503,9 +1593,21 @@ function editOrder(order, patch = {}, ctx = {}) {
     }
     return tp;
   });
-  order.trailingTakeProfit = { ...built.trailingTakeProfit, activated: false, extremePrice: null, triggered: false, filledQty: 0, status: 'pending' };
-  order.breakEven = { ...built.breakEven, active: false, activatedAt: null, blockedNotified: false, skippedLogged: false };
-  order.trailingStop = { ...built.trailingStop, active: false, extremePrice: null, currentStop: null, activatedAt: null };
+  const ttpChanged = patch.trailingTakeProfit !== undefined
+    && JSON.stringify({ e: before.trailingTakeProfit }) !== JSON.stringify({ e: { enabled: built.trailingTakeProfit.enabled, pct: built.trailingTakeProfit.pct, activationPrice: built.trailingTakeProfit.activationPrice, activationProfitPct: built.trailingTakeProfit.activationProfitPct, trailPct: built.trailingTakeProfit.trailPct } });
+  order.trailingTakeProfit = ttpChanged || preEntry
+    ? { ...built.trailingTakeProfit, activated: false, extremePrice: null, triggered: false, filledQty: order.trailingTakeProfit.filledQty || 0, status: 'pending' }
+    : { ...order.trailingTakeProfit, ...built.trailingTakeProfit, activated: order.trailingTakeProfit.activated, extremePrice: order.trailingTakeProfit.extremePrice, triggered: order.trailingTakeProfit.triggered, filledQty: order.trailingTakeProfit.filledQty, status: order.trailingTakeProfit.status };
+  const beChanged = patch.breakEven !== undefined
+    && JSON.stringify(before.breakEven) !== JSON.stringify({ enabled: built.breakEven.enabled, triggerType: built.breakEven.triggerType, tpIndex: built.breakEven.tpIndex, profitPct: built.breakEven.profitPct, offsetPct: built.breakEven.offsetPct });
+  order.breakEven = beChanged || preEntry
+    ? { ...built.breakEven, active: false, activatedAt: null, blockedNotified: false, skippedLogged: false }
+    : { ...order.breakEven, ...built.breakEven, active: order.breakEven.active, activatedAt: order.breakEven.activatedAt };
+  const tsChanged = patch.trailingStop !== undefined
+    && JSON.stringify(before.trailingStop) !== JSON.stringify({ enabled: built.trailingStop.enabled, distanceType: built.trailingStop.distanceType, distancePct: built.trailingStop.distancePct, distance: built.trailingStop.distance, activationType: built.trailingStop.activationType, activationPrice: built.trailingStop.activationPrice, activationProfitPct: built.trailingStop.activationProfitPct, stepPct: built.trailingStop.stepPct, stepPrice: built.trailingStop.stepPrice });
+  order.trailingStop = tsChanged || preEntry
+    ? { ...built.trailingStop, active: false, extremePrice: null, currentStop: null, activatedAt: null }
+    : { ...order.trailingStop, ...built.trailingStop, active: order.trailingStop.active, extremePrice: order.trailingStop.extremePrice, currentStop: order.trailingStop.currentStop, activatedAt: order.trailingStop.activatedAt };
   if (preEntry) order.expiration = built.expiration;
   order.unprotectedAcknowledged = built.unprotectedAcknowledged;
   order.updatedAt = iso(now);

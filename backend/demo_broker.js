@@ -144,8 +144,8 @@ function withLock(userId, fn) {
     });
 }
 
-function priceKey(assetClass, symbol) {
-    return `${assetClass}:${String(symbol || '').toUpperCase()}`;
+function priceKey(assetClass, symbol, market) {
+    return `${assetClass}:${market || (assetClass === 'forex' ? 'forex' : 'futures')}:${String(symbol || '').toUpperCase()}`;
 }
 
 function normalizeSymbol(symbol, assetClass) {
@@ -159,9 +159,9 @@ function assetClassFor(symbol, explicit) {
     return String(symbol || '').includes('_') ? 'forex' : 'crypto';
 }
 
-async function getPrice(assetClass, symbol) {
+async function getPrice(assetClass, symbol, market) {
     const sym = normalizeSymbol(symbol, assetClass);
-    const key = priceKey(assetClass, sym);
+    const key = priceKey(assetClass, sym, market);
     const hit = _priceCache.get(key);
     if (hit && Date.now() - hit.at < PRICE_TTL_MS) return hit.price;
 
@@ -169,6 +169,11 @@ async function getPrice(assetClass, symbol) {
     if (assetClass === 'forex') {
         const t = await forexData.getTicker(sym);
         price = Number(t?.price) || 0;
+    } else if (market === 'spot') {
+        const d = await binanceApi.publicRequest({
+            testnet: false, market: 'spot', path: '/api/v3/ticker/price', params: { symbol: sym },
+        }).catch(() => null);
+        price = Number(d?.price) || 0;
     } else {
         try {
             const d = await binanceApi.publicRequest({
@@ -199,12 +204,12 @@ async function getPriceMap(rows) {
     for (const row of rows) {
         if (!row || !row.symbol) continue;
         const assetClass = row.assetClass === 'forex' ? 'forex' : 'crypto';
-        unique.set(priceKey(assetClass, row.symbol), { assetClass, symbol: row.symbol });
+        unique.set(priceKey(assetClass, row.symbol, row.market), { assetClass, symbol: row.symbol, market: row.market });
     }
     const map = new Map();
     await Promise.all([...unique.entries()].map(async ([key, row]) => {
         try {
-            map.set(key, await getPrice(row.assetClass, row.symbol));
+            map.set(key, await getPrice(row.assetClass, row.symbol, row.market));
         } catch (_) { /* no live price; caller falls back to entry price */ }
     }));
     return map;
@@ -430,7 +435,7 @@ async function _processUnlocked(userId) {
     const instCache = new Map();
     for (const pos of positions) {
         if (pos.assetClass !== 'forex') continue;
-        const mark = prices.get(priceKey(pos.assetClass, pos.symbol));
+        const mark = prices.get(priceKey(pos.assetClass, pos.symbol, pos.market));
         if (!(mark > 0)) continue;
         try {
             const meta = await _forexMeta(pos.symbol, mark);
@@ -474,14 +479,14 @@ async function _processUnlocked(userId) {
 
     // 1) SL / TP / liquidation triggers on open positions (stop-first).
     for (const pos of positions) {
-        const mark = prices.get(priceKey(pos.assetClass, pos.symbol));
+        const mark = prices.get(priceKey(pos.assetClass, pos.symbol, pos.market));
         if (!(mark > 0)) continue;
         await closeTriggered(pos, mark);
     }
 
     // 2) Pending limit orders that the live price has crossed.
     for (const order of orders) {
-        const mark = prices.get(priceKey(order.assetClass, order.symbol));
+        const mark = prices.get(priceKey(order.assetClass, order.symbol, order.market));
         if (!(mark > 0)) continue;
         const crossed = order.side === 'Buy' ? mark <= order.price : mark >= order.price;
         if (!crossed) continue;
@@ -489,7 +494,7 @@ async function _processUnlocked(userId) {
         const fillPrice = order.side === 'Buy' ? Math.min(order.price, mark) : Math.max(order.price, mark);
         const marginInfo = await _marginInfo(order.assetClass, order.symbol, order.qty, fillPrice, order.leverage, order.market);
         const previewAccount = { ...account, balance: (Number(account.balance) || 0) + balanceDelta };
-        const plainPositions = openPositions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol))) }));
+        const plainPositions = openPositions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol, p.market))) }));
         // This order's own reservation is released into its position margin;
         // other resting orders keep reserving theirs (TERM-24).
         const otherReserved = orders
@@ -642,7 +647,7 @@ async function status(userId) {
             return { connected: false, active: false, balance: 0, equity: 0, startingBalance: STARTING_BALANCE, currency: CURRENCY, openPositions: 0, openOrders: 0 };
         }
         const processed = await _processUnlocked(userId);
-        const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol))) }));
+        const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol, p.market))) }));
         const summary = _summarize(processed.account, positions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
         return {
             connected: true,
@@ -665,7 +670,7 @@ async function accountSummary(userId) {
     return withLock(userId, async () => {
         const processed = await _processUnlocked(userId);
         if (!processed) return null;
-        const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol))) }));
+        const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol, p.market))) }));
         return _summarize(processed.account, positions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
     });
 }
@@ -677,7 +682,7 @@ async function listPositions(userId, assetClass = '') {
         const filter = assetClass === 'forex' || assetClass === 'crypto' ? assetClass : '';
         return processed.positions
             .filter((p) => !filter || p.assetClass === filter)
-            .map((p) => _positionView(p, processed.prices.get(priceKey(p.assetClass, p.symbol))));
+            .map((p) => _positionView(p, processed.prices.get(priceKey(p.assetClass, p.symbol, p.market))));
     });
 }
 
@@ -736,7 +741,7 @@ async function assets(userId, market = 'futures') {
     return withLock(userId, async () => {
         const processed = await _processUnlocked(userId);
         if (!processed) return null;
-        const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol))) }));
+        const positions = processed.positions.map((p) => ({ ...p, unrealizedPnl: _unrealized(p, processed.prices.get(priceKey(p.assetClass, p.symbol, p.market))) }));
         const summary = _summarize(processed.account, positions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
         const isForex = String(market).toLowerCase() === 'forex'
             || positions.some((p) => p.assetClass === 'forex' && !positions.some((x) => x.assetClass === 'crypto'));
@@ -885,7 +890,7 @@ async function placeOrder(userId, body = {}) {
 
         const marginInfo = await _marginInfo(assetClass, symbol, qty, refPrice, body.leverage, market);
         const previewPositions = processed.positions.map((p) => ({
-            ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol))),
+            ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol, p.market))),
         }));
         const summary = _summarize(processed.account, previewPositions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
         // A spot sell that closes holdings needs no new margin.
@@ -1070,7 +1075,7 @@ async function openBotPosition(userId, opts = {}) {
         const entryPrice = _takerFillPrice(assetClass, symbol, markRef, side, marginInfo.inst || null);
         const entryFee = _commission(assetClass, entryPrice * qty * (marginInfo.quoteRate || 1), false);
         const previewPositions = processed.positions.map((p) => ({
-            ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol))),
+            ...p, unrealizedPnl: _unrealized(p, prices.get(priceKey(p.assetClass, p.symbol, p.market))),
         }));
         const summary = _summarize(processed.account, previewPositions, processed.orders.length, processed.orders.reduce((sum, o) => sum + _reservedMarginOf(o), 0));
         if (marginInfo.margin > summary.marginAvailable + 0.01) {
@@ -1158,7 +1163,7 @@ async function closePosition(userId, body = {}) {
         // the current rate; lookup failure also rejects.
         const marks = new Map();
         for (const pos of allPositions) {
-            const key = priceKey(pos.assetClass, pos.symbol);
+            const key = priceKey(pos.assetClass, pos.symbol, pos.market);
             if (!marks.has(key)) {
                 const mark = await getPrice(pos.assetClass, pos.symbol); // throws on outage
                 let inst = null;
@@ -1186,7 +1191,7 @@ async function closePosition(userId, body = {}) {
             const posQty = Number(pos.qty) || 0;
             const closeQty = closeAll ? posQty : Math.min(posQty, remaining);
             if (!(closeQty > 0)) continue;
-            const { mark, inst, quoteRateCurrent } = marks.get(priceKey(pos.assetClass, pos.symbol));
+            const { mark, inst, quoteRateCurrent } = marks.get(priceKey(pos.assetClass, pos.symbol, pos.market));
             // TERM-22: manual close is a taker fill (spread + slippage).
             const exitPrice = _takerFillPrice(pos.assetClass, pos.symbol, mark, pos.side === 'Buy' ? 'Sell' : 'Buy', inst);
             const posWithRate = { ...(pos.toObject ? pos.toObject() : pos), quoteRateCurrent };

@@ -119,7 +119,7 @@ export function computeJournalAnalytics(trades = []) {
   let equity = 0;
   let peak = 0;
   let maxDrawdown = 0;
-  let maxDrawdownPct = 0;
+  let maxDrawdownPct = null;
   const equityCurve = [{ i: 0, equity: 0, t: closed[0] ? tradeDate(closed[0])?.getTime() || null : null }];
   closed.forEach((t, idx) => {
     const pnl = num(t.pnl);
@@ -127,7 +127,7 @@ export function computeJournalAnalytics(trades = []) {
     if (equity > peak) peak = equity;
     const dd = peak - equity;
     if (dd > maxDrawdown) maxDrawdown = dd;
-    if (peak > 0) maxDrawdownPct = Math.max(maxDrawdownPct, (dd / peak) * 100);
+    if (peak > 0 && dd > 0) maxDrawdownPct = Math.max(maxDrawdownPct ?? 0, Math.min(100, (dd / peak) * 100));
     equityCurve.push({
       i: idx + 1,
       id: t._id || null,
@@ -148,7 +148,7 @@ export function computeJournalAnalytics(trades = []) {
   let bestLoss = 0;
   for (const p of pnls) {
     const sign = p > 0 ? 1 : p < 0 ? -1 : 0;
-    if (!sign) continue;
+    if (!sign) { curSign = 0; curLen = 0; continue; }
     if (sign === curSign) curLen += 1;
     else { curSign = sign; curLen = 1; }
     if (sign === 1) bestWin = Math.max(bestWin, curLen);
@@ -231,7 +231,7 @@ export function computeJournalAnalytics(trades = []) {
   const byEmotion = groupBy(closed, (t) => (t.emotion ? String(t.emotion) : 'Not logged'))
     .sort((a, b) => b.trades - a.trades);
   const byGrade = groupBy(closed, (t) => (Number(t.rating) > 0 ? `${Number(t.rating)}★` : 'Unrated'))
-    .sort((a, b) => String(b.key).localeCompare(String(a.key)));
+    .sort((a, b) => (parseInt(b.key, 10) || 0) - (parseInt(a.key, 10) || 0));
 
   const withShots = active.filter((t) => (t.screenshots || []).length > 0).length;
   const coverage = {
@@ -258,17 +258,18 @@ export function computeJournalAnalytics(trades = []) {
     netPnl: round2(netPnl),
     grossProfit: round2(base.grossProfit),
     grossLoss: round2(base.grossLoss),
-    profitFactor: base.profitFactor == null ? null : round2(base.profitFactor),
+    profitFactor: base.profitFactor == null ? null : (Number.isFinite(base.profitFactor) ? round2(base.profitFactor) : Infinity),
     avgWin: round2(base.avgWin),
     avgLoss: round2(base.avgLoss),
     payoff: base.avgWin != null && base.avgLoss ? round2(base.avgWin / base.avgLoss) : null,
     expectancy: round2(base.avgPnl),
     avgR: round2(base.avgR),
-    totalR: round2(closed.map((t) => t.rMultiple).filter((v) => v != null && Number.isFinite(Number(v))).reduce((a, b) => a + Number(b), 0)),
+    totalR: (() => { const rs = closed.map((t) => t.rMultiple).filter((v) => v != null && Number.isFinite(Number(v))); return rs.length ? round2(rs.reduce((a, b) => a + Number(b), 0)) : null; })(),
+    rCount: closed.filter((t) => t.rMultiple != null && Number.isFinite(Number(t.rMultiple))).length,
     bestTrade: base.bestTrade == null ? null : round2(base.bestTrade),
     worstTrade: base.worstTrade == null ? null : round2(base.worstTrade),
     maxDrawdown: round2(maxDrawdown),
-    maxDrawdownPct: round2(maxDrawdownPct),
+    maxDrawdownPct: maxDrawdown > 0 ? round2(maxDrawdownPct) : 0,
     bestWinStreak: bestWin,
     bestLossStreak: bestLoss,
     avgHoldMs,

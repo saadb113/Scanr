@@ -11,7 +11,8 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const engine = require('./smartOrderEngine');
-const { SmartOrder, DemoAccount, JournalTrade } = require('./models');
+const { SmartOrder, DemoAccount, DemoPosition, DemoOrder, JournalTrade } = require('./models');
+const forexMath = require('./utils/forexMath');
 const binance = require('./binance');
 const instruments = require('./instruments');
 const demoBroker = require('./demo_broker');
@@ -63,18 +64,25 @@ async function getAccount(userId) {
       { $setOnInsert: { userId: String(userId), balance: STARTING_BALANCE, startingBalance: STARTING_BALANCE, currency: 'USD' } },
       { upsert: true, new: true, setDefaultsOnInsert: true },
     ).lean();
-    return account || { balance: STARTING_BALANCE };
+    if (!account) throw new ServiceError('Paper account could not be loaded. Try again.', 503);
+    return account;
   } catch (e) {
-    const existing = await DemoAccount.findOne({ userId: String(userId) }).lean().catch(() => null);
-    return existing || { balance: STARTING_BALANCE };
+    if (e instanceof ServiceError) throw e;
+    throw new ServiceError('Paper account could not be loaded. Try again.', 503);
   }
 }
 
 async function reservedMarginFor(userId, excludeId = null) {
   const query = { userId: String(userId), status: { $in: ACTIVE_STATUSES } };
   if (excludeId && isId(excludeId)) query._id = { $ne: excludeId };
-  const rows = await SmartOrder.find(query).select('marginUsed').lean();
-  return rows.reduce((sum, row) => sum + (Number(row.marginUsed) || 0), 0);
+  const [rows, positions, orders] = await Promise.all([
+    SmartOrder.find(query).select('marginUsed').lean(),
+    DemoPosition.find({ userId: String(userId) }).select('margin').lean().catch(() => []),
+    DemoOrder.find({ userId: String(userId), status: 'open' }).select('reservedMargin').lean().catch(() => []),
+  ]);
+  return rows.reduce((sum, row) => sum + (Number(row.marginUsed) || 0), 0)
+    + positions.reduce((sum, row) => sum + (Number(row.margin) || 0), 0)
+    + orders.reduce((sum, row) => sum + (Number(row.reservedMargin) || 0), 0);
 }
 
 function normalizeSymbolFor(assetClass, raw) {
@@ -94,6 +102,9 @@ async function constraintsFor(assetClass, market, symbol) {
       tickSize: Number(inst.tickSize) || 0.00001,
       minNotional: 0,
       displayPrecision: Number(inst.displayPrecision) || 5,
+      base: inst.base, quote: inst.quote,
+      marginRate: forexMath.marginRateFor(inst),
+      maxLeverage: forexMath.marginRateFor(inst) ? Math.floor(1 / forexMath.marginRateFor(inst)) : 0,
       source: 'Scanr instrument registry',
     };
   }
@@ -133,7 +144,7 @@ async function marketContext(userId, input = {}, { excludeId = null, allowMissin
   let mark = Number(markOverride) > 0 ? Number(markOverride) : null;
   if (mark == null) {
     try {
-      mark = Number(await demoBroker.getPrice(assetClass, symbol));
+      mark = Number(await demoBroker.getPrice(assetClass, symbol, market));
     } catch (e) {
       if (!allowMissingPrice) {
         const msg = `No live market price is available for ${symbol} right now${e.message ? ` (${e.message})` : ''}.`;
@@ -144,11 +155,21 @@ async function marketContext(userId, input = {}, { excludeId = null, allowMissin
   }
   if (!(mark > 0)) mark = null;
 
+  let quoteToAccountRate = 1;
+  if (assetClass === 'forex') {
+    if (!(mark > 0)) throw new ServiceError(`No live market price is available for ${symbol} right now.`, 400);
+    quoteToAccountRate = forexMath.selfQuoteToAccountRate({ base: constraints.base, quote: constraints.quote, accountCurrency: 'USD', price: mark });
+    if (quoteToAccountRate == null) {
+      quoteToAccountRate = await forexData.getQuoteToAccountRate({ base: constraints.base, quote: constraints.quote }, mark, 'USD').catch(() => null);
+    }
+    if (!(Number(quoteToAccountRate) > 0)) throw new ServiceError(`Could not convert ${symbol} profits to USD right now. Try again when pricing is live.`, 400);
+    quoteToAccountRate = Number(quoteToAccountRate);
+  }
   const account = await getAccount(userId);
   const reserved = await reservedMarginFor(userId, excludeId);
   const balance = Math.max(0, Number(account.balance || 0) - reserved);
   return {
-    mark, balance, feeRate: DEFAULT_FEE_RATE, constraints, now: Date.now(),
+    mark, balance, feeRate: DEFAULT_FEE_RATE, constraints, now: Date.now(), quoteToAccountRate,
     accountBalance: Number(account.balance || 0), reservedMargin: reserved, constraintWarning,
     assetClass, market, symbol,
   };
@@ -335,10 +356,19 @@ async function ensureJournalTrade(userId, orderId, order) {
   return doc ? String(doc._id) : null;
 }
 
-async function settleWallet(userId, order) {
+async function settleWallet(userId, order, orderId) {
   const pnl = Number(order.realizedPnl) || 0;
-  if (!Number.isFinite(pnl) || Math.abs(pnl) < 1e-12) return;
-  await DemoAccount.updateOne({ userId: String(userId) }, { $inc: { balance: pnl } }).catch(() => {});
+  if (!Number.isFinite(pnl)) throw new Error('Invalid realized PnL for settlement.');
+  // Idempotent by order id: only credit if this order was never settled.
+  const key = `smartSettled:${orderId}`;
+  const res = await DemoAccount.updateOne(
+    { userId: String(userId), settledSmartOrders: { $ne: key } },
+    { $inc: { balance: pnl }, $addToSet: { settledSmartOrders: key } },
+  );
+  if (!res || !res.matchedCount) {
+    const exists = await DemoAccount.exists({ userId: String(userId), settledSmartOrders: key });
+    if (!exists) throw new Error('Paper account not found for settlement.');
+  }
 }
 
 // Commit an engine state change, then apply terminal side effects. The caller
@@ -346,13 +376,18 @@ async function settleWallet(userId, order) {
 // credit the paper balance. Journal creation itself is an idempotent upsert.
 async function commitState(doc, order, { prevEventsLen = 0, prevWalletSettled = false, prevJournalId = null, notify = true } = {}) {
   const terminal = engine.TERMINAL.has(order.status);
-  if (terminal) order.walletSettled = true;
+  // walletSettled is only persisted AFTER settlement succeeds (see below);
+  // a crash before that leaves it false so recovery can retry idempotently.
   order.updatedAt = new Date().toISOString();
   const newEvents = Array.isArray(order.events) ? order.events.slice(prevEventsLen) : [];
   await saveDoc(doc, order);
 
   if (terminal) {
-    if (!prevWalletSettled) await settleWallet(doc.userId, order);
+    if (!prevWalletSettled) {
+      await settleWallet(doc.userId, order, doc._id);
+      order.walletSettled = true;
+      await SmartOrder.updateOne({ _id: doc._id, userId: doc.userId }, { $set: { 'state.walletSettled': true } }).catch(() => {});
+    }
     if (Number(order.filledQty) > 0 && !prevJournalId) {
       try {
         const jid = await ensureJournalTrade(doc.userId, doc._id, order);
@@ -405,6 +440,9 @@ function validationError(res, message) {
 }
 
 async function createOrder(userId, input = {}, opts = {}) {
+  return withOrderLock(`create:${userId}`, () => createOrderInner(userId, input, opts));
+}
+async function createOrderInner(userId, input = {}, opts = {}) {
   const clientOrderId = String(input.clientOrderId || opts.idempotencyKey || '').trim().slice(0, 64) || newClientId();
   const existing = await SmartOrder.findOne({ userId: String(userId), clientOrderId }).lean();
   if (existing) return { ok: true, duplicate: true, order: publicOrder(existing), warnings: [], errors: [] };
@@ -414,7 +452,7 @@ async function createOrder(userId, input = {}, opts = {}) {
     const assetClass = input.assetClass === 'forex' ? 'forex' : 'crypto';
     const market = assetClass === 'forex' ? 'forex' : (input.market === 'spot' ? 'spot' : 'futures');
     const symbol = normalizeSymbolFor(assetClass, input.symbol);
-    const normInput = { ...input, assetClass, market, symbol, clientOrderId, venue: 'demo' };
+    const normInput = { ...input, assetClass, market, symbol, clientOrderId, venue: input.venue || 'demo' };
     if (assetClass === 'forex' && input.market && input.market !== 'forex') {
       // Let the engine report the forex-market mismatch instead of silently fixing it.
       normInput.market = input.market;
@@ -423,7 +461,7 @@ async function createOrder(userId, input = {}, opts = {}) {
     try {
       ctx = await marketContext(userId, normInput, { allowMissingPrice: true });
     } catch (_) { /* drafts may be saved before a symbol/venue is chosen */ }
-    const res = engine.planOrder(normInput, { ...ctx, balance: Math.max(STARTING_BALANCE, ctx.balance || STARTING_BALANCE) });
+    const res = engine.planOrder(normInput, ctx);
     const order = res.order;
     order.clientOrderId = clientOrderId;
     order.status = 'draft';
@@ -449,7 +487,7 @@ async function createOrder(userId, input = {}, opts = {}) {
     }
     const plain = doc.toObject();
     await notifyEvents(userId, plain._id, order, order.events);
-    return { ok: true, duplicate: false, order: publicOrder(plain), warnings: res.warnings || [], errors: [] };
+    return { ok: true, duplicate: false, order: publicOrder(plain), warnings: res.warnings || [], errors: res.errors || [] };
   }
 
   let ctx;
@@ -458,7 +496,7 @@ async function createOrder(userId, input = {}, opts = {}) {
   } catch (e) {
     throw e instanceof ServiceError ? e : new ServiceError(e.message, 400, { errors: [e.message] });
   }
-  const normInput = { ...input, clientOrderId, venue: 'demo' };
+  const normInput = { ...input, clientOrderId, venue: input.venue || 'demo' };
   let built;
   try {
     built = engine.buildOrder(normInput, ctx, Date.now());
@@ -486,7 +524,7 @@ async function createOrder(userId, input = {}, opts = {}) {
 async function activateOrder(userId, id, opts = {}) {
   return withOrderLock(id, async () => {
     const doc = await loadDoc(userId, id);
-    const receipt = opts.actionKey ? (doc.actionReceipts || []).find((r) => r.key === opts.actionKey) : null;
+    const receipt = opts.actionKey ? (doc.actionReceipts || []).find((r) => r.key === opts.actionKey && r.action === 'activate') : null;
     if (receipt) return { ok: true, order: publicOrder(doc), idempotent: true, warnings: [] };
     if (doc.state.status !== 'draft' && doc.state.status !== 'validating') {
       throw new ServiceError('Only a draft Smart Order can be activated.', 400);
@@ -559,16 +597,16 @@ async function activateOrder(userId, id, opts = {}) {
 function receiptKeyOf(opts = {}) {
   return opts.actionKey ? String(opts.actionKey).slice(0, 128) : '';
 }
-function existingReceipt(doc, key) {
+function existingReceipt(doc, key, action) {
   if (!key) return null;
-  return (doc.actionReceipts || []).find((r) => r.key === key) || null;
+  return (doc.actionReceipts || []).find((r) => r.key === key && (!action || r.action === action)) || null;
 }
 function addReceipt(doc, key, action, extra = {}) {
   if (!key) return;
   doc.actionReceipts = [...(doc.actionReceipts || []), { key, action, at: new Date().toISOString(), ok: true, ...extra }].slice(-30);
 }
-async function currentPriceOrNull(assetClass, symbol) {
-  try { const p = Number(await demoBroker.getPrice(assetClass, symbol)); return p > 0 ? p : null; } catch (_) { return null; }
+async function currentPriceOrNull(assetClass, symbol, market) {
+  try { const p = Number(await demoBroker.getPrice(assetClass, symbol, market)); return p > 0 ? p : null; } catch (_) { return null; }
 }
 
 async function editOrder(userId, id, patch = {}, opts = {}) {
@@ -607,7 +645,7 @@ async function pauseOrder(userId, id, opts = {}) {
   return withOrderLock(id, async () => {
     const doc = await loadDoc(userId, id);
     const key = receiptKeyOf(opts);
-    if (existingReceipt(doc, key)) return { ok: true, order: publicOrder(doc), idempotent: true };
+    if (existingReceipt(doc, key, 'edit')) return { ok: true, order: publicOrder(doc), idempotent: true };
     const state = doc.state;
     if (state.status === 'draft' || state.status === 'validating') throw new ServiceError('Activate the draft before pausing it.', 400);
     if (engine.TERMINAL.has(state.status)) throw new ServiceError('This Smart Order is finished and cannot be paused.', 400);
@@ -624,7 +662,7 @@ async function resumeOrder(userId, id, opts = {}) {
   return withOrderLock(id, async () => {
     const doc = await loadDoc(userId, id);
     const key = receiptKeyOf(opts);
-    if (existingReceipt(doc, key)) return { ok: true, order: publicOrder(doc), idempotent: true };
+    if (existingReceipt(doc, key, 'pause')) return { ok: true, order: publicOrder(doc), idempotent: true };
     const state = doc.state;
     if (engine.TERMINAL.has(state.status) || state.status === 'draft' || state.status === 'validating') {
       throw new ServiceError('This Smart Order cannot be resumed.', 400);
@@ -635,7 +673,7 @@ async function resumeOrder(userId, id, opts = {}) {
     if (!r.ok) throw new ServiceError(r.error || 'Could not resume this Smart Order.', 400);
     // Immediate venue pass: re-submits protection and may reject it again if
     // the user did not actually fix the invalid tick/size.
-    const price = await currentPriceOrNull(state.assetClass, state.symbol);
+    const price = await currentPriceOrNull(state.assetClass, state.symbol, state.market);
     if (price > 0) engine.advanceOrder(state, { price, now: Date.now() });
     if (key) addReceipt(doc, key, 'resume');
     await commitState(doc, state, { prevEventsLen, prevWalletSettled: !!state.walletSettled, prevJournalId: state.journalTradeId || null, notify: true });
@@ -647,13 +685,13 @@ async function cancelOrder(userId, id, body = {}, opts = {}) {
   return withOrderLock(id, async () => {
     const doc = await loadDoc(userId, id);
     const key = receiptKeyOf(opts);
-    if (existingReceipt(doc, key)) return { ok: true, order: publicOrder(doc), idempotent: true };
+    if (existingReceipt(doc, key, 'resume')) return { ok: true, order: publicOrder(doc), idempotent: true };
     const state = doc.state;
     if (engine.TERMINAL.has(state.status)) throw new ServiceError('This Smart Order is already finished.', 400);
     const prevEventsLen = state.events.length;
     const prevWalletSettled = !!state.walletSettled;
     const prevJournalId = state.journalTradeId || null;
-    const price = await currentPriceOrNull(state.assetClass, state.symbol);
+    const price = await currentPriceOrNull(state.assetClass, state.symbol, state.market);
     const r = engine.cancelOrder(state, { action: body.action || '' }, { mark: price, now: Date.now() });
     if (!r.ok) throw new ServiceError(r.error || 'Could not cancel this Smart Order.', 400, { order: publicOrder(doc) });
     if (r.unchanged) return { ok: true, order: publicOrder(doc), unchanged: true };
@@ -667,11 +705,11 @@ async function closeOrder(userId, id, opts = {}) {
   return withOrderLock(id, async () => {
     const doc = await loadDoc(userId, id);
     const key = receiptKeyOf(opts);
-    if (existingReceipt(doc, key)) return { ok: true, order: publicOrder(doc), idempotent: true };
+    if (existingReceipt(doc, key, 'cancel')) return { ok: true, order: publicOrder(doc), idempotent: true };
     const state = doc.state;
     if (engine.TERMINAL.has(state.status)) throw new ServiceError('This Smart Order is already finished.', 400);
     if ((Number(state.remainingQty) || 0) <= 1e-9) throw new ServiceError('There is no open position to close.', 400);
-    const price = await currentPriceOrNull(state.assetClass, state.symbol);
+    const price = await currentPriceOrNull(state.assetClass, state.symbol, state.market);
     if (!(price > 0)) throw new ServiceError('No live market price is available right now - cannot close at market.', 400);
     const prevEventsLen = state.events.length;
     const prevWalletSettled = !!state.walletSettled;
@@ -686,18 +724,21 @@ async function closeOrder(userId, id, opts = {}) {
 
 // Paper venue adapter. Tests (and a future live venue bridge) can swap this
 // for a function that reads the real venue position size.
-let venuePositionProvider = async (state) => Number(state.remainingQty) || 0;
+let venuePositionProvider = null; // paper venue has no external position source
 function setVenuePositionProvider(fn) {
-  venuePositionProvider = typeof fn === 'function' ? fn : async (state) => Number(state.remainingQty) || 0;
+  venuePositionProvider = typeof fn === 'function' ? fn : null;
 }
 
 async function reconcileOrder(userId, id, opts = {}) {
   return withOrderLock(id, async () => {
     const doc = await loadDoc(userId, id);
     const key = receiptKeyOf(opts);
-    if (existingReceipt(doc, key)) return { ok: true, order: publicOrder(doc), idempotent: true, changed: false };
+    if (existingReceipt(doc, key, 'close')) return { ok: true, order: publicOrder(doc), idempotent: true, changed: false };
     const state = doc.state;
     if (engine.TERMINAL.has(state.status)) return { ok: true, order: publicOrder(doc), changed: false };
+    if (!venuePositionProvider) {
+      return { ok: true, order: publicOrder(doc), changed: false, verified: false, note: 'Paper positions are tracked by Scanr itself; there is no external venue position to sync against.' };
+    }
     let actual;
     try { actual = await venuePositionProvider(state); } catch (e) {
       throw new ServiceError(`Venue position reconciliation failed: ${e.message}`, 400);
@@ -817,7 +858,7 @@ async function tickOrder(userId, id, { price = null, now = Date.now() } = {}) {
   const doc = await loadDoc(userId, id);
   if (!ACTIVE_STATUSES.includes(doc.state.status)) return { ok: true, order: publicOrder(doc), skipped: true };
   let px = Number(price);
-  if (!(px > 0)) px = Number(await demoBroker.getPrice(doc.assetClass, doc.symbol).catch(() => 0));
+  if (!(px > 0)) px = Number(await demoBroker.getPrice(doc.assetClass, doc.symbol, doc.market).catch(() => 0));
   if (!(px > 0)) return { ok: true, order: publicOrder(doc), skipped: true, reason: 'No live price available.' };
   await tickLoadedDoc(doc, px, now);
   const fresh = await loadDoc(userId, id);
@@ -829,14 +870,19 @@ async function tickAll({ now = Date.now() } = {}) {
   if (tickRunning) return { ok: true, skipped: true };
   tickRunning = true;
   try {
+    // Recover orders stuck in validating (crash during activation) to draft.
+    await SmartOrder.updateMany(
+      { status: 'validating', updatedAt: { $lt: new Date(now - 120000) } },
+      { $set: { status: 'draft', 'state.status': 'draft' } },
+    ).catch(() => {});
     const docs = await SmartOrder.find({ status: { $in: ACTIVE_STATUSES } }).lean();
     if (!docs.length) return { ok: true, ticked: 0 };
-    const rows = docs.map((d) => ({ assetClass: d.assetClass, symbol: d.symbol }));
+    const rows = docs.map((d) => ({ assetClass: d.assetClass, symbol: d.symbol, market: d.market }));
     const prices = await demoBroker.getPriceMap(rows).catch(() => new Map());
     const priceKey = demoBroker._internal && demoBroker._internal.priceKey;
     let ticked = 0;
     for (const doc of docs) {
-      const key = priceKey ? priceKey(doc.assetClass, doc.symbol) : `${doc.assetClass}:${doc.symbol}`;
+      const key = priceKey ? priceKey(doc.assetClass, doc.symbol, doc.market) : `${doc.assetClass}:${doc.symbol}`;
       const px = Number(prices.get(key)) || 0;
       if (!(px > 0)) continue;
       try {

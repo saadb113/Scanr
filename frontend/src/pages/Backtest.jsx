@@ -1501,6 +1501,7 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
   // ── Full-screen terminal UI state ──
   const pageRef = useRef(null);
   const checkpointTimerRef = useRef(null);
+  const checkpointChainRef = useRef(null);
   const lastCheckpointRef = useRef('');
   const checkpointDirtyRef = useRef(false);
   const wasPlayingRef = useRef(false);
@@ -1717,11 +1718,14 @@ function ReplayScreen({ session, initialCandles, initialRevealIndex, initialCurs
     checkpointDirtyRef.current = false;
     // keepalive lets the PUT finish when the user signs out, closes the tab,
     // or navigates away in the middle of a replay.
-    api.put(`/api/backtest/${session._id}`, payload, { keepalive: true })
-      .catch(() => {
-        // Let a later save retry the same state after a failed write.
-        if (lastCheckpointRef.current === signature) lastCheckpointRef.current = '';
-      });
+    // Serialize checkpoint writes so an earlier (larger) openPositions list
+    // can never land after a later close and resurrect closed positions.
+    const prev = checkpointChainRef.current || Promise.resolve();
+    checkpointChainRef.current = prev.catch(() => {}).then(() =>
+      api.put(`/api/backtest/${session._id}`, payload, { keepalive: true })
+        .catch(() => {
+          if (lastCheckpointRef.current === signature) lastCheckpointRef.current = '';
+        }));
   }, [session._id, strategyMode]);
 
   // Throttled checkpoint while the replay is running. A full save happens on

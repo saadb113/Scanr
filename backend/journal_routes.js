@@ -147,12 +147,13 @@ function buildPayload(body = {}, { partial = false } = {}) {
 // Risk (in price terms) × qty gives 1R; PnL / that risk is the R multiple.
 function withDerived(trade) {
     const doc = typeof trade.toObject === 'function' ? trade.toObject() : { ...trade };
-    const risk = doc.stopLoss > 0 && doc.entryPrice > 0 && doc.quantity > 0
+    const stopOnRiskSide = doc.side === 'SHORT' ? doc.stopLoss > doc.entryPrice : doc.stopLoss < doc.entryPrice;
+    const risk = doc.stopLoss > 0 && doc.entryPrice > 0 && doc.quantity > 0 && stopOnRiskSide
         ? Math.abs(doc.entryPrice - doc.stopLoss) * doc.quantity
         : 0;
     if (doc.status === 'closed' && risk > 0) {
         doc.rMultiple = Math.round((Number(doc.pnl) || 0) / risk * 100) / 100;
-    } else if (doc.rMultiple == null) {
+    } else {
         doc.rMultiple = null;
     }
     return doc;
@@ -184,6 +185,7 @@ function summarize(trades) {
         winRate: closed.length ? Math.round((wins.length / closed.length) * 1000) / 10 : null,
         netPnl: Math.round(netPnl * 100) / 100,
         profitFactor: grossLoss > 0 ? Math.round((grossWin / grossLoss) * 100) / 100 : null,
+        profitFactorInfinite: grossLoss === 0 && grossWin > 0,
         avgR: rValues.length ? Math.round((rValues.reduce((a, b) => a + b, 0) / rValues.length) * 100) / 100 : null,
         bestTrade: closed.length ? Math.max(...closed.map((t) => Number(t.pnl) || 0)) : null,
         worstTrade: closed.length ? Math.min(...closed.map((t) => Number(t.pnl) || 0)) : null,
@@ -225,11 +227,13 @@ router.get('/', async (req, res) => {
             filter.$or = [{ symbol: rx }, { setup: rx }, { notes: rx }, { mistakes: rx }, { tags: rx }];
         }
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+        const offset = Math.min(Math.max(parseInt(req.query.offset, 10) || 0, 0), 20000);
         // Chart candle snapshots stay out of the list payload; they are fetched
         // per entry when the journal needs to draw a screenshot.
         const trades = await JournalTrade.find(filter)
             .select('-entryChart -exitChart')
             .sort({ openedAt: -1 })
+            .skip(offset)
             .limit(limit)
             .lean();
         const decorated = trades.map(withDerived);
@@ -239,7 +243,7 @@ router.get('/', async (req, res) => {
         const statsDocs = await JournalTrade.find(filter)
             .select('status pnl stopLoss entryPrice quantity rMultiple setup')
             .lean();
-        res.json({ ok: true, trades: decorated, stats: summarize(statsDocs.map(withDerived)) });
+        res.json({ ok: true, trades: decorated, total: statsDocs.length, offset, limit, stats: summarize(statsDocs.map(withDerived)) });
     } catch (error) {
         res.status(500).json({ ok: false, error: error.message });
     }
@@ -247,7 +251,7 @@ router.get('/', async (req, res) => {
 
 router.get('/stats', async (req, res) => {
     try {
-        const trades = await JournalTrade.find({ userId: req.session.userId }).lean();
+        const trades = await JournalTrade.find({ userId: req.session.userId }).select('status pnl stopLoss entryPrice quantity rMultiple setup side').lean();
         res.json({ ok: true, stats: summarize(trades.map(withDerived)) });
     } catch (error) {
         res.status(500).json({ ok: false, error: error.message });

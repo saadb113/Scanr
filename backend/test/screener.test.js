@@ -20,7 +20,7 @@ test('indicator maths: EMA/RSI/MACD/ATR on known series', () => {
   assert.equal(S.rsiLast(Array.from({ length: 30 }, (_, i) => 100 + i)), 100);
   assert.equal(S.rsiLast(Array.from({ length: 30 }, (_, i) => 200 - i)), 0);
   const flat = S.candleMetrics(candles(Array(60).fill(100)));
-  assert.equal(flat.rsi, 100); // no losses
+  assert.equal(flat.rsi, 50); // flat series is neutral, not overbought
   assert.ok(Math.abs(flat.atrPct - 2) < 0.01, `atr% ${flat.atrPct}`);
   const up = S.candleMetrics(candles(Array.from({ length: 80 }, (_, i) => 100 * Math.pow(1.02, i))));
   assert.equal(up.emaTrend, 'bullish');

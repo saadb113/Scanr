@@ -34,11 +34,13 @@ const TTL = {
   deriv: 3 * 60 * 1000,         // open interest / long-short for top 50
 };
 const FAIL_COOLDOWN_MS = 20 * 1000;
+const numOrNull = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
 
 // ── Global upstream queue (paced, bounded concurrency) ──────────────────
 const limiter = { maxActive: 12, minGapMs: 25, active: 0, lastStart: 0, queue: [], priorityQueue: [], timer: null };
 
 function schedule(fn, priority = false) {
+  if (limiter.queue.length + limiter.priorityQueue.length > 2000) return Promise.reject(new Error('Screener upstream queue is full; retry shortly.'));
   return new Promise((resolve, reject) => {
     (priority ? limiter.priorityQueue : limiter.queue).push({ fn, resolve, reject });
     pumpLimiter();
@@ -122,7 +124,7 @@ function resetCaches() {
 
 // ── Base market rows ─────────────────────────────────────────────────────
 function baseKey(exchange, quote, assetClass) {
-  return assetClass === 'forex' ? 'forex' : `${exchange}:${quote}`;
+  return assetClass === 'forex' ? 'forex' : `${exchange}:${quote === 'Any' ? 'USDT' : quote}`;
 }
 
 async function fetchBaseRows(exchange, quote, assetClass) {
@@ -151,19 +153,20 @@ async function fetchBaseRows(exchange, quote, assetClass) {
   }
 
   if (exchange === 'Bybit') {
-    const data = await fetchJson(`${BYBIT}/v5/market/tickers?category=linear`);
+    if (!['USDT', 'USDC', 'Any'].includes(quote)) throw new Error(`Unsupported quote ${quote} on Bybit (linear markets are USDT/USDC).`);
+    const data = await upstreamJson(`${BYBIT}/v5/market/tickers?category=linear`);
     return (data?.result?.list || [])
       .filter((t) => t.symbol.endsWith(quote === 'Any' ? 'USDT' : quote))
       .map((t) => ({
         symbol: t.symbol,
         base: t.symbol.replace(/(USDT|USDC)$/, ''),
-        price: Number(t.lastPrice),
-        change24h: Number(t.price24hPcnt) * 100,
-        quoteVolume: Number(t.turnover24h),
-        funding: Number(t.fundingRate) * 100,
+        price: numOrNull(t.lastPrice),
+        change24h: numOrNull(t.price24hPcnt) == null ? null : Number(t.price24hPcnt) * 100,
+        quoteVolume: numOrNull(t.turnover24h),
+        funding: numOrNull(t.fundingRate) == null ? null : Number(t.fundingRate) * 100,
         openInterestUsd: Number(t.openInterestValue) || null,
-        high24h: Number(t.highPrice24h),
-        low24h: Number(t.lowPrice24h),
+        high24h: numOrNull(t.highPrice24h),
+        low24h: numOrNull(t.lowPrice24h),
         rangePos: Number(t.highPrice24h) > Number(t.lowPrice24h)
           ? ((Number(t.lastPrice) - Number(t.lowPrice24h)) / (Number(t.highPrice24h) - Number(t.lowPrice24h))) * 100 : null,
       }))
@@ -174,30 +177,34 @@ async function fetchBaseRows(exchange, quote, assetClass) {
 
   if (quote === 'USDT' || quote === 'Any') {
     const [tickers, premium] = await Promise.all([
-      fetchJson(`${BINANCE_FAPI}/fapi/v1/ticker/24hr`),
-      fetchJson(`${BINANCE_FAPI}/fapi/v1/premiumIndex`).catch(() => []),
+      upstreamJson(`${BINANCE_FAPI}/fapi/v1/ticker/24hr`),
+      upstreamJson(`${BINANCE_FAPI}/fapi/v1/premiumIndex`).catch(() => []),
     ]);
     return math.mergeBinanceRows(tickers, premium);
   }
   // Non-USDT quote: Binance spot pairs.
-  const all = await fetchJson(`${BINANCE_SPOT}/api/v3/ticker/24hr`);
+  const all = await upstreamJson(`${BINANCE_SPOT}/api/v3/ticker/24hr`);
   return (Array.isArray(all) ? all : [])
     .filter((t) => t.symbol.endsWith(quote))
     .map((t) => ({
       symbol: t.symbol,
       base: t.symbol.slice(0, -quote.length),
-      price: Number(t.lastPrice),
-      change24h: Number(t.priceChangePercent),
-      quoteVolume: Number(t.quoteVolume),
+      price: numOrNull(t.lastPrice),
+      change24h: numOrNull(t.priceChangePercent),
+      quoteVolume: numOrNull(t.quoteVolume),
       funding: null,
-      high24h: Number(t.highPrice),
-      low24h: Number(t.lowPrice),
+      high24h: numOrNull(t.highPrice),
+      low24h: numOrNull(t.lowPrice),
       rangePos: Number(t.highPrice) > Number(t.lowPrice)
         ? ((Number(t.lastPrice) - Number(t.lowPrice)) / (Number(t.highPrice) - Number(t.lowPrice))) * 100 : null,
     }))
     .filter((r) => Number.isFinite(r.price) && r.price > 0);
 }
 
+function baseMeta(exchange, quote, assetClass) {
+  const e = baseCache.get(baseKey(exchange, quote, assetClass));
+  return { at: e?.at || null, stale: Boolean(e?.value && Date.now() - e.at >= TTL.base) };
+}
 async function getBaseRows(exchange, quote, assetClass) {
   const key = baseKey(exchange, quote, assetClass);
   const now = Date.now();
@@ -225,13 +232,14 @@ async function getBaseRows(exchange, quote, assetClass) {
 // ── CoinGecko enrichment (market cap / performance / BTC dominance) ──────
 async function fetchCoinGecko() {
   const [markets, global] = await Promise.all([
-    fetchJson('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1&price_change_percentage=1h,24h,7d,30d'),
-    fetchJson('https://api.coingecko.com/api/v3/global').catch(() => null),
+    upstreamJson('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1&price_change_percentage=1h,24h,7d,30d'),
+    upstreamJson('https://api.coingecko.com/api/v3/global').catch(() => null),
   ]);
   const byBase = {};
   for (const m of Array.isArray(markets) ? markets : []) {
     const base = String(m.symbol || '').toUpperCase();
     if (!base) continue;
+    if (byBase[base] && (byBase[base].marketCap || 0) >= (m.market_cap || 0)) continue;
     byBase[base] = {
       marketCap: m.market_cap ?? null,
       fromAthPct: m.ath_change_percentage ?? null,
@@ -308,19 +316,31 @@ function ensurePart(cache, key, ttl, builder) {
   if (e.failedAt && now - e.failedAt < FAIL_COOLDOWN_MS) return e;
   e.startedAt = now;
   e.error = '';
+  // Fresh map per build: symbols that drop out of the universe are evicted
+  // instead of serving stale indicators forever. Progressive fills are
+  // visible because e.data points at the fresh map from the start.
+  const fresh = {};
+  const previous = e.data;
+  e.data = fresh;
+  let setCount = 0;
   e.inflight = Promise.resolve()
-    .then(() => builder({ set(symbol, value) { e.data[symbol] = value; }, entry: e }))
-    .then(() => {
+    .then(() => builder({ set(symbol, value) { fresh[symbol] = value; setCount += 1; }, entry: e }))
+    .then((result) => {
+      const total = Number(result?.total) || setCount;
+      const ok = Number(result?.ok ?? setCount);
+      const enough = total === 0 || ok >= Math.ceil(total * 0.5);
       e.at = Date.now();
-      e.ready = Object.keys(e.data).length > 0;
-      e.failedAt = e.ready ? 0 : Date.now();
+      e.ready = enough;
+      e.failedAt = enough ? 0 : Date.now();
+      if (!enough && setCount === 0 && Object.keys(previous).length) e.data = previous;
       e.inflight = null;
     })
     .catch((err) => {
       e.error = err?.message || 'refresh failed';
       e.failedAt = Date.now();
       e.inflight = null;
-      if (Object.keys(e.data).length > 0) { e.ready = true; e.at = Date.now(); }
+      if (setCount === 0 && Object.keys(previous).length) { e.data = previous; e.ready = true; }
+      else e.ready = false;
     });
   return e;
 }
@@ -332,14 +352,17 @@ function topTargets(rows, count) {
 async function buildCore({ exchange, quote, assetClass, tf }, sink) {
   const rows = await getBaseRows(exchange, quote, assetClass);
   const targets = topTargets(rows, assetClass === 'forex' ? rows.length : METRIC_UNIVERSE);
+  let ok = 0;
   await mapLimit(targets, 8, async (row) => {
     try {
       const candles = await getCandles(row.symbol, tf, 220, exchange, quote, assetClass, true);
       if (candles.length >= 20) {
         sink.set(row.symbol, { ...math.candleMetrics(candles), ...math.technicalMetrics(candles) });
+        ok += 1;
       }
     } catch { /* skip symbol; other symbols still fill in */ }
   });
+  return { total: targets.length, ok };
 }
 
 async function buildDots({ exchange, quote, assetClass }, sink) {
@@ -355,6 +378,7 @@ async function buildDots({ exchange, quote, assetClass }, sink) {
     }));
     sink.set(row.symbol, per);
   });
+  return { total: targets.length, ok: targets.length };
 }
 
 async function buildDeriv({ exchange, quote }, sink) {
@@ -375,12 +399,13 @@ async function buildDeriv({ exchange, quote }, sink) {
         const h1 = Number(oiHist[oiHist.length - 2].sumOpenInterestValue);
         const h24 = Number(oiHist[0].sumOpenInterestValue);
         if (h1) out.oiChange1h = ((last - h1) / h1) * 100;
-        if (h24) out.oiChange24h = ((last - h24) / h24) * 100;
+        if (h24 && oiHist.length >= 25) out.oiChange24h = ((last - h24) / h24) * 100;
         if (last) out.openInterestUsd = last;
       }
       sink.set(row.symbol, out);
     } catch { /* optional; skip symbol */ }
   });
+  return { total: targets.length, ok: targets.length };
 }
 
 function derivApplicable(exchange, quote, assetClass) {
@@ -424,12 +449,14 @@ async function getMarketPayload(params) {
     exchange: p.exchange,
     quote: p.quote,
     assetClass: p.assetClass,
-    updatedAt: Date.now(),
+    updatedAt: baseMeta(p.exchange, p.quote, p.assetClass).at || Date.now(),
+    stale: baseMeta(p.exchange, p.quote, p.assetClass).stale,
+    indicatorUniverse: METRIC_UNIVERSE,
     rows: enriched,
   };
 }
 
-function getMetricsPayload(params, tfInput) {
+function getMetricsPayload(params, tfInput, extraTfsInput) {
   const p = normalizeParams(params || {});
   const tf = normalizeTf(tfInput);
   const key = baseKey(p.exchange, p.quote, p.assetClass);
@@ -439,11 +466,21 @@ function getMetricsPayload(params, tfInput) {
   if (derivApplicable(p.exchange, p.quote, p.assetClass)) {
     deriv = ensurePart(derivCache, `deriv:${key}`, TTL.deriv, (sink) => buildDeriv(p, sink));
   }
+  const coreByTf = { [tf]: core.data };
+  const coreReadyByTf = { [tf]: !!core.ready };
+  const extraTfs = [...new Set(String(extraTfsInput || '').split(',').map((t) => normalizeTf(t.trim())).filter((t) => t !== tf))].slice(0, 5);
+  for (const etf of extraTfs) {
+    const part = ensurePart(coreCache, `core:${key}:${etf}`, TTL.core, (sink) => buildCore({ ...p, tf: etf }, sink));
+    coreByTf[etf] = part.data;
+    coreReadyByTf[etf] = !!part.ready;
+  }
   return {
     ok: true,
     exchange: p.exchange,
     quote: p.quote,
     tf,
+    coreByTf,
+    coreReadyByTf,
     core: core.data,
     coreReady: !!core.ready,
     coreUpdatedAt: core.at || null,

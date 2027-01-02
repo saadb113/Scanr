@@ -182,17 +182,19 @@ function JournalContent() {
   const isForex = activeMode === 'forex';
   const [trades, setTrades] = useState([]);
   const [allTrades, setAllTrades] = useState([]);
+  const [analyticsTruncated, setAnalyticsTruncated] = useState(false);
   const [otherModeInfo, setOtherModeInfo] = useState(null);
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
   const [activeTab, setActiveTab] = useState(() => {
+    if (initialParams.get('q') || initialParams.get('view')) return 'positions';
     try {
       const saved = localStorage.getItem('scanr.journal.tab');
       if (JOURNAL_TABS.some((t) => t.id === saved)) return saved;
     } catch { /* ignore */ }
-    return initialParams.get('q') || initialParams.get('view') ? 'positions' : 'overview';
+    return 'overview';
   });
   const [range, setRange] = useState('all');
   useEffect(() => {
@@ -254,7 +256,17 @@ function JournalContent() {
         api.get(`/api/journal?${allParams}`).catch(() => null),
       ]);
       const list = data.trades || [];
-      const fullList = full?.trades || list;
+      // Analytics must not silently stop at the 500-entry page: page through
+      // the full journal (bounded) and flag it if even that is not everything.
+      let fullList = full?.trades || list;
+      const totalAll = full?.total ?? fullList.length;
+      for (let offset = fullList.length; offset < Math.min(totalAll, 5000); offset += 500) {
+        const pageParams = new URLSearchParams({ assetClass: isForex ? 'forex' : 'crypto', limit: '500', offset: String(offset) });
+        const page = await api.get(`/api/journal?${pageParams}`).catch(() => null);
+        if (!page?.trades?.length) break;
+        fullList = [...fullList, ...page.trades];
+      }
+      setAnalyticsTruncated(totalAll > fullList.length);
       setTrades(list);
       setAllTrades(fullList);
       setStats(data.stats || null);
@@ -360,7 +372,7 @@ function JournalContent() {
     if (loading || !trades.length || backfillingRef.current) return;
     const pending = [];
     for (const t of trades) {
-      if (!['terminal', 'bot'].includes(t.source)) continue;
+      if (!['terminal', 'bot', 'smart_order'].includes(t.source)) continue;
       if (t.status === 'pending') continue; // limit order has not filled yet
       const kinds = new Set((t.screenshots || []).map((s) => s.kind));
       if (!kinds.has('entry')) pending.push({ trade: t, kind: 'entry' });
@@ -711,7 +723,7 @@ function JournalContent() {
           <div className="j-stat">
             <span><i className="fa-solid fa-scale-balanced" /> Avg R</span>
             <strong>{stats ? (stats.avgR == null ? '—' : stats.avgR) : '—'}</strong>
-            <small>{stats ? `profit factor ${stats.profitFactor ?? '—'}` : '—'}</small>
+            <small>{stats ? `profit factor ${stats.profitFactorInfinite ? '∞' : (stats.profitFactor ?? '—')}` : '—'}</small>
           </div>
           <div className="j-stat">
             <span><i className="fa-solid fa-trophy" /> Best / worst</span>
@@ -721,6 +733,9 @@ function JournalContent() {
         </section>
       )}
 
+      {analyticsTruncated && (
+        <p className="j-truncated-note" role="note">Analytics cover your most recent {allTrades.length} entries; older entries are not included.</p>
+      )}
       <div className="j-filters">
         <button
           type="button"

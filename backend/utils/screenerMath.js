@@ -54,7 +54,7 @@ function rsiLast(closes, period = 14) {
     gain = (gain * (period - 1) + Math.max(d, 0)) / period;
     loss = (loss * (period - 1) + Math.max(-d, 0)) / period;
   }
-  if (loss === 0) return 100;
+  if (loss === 0) return gain === 0 ? 50 : 100;
   return 100 - 100 / (1 + gain / loss);
 }
 
@@ -193,15 +193,23 @@ function applyScreenerFilters(rows, filters = {}) {
   });
 }
 
+const SORT_RANKS = {
+  rating: { Sell: 0, Neutral: 1, Buy: 2 },
+  emaTrend: { bearish: 0, mixed: 1, bullish: 2 },
+  breakout: { down: 0, up: 1 },
+};
 function sortScreenerRows(rows, sortId, dir = -1) {
-  const col = SCREENER_COLUMNS.find((c) => c.id === sortId);
+  const rank = SORT_RANKS[sortId];
+  const clean = (v) => (typeof v === 'number' && !Number.isFinite(v) ? null : v);
   return [...rows].sort((a, b) => {
-    const av = a[sortId]; const bv = b[sortId];
+    const av = clean(a[sortId]); const bv = clean(b[sortId]);
     if (av == null && bv == null) return a.symbol.localeCompare(b.symbol);
-    if (av == null) return 1; // nulls last either direction
+    if (av == null) return 1; // nulls/NaN last either direction
     if (bv == null) return -1;
-    if (col?.numeric) return (av - bv) * (dir === 1 ? 1 : -1) || a.symbol.localeCompare(b.symbol);
-    return String(av).localeCompare(String(bv)) * (dir === 1 ? 1 : -1);
+    const mul = dir === 1 ? 1 : -1;
+    if (rank && av in rank && bv in rank) return (rank[av] - rank[bv]) * mul || a.symbol.localeCompare(b.symbol);
+    if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * mul || a.symbol.localeCompare(b.symbol);
+    return String(av).localeCompare(String(bv)) * mul || a.symbol.localeCompare(b.symbol);
   });
 }
 
@@ -396,7 +404,7 @@ function evalPreset(row, preset) {
   switch (preset.custom) {
     case 'bullishAll': {
       const dots = row.rsiDots ? Object.values(row.rsiDots).filter((v) => v != null) : [];
-      return row.emaTrend === 'bullish' && dots.length >= 3 && dots.every((v) => v > 50);
+      return row.emaTrend === 'bullish' && dots.length >= 6 && dots.every((v) => v > 50);
     }
     case 'dailyDip': return row.emaTrend === 'bullish' && row.change24h != null && row.change24h < 0
       && row.rsi != null && row.rsi >= 35 && row.rsi <= 60;

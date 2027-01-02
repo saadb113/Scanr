@@ -15,7 +15,7 @@ import {
 const BUILTIN_PRESETS = [
   { id: 'scalp', name: 'Scalp', desc: 'Tight stop, two quick targets', slPct: 0.5, tps: [{ offsetPct: 0.8, size: 50 }, { offsetPct: 1.5, size: 50 }], be: true, ts: null, ttp: null },
   { id: 'intraday', name: 'Intraday', desc: 'Balanced two-target plan + trailing stop', slPct: 1.2, tps: [{ offsetPct: 2, size: 50 }, { offsetPct: 3.5, size: 50 }], be: true, ts: { distancePct: 0.8, activationProfitPct: 1.5 }, ttp: null },
-  { id: 'swing', name: 'Swing', desc: 'Wider stop, trailing runner', slPct: 3, tps: [{ offsetPct: 4, size: 50 }, { offsetPct: 8, size: 50 }], be: true, ts: { distancePct: 2, activationProfitPct: 4 }, ttp: { pct: 30, activationProfitPct: 5, trailPct: 1.5 } },
+  { id: 'swing', name: 'Swing', desc: 'Wider stop, trailing runner', slPct: 3, tps: [{ offsetPct: 4, size: 50 }, { offsetPct: 8, size: 20 }], be: true, ts: { distancePct: 2, activationProfitPct: 4 }, ttp: { pct: 30, activationProfitPct: 5, trailPct: 1.5 } },
 ];
 const STORAGE_KEY = 'scanr.terminal.altradyPresets.v1';
 const PERCENT_CHIPS = [5, 10, 15, 25, 50, 100];

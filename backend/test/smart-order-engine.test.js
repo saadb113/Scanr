@@ -237,9 +237,17 @@ test('6. external manual close: venue position 0 cancels TP/SL and closes as clo
 
 test('7. venue rejects stop due tick size: order paused, explicitly unprotected with exact reason; edit + resume fixes it', () => {
   const rejectedCtx = ctx({ mark: 100, constraints: { tickSize: 0.01, qtyStep: 0.001, minQty: 0.001 } });
-  const order = engine.buildOrder(base({
+  // Tick-misaligned protection is now a plan-time error (never fills first).
+  const misaligned = engine.planOrder(base({
     entry: { type: 'market' }, stopLoss: { enabled: true, price: 94.999 },
+  }), rejectedCtx);
+  assert.equal(misaligned.ok, false);
+  assert.ok(misaligned.errors.some((e) => /not aligned/.test(e)));
+  // Simulate a genuine venue-side rejection after fill (constraints changed).
+  const order = engine.buildOrder(base({
+    entry: { type: 'market' }, stopLoss: { enabled: true, price: 95 },
   }), rejectedCtx, T0);
+  order.stopLoss.price = 94.999;
 
   adv(order, 100, 1000); // entry fills; venue checks protection in the same step
   assert.equal(order.filledQty, 1);
@@ -318,10 +326,10 @@ test('validation: TP allocation, side safety, risk sizing and preview metrics', 
     takeProfits: [{ price: 110, pct: 60 }, { price: 120, pct: 30 }],
   }), ctx({ mark: 100, feeRate: 0.001 }));
   assert.equal(risk.ok, true, risk.errors.join('; '));
-  assert.equal(risk.preview.plannedQty, 20, '$100 risk / $5 stop distance = 20 units');
+  assert.equal(risk.preview.plannedQty, 19.23076923, '$100 risk / ($5 stop distance + fees) = 19.23 units');
   assert.equal(risk.preview.maxRiskAmount, 100);
   assert.equal(risk.preview.maxRiskPct, 1);
-  assert.equal(risk.preview.notional, 2000);
+  assert.equal(risk.preview.notional, 1923.08);
   assert.equal(risk.preview.remainingPct, 10, '10% unallocated remainder is shown');
   assert.ok(risk.preview.estimatedFees > 0);
   assert.equal(risk.preview.tpLines.length, 2);

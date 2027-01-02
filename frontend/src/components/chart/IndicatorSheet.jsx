@@ -162,12 +162,12 @@ function IndicatorSheet({
 
   const applyTemplate = useCallback((tpl) => {
     const ids = tpl.indicators
-      .filter((id) => builtinIds.has(id) || String(id).startsWith('custom:'))
+      .filter((id) => builtinIds.has(id) || (String(id).startsWith('custom:') && (customIndicators || []).some((c) => `custom:${c.id || c._id}` === id)))
       .slice(0, 40);
     if (!ids.length) { onToast('That template has no indicators available on this chart'); return; }
     onApplyIndicators(ids);
     onToast(`Applied "${tpl.name}" (${ids.length} indicator${ids.length === 1 ? '' : 's'})`);
-  }, [builtinIds, onApplyIndicators, onToast]);
+  }, [builtinIds, customIndicators, onApplyIndicators, onToast]);
 
   const deleteTemplate = useCallback((name) => {
     setTemplates((prev) => {

@@ -42,7 +42,7 @@ router.get('/market', async (req, res) => {
 
 router.get('/metrics', (req, res) => {
   try {
-    const payload = getMetricsPayload(req.query || {}, req.query?.tf);
+    const payload = getMetricsPayload(req.query || {}, req.query?.tf, req.query?.tfs);
     sendJson(req, res, payload);
   } catch (e) {
     res.status(statusForError(e)).json({ ok: false, error: e?.message || 'Screener indicators are unavailable right now.' });
